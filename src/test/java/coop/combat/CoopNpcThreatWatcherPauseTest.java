@@ -4,16 +4,20 @@ import com.fs.starfarer.api.campaign.BattleAPI;
 import com.fs.starfarer.api.campaign.CampaignFleetAPI;
 import com.fs.starfarer.api.campaign.LocationAPI;
 import com.fs.starfarer.api.campaign.SectorAPI;
+import coop.combat.CoopNpcThreatWatcher.FleetView;
 import coop.fleet.CoopGuestMirrorHandle;
 import coop.net.CoopConnectionRole;
+import coop.net.CoopMessages;
 import coop.testing.RecordingNetService;
 import coop.testing.TestSessions;
+import coop.time.CoopSharedPauseCoordinator;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Proxy;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static coop.testing.ProxyDefaults.defaultValue;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -142,6 +146,43 @@ class CoopNpcThreatWatcherPauseTest {
 
         assertEquals(0L, watcher.pausedMillisTotal(),
                 "an absolute wall-clock stamp is not a pause duration");
+    }
+
+    @Test
+    void encounterHandoffDeadlineUsesWallClockAfterLongSharedPause() {
+        // Reproduce the log shape: the campaign was paused for 40 s, then the watcher resumes and
+        // immediately hands off a still-contacting pirate fleet. The coordinator's timeout clock is
+        // wall time, so starting it at the pause-frozen active timestamp expires the hold instantly.
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+        CoopNpcThreatWatcher watcher = new CoopNpcThreatWatcher(service,
+                TestSessions.activeHostSession(), () -> 0, startedAt -> {
+                    coordinator.beginEncounterHandoffHold(false, startedAt);
+                    return true;
+                });
+
+        long wallNow = 1_000_000L;
+        watcher.noteFrame(wallNow, false);
+        for (int frame = 0; frame < 2_500; frame++) { // 40 s, one 16 ms paused frame at a time
+            wallNow += FRAME_MILLIS;
+            watcher.noteFrame(wallNow, true);
+        }
+        wallNow += FRAME_MILLIS;
+        long activeNow = watcher.noteFrame(wallNow, false); // first running frame after the pause
+
+        FleetView pirate = new FleetView("fleet-a", "Raiders", "pirates", true, true, false, true,
+                true, true, true, 0f, 1.5f, 155.5f, 400f, false, 0f, 0, Float.NaN);
+        watcher.fireEngageGuest(pirate, activeNow);
+
+        assertEquals(wallNow, service.lastOfType(CoopMessages.Type.ENGAGE_GUEST).sentAtMillis(),
+                "the network timestamp should remain wall-clock based");
+        assertEquals(CoopSharedPauseCoordinator.EncounterHandoffRelease.NONE,
+                coordinator.advanceEncounterHandoffHold(wallNow + 1L,
+                        CoopSharedPauseCoordinator.ENCOUNTER_HANDOFF_HOLD_TIMEOUT_MILLIS),
+                "a 40 s pause before the handoff must not make a newly started hold instantly expire");
+        assertEquals(CoopSharedPauseCoordinator.EncounterHandoffRelease.TIMEOUT,
+                coordinator.advanceEncounterHandoffHold(
+                        wallNow + CoopSharedPauseCoordinator.ENCOUNTER_HANDOFF_HOLD_TIMEOUT_MILLIS,
+                        CoopSharedPauseCoordinator.ENCOUNTER_HANDOFF_HOLD_TIMEOUT_MILLIS));
     }
 
     @Test

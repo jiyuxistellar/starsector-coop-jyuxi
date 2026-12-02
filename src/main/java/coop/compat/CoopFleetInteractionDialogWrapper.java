@@ -1,0 +1,666 @@
+package coop.compat;
+
+import com.fs.starfarer.api.campaign.BattleAPI;
+import com.fs.starfarer.api.campaign.CampaignFleetAPI;
+import com.fs.starfarer.api.campaign.InteractionDialogAPI;
+import com.fs.starfarer.api.campaign.InteractionDialogPlugin;
+import com.fs.starfarer.api.combat.EngagementResultAPI;
+import com.fs.starfarer.api.campaign.rules.MemoryAPI;
+import com.fs.starfarer.api.impl.campaign.FleetEncounterContext;
+import com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl;
+import com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId;
+import coop.career.CoopEncounterRounds;
+import coop.util.CoopLog;
+
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+
+/**
+ * A thin, optional observer around the stock/Nexerelin fleet interaction plugin.
+ * For a coordinated encounter it holds each client's selected native Engage option until the
+ * authority signals START; the native plugin still owns local encounter setup and battle start.
+ */
+public final class CoopFleetInteractionDialogWrapper implements InteractionDialogPlugin {
+    public enum DeferredEngageState {
+        /** The authority START was received; it is now safe to pass the original Engage option through. */
+        READY,
+        /** Still waiting for the remote participant's decision. */
+        WAITING,
+        /** The offer was aborted, timed out, or no longer matches the staged encounter. */
+        CANCELLED
+    }
+
+    @FunctionalInterface
+    public interface EngageOptionListener {
+        /** @return true when a pre-battle action was emitted or already staged for this encounter. */
+        boolean onEngage(InteractionDialogAPI dialog, String optionId, Object optionData,
+                         String delegatePluginClassName);
+
+        /** Whether this selected option must be held until the authority releases it with START. */
+        default boolean shouldDeferNativeEngage(InteractionDialogAPI dialog, String optionId,
+                                                Object optionData, String delegatePluginClassName) {
+            return false;
+        }
+
+        /** Polled from advance() while an original Engage option is held. */
+        default DeferredEngageState deferredEngageState(InteractionDialogAPI dialog, String optionId,
+                                                        Object optionData, String delegatePluginClassName) {
+            return DeferredEngageState.READY;
+        }
+
+        /** Used to reject a stale guest-side Engage after the matching transition was aborted. */
+        default boolean shouldBlockNativeEngage(InteractionDialogAPI dialog, String optionId,
+                                                Object optionData, String delegatePluginClassName) {
+            return false;
+        }
+
+        /** Notification only; the wrapper never replaces the native plugin's option implementation. */
+        default void onPreBattleCancellation(InteractionDialogAPI dialog, String optionId,
+                                             Object optionData, String delegatePluginClassName) {
+        }
+
+        /** True only when the shared authority handles this guest's return instead of native loot. */
+        default coop.rewards.CoopSharedRewardService sharedRewards(InteractionDialogAPI dialog){return null;}
+        default String rewardPermit(InteractionDialogAPI dialog){return "";}
+        default java.util.Set<String> rewardPlayers(InteractionDialogAPI dialog){return java.util.Set.of();}
+        default boolean onBackFromEngagement(InteractionDialogAPI dialog, EngagementResultAPI result) { return false; }
+        default void afterNativeEngagement(InteractionDialogAPI dialog, EngagementResultAPI result) { }
+
+        /** True when a shared guest must not use an independent pursuit/loot option. */
+        default boolean guaranteedCampaignEscape(){return false;}
+        /** An exceptional coordination failure must not start an independent native combat. */
+        default boolean requiresBattleCoordination(InteractionDialogAPI dialog) { return false; }
+
+        default void refreshContinuation(InteractionDialogAPI dialog) { }
+        default boolean relayContinuationChoice(InteractionDialogAPI dialog,Object option){return false;}
+        default void afterNativeOption(InteractionDialogAPI dialog) { }
+        default DeferredEngageState prepareEncounterInitialization(InteractionDialogAPI dialog) { return DeferredEngageState.READY; }
+        default void abandonEncounterInitialization(InteractionDialogAPI dialog) { }
+        default boolean allowsNativeBattleEntry(InteractionDialogAPI dialog) { return true; }
+        default void beforeNativeBattleEntry(InteractionDialogAPI dialog) { }
+        /** One synchronous native view, including internal reward-page refreshes. */
+        default void runNativeCall(InteractionDialogAPI dialog,boolean rewardResume,Runnable call){call.run();}
+        default void onUnavailableMarketTarget(InteractionDialogAPI dialog) { }
+
+        default boolean blockPostBattleOption(InteractionDialogAPI dialog, Object optionData) { return false; }
+
+        /** Called when a previously held Engage was cancelled before it reached the native plugin. */
+        default void onDeferredEngageCancelled(InteractionDialogAPI dialog, String optionId,
+                                               Object optionData, String delegatePluginClassName) {
+        }
+    }
+
+    private record DeferredOption(String optionId, Object optionData) { }
+
+    private final InteractionDialogPlugin delegate;
+    private final EngageOptionListener engageListener;
+    private boolean engageHookAccepted;
+    private DeferredOption deferredEngage;
+    private InteractionDialogAPI dialog;
+    private boolean battleReturned;
+    private boolean nativeBattleEntryRequested;
+    public boolean hasRequestedNativeBattleEntry(){return nativeBattleEntryRequested;}
+    private boolean initializing;
+    private boolean waitingForPatrol;
+    private boolean cancelledPatrolContact;
+    private static final String CANCEL_PATROL_CONTACT = "coop_cancel_patrol_contact";
+
+    public CoopFleetInteractionDialogWrapper(InteractionDialogPlugin delegate,
+                                             EngageOptionListener engageListener) {
+        this.delegate = Objects.requireNonNull(delegate, "delegate");
+        this.engageListener = engageListener == null ? (d, id, data, plugin) -> false : engageListener;
+    }
+
+    /** Explicit Join supplies consent for the stock hostility warning only. */
+    public boolean hasDeferredEngage(){return deferredEngage!=null;}
+
+    public boolean canStageAcceptedEngage(Object option) {
+        if(option==com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.ENGAGE
+                &&CoopOptionalFleetDialogs.stockOptions(delegate))return true;
+        return canRelayContinuationOption(option);
+    }
+
+    /** A fresh encounter with a retreating fleet can offer Pursue instead of Engage. */
+    public OptionId acceptedFleetEntryOption() {
+        if (!ownsNativeDialog() || dialog.getOptionPanel() == null) return null;
+        var panel = dialog.getOptionPanel();
+        if (panel.hasOption(OptionId.ENGAGE))
+            return canStageAcceptedEngage(OptionId.ENGAGE) ? OptionId.ENGAGE : null;
+        if (!CoopOptionalFleetDialogs.stockFleetOptions(delegate) || !panel.hasOption(OptionId.PURSUE)
+                || !(delegate.getContext() instanceof FleetEncounterContext context)
+                || context.getLastEngagementOutcome() != null) return null;
+        return CoopNativeOptionConfirmation.canRelay(panel, OptionId.PURSUE)
+                && canRelayContinuationOption(OptionId.PURSUE) ? OptionId.PURSUE : null;
+    }
+
+    /** Stock dialogs apply native losses before presenting the next pursuit choice. */
+    public boolean supportsRestoredPursuit() {
+        return ownsNativeDialog() && CoopOptionalFleetDialogs.stockFleetOptions(delegate);
+    }
+
+    public boolean supportsOrdinaryRestoredPursuit() {
+        return ownsNativeDialog() && CoopOptionalFleetDialogs.ordinaryPursuitOptions(delegate);
+    }
+
+    /** Reopen the real native pursuit command after the old encounter dialog was lost. */
+    public boolean prepareRestoredPursuit(CampaignFleetAPI player, CampaignFleetAPI fleeing) {
+        return prepareRestoredGroupPursuit(player, fleeing, List.of());
+    }
+
+    public boolean prepareRestoredPursuit(CampaignFleetAPI player, CampaignFleetAPI fleeing, CampaignFleetAPI wing) {
+        return prepareRestoredGroupPursuit(player, fleeing, wing == null ? List.of() : List.of(wing));
+    }
+
+    public boolean prepareRestoredGroupPursuit(CampaignFleetAPI player, CampaignFleetAPI fleeing,
+                                               List<CampaignFleetAPI> supporting) {
+        return prepareRestoredGroupPursuit(player, fleeing, supporting, List.of());
+    }
+
+    public boolean prepareRestoredGroupPursuit(CampaignFleetAPI player, CampaignFleetAPI fleeing,
+                                               List<CampaignFleetAPI> supporting, List<CampaignFleetAPI> allied) {
+        if (player == null || fleeing == null || player == fleeing || supporting.size() > CoopEncounterRounds.MAX_SUPPORTING_FLEETS
+                || allied.size() > CoopEncounterRounds.MAX_SUPPORTING_FLEETS
+                || !supportsOrdinaryRestoredPursuit() || dialog.getOptionPanel() == null
+                || !(delegate.getContext() instanceof FleetEncounterContext context)
+                || context.getLastEngagementOutcome() != null) return false;
+        var expected = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<CampaignFleetAPI, Boolean>());
+        expected.add(fleeing);
+        for (var wing : supporting) {
+            if (wing == null || wing == player || !expected.add(wing)) return false;
+        }
+        var friends = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<CampaignFleetAPI, Boolean>());
+        friends.add(player);
+        for (var ally : allied) {
+            if (ally == null || expected.contains(ally) || !friends.add(ally)) return false;
+        }
+        var battle = context.getBattle();
+        if (battle == null || battle.isDone() || !battle.isPlayerInvolved()
+                || !exactSide(battle.getPlayerSide(), friends) || !canRelayContinuationOption(OptionId.PURSUE)) return false;
+        var panel = dialog.getOptionPanel();
+        if (panel.hasOption(OptionId.PURSUE) && !CoopNativeOptionConfirmation.canRelay(panel, OptionId.PURSUE)) return false;
+        if (!exactSide(battle.getNonPlayerSide(), expected)
+                && !joinOriginalWings(battle, fleeing, supporting, expected, friends)) return false;
+        panel.removeOption(OptionId.ENGAGE);
+        if (!panel.hasOption(OptionId.PURSUE)) panel.addOption("接续上一轮追击", OptionId.PURSUE);
+        return true;
+    }
+
+    private static boolean joinOriginalWings(BattleAPI battle, CampaignFleetAPI fleeing, List<CampaignFleetAPI> supporting,
+                                             java.util.Set<CampaignFleetAPI> expected, java.util.Set<CampaignFleetAPI> friends) {
+        var enemies = battle.getNonPlayerSide();
+        if (enemies == null || enemies.stream().noneMatch(fleet -> fleet == fleeing)
+                || !expected.containsAll(enemies)) return false;
+        var added = new java.util.ArrayList<CampaignFleetAPI>();
+        boolean complete = false;
+        try {
+            for (var wing : supporting) {
+                if (battle.getNonPlayerSide().stream().anyMatch(fleet -> fleet == wing)) continue;
+                if (wing.getBattle() != null || !battle.canJoin(wing)) return false;
+                var side = battle.pickSide(wing);
+                if (side == null || side == BattleAPI.BattleSide.NO_JOIN) return false;
+                var destination = battle.getSide(side);
+                if (destination == null || destination.stream().noneMatch(fleet -> fleet == fleeing)) return false;
+                added.add(wing);
+                if (!battle.join(wing, side)) return false;
+            }
+            if (!added.isEmpty()) battle.genCombined();
+            complete = exactSide(battle.getPlayerSide(), friends) && exactSide(battle.getNonPlayerSide(), expected);
+            return complete;
+        } finally {
+            if (!complete && !added.isEmpty()) {
+                for (var wing : added) {
+                    if (battle.isInvolved(wing)) battle.leave(wing, false);
+                }
+                battle.genCombined();
+            }
+        }
+    }
+
+    private static boolean exactSide(List<CampaignFleetAPI> actual, java.util.Set<CampaignFleetAPI> expected) {
+        return actual != null && actual.size() == expected.size()
+                && expected.stream().allMatch(original -> actual.stream().anyMatch(fleet -> fleet == original));
+    }
+
+    /** Only a sole and unconfirmed native exit can release a destroyed authority fleet. */
+    public OptionId terminalDefeatExit() {
+        if (dialog == null || !ownsNativeDialog() || !CoopOptionalFleetDialogs.stockFleetOptions(delegate)) return null;
+        var panel = dialog.getOptionPanel();
+        if (panel == null) return null;
+        var options = panel.getSavedOptionList();
+        if (options == null || options.size() != 1) return null;
+        if (panel.hasOption(OptionId.LEAVE) && CoopNativeOptionConfirmation.canRelay(panel, OptionId.LEAVE)) return OptionId.LEAVE;
+        if (panel.hasOption(OptionId.CONTINUE_LEAVE) && CoopNativeOptionConfirmation.canRelay(panel, OptionId.CONTINUE_LEAVE)) return OptionId.CONTINUE_LEAVE;
+        return null;
+    }
+
+    /** An accepted support entry may finish the audited native pre-combat page. */
+    public boolean canContinueAcceptedEngage() {
+        return !nativeBattleEntryRequested && CoopOptionalFleetDialogs.stockOptions(delegate) && canContinueNativeBattleEntry();
+    }
+
+    private boolean canContinueNativeBattleEntry() {
+        var next = com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.CONTINUE_INTO_BATTLE;
+        return ownsOptionCallbacks()
+                && dialog != null && dialog.getOptionPanel() != null
+                && dialog.getOptionPanel().hasOption(next)
+                && CoopNativeOptionConfirmation.canRelay(dialog.getOptionPanel(), next)
+                && CoopPursuitContextGuard.allow(delegate, dialog, next);
+    }
+
+    public boolean canRelayContinuationOption(Object option) {
+        return canRelayContinuationOption(option,false);
+    }
+    public boolean canRelayContinuationOption(Object option,boolean completedLeave) {
+        if(completedLeave&&option==com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.LEAVE&&!CoopOptionalFleetDialogs.stockOptions(delegate))return false;
+        // Supplied 0.98a OptionPanel implements optionHasConfirmDelegate as an option
+        // lookup, returning true even without a confirmation delegate. Known free vanilla
+        // continuation options are explicit player decisions; custom/story options stay guarded.
+        boolean nativeFree=CoopOptionalFleetDialogs.stockOptions(delegate)
+                &&(completedLeave&&option==com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.LEAVE
+                ||option==com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.CONTINUE_FROM_VICTORY_TRIGGERS
+                ||option==com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.PURSUE
+                ||option==com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.AUTORESOLVE_PURSUE
+                ||option==com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.HARRY_PURSUE
+                ||option==com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.LET_THEM_GO
+                ||option==com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.RECOVERY_CONTINUE
+                ||option==com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.CONTINUE_LOOT
+                ||option==com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.LOOT_THEN_LEAVE
+                ||option==com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.CONTINUE_LEAVE);
+        if(!nativeFree&&dialog!=null&&dialog.getOptionPanel()!=null
+                &&!CoopNativeOptionConfirmation.canRelay(dialog.getOptionPanel(),option))return false;
+        if(option==com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.PURSUE
+                ||option==com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.AUTORESOLVE_PURSUE){
+            if(delegate instanceof com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl nativePlugin){
+                if(!(nativePlugin.getContext() instanceof com.fs.starfarer.api.campaign.FleetEncounterContextPlugin context)||context.getBattle()==null)return false;
+                var ships=nativePlugin.getPursuitCapablePlayerShips();return ships!=null&&!ships.isEmpty();
+            }
+        }
+        return true;
+    }
+
+    public void resetMarketEngage(){if(deferredEngage==null)engageHookAccepted=false;}
+
+    public InteractionDialogPlugin nativeDelegate() { return delegate; }
+
+    /** Native rules receive the same bound reward delegate for this displayed interaction. */
+    public static boolean matchesNativeCallback(InteractionDialogAPI displayed, InteractionDialogAPI callback) {
+        if (displayed == null || callback == null) return false;
+        return displayed == callback || displayed.getPlugin() instanceof CoopFleetInteractionDialogWrapper wrapper
+                && wrapper.dialog == displayed && CoopNativeRewardHooks.isNativeCallback(wrapper.delegate, callback);
+    }
+
+    public String delegatePluginClassName() {
+        return delegate.getClass().getName();
+    }
+
+    /** Attach to an already initialized native dialog without resetting its battle/menu context. */
+    public void attachExisting(InteractionDialogAPI dialog) { this.dialog=Objects.requireNonNull(dialog); rememberBattle(); }
+
+    public void runNativeCall(boolean rewardResume,Runnable call){if(ownsOptionCallbacks()){restoreWrapper();engageListener.runNativeCall(dialog,rewardResume,call);}}
+    public void runNativeInitialization(Runnable call){boolean prior=initializing;initializing=true;try{runNativeCall(false,call);}finally{initializing=prior;}}
+    public boolean ownsNativeDialog(){return ownsOptionCallbacks();}
+
+    /**
+     * Stock contact initialization temporarily moves ships into the combined battle fleets.
+     * Its native cleanup puts them back before a rejected spectator dialog disappears.
+     * The stock plugin also remembers whether it joined an existing NPC battle.
+     */
+    public static boolean prepareRejectedDismissal(InteractionDialogAPI dialog, CampaignFleetAPI player) {
+        if (!(dialog.getInteractionTarget() instanceof CampaignFleetAPI target)) return true;
+        InteractionDialogPlugin plugin = dialog.getPlugin();
+        if (plugin instanceof CoopFleetInteractionDialogWrapper wrapper) {
+            if (wrapper.nativeBattleEntryRequested || wrapper.battleReturned) return false;
+            plugin = wrapper.nativeDelegate();
+        }
+        if (!(plugin instanceof FleetInteractionDialogPluginImpl nativeDialog)
+                || !(nativeDialog.getContext() instanceof FleetEncounterContext context)) return true;
+        if (context.getLastEngagementOutcome() != null || context.isEngagedInActualBattle()
+                || context.isEngagedInHostilities() || context.isOtherFleetHarriedPlayer()) return false;
+        BattleAPI battle = CoopEncounterBattleIdentity.original(context.getBattle());
+        if (battle == null || battle.isDone() || player == null
+                || battle != CoopEncounterBattleIdentity.original(player.getBattle())) return true;
+        if (battle != CoopEncounterBattleIdentity.original(target.getBattle())
+                || !battle.isInvolved(player) || !battle.isInvolved(target)) return false;
+        nativeDialog.cleanUpBattle();
+        return true;
+    }
+
+    /** A fleet already in the local player's dialog may still be waiting at its first native menu. */
+    public static boolean unstartedContact(com.fs.starfarer.api.campaign.SectorAPI sector, CampaignFleetAPI target) {
+        if (sector == null || target == null || target.getBattle() == null || sector.getCampaignUI() == null) return false;
+        var dialog = sector.getCampaignUI().getCurrentInteractionDialog();
+        if (dialog == null || dialog.getInteractionTarget() != target
+                || !(dialog.getPlugin() instanceof CoopFleetInteractionDialogWrapper wrapper)
+                || wrapper.nativeBattleEntryRequested || wrapper.battleReturned || !wrapper.ownsNativeDialog()
+                || !(wrapper.nativeDelegate() instanceof com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl)
+                || !(wrapper.getContext() instanceof FleetEncounterContext context) || context.getLastEngagementOutcome() != null) return false;
+        var battle = CoopEncounterBattleIdentity.original(context.getBattle());
+        var player = sector.getPlayerFleet();
+        return battle != null && battle == CoopEncounterBattleIdentity.original(target.getBattle())
+                && player != null && battle == CoopEncounterBattleIdentity.original(player.getBattle())
+                && !battle.isDone() && battle.isPlayerInvolved()
+                && battle.getPlayerSide() != null && battle.getPlayerSide().stream().anyMatch(f -> f == player)
+                && battle.getNonPlayerSide() != null && battle.getNonPlayerSide().stream().anyMatch(f -> f == target);
+    }
+    public boolean blocksNativeInput(Object option){
+        if(option instanceof CoopRewardUiGuard.ProtectedRewardOption||!ownsOptionCallbacks())return true;
+        restoreWrapper();return engageListener.blockPostBattleOption(dialog,option);
+    }
+    public void resumeAfterRewards(){runNativeCall(true,()->optionSelected("继续",com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.REINIT_CONTINUE));}
+
+    private void rememberBattle() {
+        if(delegate.getContext() instanceof com.fs.starfarer.api.campaign.FleetEncounterContextPlugin c)CoopEncounterSideView.remember(c.getBattle());
+    }
+
+    @Override
+    public void init(InteractionDialogAPI dialog) {
+        this.dialog = dialog;
+        initializeWhenPrepared();
+    }
+
+    private void initializeWhenPrepared() {
+        if (cancelledPatrolContact) return;
+        var state = engageListener.prepareEncounterInitialization(dialog);
+        if (state == DeferredEngageState.CANCELLED) {
+            cancelPatrolContact();
+            return;
+        }
+        if (state == DeferredEngageState.WAITING) {
+            if (!waitingForPatrol) {
+                waitingForPatrol = true;
+                dialog.getTextPanel().addPara("正在向舰主核对狮卫的舰船和舰长。");
+                dialog.getOptionPanel().clearOptions();
+                dialog.getOptionPanel().addOption("离开", CANCEL_PATROL_CONTACT);
+            }
+            return;
+        }
+        if (waitingForPatrol) dialog.getOptionPanel().clearOptions();
+        waitingForPatrol = false;
+        runNativeInitialization(()->{try{CoopNativeRemnantSalvage.initialize(dialog,
+                ()->delegate.init(CoopNativeRewardHooks.bind(delegate,dialog)));rememberBattle();}finally{restoreWrapper();}});
+    }
+
+    private void cancelPatrolContact() {
+        if (cancelledPatrolContact) return;
+        cancelledPatrolContact = true;
+        waitingForPatrol = false;
+        try { engageListener.abandonEncounterInitialization(dialog); }
+        finally { dialog.dismiss(); }
+    }
+
+    @Override
+    public void optionSelected(String optionId, Object optionData) {
+        if (optionData instanceof CoopRewardUiGuard.ProtectedRewardOption || !ownsOptionCallbacks()) return;
+        if (waitingForPatrol) {
+            if (CANCEL_PATROL_CONTACT.equals(optionData)) cancelPatrolContact();
+            return;
+        }
+        restoreWrapper();
+        if(engageListener.relayContinuationChoice(dialog,optionData))return;
+        if(!CoopMarketAttackGuard.allow(delegate,dialog,optionData))return;
+        if("marketConsiderHostile".equals(optionData))resetMarketEngage();
+        rememberBattle(); // Capture before invitation hooks or native cleanup change either side.
+        if (engageListener.blockPostBattleOption(dialog,optionData)) return;
+        if (deferredEngage != null) {
+            handleOptionWhileEngageDeferred(optionId, optionData);
+            return;
+        }
+
+        if (!CoopPursuitContextGuard.allow(delegate,dialog,optionData)) return;
+        boolean pursuit=CoopPursuitContextGuard.pursuit(optionData);
+        if(pursuit)engageHookAccepted=false; // Fresh scene barrier; participants inherit encounter consent.
+        if (CoopNexerelinCompat.isPrimaryEngageOption(optionData) || pursuit) {
+            if (!engageHookAccepted) {
+                try {
+                    engageHookAccepted = engageListener.onEngage(dialog, optionId, optionData,
+                            delegatePluginClassName());
+                } catch (RuntimeException | LinkageError ex) {
+                    CoopLog.warn(CoopFleetInteractionDialogWrapper.class,
+                            "Coop pre-battle hook failed", ex);
+                    if (requiresBattleCoordination()) return;
+                }
+            }
+            if (!engageHookAccepted && shouldBlockNativeEngage(optionId, optionData)) {
+                CoopLog.warn(CoopFleetInteractionDialogWrapper.class,
+                        "Coop blocked stale guest Engage for an aborted transition; native plugin was not invoked");
+                return;
+            }
+            if (engageHookAccepted && shouldDeferNativeEngage(optionId, optionData)) {
+                deferredEngage = new DeferredOption(optionId, optionData);
+                CoopLog.info(CoopFleetInteractionDialogWrapper.class,
+                        "Coop holding native Engage until authority START releases the staged battle after remote acceptance");
+                return;
+            }
+            dispatchNativeOption(optionId, optionData);
+            return;
+        }
+
+        if (CoopNexerelinCompat.isPreBattleCancellationOption(optionData)) {
+            inheritedPursuit=false;
+            notifyPreBattleCancellation(optionId, optionData);
+            if("mktGoBack".equals(optionData)||"marketLeave".equals(optionData))engageHookAccepted=false;
+        }
+        dispatchNativeOption(optionId, optionData);
+    }
+
+    private void handleOptionWhileEngageDeferred(String optionId, Object optionData) {
+        if (!CoopNexerelinCompat.isPreBattleCancellationOption(optionData)) {
+            // There must be only one outstanding native Engage decision. Ignore any other UI option
+            // until authority START releases the staged decision or the transaction is cancelled.
+            return;
+        }
+        DeferredEngageState state = getDeferredEngageState(deferredEngage);
+        if (state == DeferredEngageState.READY) {
+            // Acceptance won the race. Execute the original Engage rather than allowing a late Leave
+            // click to start one client and strand the other in campaign.
+            dispatchDeferredEngage();
+            return;
+        }
+        notifyPreBattleCancellation(optionId, optionData);
+        DeferredOption abandoned = deferredEngage;
+        deferredEngage = null;
+        engageHookAccepted = false;
+        notifyDeferredCancelled(abandoned);
+        dispatchNativeOption(optionId, optionData);
+    }
+
+    @Override
+    public void optionMousedOver(String optionId, Object optionData) {
+        if (waitingForPatrol) return;
+        if (optionData instanceof CoopRewardUiGuard.ProtectedRewardOption || !ownsOptionCallbacks()) return;
+        if(optionData!=null&&dialog!=null&&dialog.getOptionPanel()!=null&&dialog.getOptionPanel().hasOption("coop.awaitInitiator"))return;
+        // A queued hover may outlive the option page that produced it. Null still clears native
+        // tooltips. Selection is intentionally not subject to this lookup: native REINIT_CONTINUE
+        // is a programmatic restore action, not necessarily a visible option.
+        if (dialog != null && optionData != null && (dialog.getOptionPanel() == null
+                || !dialog.getOptionPanel().hasOption(optionData))) return;
+        if (deferredEngage == null) delegate.optionMousedOver(optionId, optionData);
+    }
+
+    private boolean ownsOptionCallbacks() {
+        if (cancelledPatrolContact) return false;
+        if (dialog == null) return true; // Preserve the existing pre-init staging API.
+        var current = dialog.getPlugin();
+        if(!(current == this || current == delegate
+                || current instanceof CoopStationMarketDialog station && station.continuationGate() == this))return false;
+        var sector=com.fs.starfarer.api.Global.getSector();var ui=sector==null?null:sector.getCampaignUI();
+        return ui==null||ui.getCurrentInteractionDialog()==dialog||initializing&&ui.getCurrentInteractionDialog()==null;
+    }
+
+    @Override
+    public void advance(float amount) {
+        if(!ownsOptionCallbacks())return;
+        if (waitingForPatrol) { initializeWhenPrepared(); return; }
+        restoreWrapper();
+        engageListener.refreshContinuation(dialog);
+        runNativeCall(false,()->advanceNative(amount));
+    }
+    private void advanceNative(float amount) {
+        if (deferredEngage != null) {
+            DeferredEngageState state = getDeferredEngageState(deferredEngage);
+            if (state == DeferredEngageState.WAITING) {
+                // Keep the native encounter at its pre-Engage options while the peer decides.
+                return;
+            }
+            if (state == DeferredEngageState.READY) {
+                dispatchDeferredEngage();
+            } else {
+                DeferredOption abandoned = deferredEngage;
+                deferredEngage = null;
+                engageHookAccepted = false;
+                notifyDeferredCancelled(abandoned);
+            }
+        }
+        delegate.advance(amount);
+        CoopLateRewardCapture.poll(delegate);
+        restoreWrapper();
+        engageListener.refreshContinuation(dialog);
+    }
+
+    private boolean inheritedPursuit;
+    public void prepareInheritedPursuit(){inheritedPursuit=true;}
+    private void dispatchNativeOption(String text,Object data){
+        if(inheritedPursuit&&CoopNexerelinCompat.isPrimaryEngageOption(data)&&delegate instanceof com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl nativePlugin){coop.presence.CoopPursuitAccess.prepare(nativePlugin);inheritedPursuit=false;data=com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.CONTINUE_INTO_BATTLE;if(!CoopPursuitContextGuard.allow(delegate,dialog,data))return;}
+        dispatchNativeResolved(text,data);
+    }
+    private void dispatchNativeResolved(String text,Object data) {
+        runNativeCall(false,()->dispatchNativeInside(text,data));
+    }
+    private void dispatchNativeInside(String text,Object data) {
+        if(!CoopMarketAttackGuard.allow(delegate,dialog,data)){
+            engageHookAccepted=false;
+            engageListener.onUnavailableMarketTarget(dialog);
+            return;
+        }
+        // Resolve identity-keyed reward membership BEFORE the temporary side view changes
+        // context.getBattle(); otherwise a valid shared battle appears to have no participants.
+        var rewards=engageListener.sharedRewards(dialog);
+        var players=engageListener.rewardPlayers(dialog);
+        var permit=engageListener.rewardPermit(dialog);
+        if (data==com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.CONTINUE_INTO_BATTLE) {
+            if (nativeBattleEntryRequested || !engageListener.allowsNativeBattleEntry(dialog)) return;
+            engageListener.beforeNativeBattleEntry(dialog);
+            nativeBattleEntryRequested=true;
+        }
+        try { CoopEncounterSideView.run(delegate,data,()->CoopNativeRewardHooks.run(delegate,dialog,rewards,players,data,permit,
+                ()->CoopGuaranteedEscape.dispatch(delegate,text,data,engageListener.guaranteedCampaignEscape())));
+            if (CoopPursuitContextGuard.pursuit(data) && engageHookAccepted
+                    && CoopOptionalFleetDialogs.stockFleetOptions(delegate) && canContinueNativeBattleEntry()) {
+                dispatchNativeResolved("继续已确认的追击",
+                        com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.CONTINUE_INTO_BATTLE);
+            }
+        }
+        finally { restoreWrapper(); engageListener.afterNativeOption(dialog); }
+    }
+    private void restoreWrapper() {
+        // Native victory triggers temporarily switch plugins and then restore the raw delegate.
+        // Preserve an unrelated rule/loot plugin, but reclaim our own delegate without init().
+        try {if(dialog!=null){
+            if(dialog.getPlugin()==delegate)dialog.setPlugin(this);
+            else if(battleReturned && dialog.getPlugin() instanceof CoopStationMarketDialog station)station.markBattleReturn();
+        }}
+        catch(RuntimeException|LinkageError ex){CoopLog.warn(CoopFleetInteractionDialogWrapper.class,"Coop could not retain encounter wrapper",ex);}
+    }
+
+    private void dispatchDeferredEngage() {
+        DeferredOption ready = deferredEngage;
+        if (ready == null) return;
+        deferredEngage = null;
+        if(!CoopPursuitContextGuard.allow(delegate,dialog,ready.optionData())){
+            engageHookAccepted=false;notifyDeferredCancelled(ready);return;
+        }
+        // Keep engageHookAccepted=true: subsequent explicit leave/disengage choices still notify Coop.
+        dispatchNativeOption(ready.optionId(), ready.optionData());
+    }
+
+    private boolean shouldDeferNativeEngage(String optionId, Object optionData) {
+        try {
+            return engageListener.shouldDeferNativeEngage(dialog, optionId, optionData,
+                    delegatePluginClassName());
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopFleetInteractionDialogWrapper.class,
+                    "Coop could not evaluate deferred Engage state", ex);
+            return requiresBattleCoordination();
+        }
+    }
+
+    private DeferredEngageState getDeferredEngageState(DeferredOption option) {
+        try {
+            DeferredEngageState state = engageListener.deferredEngageState(dialog, option.optionId(),
+                    option.optionData(), delegatePluginClassName());
+            return state == null ? DeferredEngageState.CANCELLED : state;
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopFleetInteractionDialogWrapper.class,
+                    "Coop could not read deferred Engage state; cancelling the staged native action", ex);
+            return DeferredEngageState.CANCELLED;
+        }
+    }
+
+    private boolean shouldBlockNativeEngage(String optionId, Object optionData) {
+        try {
+            return engageListener.shouldBlockNativeEngage(dialog, optionId, optionData,
+                    delegatePluginClassName());
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopFleetInteractionDialogWrapper.class,
+                    "Coop stale-Engage guard failed", ex);
+            return requiresBattleCoordination();
+        }
+    }
+
+    private boolean requiresBattleCoordination() {
+        try { return engageListener.requiresBattleCoordination(dialog); }
+        catch (RuntimeException | LinkageError unavailable) { return true; }
+    }
+
+    private void notifyPreBattleCancellation(String optionId, Object optionData) {
+        try {
+            engageListener.onPreBattleCancellation(dialog, optionId, optionData, delegatePluginClassName());
+        } catch (RuntimeException | LinkageError ex) {
+            // Cleanup/diagnostics only; a failed observer must not block the native choice.
+            CoopLog.warn(CoopFleetInteractionDialogWrapper.class,
+                    "Coop pre-battle cancellation observer failed; forwarding the native option", ex);
+        }
+    }
+
+    private void notifyDeferredCancelled(DeferredOption option) {
+        inheritedPursuit=false;
+        if (option == null) return;
+        try {
+            engageListener.onDeferredEngageCancelled(dialog, option.optionId(), option.optionData(),
+                    delegatePluginClassName());
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopFleetInteractionDialogWrapper.class,
+                    "Coop deferred Engage cleanup failed; native option processing remains available", ex);
+        }
+    }
+
+    @Override
+    public void backFromEngagement(EngagementResultAPI battleResult) {
+        if(!ownsOptionCallbacks())return;
+        runNativeCall(false,()->backFromNativeEngagement(battleResult));
+    }
+    private void backFromNativeEngagement(EngagementResultAPI battleResult) {
+        battleReturned=true;nativeBattleEntryRequested=false;
+        if(engageListener.onBackFromEngagement(dialog,battleResult)) return;
+        if(delegate.getContext() instanceof com.fs.starfarer.api.campaign.FleetEncounterContextPlugin c)CoopEncounterSideView.remember(c.getBattle());
+        if(!CoopPursuitContextGuard.allow(delegate,dialog,com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.REINIT_CONTINUE))return;
+        var rewards=engageListener.sharedRewards(dialog);var players=engageListener.rewardPlayers(dialog);var permit=engageListener.rewardPermit(dialog);
+        try {
+            CoopEncounterSideView.run(delegate,com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.REINIT_CONTINUE,
+                    ()->CoopNativeRewardHooks.run(delegate,dialog,rewards,players,null,permit,()->delegate.backFromEngagement(battleResult)));
+            engageListener.afterNativeEngagement(dialog, battleResult);
+        }
+        finally { restoreWrapper(); engageListener.refreshContinuation(dialog); }
+    }
+
+    @Override
+    public Object getContext() {
+        return waitingForPatrol || cancelledPatrolContact ? null : delegate.getContext();
+    }
+
+    @Override
+    public Map<String, MemoryAPI> getMemoryMap() {
+        return delegate.getMemoryMap();
+    }
+}

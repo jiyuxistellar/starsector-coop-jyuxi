@@ -60,6 +60,62 @@ public final class CoopMotionInterpolator {
     }
 
     private final ArrayDeque<Sample> samples = new ArrayDeque<>();
+    private double renderedCursor = Double.NaN;
+    private Pose renderedPose;
+    private float correctionX, correctionY, correctionVelocityX, correctionVelocityY;
+    private static final double CORRECTION_SECONDS = .18;
+
+    /** Visual continuity only; authoritative samples and stream clock are never changed. */
+    public Pose evaluateRendered(double cursorSeconds) {
+        double dt = Double.isNaN(renderedCursor) ? 0 : Math.max(0, cursorSeconds-renderedCursor);
+        return evaluateRendered(cursorSeconds, dt);
+    }
+
+    /** Local frame time stays separate from a sender-clock re-seat after a short outage. */
+    public Pose evaluateRendered(double cursorSeconds, double gameDtSeconds) {
+        Pose raw = evaluate(cursorSeconds);
+        if (raw == null) return null;
+        double dt = Double.isFinite(gameDtSeconds) ? Math.max(0, gameDtSeconds) : 0;
+        double cursorStep = Double.isNaN(renderedCursor) ? 0 : cursorSeconds-renderedCursor;
+        boolean reseated = renderedPose != null && cursorStep > dt + .10;
+        if (reseated) {
+            // Re-seat the stream immediately, but let its presentation catch up from the last
+            // visible pose. Real teleports clear renderedPose in addSample/placeInLocation.
+            setCorrection(renderedPose.x() + renderedPose.velocityX() * (float)dt - raw.x(),
+                    renderedPose.y() + renderedPose.velocityY() * (float)dt - raw.y(),
+                    renderedPose.velocityX() - raw.velocityX(),
+                    renderedPose.velocityY() - raw.velocityY());
+        } else {
+            // Exact critically damped spring: position AND velocity remain continuous when a late
+            // sample revises the curve, then accelerate into the correction instead of hopping.
+            float omega = (float)(1 / CORRECTION_SECONDS);
+            float decay = (float)Math.exp(-dt * omega);
+            float bx = correctionVelocityX + omega * correctionX;
+            float by = correctionVelocityY + omega * correctionY;
+            correctionVelocityX = (correctionVelocityX - omega * bx * (float)dt) * decay;
+            correctionVelocityY = (correctionVelocityY - omega * by * (float)dt) * decay;
+            correctionX = (correctionX + bx * (float)dt) * decay;
+            correctionY = (correctionY + by * (float)dt) * decay;
+            if (Math.hypot(correctionX,correctionY)<.02
+                    && Math.hypot(correctionVelocityX,correctionVelocityY)<.1) {
+                correctionX=correctionY=correctionVelocityX=correctionVelocityY=0;
+            }
+        }
+        renderedCursor = cursorSeconds;
+        renderedPose = new Pose(raw.x()+correctionX, raw.y()+correctionY,
+                raw.velocityX()+correctionVelocityX, raw.velocityY()+correctionVelocityY,
+                raw.parked() && Math.hypot(correctionVelocityX, correctionVelocityY) < .01);
+        return renderedPose;
+    }
+
+    private void setCorrection(float x, float y, float vx, float vy) {
+        // Long relocations are not ordinary network compensation and must not sweep the map.
+        if (x*x+y*y >= TELEPORT_DISTANCE*TELEPORT_DISTANCE) {
+            correctionX=correctionY=correctionVelocityX=correctionVelocityY=0;
+        } else {
+            correctionX=x; correctionY=y; correctionVelocityX=vx; correctionVelocityY=vy;
+        }
+    }
 
     /**
      * Queues one received sample. Non-increasing stream times are dropped (the datagram watermark
@@ -84,12 +140,23 @@ public final class CoopMotionInterpolator {
         while (samples.size() > BUFFER_LIMIT) {
             samples.removeFirst();
         }
+        if (teleport) {
+            renderedCursor = Double.NaN; renderedPose = null;
+            correctionX=correctionY=correctionVelocityX=correctionVelocityY=0;
+        } else if (renderedPose != null) {
+            Pose revised = evaluate(renderedCursor);
+            float dx = renderedPose.x()-revised.x(), dy = renderedPose.y()-revised.y();
+            setCorrection(dx, dy, renderedPose.velocityX()-revised.velocityX(),
+                    renderedPose.velocityY()-revised.velocityY());
+        }
         return teleport ? AddResult.TELEPORT : AddResult.ADDED;
     }
 
     /** Drops all samples (location change, teleport, mirror teardown). */
     public void clear() {
         samples.clear();
+        renderedCursor=Double.NaN; renderedPose=null;
+        correctionX=correctionY=correctionVelocityX=correctionVelocityY=0;
     }
 
     public boolean isEmpty() {
@@ -163,6 +230,12 @@ public final class CoopMotionInterpolator {
             // report the chord velocity so motion stays consistent with the rendered path.
             return new Pose(s0.x() + chordX * s, s0.y() + chordY * s, chordX / h, chordY / h, false);
         }
+        // Sender velocities may describe the preceding tick. Opposing/oversized tangents
+        // must not make an otherwise forward-moving segment loop backwards.
+        m0x=sameDirection(chordX,m0x); m1x=sameDirection(chordX,m1x);
+        m0y=sameDirection(chordY,m0y); m1y=sameDirection(chordY,m1y);
+        float scaleX=tangentScale(chordX,m0x,m1x), scaleY=tangentScale(chordY,m0y,m1y);
+        m0x*=scaleX; m1x*=scaleX; m0y*=scaleY; m1y*=scaleY;
         float s2 = s * s;
         float s3 = s2 * s;
         float h00 = 2f * s3 - 3f * s2 + 1f;
@@ -179,6 +252,15 @@ public final class CoopMotionInterpolator {
         float vx = (d00 * s0.x() + d10 * m0x + d01 * s1.x() + d11 * m1x) / h;
         float vy = (d00 * s0.y() + d10 * m0y + d01 * s1.y() + d11 * m1y) / h;
         return new Pose(x, y, vx, vy, false);
+    }
+
+    private static float sameDirection(float chord,float tangent) {
+        return chord*tangent>0 ? tangent : 0;
+    }
+    private static float tangentScale(float chord,float a,float b) {
+        if(Math.abs(chord)<1e-6f)return 0;
+        float length=(float)Math.hypot(a/chord,b/chord);
+        return length>3 ? 3/length : 1;
     }
 
     /** The starvation ladder: coast at the last velocity, decay to zero, park. */

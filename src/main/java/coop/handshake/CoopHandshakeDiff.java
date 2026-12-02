@@ -68,14 +68,24 @@ public record CoopHandshakeDiff(List<String> lines) {
         compareField(lines, prefix + "name", host.name(), guest.name());
         compareField(lines, prefix + "version", host.version(), guest.version());
         compareField(lines, prefix + "gameVersion", host.gameVersion(), guest.gameVersion());
-        compareField(lines, prefix + "path", host.path(), guest.path());
+        // Each peer may install the same mod under a local folder name. Compare its declared contents below.
         compareField(lines, prefix + "jars", host.jars().toString(), guest.jars().toString());
         compareChecksums(lines, host.id(), host.checksums(), guest.checksums());
     }
 
     private static void compareChecksums(List<String> lines, String modId, Map<String, String> host,
                                          Map<String, String> guest) {
+        String creationKey=coop.config.CoopNexWorldgenData.MANIFEST_KEY;
+        boolean creation="nexerelin".equals(modId)&&(host.containsKey(creationKey)||guest.containsKey(creationKey));
+        if(creation){
+            for(String detail:coop.config.CoopNexWorldgenData.differences(
+                    host.getOrDefault(creationKey,coop.config.CoopNexWorldgenData.LEGACY),
+                    guest.getOrDefault(creationKey,coop.config.CoopNexWorldgenData.LEGACY))){
+                lines.add("mod nexerelin.nexWorldgen "+detail+": host=recorded guest=different");
+            }
+        }
         for (String file : host.keySet()) {
+            if(creation&&(file.equals(creationKey)||file.equals(coop.compat.CoopNexWorldgenProfile.CHECKSUM_KEY)))continue;
             String hostChecksum = host.get(file);
             String guestChecksum = guest.get(file);
             if (guestChecksum == null) {
@@ -87,6 +97,7 @@ public record CoopHandshakeDiff(List<String> lines) {
             }
         }
         for (String file : guest.keySet()) {
+            if(creation&&(file.equals(creationKey)||file.equals(coop.compat.CoopNexWorldgenProfile.CHECKSUM_KEY)))continue;
             if (!host.containsKey(file)) {
                 lines.add("mod " + modId + ".checksum " + file + ": host=<missing> guest=" + guest.get(file));
             }

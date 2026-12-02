@@ -47,6 +47,11 @@ public final class CoopCustomsDialogStaging {
     private static final String TOFF_DID_ALREADY_FLAG = "$tOff_didAlready";
     private static final String CARGO_SCAN_DID_ALREADY_FLAG = "$cargoScan_didAlready";
 
+    public static boolean staleRunningDarkStop(SectorAPI sector,CoopMessages.DialogKind kind){
+        if(kind!=CoopMessages.DialogKind.CUSTOMS)return false;
+        try{var player=sector==null?null:sector.getPlayerFleet();return player!=null&&player.isTransponderOn();}
+        catch(RuntimeException|LinkageError ex){return false;}
+    }
     private CoopCustomsDialogStaging() {
     }
 

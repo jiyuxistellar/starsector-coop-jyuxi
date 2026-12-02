@@ -1,4 +1,5 @@
 {
+	"ruleCommandPackages":["coop.career"],
 	"plugins":{
 		"newGameSectorProcGen":"coop.seed.CoopSectorProcGen",
 		"newGameDialogPlugin":"coop.newgame.CoopNewGameDialogPlugin",

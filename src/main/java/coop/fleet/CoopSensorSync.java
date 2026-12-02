@@ -309,14 +309,23 @@ public final class CoopSensorSync {
             if (mod == null) {
                 return false;
             }
-            if (mod.getPercentMod() == -100f && mod.getFlatBonus() == profile.sensorStrength()) {
-                return false;
+            boolean wrote = false;
+            if (mod.getPercentMod() != -100f || mod.getFlatBonus() != profile.sensorStrength()
+                    || mod.getMult() != 1f) {
+                mod.unmodify(MODIFIER_ID);
+                // Cancel the complete native stat, including other hullmod/ability bonuses. Merely
+                // adding -100% left their percent and multiplier in updateCounts' next result.
+                mod.modifyPercent(MODIFIER_ID, -100f-mod.getPercentMod(), MODIFIER_DESC);
+                mod.modifyFlat(MODIFIER_ID, profile.sensorStrength()-mod.getFlatBonus(), MODIFIER_DESC);
+                mod.modifyMult(MODIFIER_ID, multCorrection(1f, mod.getMult()), MODIFIER_DESC);
+                wrote = true;
             }
-            // -100% cancels the roster-derived base exactly; the flat then IS the value, because
-            // computeEffective(base) = (base + base*pct/100 + flat) * mult.
-            mod.modifyPercent(MODIFIER_ID, -100f, MODIFIER_DESC);
-            mod.modifyFlat(MODIFIER_ID, profile.sensorStrength(), MODIFIER_DESC);
-            return true;
+            // updateCounts ran before this packet/pump pass: fix this frame too, not only the next.
+            if (mirror.getSensorStrength() != profile.sensorStrength()) {
+                mirror.setSensorStrength(profile.sensorStrength());
+                wrote = true;
+            }
+            return wrote;
         } catch (RuntimeException | LinkageError ex) {
             return false;
         }

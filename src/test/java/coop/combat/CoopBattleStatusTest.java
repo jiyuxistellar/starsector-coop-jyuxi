@@ -49,6 +49,40 @@ class CoopBattleStatusTest {
     }
 
     @Test
+    void transformTelemetryRoundTripsAlongsideLegacyHealthFields() {
+        CoopBattleStatus.ShipRecord ship = new CoopBattleStatus.ShipRecord(
+                "ship-id", "onslaught", "Host flagship", false, 0.8f, 0.3f,
+                CoopBattleStatus.ShipState.ALIVE, true,
+                1234.5f, -450.25f, -10.0f, 6.5f, 725f, -1.25f);
+        CoopBattleStatus original = new CoopBattleStatus("battle-transform", 2L, 150L,
+                List.of(ship), List.of());
+
+        CoopBattleStatus decoded = CoopBattleStatus.decode("battle-transform", 2L, 150L,
+                original.encodeBody());
+
+        assertEquals(original.ships(), decoded.ships());
+        CoopBattleStatus.ShipRecord actual = decoded.ships().get(0);
+        assertTrue(actual.hasTransform());
+        assertEquals(1234.5f, actual.x());
+        assertEquals(-450.25f, actual.y());
+        assertEquals(-10f, actual.velocityX());
+        assertEquals(6.5f, actual.velocityY());
+        assertEquals(5f, actual.facing());
+        assertEquals(-1.25f, actual.angularVelocity());
+    }
+
+    @Test
+    void legacyStatusRowsDecodeWithoutInventingTransformData() {
+        CoopBattleStatus decoded = CoopBattleStatus.decode("legacy", 1L, 0L,
+                "S|ship|wolf|Wolf|0|0.7|0.2|ALIVE");
+
+        CoopBattleStatus.ShipRecord ship = decoded.ships().get(0);
+        assertFalse(ship.hasTransform());
+        assertEquals(0f, ship.x());
+        assertEquals(0f, ship.y());
+    }
+
+    @Test
     void emptyBattleEncodesAndDecodesAsEmpty() {
         CoopBattleStatus empty = new CoopBattleStatus("b", 0L, 0L, List.of(), List.of());
 

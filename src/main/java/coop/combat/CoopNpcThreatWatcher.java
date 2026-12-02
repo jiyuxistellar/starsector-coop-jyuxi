@@ -17,9 +17,11 @@ import com.fs.starfarer.api.campaign.ai.TacticalModulePlugin;
 import com.fs.starfarer.api.campaign.rules.MemoryAPI;
 import com.fs.starfarer.api.impl.campaign.ids.MemFlags;
 import coop.fleet.CoopGuestMirrorHandle;
+import coop.career.CoopKallichorePatrol;
 import coop.fleet.CoopMirrorTags;
 import coop.net.CoopMessages;
 import coop.net.CoopNetService;
+import coop.net.CoopMessageTransport;
 import coop.session.CoopSessionState;
 import coop.time.CoopFastForwardLock;
 import coop.util.CoopDebug;
@@ -35,6 +37,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntSupplier;
+import java.util.function.LongPredicate;
 
 /**
  * Host-side bridge between vanilla's own pursuit AI and the guest's local combat (Phase 14, rebuilt by
@@ -71,13 +74,18 @@ import java.util.function.IntSupplier;
  *
  * <h2>The model now: read vanilla's decision, don't override it</h2>
  * The primary signal is {@code ai.getTacticalModule().getTarget() == mirror}. By the time that holds,
- * every vanilla gate has already run: visibility ({@code TacticalModule.java:271-273} —
- * {@code getVisibilityLevelTo != NONE}, which is the only range gate in the engine; there is no
- * distance constant), mutual hostility (:275-279, :335), the strength/personality comparison and
- * gang-up override (:341-359), and {@code isOkToPursue} → {@code StrategicModule.isAllowedToEngage}
- * (:364/:370/:376), which carries the do-not-attack tracker, the ignore flags, the pursuit-patience
- * timer and the per-assignment vetoes. The watcher adds only what the engine cannot do: hand the fight
- * to the machine that owns the fleet, once the chase has actually closed to contact.
+ * vanilla has already selected the mirror as its tactical target after visibility, hostility,
+ * strength/personality and pursuit-patience checks. However, it can be a frame late when the real
+ * guest pilots directly into a hostile: collision processing can run before the AI target updates.
+ * Therefore the primary model also has a narrow <b>contact guard</b>: when the engine's side-effect-free
+ * {@code pickEncounterOption(...)} says this hostile would ENGAGE, and the latency/speed-adjusted
+ * contact envelope has been reached, the watcher hands the encounter to the guest even if
+ * {@code huntingMirror} has not caught up. It does not trigger this guard while the fleets are far
+ * apart, and it does not override a vanilla non-engage encounter choice.
+ *
+ * <p>This is a pre-contact safety handoff, not a hard engine lock. It substantially narrows the race
+ * window but requires in-game testing to verify that the host watcher always runs before the engine's
+ * battle-initiation/autoresolve path on supported Starsector builds.
  *
  * <p>Visible pursuit is now vanilla's own {@code setMoveDestination}. Nothing is injected.
  *
@@ -183,13 +191,21 @@ public final class CoopNpcThreatWatcher {
      * work exactly as it does in vanilla, so the guest is dropped into the encounter at contact and not
      * before.
      *
-     * <p><b>Phase 20 obligation (done, M6).</b> The flat number above is the <em>floor</em> now, not
-     * the whole margin: {@link #handoffMargin} re-derives it in time-to-contact terms against the
-     * measured link, so a WAN session hands the fight over early enough that the guest is still
-     * outside contact when its {@code BATTLE_BEGIN} comes back. See that method for the derivation and
-     * for why {@code p95 = 0} deliberately short-circuits back to this constant.
+     * <p><b>Latency-aware safety envelope.</b> The flat number is the floor, not the whole margin:
+     * {@link #handoffMargin} budgets both message legs, one scan interval and processing slack. If the
+     * RTT is not measured yet (or link-quality reporting fails), it assumes
+     * {@link #UNKNOWN_RTT_FALLBACK_MILLIS} rather than misclassifying "unknown" as a zero-latency
+     * loopback. This default is conservative but cannot guarantee safety on every WAN; once measured,
+     * the actual p95 RTT takes over.
      */
     static final float CONTACT_MARGIN_SU = 100f;
+
+    /**
+     * RTT assumption until link-quality sampling has produced a p95 value. A null p95 is "unknown",
+     * not proof of a local/zero-latency connection; at 340 su/s this gives a 255 su margin at 1x and
+     * 510 su at the session's 2x fast-forward speed before actual RTT samples arrive.
+     */
+    static final int UNKNOWN_RTT_FALLBACK_MILLIS = 200;
 
     /**
      * Message-processing slack in the time-to-contact budget: the frames spent turning an inbound
@@ -323,7 +339,8 @@ public final class CoopNpcThreatWatcher {
      * @param visible        {@code mirror.getVisibilityLevelTo(fleet) != NONE} — the engine's only range
      *                       gate, and the one that makes stealth work
      * @param huntingMirror  {@code getTacticalModule().getTarget() == mirror}: vanilla has decided to
-     *                       hunt, with every gate already applied. The primary model's whole trigger.
+     *                       hunt, with its target-selection gates applied. Useful telemetry, but not
+     *                       required by the primary model once the latency-adjusted contact guard fires.
      * @param allowedToEngage {@code getStrategicModule().isAllowedToEngage(mirror)} — fallback model only
      * @param pursuitDays    {@code getTacticalModule().getPursuitDays()} — fallback model only
      * @param pursuitBudgetDays vanilla's patience for this chaser: the fallback model's give-up timer
@@ -380,10 +397,11 @@ public final class CoopNpcThreatWatcher {
         }
     }
 
-    private final CoopNetService service;
+    private final CoopMessageTransport service;
     private final CoopSessionState session;
     private final BooleanSupplier synthesizedPursuit;
     private final IntSupplier p95RttMillis;
+    private final LongPredicate encounterHandoffStarted;
     private final Cooldowns cooldowns = new Cooldowns();
     /** coopFleetId -> deadline for applying the post-battle do-not-attack window. */
     private final Map<String, Long> pendingPostDefeatGrace = new HashMap<>();
@@ -403,23 +421,47 @@ public final class CoopNpcThreatWatcher {
     private int ejectCount;
     private int graceAppliedCount;
 
-    /** Loopback/test constructor: no link measurement, so the handoff keeps its Phase 14 geometry. */
+    /** Test/initialization constructor: no link measurement, so the conservative startup RTT is used. */
     public CoopNpcThreatWatcher(CoopNetService service, CoopSessionState session) {
-        this(service, session, () -> 0);
+        this((CoopMessageTransport) service, session);
+    }
+
+    public CoopNpcThreatWatcher(CoopMessageTransport service, CoopSessionState session) {
+        this(service, session, () -> 0, ignored -> false);
     }
 
     /**
      * @param p95RttMillis the measured 95th-percentile round trip to the guest, or {@code 0} when the
-     *                     link has produced no sample yet (the pump passes
-     *                     {@code CoopLinkQuality::p95RttMillis} with its null mapped to 0). Zero is
-     *                     the loopback contract: see {@link #handoffMargin}.
+     *                     link has produced no sample yet (the pump maps a null to 0). An unknown
+     *                     value uses {@link #UNKNOWN_RTT_FALLBACK_MILLIS}; it is not assumed to be
+     *                     loopback.
      */
     public CoopNpcThreatWatcher(CoopNetService service, CoopSessionState session,
                                 IntSupplier p95RttMillis) {
+        this((CoopMessageTransport) service, session, p95RttMillis);
+    }
+
+    public CoopNpcThreatWatcher(CoopMessageTransport service, CoopSessionState session,
+                                IntSupplier p95RttMillis) {
+        this(service, session, p95RttMillis, ignored -> false);
+    }
+
+    /**
+     * @param encounterHandoffStarted callback invoked before the handoff message is sent; it returns
+     *                                true only when the host successfully asserted the shared clock hold
+     */
+    public CoopNpcThreatWatcher(CoopNetService service, CoopSessionState session,
+                                IntSupplier p95RttMillis, LongPredicate encounterHandoffStarted) {
+        this((CoopMessageTransport) service, session, p95RttMillis, encounterHandoffStarted);
+    }
+
+    public CoopNpcThreatWatcher(CoopMessageTransport service, CoopSessionState session,
+                                IntSupplier p95RttMillis, LongPredicate encounterHandoffStarted) {
         this.service = Objects.requireNonNull(service, "service");
         this.session = Objects.requireNonNull(session, "session");
         this.synthesizedPursuit = CoopNpcThreatWatcher::synthesizedPursuitConfigured;
         this.p95RttMillis = Objects.requireNonNull(p95RttMillis, "p95RttMillis");
+        this.encounterHandoffStarted = Objects.requireNonNull(encounterHandoffStarted, "encounterHandoffStarted");
     }
 
     // ---- pure decision core ----------------------------------------------------------------------
@@ -542,11 +584,14 @@ public final class CoopNpcThreatWatcher {
             return Action.NONE;
         }
         if (!synthesizedPursuit) {
-            // Primary: vanilla decided to hunt this mirror, having already applied visibility,
-            // hostility, strength and isAllowedToEngage. All that is left is "has it caught up".
-            if (!view.huntingMirror()) {
-                return Action.NONE;
-            }
+            // Primary model: prefer vanilla's own hunt signal, but do not require it at contact.
+            // When the remote player pilots their real fleet directly into a hostile, the host-side
+            // mirror can enter the collision envelope before TacticalModule updates its target to the
+            // mirror. Waiting for huntingMirror in that case leaves a frame-order race: BaseLocation
+            // can form/resolve an AI battle before ENGAGE_GUEST reaches the owner. The contact envelope
+            // already includes the scan interval, measured closing speed, fast-forward and 2x p95 RTT;
+            // at that boundary, the same vanilla pure encounter pick above is enough to hand the
+            // interaction to the actual player. Farther away, an untargeted fleet is still left alone.
             return contactReached(view, coopBattleActive, engageReady) ? Action.ENGAGE_GUEST : Action.NONE;
         }
         // Fallback: re-implement vanilla's gates over the public API before steering anything.
@@ -567,8 +612,8 @@ public final class CoopNpcThreatWatcher {
     }
 
     /**
-     * The handoff distance for one chaser at zero measured latency: edge-to-edge contact plus the flat
-     * Phase 14 margin. Kept as the loopback/test shorthand for
+     * The handoff distance for one chaser before an RTT measurement is available: edge-to-edge contact
+     * plus the conservative unknown-RTT margin. Kept as the shorthand for
      * {@link #contactDistance(float, float, float, int)}.
      */
     public static float contactDistance(float chaserRadius, float mirrorRadius) {
@@ -603,13 +648,11 @@ public final class CoopNpcThreatWatcher {
      * already overlapping — or worse, vanilla's own battle-initiation code has pulled the mirror in —
      * by the time the guest's battle exists.
      *
-     * <p><b>Why {@code p95 = 0} returns the flat constant exactly.</b> {@link #CONTACT_MARGIN_SU} is
-     * not a raw scan-quantum figure: Phase 14 computed 340 su/s x 0.25 s = 85 su and then rounded it
-     * up to 100 <em>for processing slack</em>. Re-deriving at zero latency therefore double-counts
-     * that slack (340 x 0.35 = 119 su) and would move the handoff point on localhost, where nothing is
-     * wrong with it. The audit's rule is that a measured link may only ever widen the band, never
-     * narrow or move it for free, so an unmeasured link (loopback, or before the first PONG) keeps
-     * Phase 14's geometry byte for byte.
+     * <p><b>Unknown RTT is not zero RTT.</b> The link API reports null until enough telemetry arrives,
+     * and the caller maps that to 0; it does not know that a peer is loopback. The prior flat fallback
+     * left a race window during the first seconds of a WAN session. We now budget
+     * {@link #UNKNOWN_RTT_FALLBACK_MILLIS} until a measured p95 is available. This intentionally opens
+     * the dialog earlier during startup; after a sample arrives, the measured p95 controls the margin.
      *
      * @param closingSpeedSuPerSec the pair's real closing speed, or {@link Float#NaN} when the engine
      *                             could not supply it (then {@link #SPIKE_CLOSING_SPEED_SU_PER_SEC}).
@@ -630,22 +673,19 @@ public final class CoopNpcThreatWatcher {
      * so the chaser really covers {@code mult x} the computed distance inside the same budget and an
      * unscaled margin fires the handoff after contact — the exact failure the Phase 20 M6 derivation
      * exists to prevent. The multiplier is clamped at 1 so this can only ever widen the band, never
-     * narrow it (the audit's rule), and {@code p95 <= 0} still returns Phase 14's flat geometry
-     * untouched.
+     * narrow it (the audit's rule); an unknown p95 uses the conservative startup RTT assumption.
      *
      * @param campaignSpeedMult campaign seconds per wall second right now — see
      *                          {@link #campaignSpeedMult(SectorAPI)}.
      */
     public static float handoffMargin(float closingSpeedSuPerSec, int p95RttMillis,
                                       float campaignSpeedMult) {
-        if (p95RttMillis <= 0) {
-            return CONTACT_MARGIN_SU;
-        }
+        int effectiveP95 = p95RttMillis <= 0 ? UNKNOWN_RTT_FALLBACK_MILLIS : p95RttMillis;
         float closing = Float.isNaN(closingSpeedSuPerSec)
                 ? SPIKE_CLOSING_SPEED_SU_PER_SEC
                 : Math.max(0f, closingSpeedSuPerSec);
         float mult = Float.isNaN(campaignSpeedMult) ? 1f : Math.max(1f, campaignSpeedMult);
-        long budgetMillis = 2L * p95RttMillis + SCAN_INTERVAL_MILLIS + PROCESSING_SLACK_MILLIS;
+        long budgetMillis = 2L * effectiveP95 + SCAN_INTERVAL_MILLIS + PROCESSING_SLACK_MILLIS;
         return Math.max(CONTACT_MARGIN_SU, closing * mult * budgetMillis / 1000f);
     }
 
@@ -788,6 +828,14 @@ public final class CoopNpcThreatWatcher {
     }
 
     /** Host-only, once per pump frame while the session is streaming. Never throws. */
+    private String watchedPlayerId="";
+    public void scopePlayer(String id){watchedPlayerId=id==null?"":id;}
+    private void sendToWatchedPlayer(CoopMessages.Message message){
+        String id=watchedPlayerId.isBlank()?session.remotePlayerId():watchedPlayerId;
+        if(!watchedPlayerId.isBlank()||service.peerCapacity()>1){
+            if(id!=null&&!id.isBlank())service.sendToPeerIfConnected(id,message);
+        }else service.send(message);
+    }
     public void tick(SectorAPI sector, long nowMillis, boolean coopBattleActive) {
         if (sector == null) {
             return;
@@ -799,7 +847,7 @@ public final class CoopNpcThreatWatcher {
             // the first statement of every frame — a full location+fleet walk, above the scan throttle
             // below, with no early exit on a host whose guest had not connected yet. It stays above the
             // throttle because the battle eject under it is load-bearing per frame; it is just free now.
-            CampaignFleetAPI mirror = CoopGuestMirrorHandle.current();
+            CampaignFleetAPI mirror = watchedPlayerId.isBlank()?CoopGuestMirrorHandle.current():CoopGuestMirrorHandle.current(watchedPlayerId);
             if (mirror == null) {
                 return;
             }
@@ -975,10 +1023,13 @@ public final class CoopNpcThreatWatcher {
         // no chase was live — which is every scan from session start, killing the whole watcher
         // (found in-game 2026-08-19: every fleet ignored the guest).
         Set<String> seenThisScan = new HashSet<>();
+        var bridge = CoopBattleBridge.active();
         for (CampaignFleetAPI fleet : fleetsIn(location)) {
+            if (bridge != null && bridge.holdsEncounterTarget(fleet)) continue;
             if (fleet == null || fleet == mirror || isMirror(fleet) || isPlayerFleet(sector, fleet)) {
                 continue;
             }
+            if (!CoopKallichorePatrol.canFollow(fleet, mirror)) continue;
             String coopFleetId = safeId(fleet);
             seenThisScan.add(coopFleetId);
             boolean visible = canSee(fleet, mirror);
@@ -998,6 +1049,8 @@ public final class CoopNpcThreatWatcher {
                             nowMillis, PURSUIT_COOLDOWN_MILLIS),
                     cooldowns.isReady(cooldownKey(view.coopFleetId(), Action.CUSTOMS_DIALOG),
                             nowMillis, CUSTOMS_COOLDOWN_MILLIS));
+            if ((action == Action.ENGAGE_GUEST || action == Action.CUSTOMS_PURSUE || action == Action.CUSTOMS_DIALOG)
+                    && coop.career.NativeZigguratPatrolChoice.awaitingHail(fleet, mirror)) continue;
             switch (action) {
                 case ENGAGE_GUEST -> {
                     fireEngageGuest(view, nowMillis);
@@ -1065,13 +1118,31 @@ public final class CoopNpcThreatWatcher {
         }
     }
 
-    private void fireEngageGuest(FleetView view, long nowMillis) {
+    // Package-private so the wall-clock/pause-boundary handoff contract can be regression-tested
+    // without requiring a live campaign AI graph.
+    void fireEngageGuest(FleetView view, long nowMillis) {
         cooldowns.mark(cooldownKey(view.coopFleetId(), Action.ENGAGE_GUEST), nowMillis);
         lastHandoffAtMillis = nowMillis;
-        service.send(CoopMessages.engageGuest(session.sessionId(), service.nextSeq(),
-                wallMillis(nowMillis), view.coopFleetId(), view.fleetName(), view.factionId()));
+        boolean hostHandoffHold = false;
+        try {
+            // nowMillis belongs to the pause-frozen watcher clock. The pump timeout uses its raw
+            // wall clock, so pass the inverse-translated stamp or a long prior pause can make the
+            // new 30 s handoff hold expire on its very first frame.
+            hostHandoffHold = encounterHandoffStarted.test(wallMillis(nowMillis));
+        } catch (RuntimeException | LinkageError ex) {
+            // A failed hold callback is a serious safety degradation, but it must not crash the
+            // watcher and silently suppress the handoff message itself.
+            CoopLog.warn(CoopNpcThreatWatcher.class,
+                    "Could not establish the local encounter handoff hold before ENGAGE_GUEST", ex);
+        }
+        sendToWatchedPlayer(CoopMessages.engageGuest(session.sessionId(), service.nextSeq(),
+                wallMillis(nowMillis), view.coopFleetId(), view.fleetName(), view.factionId(),
+                hostHandoffHold));
         CoopLog.info(CoopNpcThreatWatcher.class, "Coop ENGAGE_GUEST sent coopFleetId=" + view.coopFleetId()
                 + " fleet=" + view.fleetName() + " faction=" + view.factionId()
+                + " trigger=" + (view.huntingMirror() ? "vanilla-pursuit" : "contact-guard")
+                + " rttMode=" + (readP95RttMillis() <= 0 ? "fallback-"
+                        + UNKNOWN_RTT_FALLBACK_MILLIS + "ms" : "measured")
                 + " dist=" + String.format("%.1f", view.distance())
                 + " contact=" + String.format("%.1f", view.contactDistance())
                 + " vanillaHunting=" + view.huntingMirror());
@@ -1220,7 +1291,7 @@ public final class CoopNpcThreatWatcher {
 
     private void fireCustomsDialog(FleetView view, long nowMillis) {
         cooldowns.mark(cooldownKey(view.coopFleetId(), Action.CUSTOMS_DIALOG), nowMillis);
-        service.send(CoopMessages.dialogBegin(session.sessionId(), service.nextSeq(),
+        sendToWatchedPlayer(CoopMessages.dialogBegin(session.sessionId(), service.nextSeq(),
                 wallMillis(nowMillis), view.coopFleetId(), view.factionId(),
                 CoopMessages.DialogKind.CUSTOMS));
         CoopLog.info(CoopNpcThreatWatcher.class, "Coop DIALOG_BEGIN sent (customs, transponder-off guest)"

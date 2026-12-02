@@ -1,6 +1,7 @@
 package coop.ui;
 
 import java.util.function.IntSupplier;
+import java.util.function.BooleanSupplier;
 
 /**
  * The guest's face of the Phase 20.2 grace window. The transport is already retrying the socket every
@@ -24,38 +25,41 @@ public final class CoopReconnectGuestDialog extends CoopReconnectDialogPlugin {
      */
     public CoopReconnectGuestDialog(String hostName, IntSupplier remainingSeconds,
                                     Runnable onWaitMore, Runnable onGiveUp) {
-        super(remainingSeconds, onWaitMore, onGiveUp);
-        this.hostName = hostName == null || hostName.trim().isEmpty() ? "the host" : hostName.trim();
+        this(hostName, remainingSeconds, onWaitMore, onGiveUp, () -> true);
+    }
+
+    /** Lifecycle gate supplied by an owner; the original constructor remains always enabled. */
+    public CoopReconnectGuestDialog(String hostName, IntSupplier remainingSeconds,
+                                   Runnable onWaitMore, Runnable onGiveUp, BooleanSupplier callbackAllowed) {
+        super(remainingSeconds, onWaitMore, onGiveUp, callbackAllowed);
+        this.hostName = hostName == null || hostName.trim().isEmpty() ? "房主" : hostName.trim();
     }
 
     @Override
     String headline() {
-        return "Connection to " + hostName + " lost. Reconnecting - your campaign is held until the"
-                + " link comes back, and the session picks up exactly where it stopped.";
+        return "与" + hostName + "的连接已断开。正在重连；战役会保持暂停，直到"
+                + "连接恢复后，联机会从中断的位置继续。";
     }
 
     @Override
     String countdownText(int seconds) {
         return seconds <= 0
-                ? "Out of time; ending the session."
-                : "Retrying for " + seconds + " more second" + (seconds == 1 ? "" : "s") + "...";
+                ? "等待时间已结束，正在结束联机。"
+                : "还将重试 " + seconds + " 秒……";
     }
 
     @Override
     String waitMoreOptionTooltip() {
-        return "Keeps retrying for five more minutes. Your campaign stays held meanwhile, so nothing"
-                + " drifts while you wait, but the clock can hold for at most thirty minutes; presses"
-                + " past that do nothing.";
+        return "再重试五分钟。等待期间战役会保持暂停，因此双方进度不会分叉；最长暂停时间为三十分钟，超过上限的操作不会生效。";
     }
 
     @Override
     String endOptionText() {
-        return "Give up";
+        return "放弃重连";
     }
 
     @Override
     String endOptionTooltip() {
-        return "Stops retrying and ends the co-op session now. Your campaign stays loaded, but"
-                + " rejoining would mean a new session.";
+        return "停止重试并立即结束联机。战役仍会保持加载，之后必须重新创建联机才能加入。";
     }
 }

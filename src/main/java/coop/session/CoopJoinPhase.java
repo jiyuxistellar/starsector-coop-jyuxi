@@ -26,11 +26,11 @@ package coop.session;
  * and roster use so nothing has to know the ordinals.
  */
 public enum CoopJoinPhase {
-    LINK_ESTABLISHED("Connecting"),
-    VERSIONS_MATCHED("Checking versions"),
-    SEED_LOCKED("Locking the sector"),
-    SNAPSHOT_APPLIED("Syncing the world"),
-    READY("Ready");
+    LINK_ESTABLISHED("正在连接"),
+    VERSIONS_MATCHED("正在检查版本"),
+    SEED_LOCKED("正在锁定星区"),
+    SNAPSHOT_APPLIED("正在同步世界"),
+    READY("准备就绪");
 
     /** How many steps the counter shows; the denominator of "Syncing 3/5". */
     public static final int STEP_COUNT = 5;

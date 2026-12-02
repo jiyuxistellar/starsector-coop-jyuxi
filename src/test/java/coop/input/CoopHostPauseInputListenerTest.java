@@ -46,6 +46,38 @@ class CoopHostPauseInputListenerTest {
         assertFalse(notDown.consumed);
     }
 
+
+    @Test
+    void pauseKeyDuringUnreleasedLobbyIsConsumedWithoutFlippingPauseIntent() {
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+        coordinator.setObservedPaused(true);
+        coordinator.setHostPauseIntent(true);
+        CoopHostPauseInputListener listener = new CoopHostPauseInputListener(coordinator, () -> false);
+        RecordingPauseEvent press = new RecordingPauseEvent(true, false);
+
+        listener.processCampaignInputPreCore(List.of(press.proxy()));
+
+        // The clock is protected until the shared campaign is playable. Do not clear host intent
+        // and create a one-frame resume that the no-session hold immediately undoes.
+        assertTrue(press.consumed);
+        assertTrue(coordinator.hostPauseIntent());
+        assertTrue(coordinator.effectivePaused());
+    }
+
+    @Test
+    void pauseKeyDuringPlayableSessionStillTogglesNormally() {
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+        coordinator.setObservedPaused(true);
+        coordinator.setHostPauseIntent(true);
+        CoopHostPauseInputListener listener = new CoopHostPauseInputListener(coordinator, () -> true);
+        RecordingPauseEvent press = new RecordingPauseEvent(true, false);
+
+        listener.processCampaignInputPreCore(List.of(press.proxy()));
+
+        assertTrue(press.consumed);
+        assertFalse(coordinator.hostPauseIntent());
+    }
+
     private static final class RecordingPauseEvent {
         private final boolean down;
         private boolean consumed;

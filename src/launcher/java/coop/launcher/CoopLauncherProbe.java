@@ -310,11 +310,11 @@ public final class CoopLauncherProbe {
             String cleanHost = host == null ? "" : host.trim();
             if (cleanHost.isEmpty()) {
                 return new Result(false, false, "", false, -1,
-                        "Type the host's address first.");
+                        "请先输入房主地址。");
             }
             if (port < 1 || port > 65535) {
                 return new Result(false, false, "", false, -1,
-                        "The port has to be between 1 and 65535.");
+                        "端口必须在 1 到 65535 之间。");
             }
             if (cleanHost.startsWith("[") && cleanHost.endsWith("]")) {
                 cleanHost = cleanHost.substring(1, cleanHost.length() - 1);
@@ -325,7 +325,7 @@ public final class CoopLauncherProbe {
                 address = InetAddress.getByName(cleanHost);
             } catch (UnknownHostException ex) {
                 return new Result(false, false, "", false, -1,
-                        "The address \"" + cleanHost + "\" could not be looked up. Check the spelling.");
+                        "地址“" + cleanHost + "”无法解析，请检查地址是否正确。");
             }
 
             String banner = null;
@@ -348,9 +348,9 @@ public final class CoopLauncherProbe {
                     // Nothing was sent on this connection. See the class comment: sending here is
                     // what could look like a password guess to a running game.
                     return new Result(true, false, "", false, -1,
-                            "Something is listening on " + cleanHost + ":" + port + " but it is not the"
-                                    + " co-op launcher. If the host's game is already running, skip the"
-                                    + " test and press Launch.");
+                            "地址 " + cleanHost + ":" + port + " 上有服务在监听，但它不是"
+                                    + "联机启动器。如果房主已经启动游戏，请跳过此"
+                                    + "测试，直接点击“启动游戏”。");
                 }
                 banner = line.substring(BANNER_PREFIX.length()).trim();
                 String nonce = newNonce();
@@ -367,32 +367,32 @@ public final class CoopLauncherProbe {
                 }
                 if (reply == null || !reply.trim().equals(PROBE_OK_PREFIX + nonce)) {
                     return new Result(true, true, banner, false, -1,
-                            "The host's launcher answered but its reply did not match the probe."
-                                    + " Both sides need the same mod build.");
+                            "房主启动器已响应，但返回内容与探测请求不匹配。"
+                                    + "双方必须安装完全相同的模组版本。");
                 }
                 rtt = Math.max(0L, (System.nanoTime() - start) / 1_000_000L);
-                tcpMessage = "TCP reached " + cleanHost + ":" + port + ", host launcher version "
-                        + banner + ", round trip " + rtt + " ms.";
+                tcpMessage = "TCP 已连接至 " + cleanHost + ":" + port + "，房主启动器版本为 "
+                        + banner + "，往返时间 " + rtt + " 毫秒。";
             } catch (SocketTimeoutException ex) {
                 return new Result(false, false, "", false, -1,
-                        "No answer from " + cleanHost + ":" + port + " within 3 seconds. The port is"
-                                + " probably not forwarded, or a firewall is dropping it.");
+                        "在 3 秒内未收到来自 " + cleanHost + ":" + port + " 的响应。该端口可能"
+                                + "尚未转发，或被防火墙拦截。");
             } catch (IOException ex) {
                 if (tcpUp) {
                     return new Result(true, banner != null, banner == null ? "" : banner, false, -1,
-                            "The connection to " + cleanHost + ":" + port + " dropped mid-check ("
-                                    + describe(ex) + ").");
+                            "连接到 " + cleanHost + ":" + port + " 的过程中断（"
+                                    + describeLocalized(ex) + "）。");
                 }
                 return new Result(false, false, "", false, -1,
-                        "Could not connect to " + cleanHost + ":" + port + " (" + describe(ex)
-                                + "). Check the address, the port and the host's firewall.");
+                        "无法连接到 " + cleanHost + ":" + port + "（" + describeLocalized(ex)
+                                + "）。请检查地址、端口以及房主的防火墙设置。");
             }
 
             boolean udpEchoed = probeUdp(address, port);
             String udpMessage = udpEchoed
-                    ? " UDP echoed."
-                    : " UDP did not come back; the session would fall back to TCP, which works but"
-                            + " costs latency.";
+                    ? " UDP 测试成功。"
+                    : " UDP 未收到响应；会话将回退到 TCP，虽然可用，但"
+                            + "会增加延迟。";
             return new Result(true, true, banner, udpEchoed, rtt, tcpMessage + udpMessage);
         }
 
@@ -412,6 +412,23 @@ public final class CoopLauncherProbe {
                 return false;
             }
         }
+    }
+
+    private static String describeLocalized(Throwable ex) {
+        if (ex instanceof java.net.ConnectException) {
+            return "连接被拒绝";
+        }
+        if (ex instanceof java.net.NoRouteToHostException) {
+            return "无法访问目标主机";
+        }
+        if (ex instanceof java.net.SocketTimeoutException) {
+            return "连接超时";
+        }
+        if (ex instanceof java.net.UnknownHostException) {
+            return "无法解析主机名";
+        }
+        String message = ex == null ? "" : ex.getMessage();
+        return message == null || message.isBlank() ? "网络连接失败" : message;
     }
 
     private static String describe(Throwable ex) {

@@ -18,6 +18,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * Only the wallet and the feed are faked.
  */
 class CoopCampaignReplicatorCreditsTest {
+    private static class CreditService extends RecordingNetService {
+        CreditService(){super(CoopConnectionRole.GUEST);}
+        @Override public boolean sendToPeerIfConnected(String id,CoopMessages.Message message){assertEquals("host-player",id);send(message);return true;}
+    }
+
 
     @AfterEach
     void clearHandle() {
@@ -26,7 +31,7 @@ class CoopCampaignReplicatorCreditsTest {
 
     @Test
     void aGuestSendsAGrantWithASessionUniqueLedgerId() {
-        RecordingNetService service = new RecordingNetService(CoopConnectionRole.GUEST);
+        RecordingNetService service = new CreditService();
         CoopCampaignReplicator replicator =
                 new CoopCampaignReplicator(service, activeGuestSession(), () -> 4242L);
         FakeCreditEngine engine = new FakeCreditEngine(60_000L);
@@ -38,9 +43,10 @@ class CoopCampaignReplicatorCreditsTest {
         CoopMessages.Message message = service.lastOfType(CoopMessages.Type.CREDITS_GRANT);
         assertEquals("session-a", message.sessionId());
         assertEquals(4242L, message.sentAtMillis());
-        CoopMessages.CreditsGrant grant = CoopMessages.parseCreditsGrant(message);
+        var grant = CoopDirectedCreditTransfer.Envelope.parse(message.payloadJson());
         assertEquals(50_000, grant.amount());
-        assertEquals("gift", grant.reason());
+        assertEquals("REQUEST", grant.stage());
+        assertEquals("host-player",grant.to());
         // Credit red-team P1-3: the session id has to be in the prefix. nextSeq restarts at 1 with a
         // new CoopNetService (loading a save builds one), so a bare <playerId>-<seq> can reuse an id
         // the peer's still-live applied-ledger has already paid, and the peer would discard the new
@@ -102,8 +108,8 @@ class CoopCampaignReplicatorCreditsTest {
      * registration has to follow the swap rather than pin the instance that existed at construction.
      */
     @Test
-    void aDiscardedGrantIsRefundedThroughTheReplicatorsRegistration() {
-        RecordingNetService service = new RecordingNetService(CoopConnectionRole.GUEST);
+    void directedDiscardWaitsForHostDecisionAndRefundsARejectionOnce() {
+        RecordingNetService service = new CreditService();
         CoopCampaignReplicator replicator =
                 new CoopCampaignReplicator(service, activeGuestSession(), () -> 1L);
         FakeCreditEngine engine = new FakeCreditEngine(60_000L);
@@ -115,8 +121,12 @@ class CoopCampaignReplicatorCreditsTest {
 
         service.reportOutboundDiscardForTest(grant, "session-end");
 
-        assertEquals(60_000L, engine.credits, "an undelivered grant comes back to the sender");
-        assertTrue(engine.feed.stream().anyMatch(line -> line.contains("were returned")),
+        assertEquals(10_000L, engine.credits, "transport discard is not proof that a directed payment was not applied");
+        var request=CoopDirectedCreditTransfer.Envelope.parse(grant.payloadJson());
+        var rejection=CoopDirectedCreditTransfer.message("session-a",88,100,request.stage("REJECTED")).withSenderId("host-player");
+        replicator.handle(rejection);replicator.handle(rejection);
+        assertEquals(60_000L,engine.credits,"host rejection refunds once");
+        assertTrue(engine.feed.stream().anyMatch(line -> line.contains("已退回你的账户")),
                 engine.feed.toString());
     }
 
@@ -132,6 +142,6 @@ class CoopCampaignReplicatorCreditsTest {
         replicator.handle(CoopMessages.creditsGrant("session-a", 9L, 100L, "g-1", 500, "gift"));
 
         assertEquals(1, engine.intel.size(), engine.intel.toString());
-        assertTrue(engine.intel.get(0).contains("500 credits"), engine.intel.toString());
+        assertTrue(engine.intel.get(0).contains("500 信用点"), engine.intel.toString());
     }
 }

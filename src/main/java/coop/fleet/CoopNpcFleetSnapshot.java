@@ -24,8 +24,11 @@ public record CoopNpcFleetSnapshot(String coopFleetId, String factionId, String 
                                    float x, float y, float velocityX, float velocityY,
                                    boolean transponderOn, CoopSensorSync.Profile sensors,
                                    String aiAssignmentSummary, String fleetHash,
-                                   List<CoopFleetSnapshot.Member> members) {
+                                   List<CoopFleetSnapshot.Member> members, boolean ziggurat, Long remnantSalvageSeed,
+                                   CoopNativeFleetLoot nativeLoot) {
 
+    private static final String REMNANT_SEED_PREFIX = "remnant-seed:";
+    private static final String NATIVE_LOOT_PREFIX = "native-loot:";
     private static final int HEADER_FIELD_COUNT = 12 + CoopSensorSync.FIELD_COUNT;
     private static final int SENSOR_FIELD_OFFSET = 9;
     private static final int MEMBER_COUNT_INDEX = HEADER_FIELD_COUNT - 1;
@@ -39,6 +42,34 @@ public record CoopNpcFleetSnapshot(String coopFleetId, String factionId, String 
         fleetHash = normalize(fleetHash);
         sensors = sensors == null ? CoopSensorSync.Profile.UNKNOWN : sensors;
         members = members == null ? List.of() : List.copyOf(members);
+        if (remnantSalvageSeed != null && (!"remnant".equals(factionId) || ziggurat))
+            throw new IllegalArgumentException("non-Remnant seeded salvage marker");
+        if (nativeLoot != null && (ziggurat || !Objects.equals(nativeLoot.remnantSeed(), remnantSalvageSeed)))
+            throw new IllegalArgumentException("conflicting fleet salvage inputs");
+    }
+
+    public CoopNpcFleetSnapshot(String coopFleetId, String factionId, String name, String locationId,
+                               float x, float y, float velocityX, float velocityY, boolean transponderOn,
+                               CoopSensorSync.Profile sensors, String aiAssignmentSummary, String fleetHash,
+                               List<CoopFleetSnapshot.Member> members, boolean ziggurat, Long remnantSalvageSeed) {
+        this(coopFleetId, factionId, name, locationId, x, y, velocityX, velocityY, transponderOn, sensors,
+                aiAssignmentSummary, fleetHash, members, ziggurat, remnantSalvageSeed, null);
+    }
+
+    public CoopNpcFleetSnapshot(String coopFleetId, String factionId, String name, String locationId,
+                               float x, float y, float velocityX, float velocityY, boolean transponderOn,
+                               CoopSensorSync.Profile sensors, String aiAssignmentSummary, String fleetHash,
+                               List<CoopFleetSnapshot.Member> members, boolean ziggurat) {
+        this(coopFleetId, factionId, name, locationId, x, y, velocityX, velocityY, transponderOn, sensors,
+                aiAssignmentSummary, fleetHash, members, ziggurat, null);
+    }
+
+    public CoopNpcFleetSnapshot(String coopFleetId, String factionId, String name, String locationId,
+                               float x, float y, float velocityX, float velocityY, boolean transponderOn,
+                               CoopSensorSync.Profile sensors, String aiAssignmentSummary, String fleetHash,
+                               List<CoopFleetSnapshot.Member> members) {
+        this(coopFleetId, factionId, name, locationId, x, y, velocityX, velocityY, transponderOn, sensors,
+                aiAssignmentSummary, fleetHash, members, false);
     }
 
     /** Builds a snapshot, computing {@link #fleetHash} from {@code members} (reusing the Phase 8 hash). */
@@ -48,10 +79,36 @@ public record CoopNpcFleetSnapshot(String coopFleetId, String factionId, String 
                                               CoopSensorSync.Profile sensors,
                                               String aiAssignmentSummary,
                                               List<CoopFleetSnapshot.Member> members) {
+        return create(coopFleetId, factionId, name, locationId, x, y, velocityX, velocityY, transponderOn,
+                sensors, aiAssignmentSummary, members, false);
+    }
+
+    public static CoopNpcFleetSnapshot create(String coopFleetId, String factionId, String name,
+                                              String locationId, float x, float y,
+                                              float velocityX, float velocityY, boolean transponderOn,
+                                              CoopSensorSync.Profile sensors, String aiAssignmentSummary,
+                                              List<CoopFleetSnapshot.Member> members, boolean ziggurat) {
+        return create(coopFleetId, factionId, name, locationId, x, y, velocityX, velocityY, transponderOn,
+                sensors, aiAssignmentSummary, members, ziggurat, null);
+    }
+
+    public static CoopNpcFleetSnapshot create(String coopFleetId, String factionId, String name,
+                                              String locationId, float x, float y, float velocityX, float velocityY,
+                                              boolean transponderOn, CoopSensorSync.Profile sensors, String aiAssignmentSummary,
+                                              List<CoopFleetSnapshot.Member> members, boolean ziggurat, Long remnantSalvageSeed) {
+        return create(coopFleetId, factionId, name, locationId, x, y, velocityX, velocityY, transponderOn, sensors,
+                aiAssignmentSummary, members, ziggurat, remnantSalvageSeed, null);
+    }
+
+    static CoopNpcFleetSnapshot create(String coopFleetId, String factionId, String name,
+                                       String locationId, float x, float y, float velocityX, float velocityY,
+                                       boolean transponderOn, CoopSensorSync.Profile sensors, String aiAssignmentSummary,
+                                       List<CoopFleetSnapshot.Member> members, boolean ziggurat, Long remnantSalvageSeed,
+                                       CoopNativeFleetLoot nativeLoot) {
         List<CoopFleetSnapshot.Member> safe = members == null ? List.of() : members;
         return new CoopNpcFleetSnapshot(coopFleetId, factionId, name, locationId, x, y, velocityX,
                 velocityY, transponderOn, sensors, aiAssignmentSummary,
-                CoopFleetSnapshot.computeFleetHash(safe), safe);
+                CoopFleetSnapshot.computeFleetHash(safe), safe, ziggurat, remnantSalvageSeed, nativeLoot);
     }
 
     public String encode() {
@@ -69,6 +126,9 @@ public record CoopNpcFleetSnapshot(String coopFleetId, String factionId, String 
         out.append('|').append(CoopFleetCodec.escape(aiAssignmentSummary))
                 .append('|').append(CoopFleetCodec.escape(fleetHash))
                 .append('|').append(Integer.toString(members.size()));
+        if (ziggurat) out.append("|ziggurat");
+        if (nativeLoot != null) out.append('|').append(NATIVE_LOOT_PREFIX).append(CoopFleetCodec.escape(nativeLoot.encode()));
+        else if (remnantSalvageSeed != null) out.append('|').append(REMNANT_SEED_PREFIX).append(remnantSalvageSeed);
         for (CoopFleetSnapshot.Member member : members) {
             out.append('\n');
             CoopFleetCodec.appendMember(out, member);
@@ -83,7 +143,19 @@ public record CoopNpcFleetSnapshot(String coopFleetId, String factionId, String 
             throw new IllegalArgumentException("Empty NPC fleet snapshot");
         }
         List<String> header = CoopFleetCodec.split(lines[0]);
-        if (header.size() != HEADER_FIELD_COUNT) {
+        boolean ziggurat = false;
+        Long remnantSeed = null;
+        CoopNativeFleetLoot nativeLoot = null;
+        if (header.size() == HEADER_FIELD_COUNT + 1) {
+            String tag = header.get(HEADER_FIELD_COUNT);
+            if (tag.startsWith(REMNANT_SEED_PREFIX)) remnantSeed = Long.valueOf(tag.substring(REMNANT_SEED_PREFIX.length()));
+            else if (tag.startsWith(NATIVE_LOOT_PREFIX)) {
+                nativeLoot = CoopNativeFleetLoot.decode(tag.substring(NATIVE_LOOT_PREFIX.length()));
+                remnantSeed = nativeLoot.remnantSeed();
+            }
+            else if (tag.equals("ziggurat")) ziggurat = true;
+            else throw new IllegalArgumentException("Unknown NPC fleet snapshot marker");
+        } else if (header.size() != HEADER_FIELD_COUNT) {
             throw new IllegalArgumentException("Expected " + HEADER_FIELD_COUNT
                     + " header fields, got " + header.size());
         }
@@ -106,7 +178,7 @@ public record CoopNpcFleetSnapshot(String coopFleetId, String factionId, String 
                 "1".equals(header.get(8)),
                 CoopSensorSync.parse(header, SENSOR_FIELD_OFFSET),
                 header.get(SENSOR_FIELD_OFFSET + CoopSensorSync.FIELD_COUNT),
-                header.get(SENSOR_FIELD_OFFSET + CoopSensorSync.FIELD_COUNT + 1), members);
+                header.get(SENSOR_FIELD_OFFSET + CoopSensorSync.FIELD_COUNT + 1), members, ziggurat, remnantSeed, nativeLoot);
     }
 
     private static String normalize(String value) {

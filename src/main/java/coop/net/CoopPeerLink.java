@@ -7,7 +7,6 @@ import java.nio.ByteBuffer;
 import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
-import java.util.LinkedList;
 import java.util.ListIterator;
 import java.util.Queue;
 import java.util.function.Consumer;
@@ -41,12 +40,25 @@ public final class CoopPeerLink {
     /** Frame assembly buffer, sized by the service's corruption cap. One per peer, allocated once. */
     private final byte[] inboundFrame;
     /**
-     * Outbound TCP queue. A {@link LinkedList} rather than a concurrent queue: coalescing has to
-     * <em>replace</em> a queued message in place, which no lock-free queue offers.
+     * Outbound TCP queue owns its collection semantics. Coalescing replaces an entry in place;
+     * socket flushing and reconnect replay use the same controlled list operations.
      */
-    private final LinkedList<CoopMessages.Message> outbound = new LinkedList<>();
+    private final CoopOutboundQueue<CoopMessages.Message> outbound = new CoopOutboundQueue<>(
+            message -> (long) message.payloadJson().length()*2+128, CoopMessages.Message::sentAtMillis);
+    /**
+     * Negative cache for the queue-cap overflow path. Once a full scan proves there are no
+     * coalescable snapshots, semantic events may keep arriving until the link-drop threshold;
+     * rescanning the same growing list for every event turns that path into O(n^2) work. All
+     * production insertions go through the enqueue/requeue methods below, which invalidate this
+     * bit when they add a coalescable message. The service's only direct queue-list use removes
+     * entries during socket flushing, so it cannot make a known-empty queue coalescable again.
+     */
+    private boolean noCoalescableQueuedKnown;
+    /** Counts actual full scans, also used to assert the negative-cache invariant in regression tests. */
+    private long coalescableDropScanPasses;
     /** Outbound UDP payloads, drained to {@link #validatedUdpAddress} once per flush. */
-    private final Queue<String> outboundDatagrams = new ArrayDeque<>();
+    private final CoopUdpDiagnosticQueue outboundDatagrams = new CoopUdpDiagnosticQueue();
+    long diagnosticUdpSent,diagnosticUdpZero,diagnosticUdpErrors;
 
     /**
      * Reliable messages written whole to a socket and not yet acknowledged, keyed by envelope seq,
@@ -98,6 +110,8 @@ public final class CoopPeerLink {
     private CoopMessages.Message pendingWriteMessage;
     private int inboundFrameLength;
     private boolean discardingOversizedFrame;
+    final CoopTcpRosterStream rosterStream = new CoopTcpRosterStream();
+    private final CoopTcpSnapshotFrames.Assembly snapshotAssembly = new CoopTcpSnapshotFrames.Assembly();
     private long lastInboundFrameAtMillis;
     /**
      * When the current channel attached (red-team A1). The handshake deadline is measured from here
@@ -273,8 +287,10 @@ public final class CoopPeerLink {
                 boolean grantsHeldForResume) {
         this.channel = channel;
         requeuePendingWriteForResend();
+        requeueAtHeadForResend(rosterStream.reset());
         this.inboundFrameLength = 0;
         this.discardingOversizedFrame = false;
+        this.snapshotAssembly.clear();
         this.lastInboundFrameAtMillis = nowMillis;
         this.attachedAtMillis = nowMillis;
         this.attachGeneration = attachGeneration;
@@ -376,8 +392,10 @@ public final class CoopPeerLink {
     void detach() {
         this.channel = null;
         requeuePendingWriteForResend();
+        requeueAtHeadForResend(rosterStream.reset());
         this.inboundFrameLength = 0;
         this.discardingOversizedFrame = false;
+        this.snapshotAssembly.clear();
         this.deferredInbound = null;
         // The proof belonged to the socket, so it dies with it. Callers that need to read it one last
         // time (closeLinkLocked, deciding whether this address is worth remembering) do so before
@@ -563,6 +581,9 @@ public final class CoopPeerLink {
         }
         java.util.List<CoopMessages.Message> replayed = new java.util.ArrayList<>(unacked.values());
         unacked.clear();
+        for (CoopMessages.Message message : replayed) {
+            notePotentialCoalescableInsertion(message);
+        }
         outbound.addAll(indexAfterLeadingControl(), replayed);
         return replayed;
     }
@@ -591,6 +612,38 @@ public final class CoopPeerLink {
     }
 
     /**
+     * Moves delivery ownership after a lease-authenticated spare-seat resume. Neither socket
+     * attachment nor this candidate's framer/pending bytes change. Broadcast copies are retained
+     * once, old connection controls are abandoned, and transferred grants are never refunded.
+     * The caller detached previous, restoring its partial semantic write to its queue.
+     */
+    void inheritResumeDelivery(CoopPeerLink previous) {
+        if (previous == this) return;
+        var history = new java.util.LinkedHashMap<Long, CoopMessages.Message>(previous.unacked);
+        history.putAll(unacked);
+        var queued = new java.util.LinkedHashSet<CoopMessages.Message>();
+        for (var message : outbound) {
+            if (CoopNetService.isConnectionScopedControl(message.type())) queued.add(message);
+        }
+        for (var message : previous.outbound) {
+            if (!CoopNetService.isConnectionScopedControl(message.type())) queued.add(message);
+        }
+        for (var message : outbound) {
+            if (!CoopNetService.isConnectionScopedControl(message.type())) queued.add(message);
+        }
+        previous.outbound.clear();
+        previous.unacked.clear();
+        outbound.clear();
+        unacked.clear();
+        for (var message : history.values()) {
+            if (!message.equals(pendingWriteMessage)) noteAwaitingAck(message);
+        }
+        for (var message : queued) {
+            if (!message.equals(pendingWriteMessage) && !message.equals(history.get(message.seq()))) enqueue(message);
+        }
+    }
+
+    /**
      * Enqueues at the end of the leading connection-scoped control run rather than at the tail, for
      * the resume vocabulary only (S4-I, 2026-09-14).
      *
@@ -607,6 +660,7 @@ public final class CoopPeerLink {
      * end the peer's session before it applied them.
      */
     void enqueueAheadOfSessionTraffic(CoopMessages.Message message) {
+        notePotentialCoalescableInsertion(message);
         outbound.add(indexAfterLeadingControl(), message);
     }
 
@@ -644,6 +698,7 @@ public final class CoopPeerLink {
         if (message == null || CoopNetService.isConnectionScopedControl(message.type())) {
             return;
         }
+        notePotentialCoalescableInsertion(message);
         outbound.addFirst(message);
     }
 
@@ -656,6 +711,10 @@ public final class CoopPeerLink {
     }
 
     // ---- inbound frame assembly -------------------------------------------------------------------
+
+    CoopTcpSnapshotFrames.Assembly snapshotAssembly() {
+        return snapshotAssembly;
+    }
 
     /**
      * Feeds one received byte through the line framer, handing each completed frame to {@code sink}.
@@ -712,9 +771,13 @@ public final class CoopPeerLink {
 
     // ---- outbound TCP queue -----------------------------------------------------------------------
 
-    LinkedList<CoopMessages.Message> outbound() {
+    CoopOutboundQueue<CoopMessages.Message> outbound() {
         return outbound;
     }
+
+    long queuedEstimatedBytes(){return (pendingWrite==null?0:pendingWrite.remaining())+outbound.estimatedBytes()+rosterStream.bytesLeft();}
+    long oldestQueuedAge(long now){return outbound.oldestAge(now);}
+    java.util.Map<CoopMessages.Type,Integer> queuedTypeCounts(){var counts=new java.util.EnumMap<CoopMessages.Type,Integer>(CoopMessages.Type.class);for(var m:outbound)counts.merge(m.type(),1,Integer::sum);return counts;}
 
     int outboundDepth() {
         return outbound.size();
@@ -726,7 +789,7 @@ public final class CoopPeerLink {
      * {@code threshold}. Only then does coalescing engage.
      */
     boolean backlogged(int threshold) {
-        return pendingWrite != null || outbound.size() >= threshold;
+        return pendingWrite != null || rosterStream.sending() || outbound.size() >= threshold;
     }
 
     /**
@@ -736,7 +799,7 @@ public final class CoopPeerLink {
      * @return true when an existing message was replaced, false when the caller must enqueue
      */
     boolean replaceQueued(CoopMessages.Message message, String key) {
-        if (key == null) {
+        if (key == null || noCoalescableQueuedKnown) {
             return false;
         }
         // Newest first: there is only ever one message per key in the queue, and scanning from the
@@ -752,7 +815,14 @@ public final class CoopPeerLink {
     }
 
     void enqueue(CoopMessages.Message message) {
+        notePotentialCoalescableInsertion(message);
         outbound.add(message);
+    }
+
+    private void notePotentialCoalescableInsertion(CoopMessages.Message message) {
+        if (message != null && CoopNetService.coalesceKey(message) != null) {
+            noCoalescableQueuedKnown = false;
+        }
     }
 
     /**
@@ -774,6 +844,10 @@ public final class CoopPeerLink {
      *         case the caller escalates to dropping the link
      */
     CoopMessages.Message dropOldestCoalescable() {
+        if (noCoalescableQueuedKnown) {
+            return null;
+        }
+        coalescableDropScanPasses++;
         ListIterator<CoopMessages.Message> cursor = outbound.listIterator();
         while (cursor.hasNext()) {
             CoopMessages.Message candidate = cursor.next();
@@ -782,7 +856,12 @@ public final class CoopPeerLink {
                 return candidate;
             }
         }
+        noCoalescableQueuedKnown = true;
         return null;
+    }
+
+    long coalescableDropScanPassesForTest() {
+        return coalescableDropScanPasses;
     }
 
     /**
@@ -799,6 +878,7 @@ public final class CoopPeerLink {
         }
         java.util.List<CoopMessages.Message> discarded = new java.util.ArrayList<>(outbound);
         outbound.clear();
+        noCoalescableQueuedKnown = false;
         reportDiscarded(discarded, cause);
         return discarded.size();
     }
@@ -818,7 +898,7 @@ public final class CoopPeerLink {
         outboundDatagrams.add(payload);
     }
 
-    Queue<String> outboundDatagrams() {
+    CoopUdpDiagnosticQueue outboundDatagrams() {
         return outboundDatagrams;
     }
 
@@ -965,6 +1045,8 @@ public final class CoopPeerLink {
      * (a stale {@code HANDSHAKE_RESULT}, say) into the fresh connection.
      */
     void reset() {
+        rosterStream.reset();
+        snapshotAssembly.clear();
         channel = null;
         pendingWrite = null;
         pendingWriteMessage = null;

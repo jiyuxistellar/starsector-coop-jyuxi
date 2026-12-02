@@ -275,7 +275,7 @@ class CoopCreditRefundTest {
     // ---- helpers -----------------------------------------------------------------------------------
 
     private long refundLines() {
-        return engine.feed.stream().filter(line -> line.contains("were returned")).count();
+        return engine.feed.stream().filter(line -> line.contains("已退回你的账户")).count();
     }
 
     /**

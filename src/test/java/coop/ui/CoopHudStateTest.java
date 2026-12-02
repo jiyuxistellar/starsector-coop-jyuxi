@@ -16,8 +16,8 @@ class CoopHudStateTest {
         CoopHudState state = new CoopHudState(CoopHudState.BADGE_HOST,
                 CoopHudState.STATUS_SESSION_ACTIVE, false, null, null);
 
-        assertEquals("HOST · session active", CoopHudState.formatLine(state, DOT));
-        assertEquals("HOST | session active", CoopHudState.formatLine(state, PIPE));
+        assertEquals("房主 · 联机中", CoopHudState.formatLine(state, DOT));
+        assertEquals("房主 | 联机中", CoopHudState.formatLine(state, PIPE));
     }
 
     @Test
@@ -25,16 +25,16 @@ class CoopHudStateTest {
         CoopHudState state = new CoopHudState(CoopHudState.BADGE_HOST,
                 CoopHudState.STATUS_SESSION_ACTIVE, true, "guest", null);
 
-        assertEquals("HOST · session active · paused by guest", CoopHudState.formatLine(state, DOT));
-        assertEquals("HOST | session active | paused by guest", CoopHudState.formatLine(state, PIPE));
+        assertEquals("房主 · 联机中 · 暂停方：加入者", CoopHudState.formatLine(state, DOT));
+        assertEquals("房主 | 联机中 | 暂停方：加入者", CoopHudState.formatLine(state, PIPE));
     }
 
     @Test
     void hostPauseHolderVariants() {
-        for (String holder : new String[] {"host", "guest", "guest screen", "combat"}) {
+        for (String holder : new String[] {"host", "guest", "guest screen", "战斗中"}) {
             CoopHudState state = new CoopHudState(CoopHudState.BADGE_HOST,
                     CoopHudState.STATUS_SESSION_ACTIVE, true, holder, null);
-            assertEquals("HOST · session active · paused by " + holder,
+            assertEquals("房主 · 联机中 · 暂停方：" + switch (holder) { case "host" -> "房主"; case "guest" -> "加入者"; case "guest screen" -> "加入者界面"; case "combat" -> "战斗中"; default -> holder; },
                     CoopHudState.formatLine(state, DOT));
         }
     }
@@ -44,8 +44,8 @@ class CoopHudStateTest {
         CoopHudState state = new CoopHudState(CoopHudState.BADGE_GUEST,
                 CoopHudState.STATUS_SESSION_ACTIVE, false, null, 3);
 
-        assertEquals("GUEST · session active · guest 3h behind", CoopHudState.formatLine(state, DOT));
-        assertEquals("GUEST | session active | guest 3h behind", CoopHudState.formatLine(state, PIPE));
+        assertEquals("加入者 · 联机中 · 加入者落后 3 小时", CoopHudState.formatLine(state, DOT));
+        assertEquals("加入者 | 联机中 | 加入者落后 3 小时", CoopHudState.formatLine(state, PIPE));
     }
 
     @Test
@@ -53,7 +53,7 @@ class CoopHudStateTest {
         CoopHudState state = new CoopHudState(CoopHudState.BADGE_GUEST,
                 CoopHudState.STATUS_SESSION_ACTIVE, false, null, -2);
 
-        assertEquals("GUEST · session active · guest 2h ahead", CoopHudState.formatLine(state, DOT));
+        assertEquals("加入者 · 联机中 · 加入者超前 2 小时", CoopHudState.formatLine(state, DOT));
     }
 
     @Test
@@ -61,7 +61,7 @@ class CoopHudStateTest {
         CoopHudState state = new CoopHudState(CoopHudState.BADGE_GUEST,
                 CoopHudState.STATUS_SESSION_ACTIVE, true, "host", 1);
 
-        assertEquals("GUEST · session active · paused by host · guest 1h behind",
+        assertEquals("加入者 · 联机中 · 暂停方：房主 · 加入者落后 1 小时",
                 CoopHudState.formatLine(state, DOT));
     }
 
@@ -70,7 +70,7 @@ class CoopHudStateTest {
         CoopHudState state = new CoopHudState(CoopHudState.BADGE_GUEST,
                 CoopHudState.STATUS_SESSION_ACTIVE, false, null, 0);
 
-        assertEquals("GUEST · session active", CoopHudState.formatLine(state, DOT));
+        assertEquals("加入者 · 联机中", CoopHudState.formatLine(state, DOT));
     }
 
     @Test
@@ -78,7 +78,7 @@ class CoopHudStateTest {
         CoopHudState state = new CoopHudState(CoopHudState.BADGE_HOST,
                 CoopHudState.STATUS_SESSION_ACTIVE, true, null, null);
 
-        assertEquals("HOST · session active", CoopHudState.formatLine(state, DOT));
+        assertEquals("房主 · 联机中", CoopHudState.formatLine(state, DOT));
     }
 
     @Test
@@ -86,7 +86,7 @@ class CoopHudStateTest {
         CoopHudState state = new CoopHudState(CoopHudState.BADGE_HOST,
                 CoopHudState.STATUS_SESSION_ACTIVE, true, "", null);
 
-        assertEquals("HOST · session active", CoopHudState.formatLine(state, DOT));
+        assertEquals("房主 · 联机中", CoopHudState.formatLine(state, DOT));
     }
 
     @Test
@@ -94,7 +94,7 @@ class CoopHudStateTest {
         CoopHudState state = new CoopHudState(CoopHudState.BADGE_HOST,
                 CoopHudState.STATUS_WAITING_FOR_GUEST, true, null, null);
 
-        assertEquals("HOST · waiting for guest", CoopHudState.formatLine(state, DOT));
+        assertEquals("房主 · 等待加入者", CoopHudState.formatLine(state, DOT));
     }
 
     @Test
@@ -102,7 +102,7 @@ class CoopHudStateTest {
         CoopHudState state = new CoopHudState(CoopHudState.BADGE_GUEST,
                 CoopHudState.STATUS_CONNECTING, false, null, null);
 
-        assertEquals("GUEST · connecting", CoopHudState.formatLine(state, DOT));
+        assertEquals("加入者 · 正在连接", CoopHudState.formatLine(state, DOT));
     }
 
     @Test
@@ -110,8 +110,8 @@ class CoopHudStateTest {
         CoopHudState state = new CoopHudState(CoopHudState.BADGE_HOST,
                 CoopHudState.STATUS_GUEST_DISCONNECTED_HOLDING, true, null, null);
 
-        assertEquals("HOST · guest disconnected, holding", CoopHudState.formatLine(state, DOT));
-        assertEquals("HOST | guest disconnected, holding", CoopHudState.formatLine(state, PIPE));
+        assertEquals("房主 · 加入者断开，暂停等待重连", CoopHudState.formatLine(state, DOT));
+        assertEquals("房主 | 加入者断开，暂停等待重连", CoopHudState.formatLine(state, PIPE));
     }
 
     @Test
@@ -119,13 +119,13 @@ class CoopHudStateTest {
         CoopHudState state = new CoopHudState(CoopHudState.BADGE_COOP,
                 CoopHudState.STATUS_NO_SESSION, false, null, null);
 
-        assertEquals("COOP · no session", CoopHudState.formatLine(state, DOT));
+        assertEquals("联机 · 未联机", CoopHudState.formatLine(state, DOT));
     }
 
     @Test
     void nullStateAndNullFieldsDegradeInsteadOfThrowing() {
         assertEquals("", CoopHudState.formatLine(null, DOT));
-        assertEquals("COOP | no session",
+        assertEquals("联机 | 未联机",
                 CoopHudState.formatLine(new CoopHudState(null, null, false, null, null), null));
     }
 
@@ -133,20 +133,20 @@ class CoopHudStateTest {
 
     @Test
     void displayHolderOnTheHostCallsTheHostYou() {
-        assertEquals("you", CoopHudState.displayHolder(CoopHudState.HOLDER_HOST, CoopConnectionRole.HOST));
-        assertEquals("guest", CoopHudState.displayHolder(CoopHudState.HOLDER_GUEST, CoopConnectionRole.HOST));
-        assertEquals("guest's screen",
+        assertEquals("你", CoopHudState.displayHolder(CoopHudState.HOLDER_HOST, CoopConnectionRole.HOST));
+        assertEquals("加入者", CoopHudState.displayHolder(CoopHudState.HOLDER_GUEST, CoopConnectionRole.HOST));
+        assertEquals("加入者界面",
                 CoopHudState.displayHolder(CoopHudState.HOLDER_GUEST_SCREEN, CoopConnectionRole.HOST));
-        assertEquals("combat", CoopHudState.displayHolder(CoopHudState.HOLDER_COMBAT, CoopConnectionRole.HOST));
+        assertEquals("战斗中", CoopHudState.displayHolder(CoopHudState.HOLDER_COMBAT, CoopConnectionRole.HOST));
     }
 
     @Test
     void displayHolderOnTheGuestCallsTheGuestYou() {
-        assertEquals("host", CoopHudState.displayHolder(CoopHudState.HOLDER_HOST, CoopConnectionRole.GUEST));
-        assertEquals("you", CoopHudState.displayHolder(CoopHudState.HOLDER_GUEST, CoopConnectionRole.GUEST));
-        assertEquals("your screen",
+        assertEquals("房主", CoopHudState.displayHolder(CoopHudState.HOLDER_HOST, CoopConnectionRole.GUEST));
+        assertEquals("你", CoopHudState.displayHolder(CoopHudState.HOLDER_GUEST, CoopConnectionRole.GUEST));
+        assertEquals("你的界面",
                 CoopHudState.displayHolder(CoopHudState.HOLDER_GUEST_SCREEN, CoopConnectionRole.GUEST));
-        assertEquals("combat", CoopHudState.displayHolder(CoopHudState.HOLDER_COMBAT, CoopConnectionRole.GUEST));
+        assertEquals("战斗中", CoopHudState.displayHolder(CoopHudState.HOLDER_COMBAT, CoopConnectionRole.GUEST));
     }
 
     @Test
@@ -159,8 +159,8 @@ class CoopHudStateTest {
 
     @Test
     void displayHolderPassesThroughWhenThereIsNoLocalRole() {
-        assertEquals("host", CoopHudState.displayHolder(CoopHudState.HOLDER_HOST, CoopConnectionRole.NONE));
-        assertEquals("guest", CoopHudState.displayHolder(CoopHudState.HOLDER_GUEST, null));
+        assertEquals("房主", CoopHudState.displayHolder(CoopHudState.HOLDER_HOST, CoopConnectionRole.NONE));
+        assertEquals("加入者", CoopHudState.displayHolder(CoopHudState.HOLDER_GUEST, null));
     }
 
     @Test
@@ -178,14 +178,14 @@ class CoopHudStateTest {
             CoopHudState guest = new CoopHudState(CoopHudState.BADGE_GUEST,
                     CoopHudState.STATUS_SESSION_ACTIVE, true,
                     CoopHudState.displayHolder(raw, CoopConnectionRole.GUEST), null);
-            assertEquals("GUEST · session active · paused by "
+            assertEquals("加入者 · 联机中 · 暂停方："
                             + CoopHudState.displayHolder(raw, CoopConnectionRole.GUEST),
                     CoopHudState.formatLine(guest, DOT));
         }
         CoopHudState hostSelfPause = new CoopHudState(CoopHudState.BADGE_HOST,
                 CoopHudState.STATUS_SESSION_ACTIVE, true,
                 CoopHudState.displayHolder(CoopHudState.HOLDER_HOST, CoopConnectionRole.HOST), null);
-        assertEquals("HOST · session active · paused by you", CoopHudState.formatLine(hostSelfPause, DOT));
+        assertEquals("房主 · 联机中 · 暂停方：你", CoopHudState.formatLine(hostSelfPause, DOT));
     }
 
     // ---- Phase 20.6 M2: link readout ------------------------------------------------------------
@@ -198,7 +198,7 @@ class CoopHudStateTest {
         assertNull(state.rttMillis());
         assertNull(state.lossPercent());
         assertNull(state.transport());
-        assertEquals("HOST · session active", CoopHudState.formatLine(state, DOT));
+        assertEquals("房主 · 联机中", CoopHudState.formatLine(state, DOT));
     }
 
     @Test
@@ -207,7 +207,7 @@ class CoopHudStateTest {
                 CoopHudState.STATUS_SESSION_ACTIVE, false, null, null,
                 87, 2, CoopHudState.TRANSPORT_UDP);
 
-        assertEquals("GUEST · session active · 87 ms · loss 2% · udp",
+        assertEquals("加入者 · 联机中 · 87 毫秒 · 丢包 2% · UDP",
                 CoopHudState.formatLine(state, DOT));
     }
 
@@ -217,7 +217,7 @@ class CoopHudStateTest {
                 CoopHudState.STATUS_SESSION_ACTIVE, false, null, null,
                 310, 0, CoopHudState.TRANSPORT_TCP_FALLBACK);
 
-        assertEquals("HOST · session active · 310 ms · loss 0% · tcp fallback",
+        assertEquals("房主 · 联机中 · 310 毫秒 · 丢包 0% · TCP 回退",
                 CoopHudState.formatLine(state, DOT));
     }
 
@@ -228,7 +228,7 @@ class CoopHudStateTest {
                 CoopHudState.STATUS_SESSION_ACTIVE, false, null, null,
                 null, 0, CoopHudState.TRANSPORT_UDP);
 
-        assertEquals("HOST · session active · loss 0% · udp", CoopHudState.formatLine(state, DOT));
+        assertEquals("房主 · 联机中 · 丢包 0% · UDP", CoopHudState.formatLine(state, DOT));
     }
 
     @Test
@@ -237,7 +237,7 @@ class CoopHudStateTest {
                 CoopHudState.STATUS_SESSION_ACTIVE, true, "host", 3,
                 140, 11, CoopHudState.TRANSPORT_UDP);
 
-        assertEquals("GUEST · session active · paused by host · guest 3h behind · 140 ms · loss 11% · udp",
+        assertEquals("加入者 · 联机中 · 暂停方：房主 · 加入者落后 3 小时 · 140 毫秒 · 丢包 11% · UDP",
                 CoopHudState.formatLine(state, DOT));
     }
 
@@ -248,21 +248,21 @@ class CoopHudStateTest {
         String line = CoopHudState.formatLine(state, DOT);
 
         assertEquals(CoopHudState.BADGE_GUEST, line.substring(0, state.roleBadge().length()));
-        assertEquals(" · session active · paused by host · guest 4h ahead",
+        assertEquals(" · 联机中 · 暂停方：房主 · 加入者超前 4 小时",
                 line.substring(state.roleBadge().length()));
     }
 
     @Test
     void theReconnectHolderReadsTheSameOnBothClients() {
         // Nobody "owns" this pause, so unlike host/guest it is not rewritten to "you" on either side.
-        assertEquals("reconnect",
+        assertEquals("等待重连",
                 CoopHudState.displayHolder(CoopHudState.HOLDER_RECONNECT, CoopConnectionRole.HOST));
-        assertEquals("reconnect",
+        assertEquals("等待重连",
                 CoopHudState.displayHolder(CoopHudState.HOLDER_RECONNECT, CoopConnectionRole.GUEST));
 
         CoopHudState state = new CoopHudState(CoopHudState.BADGE_HOST,
                 CoopHudState.STATUS_GUEST_DISCONNECTED_HOLDING, true, "reconnect", null);
-        assertEquals("HOST · guest disconnected, holding · paused by reconnect",
+        assertEquals("房主 · 加入者断开，暂停等待重连 · 暂停方：等待重连",
                 CoopHudState.formatLine(state, DOT));
     }
 
@@ -274,7 +274,7 @@ class CoopHudStateTest {
                 CoopHudState.STATUS_SESSION_ACTIVE, false, null, null,
                 40, 0, CoopHudState.TRANSPORT_UDP, CoopHudState.DEFAULT_CADENCE_HZ);
 
-        assertEquals("HOST · session active · 40 ms · loss 0% · udp",
+        assertEquals("房主 · 联机中 · 40 毫秒 · 丢包 0% · UDP",
                 CoopHudState.formatLine(state, DOT),
                 "a segment that reads 10 Hz all session long is noise");
     }
@@ -285,7 +285,7 @@ class CoopHudStateTest {
                 CoopHudState.STATUS_SESSION_ACTIVE, false, null, null,
                 310, 12, CoopHudState.TRANSPORT_TCP_FALLBACK, 5);
 
-        assertEquals("GUEST · session active · 310 ms · loss 12% · tcp fallback · 5 Hz",
+        assertEquals("加入者 · 联机中 · 310 毫秒 · 丢包 12% · TCP 回退 · 5 Hz",
                 CoopHudState.formatLine(state, DOT));
     }
 
@@ -294,19 +294,19 @@ class CoopHudStateTest {
         CoopHudState state = new CoopHudState(CoopHudState.BADGE_HOST,
                 CoopHudState.STATUS_NO_SESSION, false, null, null, null, null, null, 5);
 
-        assertEquals("HOST · no session", CoopHudState.formatLine(state, DOT));
+        assertEquals("房主 · 未联机", CoopHudState.formatLine(state, DOT));
     }
 
     @Test
     void theLobbyStatusReadsAsItsOwnStateRatherThanAsALiveSession() {
         // Phase 21: the session exists and the link is measured, but nobody has started it yet. That
-        // is a different thing from "session active" and the HUD has to say so - it is the only
+        // is a different thing from "联机中" and the HUD has to say so - it is the only
         // on-screen explanation for why the campaign clock is not moving.
         CoopHudState state = new CoopHudState(CoopHudState.BADGE_HOST,
                 CoopHudState.STATUS_IN_LOBBY, true, "you", null, 18, 0,
                 CoopHudState.TRANSPORT_UDP);
 
-        assertEquals("HOST · in lobby · paused by you · 18 ms · loss 0% · udp",
+        assertEquals("房主 · 联机大厅 · 暂停方：你 · 18 毫秒 · 丢包 0% · UDP",
                 CoopHudState.formatLine(state, DOT));
     }
 
@@ -329,13 +329,13 @@ class CoopHudStateTest {
      */
     @Test
     void theNetFaultLineReadsAsAWarningWhileArmedAndAsACountdownWhileRunning() {
-        assertEquals("NET FAULT discard 40s IN 5", CoopHudState.formatNetFaultLine(
+        assertEquals("网络故障：随机丢弃消息，5 秒后开始，持续 40 秒", CoopHudState.formatNetFaultLine(
                 new CoopHudState.NetFault("discard", 40, true, 5L, 40L)));
-        assertEquals("NET FAULT loss 15s IN 3", CoopHudState.formatNetFaultLine(
+        assertEquals("网络故障：模拟丢包，3 秒后开始，持续 15 秒", CoopHudState.formatNetFaultLine(
                 new CoopHudState.NetFault("loss", 15, true, 3L, 15L)));
-        assertEquals("NET FAULT discard 37s LEFT", CoopHudState.formatNetFaultLine(
+        assertEquals("网络故障：随机丢弃消息，剩余 37 秒", CoopHudState.formatNetFaultLine(
                 new CoopHudState.NetFault("discard", 40, false, 0L, 37L)));
-        assertEquals("NET FAULT loss 1s LEFT", CoopHudState.formatNetFaultLine(
+        assertEquals("网络故障：模拟丢包，剩余 1 秒", CoopHudState.formatNetFaultLine(
                 new CoopHudState.NetFault("loss", 15, false, 0L, 1L)));
     }
 
@@ -360,10 +360,10 @@ class CoopHudStateTest {
     @Test
     void theArmedCountdownStepsDownOneSecondAtATimeAndNeverShowsZero() {
         for (long n = 5L; n >= 1L; n--) {
-            assertEquals("NET FAULT discard 40s IN " + n, CoopHudState.formatNetFaultLine(
+            assertEquals("网络故障：随机丢弃消息，" + n + " 秒后开始，持续 40 秒", CoopHudState.formatNetFaultLine(
                     new CoopHudState.NetFault("discard", 40, true, n, 40L)));
         }
-        assertEquals("NET FAULT discard 40s LEFT", CoopHudState.formatNetFaultLine(
+        assertEquals("网络故障：随机丢弃消息，剩余 40 秒", CoopHudState.formatNetFaultLine(
                 new CoopHudState.NetFault("discard", 40, false, 0L, 40L)),
                 "the instant after the 1 the line is the running one, not an IN 0");
     }
@@ -376,8 +376,8 @@ class CoopHudStateTest {
                 CoopHudState.TRANSPORT_UDP, null,
                 new CoopHudState.NetFault("discard", 40, true, 5L, 40L));
 
-        assertEquals("HOST · session active · 18 ms · loss 0% · udp",
+        assertEquals("房主 · 联机中 · 18 毫秒 · 丢包 0% · UDP",
                 CoopHudState.formatLine(state, DOT));
-        assertEquals("NET FAULT discard 40s IN 5", CoopHudState.formatNetFaultLine(state));
+        assertEquals("网络故障：随机丢弃消息，5 秒后开始，持续 40 秒", CoopHudState.formatNetFaultLine(state));
     }
 }

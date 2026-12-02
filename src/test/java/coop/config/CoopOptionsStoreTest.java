@@ -1,5 +1,7 @@
 package coop.config;
 
+import com.fs.starfarer.api.Global;
+import com.fs.starfarer.api.SettingsAPI;
 import coop.config.CoopOptionsStore.Source;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -607,10 +609,17 @@ class CoopOptionsStoreTest {
     @Test
     void aReadBeforeTheEngineExistsDoesNotPoisonTheProcessWideCache() {
         CoopOptionsStore.SettingsJsonSource source = CoopOptionsStore.SettingsJsonSource.INSTANCE;
+        SettingsAPI previousSettings;
+        try {
+            previousSettings = Global.getSettings();
+        } catch (RuntimeException | LinkageError ex) {
+            previousSettings = null;
+        }
         source.invalidate();
         try {
-            // Global.getSettings() is null in a unit test, which is exactly the situation of a class
-            // that asks a config question before the game has finished starting.
+            // Other test classes may install a SettingsAPI proxy in Global. Force the exact
+            // pre-engine state this regression is meant to exercise, then restore the shared global.
+            Global.setSettings(null);
             assertNull(source.shipped());
             assertNull(source.common());
 
@@ -619,6 +628,7 @@ class CoopOptionsStoreTest {
             assertFalse(source.commonCached(),
                     "a read with no engine must leave the common layer unresolved");
         } finally {
+            Global.setSettings(previousSettings);
             source.invalidate();
         }
     }
@@ -644,7 +654,7 @@ class CoopOptionsStoreTest {
         assertEquals(store, CoopOptionsStore.system());
         // Global.getSettings() is null outside a running game; the store must degrade, not throw.
         assertEquals("auto", store.raw("coop.portMapping"));
-        assertEquals("1", store.raw("coop.maxGuests"));
+        assertEquals("3", store.raw("coop.maxGuests"));
     }
 
     // ---- Phase 28 milestone 3: writing the user's own overrides ----------------------------------

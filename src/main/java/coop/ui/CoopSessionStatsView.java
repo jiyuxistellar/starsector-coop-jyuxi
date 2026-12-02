@@ -27,19 +27,19 @@ import java.util.Set;
 final class CoopSessionStatsView {
 
     /** Rendered in place of the whole page before the host has tallied anything. */
-    static final String NO_DATA_LINE = "No session statistics yet.";
+    static final String NO_DATA_LINE = "暂无联机统计数据。";
 
     /** Suffix on the column header of a player who is not currently connected. */
-    static final String AWAY_SUFFIX = " (away)";
+    static final String AWAY_SUFFIX = "（暂离）";
 
     /** Header of the rightmost column. */
-    static final String TEAM_COLUMN = "Team";
+    static final String TEAM_COLUMN = "团队";
 
     /** Cell content for a stat that has no per-player meaning (team-owned rows). */
     static final String NOT_APPLICABLE = "-";
 
     /** Separator between the names on a card that came out a tie. */
-    static final String TIE_JOIN = " and ";
+    static final String TIE_JOIN = "和";
 
     // ---- record-card floors ----------------------------------------------------------------------
     // A card below its floor is not shown at all. Session minute three has nothing to celebrate, and
@@ -74,7 +74,7 @@ final class CoopSessionStatsView {
     /** One record card: its own criterion, who holds it, and the number that earned it. */
     record Card(String title, String criterion, String holders, String value, boolean team) {
         String line() {
-            return title + " - " + criterion + ": " + holders + ", " + value;
+            return title + "：" + criterion + "：" + holders + "，" + value;
         }
     }
 
@@ -164,21 +164,21 @@ final class CoopSessionStatsView {
 
     private static List<String> buildHeadline(CoopSessionStats stats) {
         List<String> lines = new ArrayList<>(4);
-        lines.add("Days elapsed: " + formatDays(stats.daysElapsed()));
-        lines.add("Time flown together: " + (stats.timeFlownTogetherSeconds() <= 0f
-                ? "not yet" : formatDuration(stats.timeFlownTogetherSeconds())));
+        lines.add("已进行天数：" + formatDays(stats.daysElapsed()));
+        lines.add("共同飞行时间：" + (stats.timeFlownTogetherSeconds() <= 0f
+                ? "暂未开始" : formatDuration(stats.timeFlownTogetherSeconds())));
         long fought = 0L;
         long won = 0L;
         for (String playerId : stats.playerIds()) {
             fought += stats.player(playerId).battlesFought();
             won += stats.player(playerId).battlesWon();
         }
-        lines.add("Battles: " + fought + " fought, " + won + " won");
+        lines.add("战斗：" + fought + " 场，胜利 " + won + " 场");
         // "No hulls lost" already has a home in the ledger below; saying it twice on one page reads as
         // a bug, not emphasis. The headline only earns a line here once there is a day count to show.
         Float sinceLoss = stats.daysSinceLastHullLoss();
         if (sinceLoss != null) {
-            lines.add("Days since the last hull loss: " + formatDays(sinceLoss));
+            lines.add("上次损失舰船后经过天数：" + formatDays(sinceLoss));
         }
         return lines;
     }
@@ -187,22 +187,22 @@ final class CoopSessionStatsView {
 
     private static List<Card> buildCards(CoopSessionStats stats) {
         List<Card> built = new ArrayList<>(5);
-        addCard(built, stats, "Longest haul", "most distance traveled",
+        addCard(built, stats, "长途跋涉", "航行距离最远",
                 id -> stats.player(id).distanceTraveledSu(), DISTANCE_FLOOR_SU,
                 CoopSessionStatsView::formatDistance);
-        addCard(built, stats, "Best deal", "largest single trade",
+        addCard(built, stats, "最佳交易", "单笔交易额最高",
                 id -> stats.player(id).bestSingleTradeCredits(), TRADE_FLOOR_CREDITS,
-                value -> formatCredits((long) value) + " credits");
-        addCard(built, stats, "Explorer", "most systems visited",
+                value -> formatCredits((long) value) + " 信用点");
+        addCard(built, stats, "探索者", "访问星系最多",
                 id -> stats.player(id).systemsVisited().size(), SYSTEMS_FLOOR,
-                value -> ((long) value) + " systems");
-        addCard(built, stats, "Veteran", "most battles fought",
+                value -> ((long) value) + " 个星系");
+        addCard(built, stats, "老兵", "参加战斗最多",
                 id -> stats.player(id).battlesFought(), BATTLES_FLOOR,
-                value -> ((long) value) + " battles");
+                value -> ((long) value) + " 场战斗");
         // The one team-owned card, and the page's signature stat: there is no single-player number
         // to compare it to, which is exactly why it earns its place among the per-player records.
         if (stats.timeFlownTogetherSeconds() >= TOGETHER_FLOOR_SECONDS) {
-            built.add(new Card("Together", "time flown together", TEAM_COLUMN,
+            built.add(new Card("协作", "共同飞行时间", TEAM_COLUMN,
                     formatDuration(stats.timeFlownTogetherSeconds()), true));
         }
         return built;
@@ -257,53 +257,53 @@ final class CoopSessionStatsView {
         List<Section> sections = new ArrayList<>(4);
 
         List<Row> combat = new ArrayList<>(4);
-        combat.add(row(players, "Battles fought",
+        combat.add(row(players, "参加战斗次数",
                 id -> Long.toString(stats.player(id).battlesFought()),
                 Long.toString(sumLong(players, id -> stats.player(id).battlesFought()))));
-        combat.add(row(players, "Battles won",
+        combat.add(row(players, "赢得战斗次数",
                 id -> Long.toString(stats.player(id).battlesWon()),
                 Long.toString(sumLong(players, id -> stats.player(id).battlesWon()))));
-        combat.add(row(players, "Ships lost",
+        combat.add(row(players, "损失舰船",
                 id -> Long.toString(stats.player(id).shipsLost()),
                 Long.toString(sumLong(players, id -> stats.player(id).shipsLost()))));
-        combat.add(teamOnlyRow(players, "Fleets destroyed",
+        combat.add(teamOnlyRow(players, "摧毁舰队",
                 Long.toString(stats.fleetsDestroyedTeam())));
-        sections.add(new Section("Combat", combat));
+        sections.add(new Section("战斗", combat));
 
         List<Row> travel = new ArrayList<>(3);
-        travel.add(row(players, "Distance traveled",
+        travel.add(row(players, "航行距离",
                 id -> formatDistance(stats.player(id).distanceTraveledSu()),
                 formatDistance(sumFloat(players, id -> stats.player(id).distanceTraveledSu()))));
-        travel.add(row(players, "Systems visited",
+        travel.add(row(players, "访问星系",
                 id -> Integer.toString(stats.player(id).systemsVisited().size()),
                 Integer.toString(stats.systemsVisitedUnionCount())));
-        travel.add(teamOnlyRow(players, "Salvage recovered",
+        travel.add(teamOnlyRow(players, "回收战利品",
                 Long.toString(stats.salvageEventsTeam())));
-        sections.add(new Section("Travel", travel));
+        sections.add(new Section("探索", travel));
 
         List<Row> trade = new ArrayList<>(4);
-        trade.add(row(players, "Net worth",
+        trade.add(row(players, "净资产",
                 id -> formatCredits(stats.player(id).netWorthCredits()),
                 formatCredits(sumLong(players, id -> stats.player(id).netWorthCredits()))));
-        trade.add(row(players, "Best single trade",
+        trade.add(row(players, "最大单笔交易",
                 id -> formatCredits(stats.player(id).bestSingleTradeCredits()),
                 formatCredits(maxLong(players,
                         id -> stats.player(id).bestSingleTradeCredits()))));
-        trade.add(row(players, "Markets traded with",
+        trade.add(row(players, "交易市场数量",
                 id -> Integer.toString(stats.player(id).marketsTradedWith().size()),
                 Integer.toString(stats.marketsTradedWithUnionCount())));
-        trade.add(row(players, "Missions claimed",
+        trade.add(row(players, "领取任务数量",
                 id -> Long.toString(stats.player(id).missionsClaimed()),
                 Long.toString(sumLong(players, id -> stats.player(id).missionsClaimed()))));
-        sections.add(new Section("Trade", trade));
+        sections.add(new Section("交易", trade));
 
         List<Row> colonies = new ArrayList<>(2);
-        colonies.add(row(players, "Colonies founded",
+        colonies.add(row(players, "建立殖民地",
                 id -> Long.toString(stats.player(id).coloniesFounded()),
                 Long.toString(stats.coloniesFoundedTeam())));
-        colonies.add(teamOnlyRow(players, "Colonies held",
+        colonies.add(teamOnlyRow(players, "控制殖民地",
                 Long.toString(stats.coloniesHeldTeam())));
-        sections.add(new Section("Colonies", colonies));
+        sections.add(new Section("殖民地", colonies));
 
         return sections;
     }
@@ -360,24 +360,24 @@ final class CoopSessionStatsView {
     private static List<String> buildLedger(CoopSessionStats stats) {
         List<CoopSessionStats.ShipLoss> losses = stats.shipLossLedger();
         if (losses.isEmpty()) {
-            return List.of("No hulls lost this session.");
+            return List.of("本次联机没有损失舰船。");
         }
         List<String> lines = new ArrayList<>(losses.size());
         for (int i = losses.size() - 1; i >= 0; i--) {
             CoopSessionStats.ShipLoss loss = losses.get(i);
             StringBuilder line = new StringBuilder(64);
-            line.append("Day ").append(formatDays(loss.day())).append(" - ");
-            line.append(loss.hullName().isEmpty() ? "an unnamed hull" : loss.hullName());
+            line.append("第 ").append(formatDays(loss.day())).append(" 天：");
+            line.append(loss.hullName().isEmpty() ? "未知舰船" : loss.hullName());
             if (!loss.hullClass().isEmpty()) {
                 line.append(" (").append(loss.hullClass()).append(')');
             }
             if (!loss.systemName().isEmpty()) {
-                line.append(" lost in ").append(loss.systemName());
+                line.append(" 在").append(loss.systemName()).append("损失");
             } else {
-                line.append(" lost");
+                line.append("损失");
             }
             if (!loss.cause().isEmpty()) {
-                line.append(" - ").append(loss.cause());
+                line.append(" - ").append(causeText(loss.cause()));
             }
             String owner = stats.playerName(loss.playerId());
             if (!owner.isEmpty()) {
@@ -396,23 +396,35 @@ final class CoopSessionStatsView {
      */
     private static List<String> buildFooter() {
         return List.of(
-                "Battles: credited to the player whose fleet entered the engagement.",
-                "Fleets destroyed: team-wide, counted from the battle report of whoever fought it.",
-                "Ships lost: credited to the fleet the hull was serving in.",
-                "Distance: measured on the host from each fleet's own position, sampled once a second.",
-                "Systems visited: credited to each player who entered; the team figure is the union.",
-                "Salvage recovered: team-wide, one count per entity the host saw consumed.",
-                "Net worth: the player's own liquid credits as last reported, not fleet value.",
-                "Best single trade: the largest transaction, bought or sold.",
-                "Best single trade: the guest's is not measured this release; the wire carries no price.",
-                "Markets traded with: credited to the player who opened the market screen.",
-                "Missions claimed: credited to the player whose claim the host accepted.",
-                "Colonies: founding is credited to the founder; held is what the shared faction owns.",
-                "Time flown together: team-wide, counted while both fleets are in the same location, "
-                        + "hyperspace included, and only while the shared clock is running.");
+                "战斗：计入进入交战的玩家名下。",
+                "摧毁舰队：团队统计，以参战玩家的战斗报告为准。",
+                "损失舰船：计入该舰船所属舰队。",
+                "航行距离：由房主每秒采样一次，根据各自舰队的位置计算。",
+                "访问星系：计入进入星系的玩家；团队总数为双方访问星系的并集。",
+                "回收战利品：团队统计，房主每确认一个实体被回收便计数一次。",
+                "净资产：使用最近一次上报的玩家信用点，不包含舰队价值。",
+                "最大单笔交易：买入或卖出金额最高的一笔交易。",
+                "最大单笔交易：当前版本无法统计加入者数据，网络消息尚未传递价格。",
+                "交易市场数量：计入打开市场界面的玩家。",
+                "领取任务：计入房主确认领取任务的玩家。",
+                "殖民地：建立数量计入创建者；控制数量按共享派系所有权计算。",
+                "共同飞行时间：团队统计，双方舰队处于同一地点时计时，"
+                        + "包含超空间；仅在共享游戏时间运行时计时。");
     }
 
     // ---- formatting ------------------------------------------------------------------------------
+
+    private static String causeText(String cause) {
+        if (cause == null || cause.isEmpty()) {
+            return "";
+        }
+        return switch (cause.toLowerCase(Locale.ROOT)) {
+            case "destroyed" -> "被摧毁";
+            case "scuttled" -> "自行凿沉";
+            case "lost" -> "损失";
+            default -> cause;
+        };
+    }
 
     static String formatDays(float days) {
         return String.format(Locale.ROOT, "%.1f", Math.max(0f, days));
@@ -436,11 +448,11 @@ final class CoopSessionStatsView {
         long minutes = (total % 3600L) / 60L;
         long secs = total % 60L;
         if (hours > 0L) {
-            return hours + "h " + minutes + "m";
+            return hours + "小时" + minutes + "分";
         }
         if (minutes > 0L) {
-            return minutes + "m " + secs + "s";
+            return minutes + "分" + secs + "秒";
         }
-        return secs + "s";
+        return secs + " 秒";
     }
 }

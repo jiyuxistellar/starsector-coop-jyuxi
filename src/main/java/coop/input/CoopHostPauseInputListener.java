@@ -3,9 +3,11 @@ package coop.input;
 import com.fs.starfarer.api.campaign.listeners.CampaignInputListener;
 import com.fs.starfarer.api.input.InputEventAPI;
 import coop.time.CoopSharedPauseCoordinator;
+import coop.util.CoopLog;
 
 import java.util.List;
 import java.util.Objects;
+import java.util.function.BooleanSupplier;
 
 /**
  * Phase 11 host-side pause capture. The host is authoritative over the shared clock, so it must not
@@ -28,9 +30,22 @@ public final class CoopHostPauseInputListener implements CampaignInputListener {
     private static final String GENERAL_PAUSE = "GENERAL_PAUSE";
 
     private final CoopSharedPauseCoordinator pauseCoordinator;
+    private final BooleanSupplier pauseToggleAllowed;
 
     public CoopHostPauseInputListener(CoopSharedPauseCoordinator pauseCoordinator) {
+        this(pauseCoordinator, () -> true);
+    }
+
+    /**
+     * @param pauseToggleAllowed true only when the shared campaign session is playable. During the
+     *                           lobby / handshake / seed-lock gate, the clock is deliberately held;
+     *                           consuming a pause key and flipping intent there creates the illusion
+     *                           that Space briefly resumes before the no-session hold pauses again.
+     */
+    public CoopHostPauseInputListener(CoopSharedPauseCoordinator pauseCoordinator,
+                                      BooleanSupplier pauseToggleAllowed) {
         this.pauseCoordinator = Objects.requireNonNull(pauseCoordinator, "pauseCoordinator");
+        this.pauseToggleAllowed = Objects.requireNonNull(pauseToggleAllowed, "pauseToggleAllowed");
     }
 
     @Override
@@ -44,8 +59,14 @@ public final class CoopHostPauseInputListener implements CampaignInputListener {
             if (event.isConsumed() || !isPauseDownEdge(event)) {
                 continue;
             }
-            pauseCoordinator.onHostPauseKey();
             event.consume();
+            if (!pauseToggleAllowed.getAsBoolean()) {
+                CoopLog.warn(CoopHostPauseInputListener.class,
+                        "Coop ignored host pause-key toggle because the shared campaign is not playable yet; "
+                                + "the world clock remains held until lobby release / seed lock completes");
+                continue;
+            }
+            pauseCoordinator.onHostPauseKey();
         }
     }
 

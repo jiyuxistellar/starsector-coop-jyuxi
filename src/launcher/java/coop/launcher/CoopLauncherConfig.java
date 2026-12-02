@@ -43,6 +43,8 @@ public final class CoopLauncherConfig {
 
     public static final String PASSWORD = CoopOptionsRegistry.PASSWORD;
     public static final String NEW_GAME_SEED = CoopOptionsRegistry.NEW_GAME_SEED;
+    public static final String NEX_WORLDGEN = CoopOptionsRegistry.NEX_WORLDGEN;
+    public static final String NEX_WORLDGEN_IDENTITY = CoopOptionsRegistry.NEX_WORLDGEN_IDENTITY;
     public static final String PORT_MAPPING = CoopOptionsRegistry.PORT_MAPPING;
     public static final String RECONNECT_GRACE_SECONDS = CoopOptionsRegistry.RECONNECT_GRACE_SECONDS;
     public static final String HUD_CORNER = CoopOptionsRegistry.HUD_CORNER;
@@ -60,6 +62,7 @@ public final class CoopLauncherConfig {
     public static final String LAUNCHER_BRIDGE_PORT = CoopOptionsRegistry.LAUNCHER_BRIDGE_PORT;
     public static final String DEBUG_WIRETAP = CoopOptionsRegistry.DEBUG_WIRETAP;
     public static final String DEBUG_WIRETAP_SAMPLE = CoopOptionsRegistry.DEBUG_WIRETAP_SAMPLE;
+    public static final String COMBAT_SYNC_WORKERS = CoopOptionsRegistry.COMBAT_SYNC_WORKERS;
     public static final String DEBUG_FRAME_PROFILE = CoopOptionsRegistry.DEBUG_FRAME_PROFILE;
     public static final String DEBUG_INTERACTION_DELAY_MS = CoopOptionsRegistry.DEBUG_INTERACTION_DELAY_MS;
     public static final String ADOPT_CAMPAIGN_ID = CoopOptionsRegistry.ADOPT_CAMPAIGN_ID;
@@ -77,6 +80,8 @@ public final class CoopLauncherConfig {
             CONNECT_PORT,
             PASSWORD,
             NEW_GAME_SEED,
+            NEX_WORLDGEN,
+            NEX_WORLDGEN_IDENTITY,
             PORT_MAPPING,
             RECONNECT_GRACE_SECONDS,
             HUD_CORNER,
@@ -93,6 +98,7 @@ public final class CoopLauncherConfig {
             DEBUG_WIRETAP,
             DEBUG_WIRETAP_SAMPLE,
             DEBUG_FRAME_PROFILE,
+            COMBAT_SYNC_WORKERS,
             DEBUG_INTERACTION_DELAY_MS,
             ALLOW_GAME_VERSION_MISMATCH,
             ADOPT_CAMPAIGN_ID,
@@ -161,7 +167,7 @@ public final class CoopLauncherConfig {
     static CoopLauncherConfig parse(String text) {
         Map<String, Object> values = new LinkedHashMap<>();
         try {
-            JSONObject json = new JSONObject(text);
+            JSONObject json = CoopLauncherJson.parse(text);
             // json.jar's key iteration order is not insertion order, so sort what we carry through:
             // an arbitrary-but-stable order still gives a stable file, which is the point.
             Set<String> keys = new TreeSet<>();

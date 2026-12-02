@@ -42,7 +42,8 @@ public final class CoopLogTail implements Closeable {
     private static final long POLL_MILLIS = 500L;
 
     /** Header of the connection doctor block; the lines under it are indented and unprefixed. */
-    static final String DOCTOR_HEADER = "Coop connection doctor:";
+    static final String DOCTOR_HEADER = "联机连接诊断：";
+    static final String LEGACY_DOCTOR_HEADER = "Coop connection doctor:";
     /** Marker the mod puts on its machine-readable diagnostic lines. */
     static final String DOCTOR_MARKER = "[COOP-DOCTOR]";
     /** Longest doctor block the tail will follow before giving up on finding its end. */
@@ -218,7 +219,7 @@ public final class CoopLogTail implements Closeable {
                     return true;
                 }
             }
-            if (line.contains(DOCTOR_HEADER)) {
+            if (line.contains(DOCTOR_HEADER) || line.contains(LEGACY_DOCTOR_HEADER)) {
                 doctorBlockLinesLeft = MAX_DOCTOR_BLOCK_LINES;
                 return true;
             }

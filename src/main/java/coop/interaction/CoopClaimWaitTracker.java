@@ -48,7 +48,7 @@ public final class CoopClaimWaitTracker {
             return;
         }
         this.entityId = entityId;
-        this.entityName = entityName == null || entityName.isEmpty() ? "this location" : entityName;
+        this.entityName = entityName == null || entityName.isEmpty() ? "此地点" : entityName;
         this.sentAtMillis = nowMillis;
         this.warned = false;
     }
@@ -87,7 +87,7 @@ public final class CoopClaimWaitTracker {
             return null;
         }
         warned = true;
-        return "Waiting for the host to confirm the interaction...";
+        return "正在等待房主确认本次交互……";
     }
 
     /** The entity whose claim is outstanding, or null. Diagnostics and tests. */

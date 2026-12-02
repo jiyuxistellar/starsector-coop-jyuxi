@@ -30,8 +30,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * touches and nothing else, so the whole set can be checked without a running game.
  *
  * <p>Two things get asserted on every dialog because they are the failure modes the spec was written
- * against: the wording rules (no "OK", no error vocabulary, no exclamation marks, ASCII only, support
- * code present) and the survival rules (a panel that throws must not escape into the pump, ESC is
+ * against: the wording rules (localized Simplified Chinese, no "OK", no error vocabulary, no exclamation marks,
+ * support code present) and the survival rules (a panel that throws must not escape into the pump, ESC is
  * never wired, the close callback runs before the dismiss).
  */
 class CoopDesyncDialogTest {
@@ -52,6 +52,16 @@ class CoopDesyncDialogTest {
     // -------------------------------------------------------------- dispatch
 
     @Test
+    void recordedNexSettingsUseTheActualDialogWithoutReinstallAdvice(){
+        var reason=CoopDesyncReason.classify("mod nexerelin.nexWorldgen 剧情跳过选项: host=recorded guest=different",CoopDesyncReason.Source.HANDSHAKE);
+        var dialog=dialogFor(reason);
+        assertTrue(dialog.title().contains("开局设置"));
+        String text=String.join("\n",dialog.bodyParagraphs());
+        assertTrue(text.contains("剧情跳过选项"));assertTrue(text.contains("邀请"));
+        assertFalse(text.contains("重新安装"));assertFalse(text.contains("调整模组列表"));
+    }
+
+    @Test
     void eachKindGetsItsOwnDialogClassAndCode() {
         assertTrue(dialogFor(seedReason()) instanceof CoopDesyncDialog.Seed);
         assertTrue(dialogFor(campaignIdReason()) instanceof CoopDesyncDialog.Seed);
@@ -65,17 +75,17 @@ class CoopDesyncDialogTest {
 
     @Test
     void theFeedLineNamesTheCodeForEveryKind() {
-        assertEquals("Co-op: seed mismatch (COOP-SEED) - see the dialog",
+        assertEquals("联机状态：种子或星区不一致（COOP-SEED），请查看提示框",
                 CoopDesyncDialog.feedLine(seedReason()));
-        assertEquals("Co-op: campaign mismatch (COOP-SEED) - see the dialog",
+        assertEquals("联机状态：战役 ID 不一致（COOP-SEED），请查看提示框",
                 CoopDesyncDialog.feedLine(campaignIdReason()));
-        assertEquals("Co-op: mod mismatch (COOP-MODS) - see the dialog",
+        assertEquals("联机状态：模组配置不一致（COOP-MODS），请查看提示框",
                 CoopDesyncDialog.feedLine(modsReason()));
-        assertEquals("Co-op: game version mismatch (COOP-GAME) - see the dialog",
+        assertEquals("联机状态：游戏版本不兼容（COOP-GAME），请查看提示框",
                 CoopDesyncDialog.feedLine(gameVersionReason()));
-        assertEquals("Co-op: session not resumed (COOP-SESSION) - see the dialog",
+        assertEquals("联机状态：联机会话未能恢复（COOP-SESSION），请查看提示框",
                 CoopDesyncDialog.feedLine(graceReason()));
-        assertEquals("Co-op: session ended (COOP-SESSION) - see the dialog",
+        assertEquals("联机状态：联机会话已结束（COOP-SESSION），请查看提示框",
                 CoopDesyncDialog.feedLine(unmappedReason()));
     }
 
@@ -86,8 +96,8 @@ class CoopDesyncDialogTest {
         RecordingDialog panel = show(dialogFor(seedReason()));
         String body = String.join("\n", panel.text.paragraphs);
 
-        int newCampaign = indexOfParagraphContaining(panel, "type the host's seed");
-        int loadSaves = indexOfParagraphContaining(panel, "load the co-op saves");
+        int newCampaign = indexOfParagraphContaining(panel, "输入房主的种子");
+        int loadSaves = indexOfParagraphContaining(panel, "加载此前联机时保存的存档");
         assertTrue(newCampaign > 0, body);
         assertTrue(loadSaves > newCampaign, "remedies run in likelihood order: fresh campaign first");
         assertTrue(body.contains("coop-1122334455667788"),
@@ -95,7 +105,7 @@ class CoopDesyncDialogTest {
         assertTrue(body.contains("a1b2-c3d4") && body.contains("f00d-cafe"),
                 "both fingerprints, short and typeable: " + body);
         assertFalse(body.contains(HOST_FP), "64 characters of SHA-256 is not typeable");
-        assertTrue(indexOfParagraphContaining(panel, "Sector fingerprint") > loadSaves,
+        assertTrue(indexOfParagraphContaining(panel, "星区指纹") > loadSaves,
                 "technical detail sits below the remedy");
     }
 
@@ -103,7 +113,7 @@ class CoopDesyncDialogTest {
     void theSeedDialogIsAHardBlockWithNoJoinAnyway() {
         RecordingDialog panel = show(dialogFor(seedReason()));
 
-        assertEquals(List.of(CoopDesyncDialog.OPTION_SUPPORT_TEXT, "Close"), panel.options.texts,
+        assertEquals(List.of(CoopDesyncDialog.OPTION_SUPPORT_TEXT, "关闭"), panel.options.texts,
                 "one closing option and the support link; there is no version of joining that works");
     }
 
@@ -113,8 +123,8 @@ class CoopDesyncDialogTest {
         RecordingDialog panel = show(dialogFor(campaignIdReason()));
         String body = String.join("\n", panel.text.paragraphs);
 
-        assertTrue(body.contains("not from the host's co-op campaign"), body);
-        assertTrue(body.contains("\"" + CoopDesyncDialog.ADOPT_CAMPAIGN_CHECKBOX + "\""), body);
+        assertTrue(body.contains("不属于房主的联机战役"), body);
+        assertTrue(body.contains("“" + CoopDesyncDialog.ADOPT_CAMPAIGN_CHECKBOX + "”"), body);
         assertTrue(body.contains(CoopDesyncDialog.ADOPT_CAMPAIGN_LOCATION), body);
         assertFalse(body.contains("launch-guest.ps1"),
                 "the shipped way in is the launcher checkbox, not a script: " + body);
@@ -127,11 +137,11 @@ class CoopDesyncDialogTest {
                 CoopConnectionRole.HOST, () -> { }, null));
         String body = String.join("\n", panel.text.paragraphs);
 
-        assertTrue(body.contains("The guest's save is not from this co-op campaign."), body);
-        assertTrue(body.contains("the guest loads the co-op save from this campaign"), body);
-        assertTrue(body.contains("they tick \"" + CoopDesyncDialog.ADOPT_CAMPAIGN_CHECKBOX + "\""), body);
+        assertTrue(body.contains("加入者加载的存档不属于当前联机战役。"), body);
+        assertTrue(body.contains("建议加入者加载本战役的联机存档"), body);
+        assertTrue(body.contains("勾选“" + CoopDesyncDialog.ADOPT_CAMPAIGN_CHECKBOX + "”"), body);
         assertFalse(body.contains("launch-guest.ps1"), body);
-        assertFalse(body.contains("This save is not from"), "the host did not load a wrong save: " + body);
+        assertFalse(body.contains("当前存档不属于"), "the host did not load a wrong save: " + body);
         assertTrue(body.contains("camp-7f3a"), body);
     }
 
@@ -146,10 +156,10 @@ class CoopDesyncDialogTest {
         RecordingDialog panel = show(dialogFor(campaignIdReason()));
         String body = String.join("\n", panel.text.paragraphs);
 
-        assertTrue(body.contains("\"Ayo\""), body);
-        assertTrue(body.contains("level 12"), body);
+        assertTrue(body.contains("“Ayo”"), body);
+        assertTrue(body.contains("等级 12"), body);
         assertTrue(body.contains("Cycle 206, Kerenth 12"), body);
-        assertTrue(body.contains("folder saves\\save_Ayo"), body);
+        assertTrue(body.contains("存档目录 saves\\save_Ayo"), body);
     }
 
     @Test
@@ -157,8 +167,8 @@ class CoopDesyncDialogTest {
         String text = CoopDesyncDialog.saveToLoadParagraph("camp-7f3a",
                 List.of(row("some-other-campaign", "Nobody", 3)));
 
-        assertTrue(text.contains("No save on this machine belongs to the host's campaign"), text);
-        assertTrue(text.contains("New Game on the host's seed"), text);
+        assertTrue(text.contains("本机没有属于房主当前战役的存档"), text);
+        assertTrue(text.contains("使用房主的种子新建战役"), text);
         assertFalse(text.contains("launch-guest.ps1"), text);
     }
 
@@ -168,7 +178,7 @@ class CoopDesyncDialogTest {
         // start a campaign they may already have on disk.
         String text = CoopDesyncDialog.saveToLoadParagraph("camp-7f3a", null);
 
-        assertTrue(text.contains("could not be read"), text);
+        assertTrue(text.contains("无法读取本机的联机存档列表"), text);
         assertFalse(text.contains("No save on this machine belongs"), text);
         assertFalse(text.contains("launch-guest.ps1"), text);
     }
@@ -208,9 +218,9 @@ class CoopDesyncDialogTest {
 
         // Rows are keyed by mod id, not display name: CoopHandshakeDiff only emits a name line when
         // the two sides disagree about the name, and a mod missing on one side has no name at all.
-        assertTrue(body.contains("- utility: you have 2.7 / the host has 2.8"), body);
-        assertTrue(body.contains("- other: not installed - install it and enable it in the launcher"), body);
-        assertTrue(body.contains("never downloads mods for you"),
+        assertTrue(body.contains("- utility：本机版本：2.7；房主版本：2.8；请与房主保持版本一致：切换到 2.8"), body);
+        assertTrue(body.contains("- other：未安装此模组；请安装此模组，并在启动器中启用它"), body);
+        assertTrue(body.contains("联机模组不会自动替你下载模组"),
                 "no auto-download, and the dialog says so");
     }
 
@@ -224,8 +234,8 @@ class CoopDesyncDialogTest {
                 CoopDesyncReason.classify(raw, CoopDesyncReason.Source.HANDSHAKE)));
         String body = String.join("\n", panel.text.paragraphs);
 
-        assertTrue(body.contains("same version, different contents"), body);
-        assertTrue(body.contains("not a display quirk"),
+        assertTrue(body.contains("版本号相同，但文件内容不同"), body);
+        assertTrue(body.contains("并非显示问题"),
                 "users do not believe the same-version case without the extra sentence");
     }
 
@@ -238,7 +248,7 @@ class CoopDesyncDialogTest {
         RecordingDialog panel = show(dialogFor(
                 CoopDesyncReason.classify(raw, CoopDesyncReason.Source.HANDSHAKE)));
 
-        assertTrue(String.join("\n", panel.text.paragraphs).contains("ask the host to update it to 2.8"),
+        assertTrue(String.join("\n", panel.text.paragraphs).contains("请让房主将此模组更新到 2.8"),
                 String.join("\n", panel.text.paragraphs));
     }
 
@@ -260,7 +270,7 @@ class CoopDesyncDialogTest {
         long rows = panel.text.paragraphs.stream().filter(p -> p.startsWith("- mod")).count();
         assertEquals(CoopDesyncReason.MAX_MOD_ROWS, rows, "an uncapped list runs off the screen");
         assertTrue(String.join("\n", panel.text.paragraphs)
-                .contains("and 3 more. The full list is in starsector.log."));
+                .contains("另外还有 3 项差异。完整列表见 starsector.log。"));
     }
 
     // ---------------------------------------------------------- session body
@@ -270,8 +280,8 @@ class CoopDesyncDialogTest {
         RecordingDialog panel = show(dialogFor(graceReason().withGraceSeconds(300)));
         String body = String.join("\n", panel.text.paragraphs);
 
-        assertTrue(body.contains("held the world for 300 seconds"), body);
-        assertEquals(List.of(CoopDesyncDialog.OPTION_SUPPORT_TEXT, "Close"), panel.options.texts,
+        assertTrue(body.contains("暂停了共享世界 300 秒"), body);
+        assertEquals(List.of(CoopDesyncDialog.OPTION_SUPPORT_TEXT, "关闭"), panel.options.texts,
                 "an expired window cannot be retried, so no button pretends it can");
     }
 
@@ -298,23 +308,21 @@ class CoopDesyncDialogTest {
                 "one dialog with a swappable reason string is exactly what this phase forbids: " + titles);
     }
 
-    /**
-     * 0.1.1. A deliberate quit is the one session ending that is nobody's fault, and the surfaces
-     * that describe it must not send the reader looking for a problem: the feed banner beside the
-     * dialog says what happened rather than "session not resumed", and the body says so too.
-     */
     @Test
-    void aPartnerWhoLeftOnPurposeIsDescribedAsThatAndNotAsAFailedResume() {
+    void aGameExitNoticeReportsOnlyTheSessionEndingAndLastSavedProgress() {
         CoopDesyncReason reason = CoopDesyncReason.classify(
                 CoopReconnectCoordinator.REASON_PARTNER_LEFT, CoopDesyncReason.Source.SESSION_RESUME);
 
-        assertEquals("partner left the game", CoopDesyncDialog.shortCause(reason));
-        assertTrue(CoopDesyncDialog.feedLine(reason).startsWith("Co-op: partner left the game"),
+        assertEquals("联机伙伴已退出游戏", CoopDesyncDialog.shortCause(reason));
+        assertTrue(CoopDesyncDialog.feedLine(reason).startsWith("联机状态：联机伙伴已退出游戏"),
                 CoopDesyncDialog.feedLine(reason));
 
         String body = String.join("\n", show(dialogFor(reason)).text.paragraphs);
-        assertTrue(body.contains("left the game"), body);
-        assertTrue(body.contains("Nothing went wrong"), body);
+        assertTrue(body.contains("已退出游戏"), body);
+        assertTrue(body.contains("收到对方游戏离开会话的通知，本次联机已结束。"), body);
+        assertTrue(body.contains("加载最近的联机存档"), body);
+        assertFalse(body.contains("没有发生错误"), body);
+        assertFalse(body.contains("没有丢失存档"), body);
     }
 
     @Test
@@ -329,7 +337,7 @@ class CoopDesyncDialogTest {
 
         RecordingDialog panel = show(dialog);
         assertEquals(List.of(CoopDesyncDialog.OPTION_RETRY_TEXT, CoopDesyncDialog.OPTION_SUPPORT_TEXT,
-                "Close"), panel.options.texts);
+                "关闭"), panel.options.texts);
 
         dialog.optionSelected(CoopDesyncDialog.OPTION_RETRY_TEXT,
                 panel.options.dataFor(CoopDesyncDialog.OPTION_RETRY_TEXT));
@@ -356,7 +364,7 @@ class CoopDesyncDialogTest {
     void anUnmappedReasonPutsTheRawTextInTheTitle() {
         RecordingDialog panel = show(dialogFor(unmappedReason()));
 
-        assertEquals("Co-op session ended (the modem exploded)", panel.text.paragraphs.get(0));
+        assertEquals("联机会话已结束（the modem exploded）", panel.text.paragraphs.get(0));
     }
 
     @Test
@@ -366,7 +374,7 @@ class CoopDesyncDialogTest {
                 CoopConnectionRole.GUEST, () -> { }, null));
 
         assertFalse(panel.text.paragraphs.isEmpty());
-        assertEquals("Co-op session ended (no reason recorded)", panel.text.paragraphs.get(0));
+        assertEquals("联机会话已结束（未记录原因）", panel.text.paragraphs.get(0));
     }
 
     // ----------------------------------------------------- game version body
@@ -376,14 +384,13 @@ class CoopDesyncDialogTest {
         RecordingDialog panel = show(dialogFor(gameVersionReason()));
         String body = String.join("\n", panel.text.paragraphs);
 
-        assertEquals("This Starsector version does not match the mod.", panel.text.paragraphs.get(0));
+        assertEquals("当前 Starsector 版本与联机模组不兼容。", panel.text.paragraphs.get(0));
         assertTrue(body.contains("0.98a-RC8"), body);
         assertTrue(body.contains("0.99a-RC1"), body);
-        assertTrue(body.contains("Install Starsector 0.98a-RC8 on both PCs, or wait for a release of"
-                + " the mod built for 0.99a-RC1."), body);
-        assertTrue(body.contains("Allow game version mismatch"), body);
-        assertTrue(body.contains("Developer tab"), "the flag is named where a tester can find it: " + body);
-        assertTrue(body.contains("Support code COOP-GAME"), body);
+        assertTrue(body.contains("请在两台电脑上安装 Starsector 0.98a-RC8，或等待针对当前游戏版本 0.99a-RC1 发布的联机模组版本。"), body);
+        assertTrue(body.contains("允许游戏版本不匹配"), body);
+        assertTrue(body.contains("开发者"), "the flag is named where a tester can find it: " + body);
+        assertTrue(body.contains("支持代码：COOP-GAME"), body);
     }
 
     @Test
@@ -393,7 +400,7 @@ class CoopDesyncDialogTest {
             RecordingDialog panel = show(CoopDesyncDialog.forReason(gameVersionReason(), role,
                     () -> { }, null));
             String body = String.join("\n", panel.text.paragraphs);
-            assertTrue(body.contains("no port was opened and no connection was made"), body);
+            assertTrue(body.contains("未打开端口，也没有建立连接"), body);
             // Both machines read the same sentences: the check is local, so there is no side to
             // blame and nothing that reads differently depending on who is looking.
             assertFalse(body.contains("the host"), body);
@@ -410,7 +417,7 @@ class CoopDesyncDialogTest {
         String body = String.join("\n", panel.text.paragraphs);
 
         assertEquals(CoopDesyncReason.Kind.GAME, reason.kind());
-        assertTrue(body.contains("an unknown version"), body);
+        assertTrue(body.contains("未知版本"), body);
     }
 
     // ------------------------------------------------------------- behaviour
@@ -420,14 +427,14 @@ class CoopDesyncDialogTest {
         for (CoopDesyncReason reason : allReasons()) {
             RecordingDialog panel = show(dialogFor(reason));
             String last = panel.text.paragraphs.get(panel.text.paragraphs.size() - 1);
-            assertTrue(last.contains("Support code " + reason.code()), last);
+            assertTrue(last.contains("支持代码：" + reason.code()), last);
             assertTrue(last.contains("starsector.log"), last);
             assertTrue(last.contains(CoopDoctorMarker.searchString(reason)), last);
         }
     }
 
     @Test
-    void noDialogUsesForbiddenWordingOrNonAsciiText() {
+    void noDialogUsesForbiddenWordingAndKeepsSupportActionsUsable() {
         for (CoopDesyncReason reason : allReasons()) {
             for (CoopConnectionRole role : List.of(CoopConnectionRole.HOST, CoopConnectionRole.GUEST)) {
                 RecordingDialog panel = show(CoopDesyncDialog.forReason(reason, role, () -> { },
@@ -439,11 +446,6 @@ class CoopDesyncDialogTest {
                     for (String banned : List.of("error", "failed", "invalid", "Error", "Failed",
                             "Invalid")) {
                         assertFalse(line.contains(banned), "banned wording in: " + line);
-                    }
-                    for (int i = 0; i < line.length(); i++) {
-                        char c = line.charAt(i);
-                        assertTrue(c >= 0x20 && c < 0x7f,
-                                "the bitmap font renders non-ASCII as a box: " + line);
                     }
                 }
                 assertFalse(panel.options.texts.contains("OK"), "no OK button anywhere");
@@ -470,7 +472,7 @@ class CoopDesyncDialogTest {
                 () -> events.add("closed"), null);
         dialog.init(panel.proxy());
 
-        dialog.optionSelected("Close", panel.options.dataFor("Close"));
+        dialog.optionSelected("关闭", panel.options.dataFor("关闭"));
         // The pump's own close path may fire right behind the option handler.
         dialog.close();
 
@@ -490,7 +492,7 @@ class CoopDesyncDialogTest {
 
         assertEquals(List.of(CoopDesyncDialog.SUPPORT_URL), openedUrls);
         assertEquals(0, panel.dismissCount, "the code the player is about to quote is on this screen");
-        assertEquals(List.of(CoopDesyncDialog.OPTION_SUPPORT_TEXT, "Close"), panel.options.texts,
+        assertEquals(List.of(CoopDesyncDialog.OPTION_SUPPORT_TEXT, "关闭"), panel.options.texts,
                 "an empty option panel is the trapped-player bug");
     }
 
@@ -524,7 +526,7 @@ class CoopDesyncDialogTest {
                     () -> { }, () -> { });
             dialog.init(hostile);
             dialog.advance(0.016f);
-            dialog.optionSelected("Close", null);
+            dialog.optionSelected("关闭", null);
             dialog.close();
         }
     }
@@ -538,7 +540,7 @@ class CoopDesyncDialogTest {
                 }, null);
         dialog.init(panel.proxy());
 
-        dialog.optionSelected("Close", panel.options.dataFor("Close"));
+        dialog.optionSelected("关闭", panel.options.dataFor("关闭"));
 
         assertEquals(1, panel.dismissCount, "a broken teardown must not leave a modal on screen");
     }
@@ -549,7 +551,7 @@ class CoopDesyncDialogTest {
         CoopDesyncDialog dialog = dialogFor(seedReason());
         dialog.init(panel.proxy());
 
-        dialog.optionSelected("Close", new Object());
+        dialog.optionSelected("关闭", new Object());
 
         assertEquals(0, panel.dismissCount, "identity-keyed option data, so nothing else can collide");
     }

@@ -78,6 +78,38 @@ class CoopLauncherLayoutTest {
     }
 
     @Test
+    void hostAndGuestGuideGiveTheirOwnMultiplayerActionAndDescribeSetupCode() throws Exception {
+        SwingUtilities.invokeAndWait(() -> {
+            JTextArea guide = field("multiplayerGuideText", JTextArea.class);
+            assertTrue(guide.getText().contains("\n"), "Guide instructions must render as real lines");
+            assertFalse(guide.getText().contains("\\n"), "A visible literal backslash+n means the Java string was double-escaped");
+            assertTrue(guide.getText().contains("开始联机"), guide.getText());
+            assertFalse(guide.getText().contains("Both:"), guide.getText());
+            assertTrue(guide.getText().contains("设置种子"), guide.getText());
+            assertNotNull(findButton(frame, "复制设置校验码"), "The input checksum must be named setup code");
+            assertTrue(field("worldSummary", JTextArea.class).getText().contains("标准星区"),
+                    field("worldSummary", JTextArea.class).getText());
+            assertTrue(field("worldSummary", JTextArea.class).getText().contains("恒星年龄：混合"),
+                    field("worldSummary", JTextArea.class).getText());
+            assertTrue(field("worldSummary", JTextArea.class).getText().contains("校验码 "),
+                    field("worldSummary", JTextArea.class).getText());
+
+            field("guestSegment", JToggleButton.class).doClick();
+            assertTrue(guide.getText().contains("加入联机"), guide.getText());
+            assertFalse(guide.getText().contains("开始联机"), guide.getText());
+            assertTrue(guide.getText().contains("确认设置校验码"), guide.getText());
+            field("guestInviteField", JTextField.class).setText(
+                    "coop://203.0.113.9:7777/?seed=MN-8402913377120455081&size=normal&age=mixed");
+            assertTrue(field("guestSummary", JTextArea.class).getText().contains("标准星区"),
+                    field("guestSummary", JTextArea.class).getText());
+            assertTrue(field("guestSummary", JTextArea.class).getText().contains("恒星年龄：混合"),
+                    field("guestSummary", JTextArea.class).getText());
+            assertTrue(field("guestSummary", JTextArea.class).getText().contains("校验码 "),
+                    field("guestSummary", JTextArea.class).getText());
+        });
+    }
+
+    @Test
     void logsAndChangingFeedbackDoNotMoveSetupOrResizeActions() throws Exception {
         SwingUtilities.invokeAndWait(() -> {
             Rectangle footer = find(frame, "launchFooter").getBounds();
@@ -102,6 +134,8 @@ class CoopLauncherLayoutTest {
         SwingUtilities.invokeAndWait(() -> {
             JLabel title = (JLabel) find(frame, "launcherTitle");
             JLabel version = (JLabel) find(frame, "launcherVersion");
+            assertTrue(title.getText().contains("老版本 Windows 启动器"));
+            assertEquals(title.getText(), frame.getTitle());
             assertEquals(bounds(title).y + title.getBaseline(title.getWidth(), title.getHeight()),
                     bounds(version).y + version.getBaseline(version.getWidth(), version.getHeight()),
                     "Version must share the title's text baseline");
@@ -127,7 +161,7 @@ class CoopLauncherLayoutTest {
             assertNotNull(field("hostSegment", JToggleButton.class).getIcon());
             assertNotNull(field("guestSegment", JToggleButton.class).getIcon());
             assertNotNull(edit.getIcon());
-            assertEquals("Edit connection", edit.getAccessibleContext().getAccessibleName());
+            assertEquals("编辑连接", edit.getAccessibleContext().getAccessibleName());
             assertNotNull(field("installSummary", JLabel.class).getIcon());
         });
     }
@@ -164,6 +198,10 @@ class CoopLauncherLayoutTest {
             assertTrue(field("launchButton", JButton.class).isEnabled());
             invite.setText("not an invite");
             assertFalse(field("launchButton", JButton.class).isEnabled());
+            invite.setText("coop://203.0.113.10:7777/?seed=MN-8402913377120455081&wait=" + "a".repeat(64));
+            assertFalse(field("launchButton", JButton.class).isEnabled());
+            assertTrue(field("guestInviteNote", JTextArea.class).getText().contains("浏览器启动器"));
+            assertEquals("203.0.113.9", field("guestHostField", JTextField.class).getText());
             invite.setText("");
             assertTrue(field("launchButton", JButton.class).isEnabled(), "Clearing permits manual setup");
         });
@@ -176,7 +214,7 @@ class CoopLauncherLayoutTest {
             setField("connectionChecked", true);
             field("connectionTitle", JLabel.class).setText("Host reachable");
             field("guestHostField", JTextField.class).setText("203.0.113.10");
-            assertEquals("Connection not checked", field("connectionTitle", JLabel.class).getText());
+            assertEquals("尚未检查连接", field("connectionTitle", JLabel.class).getText());
             assertFalse(field("connectionChecked", Boolean.class));
         });
     }
@@ -209,6 +247,21 @@ class CoopLauncherLayoutTest {
         } catch (ReflectiveOperationException ex) {
             throw new AssertionError(ex);
         }
+    }
+
+    private static JButton findButton(Container parent, String text) {
+        for (Component child : parent.getComponents()) {
+            if (child instanceof JButton button && text.equals(button.getText())) {
+                return button;
+            }
+            if (child instanceof Container nested) {
+                JButton match = findButton(nested, text);
+                if (match != null) {
+                    return match;
+                }
+            }
+        }
+        return null;
     }
 
     private static Component find(Container parent, String name) {

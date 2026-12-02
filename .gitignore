@@ -17,3 +17,50 @@
 
 # Investigation scratch: spike runbooks, log captures, QA matrices. Never committed.
 /tmp_ff_analysis/
+
+# Local game installations, compile inputs, build output and player data
+/offline-deps/
+/offline-mods/
+/local-test-deps/
+/reports/
+/logs/
+/saves/
+/screenshots/
+/CoopBrowser/
+/browser-launcher/build/
+/browser-launcher/staging/
+/browser-launcher/dist/
+/browser-launcher/steam/build/
+/browser-launcher/steam/steam-bridge.jar
+/browser-launcher/steam/lib/*.jar
+jre/
+jre_linux/
+starsector-core/
+**/campaign.xml*
+**/descriptor.xml*
+*.log
+*.log.*
+*.class
+*.zip
+*.7z
+*.bundle
+*.key
+*.pem
+*.p12
+*.jks
+.env
+.env.*
+__pycache__/
+*.pyc
+
+*.jar
+!/gradle/wrapper/gradle-wrapper.jar
+# Private regression inputs can be restored locally for the corresponding tests.
+/src/test/resources/coop298/
+/src/test/resources/coop299/
+/src/test/resources/coop301/
+/src/test/resources/coop303/
+/src/test/resources/coop/d11dr/fleet.json
+/src/test/resources/coop/d11ds/expanded_cargo.png.base64.txt
+/src/test/resources/coop/d11dq/*.variant
+!/src/test/resources/coop/d11dq/coop_*.variant

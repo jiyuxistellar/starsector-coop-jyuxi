@@ -17,6 +17,7 @@ import com.fs.starfarer.api.fleet.RepairTrackerAPI;
 import com.fs.starfarer.api.impl.campaign.DModManager;
 import com.fs.starfarer.api.impl.campaign.ids.MemFlags;
 import com.fs.starfarer.api.loading.VariantSource;
+import com.fs.starfarer.campaign.fleet.FleetData;
 import coop.debug.CoopOwnFleetProbe;
 import coop.util.CoopDebug;
 import coop.util.CoopFrameProfiler;
@@ -25,6 +26,7 @@ import coop.util.CoopLog;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -76,6 +78,7 @@ public class CoopFleetMirror implements CoopNpcMirror {
     private final CoopPresenceIndicator presenceIndicator;
     /** Phase 29 M1: the per-mirror sample buffer {@link #advanceMotion} renders from. */
     private final CoopMotionInterpolator motionInterpolator = new CoopMotionInterpolator();
+    private final CoopPlayerPresenceVisuals playerPresenceVisuals = new CoopPlayerPresenceVisuals();
     /**
      * {@link CoopMotionSpeedProbe} trackers ({@link coop.util.CoopDebug}-gated): the previous
      * rendered pose and the previous accepted sample, so each frame/sample contributes its move
@@ -89,6 +92,7 @@ public class CoopFleetMirror implements CoopNpcMirror {
     private float speedProbeSampleY;
 
     private CampaignFleetAPI mirrorFleet;
+    private CoopSeededMobileRemnant seededRemnant;
     /**
      * True once this instance has built the Phase 8 <em>player</em> mirror, false for an NPC mirror.
      * The two roles share this class and Phase 33 applies to exactly one of them: only a player
@@ -277,6 +281,11 @@ public class CoopFleetMirror implements CoopNpcMirror {
         }
         try {
             ensureNpcFleet(snapshot);
+            if (snapshot.remnantSalvageSeed() != null || seededRemnant != null) {
+                if (seededRemnant == null) seededRemnant = new CoopSeededMobileRemnant();
+                seededRemnant.apply(mirrorFleet.getMemoryWithoutUpdate(), snapshot.remnantSalvageSeed());
+            }
+            if (snapshot.ziggurat()) coop.career.CoopZigguratEncounter.retainNativeMirrorContext(mirrorFleet);
             if (!isStaleSample(motionInterpolator.newestSampleTime(), sampleTimeSeconds)) {
                 placeInLocation(location, snapshot.x(), snapshot.y());
                 feedMotion(sampleTimeSeconds, snapshot.x(), snapshot.y(),
@@ -285,6 +294,7 @@ public class CoopFleetMirror implements CoopNpcMirror {
             acceptTransponder(snapshot.transponderOn());
             acceptSensors(snapshot.sensors());
             refreshRosterIfChanged(snapshot.fleetHash(), snapshot.members());
+            CoopNativeFleetLoot.apply(mirrorFleet, snapshot, senderIdsByEngineId);
             applyActionText(snapshot.aiAssignmentSummary());
         } catch (RuntimeException ex) {
             CoopLog.warn(CoopFleetMirror.class, "Failed to apply coop NPC fleet snapshot", ex);
@@ -415,7 +425,7 @@ public class CoopFleetMirror implements CoopNpcMirror {
         // This is the only thing in the mod that creates a player mirror, so publishing it here is
         // what lets the host's per-frame consumers stop scanning the sector for it. See
         // CoopGuestMirrorHandle.
-        CoopGuestMirrorHandle.publish(mirrorFleet);
+        CoopGuestMirrorHandle.publish(ownerPlayerId, mirrorFleet, senderIdsByEngineId);
         resetTracking();
         coopFleetId = "player:" + snapshot.playerId();
         appliedName = label;
@@ -600,8 +610,11 @@ public class CoopFleetMirror implements CoopNpcMirror {
     // ---- Shared driving ----------------------------------------------------------------------
 
     private void placeInLocation(LocationAPI location, float x, float y) {
-        String targetId = location.getId();
-        boolean locationChanged = !Objects.equals(targetId, lastLocationId);
+        String targetId = coop.seed.CoopWorldIdentityRegistry.locationKey(location);
+        // Systems may legitimately share a native id. A coordinate-space change must still cut
+        // the interpolation buffer even when an engine moved the mirror outside this adapter.
+        boolean locationChanged = !Objects.equals(targetId, lastLocationId)
+                || mirrorFleet.getContainingLocation() != location;
         if (locationChanged) {
             LocationAPI current = mirrorFleet.getContainingLocation();
             if (current != null && current != location) {
@@ -675,10 +688,17 @@ public class CoopFleetMirror implements CoopNpcMirror {
      */
     @Override
     public void advanceMotion(double cursorSeconds) {
+        advanceMotion(cursorSeconds, Double.NaN);
+    }
+
+    @Override
+    public void advanceMotion(double cursorSeconds, double gameDtSeconds) {
         if (mirrorFleet == null || !mirrorFleet.isAlive() || Double.isNaN(cursorSeconds)) {
             return;
         }
-        CoopMotionInterpolator.Pose pose = motionInterpolator.evaluate(cursorSeconds);
+        CoopMotionInterpolator.Pose pose = Double.isNaN(gameDtSeconds)
+                ? motionInterpolator.evaluateRendered(cursorSeconds)
+                : motionInterpolator.evaluateRendered(cursorSeconds, gameDtSeconds);
         if (pose == null) {
             return;
         }
@@ -796,10 +816,14 @@ public class CoopFleetMirror implements CoopNpcMirror {
     public coop.combat.CoopAllyBattleOutcome takeAllyBattleOutcome() {
         coop.combat.CoopAllyBattleOutcome outcome = battleTracker.takeOutcome();
         if (outcome != null) {
-            lastFleetHash = null;
-            retriedFleetHash = null;
+            invalidateRoster();
         }
         return outcome;
+    }
+
+    void invalidateRoster() {
+        lastFleetHash = null;
+        retriedFleetHash = null;
     }
 
     /**
@@ -945,6 +969,9 @@ public class CoopFleetMirror implements CoopNpcMirror {
      */
     @Override
     public void assertSensorState() {
+        if (playerMirror && mirrorFleet != null) {
+            playerPresenceVisuals.apply(mirrorFleet);
+        }
         if (mirrorFleet == null || !sensors.isKnown()) {
             return;
         }
@@ -973,12 +1000,63 @@ public class CoopFleetMirror implements CoopNpcMirror {
      * asked for) forces the rebuild without re-opening the unbuildable-roster storm the latch above
      * exists to prevent.
      */
+    private List<CoopFleetSnapshot.Member> expectedCombatMembers = List.of();
+    private final Map<String, Long> equipmentRetryAfter = new HashMap<>();
+    private final Map<String, String> equipmentRetryBody = new HashMap<>();
+
+    /** Read back the authenticated roster immediately before deployment; never accept a naked hull. */
+    public FleetMemberAPI combatMemberForOwner(String ownerMemberId) {
+        if (mirrorFleet == null) return null;
+        for (FleetMemberAPI member : mirrorFleet.getFleetData().getMembersListCopy()) {
+            if (ownerMemberId.equals(senderIdsByEngineId.get(member.getId()))) {
+                return verifiedCombatMember(member, ownerMemberId);
+            }
+        }
+        return null;
+    }
+
+    /** Resolve expected equipment only after the live member's owner has matched. */
+    private FleetMemberAPI verifiedCombatMember(FleetMemberAPI member, String ownerMemberId) {
+        for (CoopFleetSnapshot.Member expected : expectedCombatMembers) {
+            if (!ownerMemberId.equals(expected.fleetMemberId())) continue;
+            return restoreCombatMember(member, expected, ownerMemberId);
+        }
+        return null;
+    }
+
+    private FleetMemberAPI restoreCombatMember(FleetMemberAPI member,
+                                               CoopFleetSnapshot.Member expected,
+                                               String ownerMemberId) {
+        if (!CoopShipLoadout.matches(member, expected.combatLoadout())) {
+            long now = System.nanoTime();
+            if (Objects.equals(equipmentRetryBody.get(ownerMemberId), expected.combatLoadout())
+                    && now < equipmentRetryAfter.getOrDefault(ownerMemberId, 0L)) return null;
+            equipmentRetryBody.put(ownerMemberId, expected.combatLoadout());
+            equipmentRetryAfter.put(ownerMemberId, now + 2_000_000_000L);
+            CoopShipLoadout.apply(member, expected.combatLoadout());
+            applyReplicatedHullMods(member, expected);
+            CoopLog.info(CoopFleetMirror.class, "Coop restored participant equipment before deployment owner="
+                    + ownerPlayerId + " member=" + ownerMemberId);
+            if (!CoopShipLoadout.matches(member, expected.combatLoadout())) {
+                CoopLog.warn(CoopFleetMirror.class, "Coop participant equipment readback failed; deployment held member=" + ownerMemberId
+                        + " retryMs=2000 difference=" + CoopShipLoadout.difference(member, expected.combatLoadout()));
+                return null;
+            }
+        }
+        equipmentRetryAfter.remove(ownerMemberId);
+        equipmentRetryBody.remove(ownerMemberId);
+        return member;
+    }
+
     private void refreshRosterIfChanged(String fleetHash, List<CoopFleetSnapshot.Member> members) {
+        expectedCombatMembers = List.copyOf(members);
         if (Objects.equals(fleetHash, lastFleetHash)) {
             // One read of the live roster, shared with the update below: this runs at snapshot rate
             // for every mirrored fleet in the sector.
             List<FleetMemberAPI> current = mirrorFleet.getFleetData().getMembersListCopy();
             if (rosterStillIntact(current.size(), builtMemberCount)) {
+                // Save-time deflation can change variants without changing the sender's roster hash.
+                restoreDeflatedPlayerEquipment(current);
                 // Same ship set: keep the roster and track the slow-moving repair state in place. The
                 // hash is structural on purpose — CR/hull recovery used to flip it every second or two
                 // per damaged fleet and the resulting rebuild storm dropped the guest to 39 fps
@@ -994,6 +1072,15 @@ public class CoopFleetMirror implements CoopNpcMirror {
         } else {
             lastFleetHash = null;
             retriedFleetHash = fleetHash;
+        }
+    }
+
+    private void restoreDeflatedPlayerEquipment(List<FleetMemberAPI> current) {
+        if (!playerMirror) return;
+        for (FleetMemberAPI member : current) {
+            if (CoopShipLoadout.protectedVariant(member.getVariant())) continue;
+            String ownerId = senderIdsByEngineId.get(member.getId());
+            if (ownerId != null) combatMemberForOwner(ownerId);
         }
     }
 
@@ -1430,6 +1517,7 @@ public class CoopFleetMirror implements CoopNpcMirror {
             return false;
         }
         try {
+            CoopShipLoadout.apply(created,member.combatLoadout());
             mirrorFleet.getFleetData().addFleetMember(created);
             // S5-B guard: after the attach, so the member already knows which roster it is in.
             CoopOwnFleetProbe.noteWrite(created, "mirror.addMirrorMember");
@@ -1835,7 +1923,11 @@ public class CoopFleetMirror implements CoopNpcMirror {
         } finally {
             // Only if this instance is the one that published it: the NPC mirrors dispose constantly
             // and must never drop the player mirror's handle.
-            CoopGuestMirrorHandle.clearIfSame(mirrorFleet);
+            if (ownerPlayerId != null && !ownerPlayerId.isEmpty()) {
+                CoopGuestMirrorHandle.clearIfSame(ownerPlayerId, mirrorFleet);
+            } else {
+                CoopGuestMirrorHandle.clearIfSame(mirrorFleet);
+            }
             mirrorFleet = null;
             resetTracking();
         }
@@ -1854,7 +1946,61 @@ public class CoopFleetMirror implements CoopNpcMirror {
         return mirrorFleet;
     }
 
+    /** The complete host id mapping of this exact NPC mirror, before native recipient adoption. */
+    Map<String, String> trackedDiktatRoster(String hostId, CampaignFleetAPI expected) {
+        if (expected == null || playerMirror || mirrorFleet != expected || !hostId.equals(coopFleetId)
+                || lastFleetHash == null || builtMemberCount <= 0 || builtMemberCount != expectedCombatMembers.size()
+                || senderIdsByEngineId.size() != builtMemberCount) return null;
+        var hostIds = new HashSet<String>();
+        for (var member : expectedCombatMembers) {
+            if (member.fleetMemberId().isBlank() || !hostIds.add(member.fleetMemberId())) return null;
+        }
+        if (!hostIds.equals(new HashSet<>(senderIdsByEngineId.values()))) return null;
+        return matchesDiktatRoster(expected, senderIdsByEngineId) ? Map.copyOf(senderIdsByEngineId) : null;
+    }
+
+    static boolean matchesDiktatRoster(CampaignFleetAPI fleet, Map<String, String> identities) {
+        if (fleet == null || fleet.getFleetData() == null || identities.isEmpty()) return false;
+        var data = fleet.getFleetData();
+        var members = nativeDiktatMembers(data);
+        if (members.size() != identities.size()) return false;
+        var engineIds = new HashSet<String>();
+        for (FleetMemberAPI member : members) {
+            if (member == null || member.getFleetData() != data || !identities.containsKey(member.getId())
+                    || !engineIds.add(member.getId())) return false;
+        }
+        return true;
+    }
+
+    static List<? extends FleetMemberAPI> nativeDiktatMembers(FleetDataAPI data) {
+        return data instanceof FleetData stock ? stock.getMembersNoSync() : data.getMembersListCopy();
+    }
+
+    /** Owner id for this player mirror; empty for NPC mirrors or after disposal. */
+    public String ownerPlayerId() {
+        return playerMirror && ownerPlayerId != null ? ownerPlayerId : "";
+    }
+
+    /**
+     * Stable owner-side fleet-member id represented by an engine-side FleetMember id, or empty when
+     * the engine member was not created from an authenticated player roster.
+     */
+    public String senderMemberIdForEngineId(String engineMemberId) {
+        if (!playerMirror || engineMemberId == null || engineMemberId.isBlank()) {
+            return "";
+        }
+        String senderId = senderIdsByEngineId.get(engineMemberId);
+        return senderId == null ? "" : senderId;
+    }
+
+    @Override
+    public String hostMemberId(String engineMemberId) {
+        if (playerMirror || engineMemberId == null || engineMemberId.isBlank()) return "";
+        return senderIdsByEngineId.getOrDefault(engineMemberId, "");
+    }
+
     private void resetTracking() {
+        expectedCombatMembers = List.of();
         motionInterpolator.clear();
         resetSpeedProbeTracking();
         lastFleetHash = null;
@@ -1900,12 +2046,14 @@ public class CoopFleetMirror implements CoopNpcMirror {
             return null;
         }
         try {
+            var index=coop.seed.CoopWorldIdentityRegistry.currentOrNull(sector);
+            if(index!=null)index.toLocalLocation(locationId); // Validate v3 ingress; keep exact stable address.
             if (locationId.equals(lastLocationId) && mirrorFleet != null) {
                 LocationAPI current = mirrorFleet.getContainingLocation();
                 // Id-checked, not assumed: if the engine moved the mirror out from under us the
                 // containing location is not the one the record names, and the lookup below is what
                 // puts it back.
-                if (current != null && locationId.equals(current.getId())) {
+                if (current != null && locationId.equals(coop.seed.CoopWorldIdentityRegistry.locationKey(current))) {
                     return current;
                 }
             }

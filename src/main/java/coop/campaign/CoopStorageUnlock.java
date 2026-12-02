@@ -172,7 +172,8 @@ public final class CoopStorageUnlock {
         if (market == null) {
             return false;
         }
-        return flagSet(sector, market.getId()) || pluginPaid(market);
+        return flagSet(sector, market.getId()) || pluginPaid(market)
+                || coop.compat.CoopNexMarketCompat.freeStorage(market);
     }
 
     /**

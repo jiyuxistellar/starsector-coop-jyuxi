@@ -481,8 +481,13 @@ public final class CoopOwnFleetProbe {
      */
     private static volatile java.util.function.BooleanSupplier battleSource = null;
 
-    public static void setBattleSource(java.util.function.BooleanSupplier source) {
+    public static synchronized void setBattleSource(java.util.function.BooleanSupplier source) {
         battleSource = source;
+    }
+
+    /** A replaced pump may release only the callback it installed, never a newer game's source. */
+    public static synchronized void clearBattleSource(java.util.function.BooleanSupplier expected) {
+        if (battleSource == expected) battleSource = null;
     }
 
     /** True while the local client is in a co-op tracked battle (see {@link #setBattleSource}). */
@@ -625,7 +630,25 @@ public final class CoopOwnFleetProbe {
                 .append(" paused=").append(now.paused())
                 .append(" battle=").append(now.battleActive())
                 .append(" loc=").append(now.locationId());
+        if(drop.kind()==Kind.SUPPLIES)out.append(supplyContext());
         return out.toString();
+    }
+
+    private static String supplyContext() {
+        try {
+            var sector=Global.getSector();var fleet=sector==null?null:sector.getPlayerFleet();
+            if(fleet==null||fleet.getCargo()==null)return "";
+            var cargo=fleet.getCargo();var logistics=fleet.getLogistics();
+            return " trading="+coop.time.CoopMarketTradePolicy.isTrading(sector.getCampaignUI())
+                +" cargoUsed="+fmt(cargo.getSpaceUsed())+" cargoCapacity="+fmt(cargo.getMaxCapacity())
+                +" nativeSupplyPerDay="+fmt(fleet.getTotalSupplyCostPerDay())
+                +(logistics==null?"":" maintenance="+fmt(logistics.getShipMaintenanceSupplyCost())
+                    +" repairRecovery="+fmt(logistics.getTotalRepairAndRecoverySupplyCost())
+                    +" excessCargo="+fmt(logistics.getExcessCargoCapacitySupplyCost())
+                    +" excessFuel="+fmt(logistics.getExcessFuelCapacitySupplyCost())
+                    +" excessPersonnel="+fmt(logistics.getExcessPersonnelCapacitySupplyCost())
+                    +" excessShips="+fmt(logistics.getExcessShipsSupplyCost()));
+        }catch(RuntimeException|LinkageError ignored){return " supplyContext=unavailable";}
     }
 
     static float fleetMinCrew(FleetState state) {

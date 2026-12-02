@@ -500,7 +500,7 @@ class CoopColonyMgmtReplicatorTest {
         replicator.tickColonyIncome();
 
         assertEquals(0, replicator.pendingIncomeBannerCount());
-        assertEquals(List.of("Coop: colony income split - kept 12,500 of 25,000 credits."),
+        assertEquals(List.of("联机：殖民地收入分摊，你保留 12,500 / 25,000 信用点。"),
                 sector.messages);
 
         List<CoopMessages.Message> income = of(service, CoopMessages.Type.COLONY_INCOME);

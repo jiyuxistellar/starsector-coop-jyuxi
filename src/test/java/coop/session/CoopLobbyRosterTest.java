@@ -82,8 +82,8 @@ class CoopLobbyRosterTest {
         assertNotNull(roster.row("guest-1"));
         assertTrue(roster.row("guest-1").ready(), "ready survives the grace window");
         // The window's remaining, counting down - not the time since the drop, counting up.
-        assertEquals("Reconnecting 0:18", roster.stateWord(roster.row("guest-1"), T0 + 42_000L));
-        assertEquals("Reconnecting 0:00", roster.stateWord(roster.row("guest-1"), T0 + 90_000L),
+        assertEquals("正在重连 0:18", roster.stateWord(roster.row("guest-1"), T0 + 42_000L));
+        assertEquals("正在重连 0:00", roster.stateWord(roster.row("guest-1"), T0 + 90_000L),
                 "an overrun reads 0:00, never a negative clock");
 
         assertFalse(roster.allReady(), "a reconnecting player blocks the gate even while ready");
@@ -106,11 +106,11 @@ class CoopLobbyRosterTest {
         assertTrue(roster.markReconnecting("guest-1", T0, 60_000L));
         assertFalse(roster.markReconnecting("guest-1", T0 + 10_000L, 50_000L),
                 "one event, however many frames it is called on");
-        assertEquals("Reconnecting 0:50", roster.stateWord(roster.row("guest-1"), T0 + 10_000L));
+        assertEquals("正在重连 0:50", roster.stateWord(roster.row("guest-1"), T0 + 10_000L));
 
         // "Wait longer": +300 s, read straight off the coordinator on the next frame.
         roster.markReconnecting("guest-1", T0 + 11_000L, 349_000L);
-        assertEquals("Reconnecting 5:49", roster.stateWord(roster.row("guest-1"), T0 + 11_000L));
+        assertEquals("正在重连 5:49", roster.stateWord(roster.row("guest-1"), T0 + 11_000L));
         assertEquals(Long.valueOf(T0 + 360_000L), roster.row("guest-1").reconnectingUntilMillis());
         assertTrue(roster.row("guest-1").reconnecting());
 
@@ -143,7 +143,7 @@ class CoopLobbyRosterTest {
         CoopLobbyRoster roster = openRoster();
 
         assertFalse(roster.allReady(), "starting alone is the hole this gate closes");
-        assertEquals("Waiting for a player to connect...", roster.startLabel());
+        assertEquals("等待玩家连接……", roster.startLabel());
     }
 
     @Test
@@ -152,7 +152,7 @@ class CoopLobbyRosterTest {
         roster.admit("guest-1", "Bob", T0);
         roster.setPhase("guest-1", CoopJoinPhase.SNAPSHOT_APPLIED, T0);
 
-        assertEquals("Waiting for Bob...", roster.startLabel());
+        assertEquals("等待玩家准备：Bob……", roster.startLabel());
         roster.setReady("guest-1", true, T0);
         assertEquals(CoopLobbyRoster.START_LABEL, roster.startLabel());
         assertNull(roster.blockingName());
@@ -164,15 +164,15 @@ class CoopLobbyRosterTest {
         roster.admit("guest-1", "Bob", T0);
         CoopLobbyRoster.Row row = roster.row("guest-1");
 
-        assertEquals("Connecting...", roster.stateWord(row, T0));
+        assertEquals("正在连接……", roster.stateWord(row, T0));
         roster.setPhase("guest-1", CoopJoinPhase.VERSIONS_MATCHED, T0);
-        assertEquals("Syncing 2/5", roster.stateWord(row, T0));
+        assertEquals("同步中 2/5", roster.stateWord(row, T0));
         roster.setPhase("guest-1", CoopJoinPhase.SEED_LOCKED, T0);
-        assertEquals("Syncing 3/5", roster.stateWord(row, T0));
+        assertEquals("同步中 3/5", roster.stateWord(row, T0));
         roster.setPhase("guest-1", CoopJoinPhase.SNAPSHOT_APPLIED, T0);
-        assertEquals("Not ready", roster.stateWord(row, T0));
+        assertEquals("尚未准备", roster.stateWord(row, T0));
         roster.setReady("guest-1", true, T0);
-        assertEquals("Ready", roster.stateWord(row, T0));
+        assertEquals("准备就绪", roster.stateWord(row, T0));
 
         roster.setReason("guest-1", "Mod mismatch", T0);
         assertEquals("Mod mismatch", roster.stateWord(roster.row("guest-1"), T0),

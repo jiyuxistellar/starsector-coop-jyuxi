@@ -1,0 +1,6 @@
+NGCSetDifficulty normal
+$ngcSkipTutorial = true
+NGCAddCharacterPoints 1
+NGCSetStartingLocation Corvus -2500 3000
+NGCAddStandardStartingScript
+NGCDone

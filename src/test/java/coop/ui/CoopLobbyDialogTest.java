@@ -28,18 +28,18 @@ class CoopLobbyDialogTest {
 
     private static CoopLobbyView hostView(boolean allReady, long countdownRemaining) {
         return new CoopLobbyView(CoopConnectionRole.HOST,
-                List.of(new CoopLobbyView.Row("Alice", "Ready", true),
-                        new CoopLobbyView.Row("Bob", allReady ? "Ready" : "Not ready", false)),
-                List.of("Connection: direct"),
+                List.of(new CoopLobbyView.Row("Alice", "准备就绪", true),
+                        new CoopLobbyView.Row("Bob", allReady ? "准备就绪" : "尚未准备", false)),
+                List.of("连接方式：直连"),
                 countdownRemaining, 12_000L, false, allReady,
-                allReady ? "Start session" : "Waiting for Bob...", false, false, false);
+                allReady ? "开始联机" : "等待玩家准备：Bob...", false, false, false);
     }
 
     private static CoopLobbyView guestView(boolean canReady, boolean localReady, long countdownRemaining) {
         return new CoopLobbyView(CoopConnectionRole.GUEST,
-                List.of(new CoopLobbyView.Row("Alice", "Ready", false),
-                        new CoopLobbyView.Row("Bob", localReady ? "Ready" : "Not ready", true)),
-                List.of(), countdownRemaining, 3_000L, false, localReady, "Start session",
+                List.of(new CoopLobbyView.Row("Alice", "准备就绪", false),
+                        new CoopLobbyView.Row("Bob", localReady ? "准备就绪" : "尚未准备", true)),
+                List.of(), countdownRemaining, 3_000L, false, localReady, "开始联机",
                 localReady, canReady, false);
     }
 
@@ -53,19 +53,19 @@ class CoopLobbyDialogTest {
         RecordingDialog dialog = new RecordingDialog();
         plugin.init(dialog.proxy());
 
-        assertEquals(List.of("Waiting for Bob...", CoopLobbyDialog.TEXT_START_ANYWAY),
+        assertEquals(List.of("等待玩家准备：Bob...", CoopLobbyDialog.TEXT_START_ANYWAY),
                 dialog.options.texts());
-        assertEquals(Boolean.FALSE, dialog.options.enabled.get("Waiting for Bob..."));
+        assertEquals(Boolean.FALSE, dialog.options.enabled.get("等待玩家准备：Bob..."));
 
         view.set(hostView(true, -1L));
         now.addAndGet(CoopLobbyDialog.MIN_RENDER_INTERVAL_MILLIS);
         plugin.advance(0f);
 
-        assertEquals(List.of("Start session"), dialog.options.texts(),
+        assertEquals(List.of("开始联机"), dialog.options.texts(),
                 "all-ready arms Start and retires the override");
-        assertEquals(Boolean.TRUE, dialog.options.enabled.get("Start session"));
+        assertEquals(Boolean.TRUE, dialog.options.enabled.get("开始联机"));
 
-        plugin.optionSelected("Start session", dialog.options.dataFor("Start session"));
+        plugin.optionSelected("开始联机", dialog.options.dataFor("开始联机"));
         assertEquals(1L, started.get());
     }
 
@@ -108,7 +108,7 @@ class CoopLobbyDialogTest {
         plugin.init(dialog.proxy());
 
         assertEquals(List.of(CoopLobbyDialog.TEXT_CANCEL_COUNTDOWN), dialog.options.texts());
-        assertTrue(dialog.live.text().contains("Starting in 2"));
+        assertTrue(dialog.live.text().contains("即将开始：2 秒"));
 
         plugin.optionSelected(CoopLobbyDialog.TEXT_CANCEL_COUNTDOWN,
                 dialog.options.dataFor(CoopLobbyDialog.TEXT_CANCEL_COUNTDOWN));
@@ -208,8 +208,8 @@ class CoopLobbyDialogTest {
     @Test
     void theAfkHintPointsAtTheOverrideWithoutFiringIt() {
         CoopLobbyView view = new CoopLobbyView(CoopConnectionRole.HOST,
-                List.of(new CoopLobbyView.Row("Bob", "Not ready", false)), List.of(), -1L,
-                130_000L, true, false, "Waiting for Bob...", false, false, false);
+                List.of(new CoopLobbyView.Row("Bob", "尚未准备", false)), List.of(), -1L,
+                130_000L, true, false, "等待玩家准备：Bob...", false, false, false);
         AtomicLong overrides = new AtomicLong();
         CoopLobbyDialog plugin = new CoopLobbyDialog(() -> view, () -> 0L,
                 () -> { }, () -> { }, overrides::incrementAndGet, ready -> { });
@@ -297,7 +297,7 @@ class CoopLobbyDialogTest {
         plugin.advance(0f);
 
         assertFalse(plugin.confirmingStartAnyway());
-        assertEquals(List.of("Start session"), dialog.options.texts());
+        assertEquals(List.of("开始联机"), dialog.options.texts());
     }
 
     /**
@@ -321,7 +321,7 @@ class CoopLobbyDialogTest {
         now.addAndGet(CoopLobbyDialog.MIN_RENDER_INTERVAL_MILLIS);
         plugin.advance(0f);
 
-        assertEquals(List.of("Start session"), dialog.options.texts(),
+        assertEquals(List.of("开始联机"), dialog.options.texts(),
                 "the same unchanged view is re-rendered, because it was never recorded as rendered");
     }
 
@@ -343,9 +343,9 @@ class CoopLobbyDialogTest {
         int paragraphs = dialog.text.paragraphs.size();
 
         assertEquals(1, dialog.live.panelsShown, "one custom panel, built once at init");
-        assertEquals("Waiting 0:12. - Link: 42 ms over UDP", dialog.live.text(),
+        assertEquals("已等待 0:12。 · 链路：42 毫秒 · UDP", dialog.live.text(),
                 "everything that ticks lives in the label, not in the text panel");
-        assertFalse(dialog.text.paragraphs.contains("Waiting 0:12. - Link: 42 ms over UDP"),
+        assertFalse(dialog.text.paragraphs.contains("已等待 0:12。 · 链路：42 毫秒 · UDP"),
                 "and nothing that ticks is written into the text panel at all");
 
         for (int second = 13; second <= 16; second++) {
@@ -358,10 +358,10 @@ class CoopLobbyDialogTest {
         assertEquals(paragraphs, dialog.text.paragraphs.size());
         assertEquals(List.of(), dialog.text.replacements,
                 "replaceLastParagraph is what the player saw flashing; it is not used any more");
-        assertEquals(List.of("Waiting 0:13. - Link: 42 ms over UDP",
-                        "Waiting 0:14. - Link: 42 ms over UDP",
-                        "Waiting 0:15. - Link: 42 ms over UDP",
-                        "Waiting 0:16. - Link: 42 ms over UDP"),
+        assertEquals(List.of("已等待 0:13。 · 链路：42 毫秒 · UDP",
+                        "已等待 0:14。 · 链路：42 毫秒 · UDP",
+                        "已等待 0:15。 · 链路：42 毫秒 · UDP",
+                        "已等待 0:16。 · 链路：42 毫秒 · UDP"),
                 dialog.live.setTexts);
         assertEquals(1, dialog.live.panelsShown, "and the panel is never rebuilt either");
     }
@@ -383,8 +383,8 @@ class CoopLobbyDialogTest {
 
         assertEquals(afterInit, dialog.text.clears);
         assertEquals(List.of(), dialog.text.replacements);
-        assertEquals(List.of("Waiting 0:12. - Link: 57 ms over UDP"), dialog.live.setTexts);
-        assertTrue(dialog.text.paragraphs.stream().noneMatch(line -> line.startsWith("Link: ")),
+        assertEquals(List.of("已等待 0:12。 · 链路：57 毫秒 · UDP"), dialog.live.setTexts);
+        assertTrue(dialog.text.paragraphs.stream().noneMatch(line -> line.startsWith("链路：")),
                 "the RTT belongs to the live line, not to the verdict block above it");
     }
 
@@ -412,9 +412,9 @@ class CoopLobbyDialogTest {
 
         assertEquals(afterInit, dialog.text.clears, "the countdown never rebuilds the panel");
         assertEquals(List.of(), dialog.text.replacements, "and never touches the text panel");
-        assertEquals(List.of("Starting in 2... - Link: 42 ms over UDP",
-                        "Starting in 1... - Link: 42 ms over UDP",
-                        "Starting... - Link: 42 ms over UDP"),
+        assertEquals(List.of("即将开始：2 秒 · 链路：42 毫秒 · UDP",
+                        "即将开始：1 秒 · 链路：42 毫秒 · UDP",
+                        "正在开始…… · 链路：42 毫秒 · UDP"),
                 dialog.live.setTexts,
                 "one setText per whole second, and the elapsed counter contributes none of them");
         assertEquals(List.of(CoopLobbyDialog.TEXT_CANCEL_COUNTDOWN), dialog.options.texts());
@@ -441,7 +441,7 @@ class CoopLobbyDialogTest {
         now.addAndGet(CoopLobbyDialog.MIN_RENDER_INTERVAL_MILLIS);
         plugin.advance(0f);
         assertEquals(afterInit + 2, dialog.text.clears);
-        assertEquals(List.of("Start session"), dialog.options.texts());
+        assertEquals(List.of("开始联机"), dialog.options.texts());
     }
 
     /**
@@ -467,7 +467,7 @@ class CoopLobbyDialogTest {
         assertEquals(List.of(), dialog.live.setTexts, "it gave up after the first throw");
         assertTrue(dialog.text.paragraphs.stream().anyMatch(line -> line.contains("Alice")),
                 "the roster stays on screen without a live counter");
-        assertEquals(List.of("Start session"), dialog.options.texts(),
+        assertEquals(List.of("开始联机"), dialog.options.texts(),
                 "and the way out of the dialog is still there");
     }
 
@@ -488,8 +488,8 @@ class CoopLobbyDialogTest {
         plugin.init(dialog.proxy());
 
         assertEquals(1, dialog.hideVisualCalls, "the visual area goes back to empty");
-        assertEquals(List.of("Start session"), dialog.options.texts());
-        assertEquals("Waiting 0:12. - Link: 42 ms over UDP", dialog.text.lastParagraph(),
+        assertEquals(List.of("开始联机"), dialog.options.texts());
+        assertEquals("已等待 0:12。 · 链路：42 毫秒 · UDP", dialog.text.lastParagraph(),
                 "with no label to put it in, the line falls back into the text panel");
 
         // And it stops there: no label means no per-second anything.
@@ -501,26 +501,26 @@ class CoopLobbyDialogTest {
         assertEquals(1, dialog.text.clears, "still one render, not one a second");
         assertEquals(List.of(), dialog.text.replacements);
 
-        plugin.optionSelected("Start session", dialog.options.dataFor("Start session"));
+        plugin.optionSelected("开始联机", dialog.options.dataFor("开始联机"));
         assertEquals(1L, started.get());
     }
 
     /** A view with the pump's live RTT line in its verdict block. */
     private static CoopLobbyView linkedHostView(long countdownRemaining, long elapsedMillis, int rtt) {
         return new CoopLobbyView(CoopConnectionRole.HOST,
-                List.of(new CoopLobbyView.Row("Alice", "Ready", true),
-                        new CoopLobbyView.Row("Bob", "Ready", false)),
-                List.of("Connection: direct", "Link: " + rtt + " ms over UDP"),
-                countdownRemaining, elapsedMillis, false, true, "Start session", false, false, false);
+                List.of(new CoopLobbyView.Row("Alice", "准备就绪", true),
+                        new CoopLobbyView.Row("Bob", "准备就绪", false)),
+                List.of("连接方式：直连", "链路：" + rtt + " 毫秒 · UDP"),
+                countdownRemaining, elapsedMillis, false, true, "开始联机", false, false, false);
     }
 
     private static CoopLobbyView hostView(boolean allReady, long countdownRemaining, long elapsedMillis) {
         return new CoopLobbyView(CoopConnectionRole.HOST,
-                List.of(new CoopLobbyView.Row("Alice", "Ready", true),
-                        new CoopLobbyView.Row("Bob", allReady ? "Ready" : "Not ready", false)),
-                List.of("Connection: direct"),
+                List.of(new CoopLobbyView.Row("Alice", "准备就绪", true),
+                        new CoopLobbyView.Row("Bob", allReady ? "准备就绪" : "尚未准备", false)),
+                List.of("连接方式：直连"),
                 countdownRemaining, elapsedMillis, false, allReady,
-                allReady ? "Start session" : "Waiting for Bob...", false, false, false);
+                allReady ? "开始联机" : "等待玩家准备：Bob...", false, false, false);
     }
 
     private static final class RecordingDialog {

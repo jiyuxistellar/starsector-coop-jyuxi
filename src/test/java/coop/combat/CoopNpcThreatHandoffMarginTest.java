@@ -9,8 +9,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * Phase 20 M6: the {@code ENGAGE_GUEST} handoff threshold re-derived in time-to-contact terms.
  *
  * <p>The property under test is the audit's rule: a measured link may only ever <em>widen</em> the
- * handoff band, never move or narrow it, and an unmeasured link must reproduce Phase 14's loopback
- * geometry exactly.
+ * handoff band, never move or narrow it, and an unmeasured link must use a conservative startup RTT
+ * rather than silently treating "no sample yet" as zero latency.
  */
 class CoopNpcThreatHandoffMarginTest {
 
@@ -58,18 +58,22 @@ class CoopNpcThreatHandoffMarginTest {
     }
 
     @Test
-    void anUnmeasuredLinkReproducesThePhase14GeometryExactly() {
-        // The loopback contract: p95 = 0 (or "no PONG yet", which the pump maps to 0) must produce
-        // byte-identical numbers to the flat Phase 14 constant, whatever the fleets are doing. A
-        // re-derivation at zero latency would give 119 su for the spike chaser and quietly move the
-        // handoff point on localhost, where nothing is wrong with it.
+    void anUnmeasuredLinkUsesConservativeStartupRttInsteadOfAssumingZeroLatency() {
+        // p95=0 means "no sample yet" in the pump, not proof of loopback. Fail toward opening the
+        // interaction earlier while RTT telemetry warms up.
+        float assumedAtSpike = expected(340f, CoopNpcThreatWatcher.UNKNOWN_RTT_FALLBACK_MILLIS);
         for (float closing : new float[] {0f, 120f, 340f, 900f, Float.NaN}) {
-            assertEquals(FLAT, CoopNpcThreatWatcher.handoffMargin(closing, 0), 0f);
-            assertEquals(FLAT, CoopNpcThreatWatcher.handoffMargin(closing, -1), 0f);
+            assertEquals(Math.max(FLAT, expected(
+                            Float.isNaN(closing) ? CoopNpcThreatWatcher.SPIKE_CLOSING_SPEED_SU_PER_SEC : closing,
+                            CoopNpcThreatWatcher.UNKNOWN_RTT_FALLBACK_MILLIS)),
+                    CoopNpcThreatWatcher.handoffMargin(closing, 0), 0.001f);
+            assertEquals(CoopNpcThreatWatcher.handoffMargin(closing, 0),
+                    CoopNpcThreatWatcher.handoffMargin(closing, -1), 0.001f);
         }
-        assertEquals(400f, CoopNpcThreatWatcher.contactDistance(150f, 150f), 0f);
+        assertEquals(300f + assumedAtSpike,
+                CoopNpcThreatWatcher.contactDistance(150f, 150f), 0.001f);
         assertEquals(CoopNpcThreatWatcher.contactDistance(150f, 150f),
-                CoopNpcThreatWatcher.contactDistance(150f, 150f, 340f, 0), 0f);
+                CoopNpcThreatWatcher.contactDistance(150f, 150f, 340f, 0), 0.001f);
     }
 
     @Test
@@ -108,8 +112,9 @@ class CoopNpcThreatHandoffMarginTest {
             assertEquals(CoopNpcThreatWatcher.handoffMargin(340f, 200),
                     CoopNpcThreatWatcher.handoffMargin(340f, 200, mult), 0.001f, "mult=" + mult);
         }
-        // And an unmeasured link keeps Phase 14's flat geometry whatever the campaign speed is.
-        assertEquals(FLAT, CoopNpcThreatWatcher.handoffMargin(340f, 0, 2f), 0f);
+        // An unmeasured link uses the same startup RTT assumption at every speed multiplier.
+        assertEquals(CoopNpcThreatWatcher.handoffMargin(340f, 0) * 2f,
+                CoopNpcThreatWatcher.handoffMargin(340f, 0, 2f), 0.001f);
     }
 
     @Test

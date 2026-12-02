@@ -40,7 +40,7 @@ class CoopClaimWaitTrackerTest {
 
         String first = tracker.pollWarning(2000L, WAN_P95);
         assertNotNull(first);
-        assertTrue(first.contains("Waiting for the host"));
+        assertTrue(first.contains("正在等待房主确认本次交互"));
         assertTrue(tracker.warned());
         assertNull(tracker.pollWarning(2001L, WAN_P95), "a per-frame poll must not repeat the notice");
         assertNull(tracker.pollWarning(9000L, WAN_P95));
@@ -107,6 +107,6 @@ class CoopClaimWaitTrackerTest {
         CoopClaimWaitTracker tracker = new CoopClaimWaitTracker();
         tracker.onClaimSent("market-1", "", 1000L);
 
-        assertEquals("this location", tracker.pendingEntityName());
+        assertEquals("此地点", tracker.pendingEntityName());
     }
 }

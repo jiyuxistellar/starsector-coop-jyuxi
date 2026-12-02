@@ -87,6 +87,8 @@ public final class CoopLocations {
         if (sector == null || locationId == null || locationId.isEmpty()) {
             return null;
         }
+        if (coop.seed.CoopWorldIdentity.reserved(locationId))
+            return coop.seed.CoopWorldIdentityRegistry.resolveLocation(sector, locationId);
         boolean freshlyBuilt = false;
         if (sector != cachedSector) {
             rebuild(sector);
@@ -114,6 +116,7 @@ public final class CoopLocations {
 
     /** Drops the id map. Called on game load: a new campaign has new locations under old ids. */
     public static void invalidate() {
+        coop.seed.CoopWorldIdentityRegistry.invalidate();
         cachedSector = null;
         lastMissedId = "";
         BY_ID.clear();

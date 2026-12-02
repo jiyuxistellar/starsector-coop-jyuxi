@@ -172,26 +172,42 @@ class CoopNewGameChoicesTest {
     void guestBannerNamesTheInviteAsTheSourceOfTheSeed() {
         String banner = CoopNewGameChoices.bannerText(CoopConnectionRole.GUEST, "10.0.0.5", 7777, "MN-42");
 
-        assertEquals("Joining coop host 10.0.0.5:7777. The seed MN-42 came from the host's invite,"
-                + " and sector size and star age are pinned to match the host, so all three fields"
-                + " below are locked.", banner);
-        // The old wording claimed the settings themselves arrive from the host, which they do not:
-        // this client generates locally and the seed lock verifies afterwards.
-        assertFalse(banner.contains("come from the host"), banner);
+        assertTrue(banner.contains("加入联机 · 房主 10.0.0.5:7777"), banner);
+        assertTrue(banner.contains("共享种子：MN-42"), banner);
+        assertTrue(banner.contains("星区大小：标准"), banner);
+        assertTrue(banner.contains("恒星年龄：混合"), banner);
+        assertTrue(banner.contains("星区指纹检查"), banner);
+        assertTrue(banner.contains("\n共享种子：MN-42"), banner);
+        assertTrue(banner.contains("\n星区大小：标准"), banner);
+        assertFalse(banner.contains("\\n"), "Banner must not show a literal backslash-n: " + banner);
+        assertFalse(banner.contains("settings come from the host"), banner);
     }
 
     @Test
     void hostBannerNamesThePortAndTheSeed() {
         String banner = CoopNewGameChoices.bannerText(CoopConnectionRole.HOST, "", 7777, "coop-seed");
 
-        assertEquals("Hosting a coop game on port 7777. Seed coop-seed;"
-                + " sector size and star age are pinned so the guest can generate the same sector.", banner);
+        assertTrue(banner.contains("创建联机 · 房主监听端口 7777"), banner);
+        assertTrue(banner.contains("共享种子：coop-seed"), banner);
+        assertTrue(banner.contains("星区大小：标准"), banner);
+        assertTrue(banner.contains("恒星年龄：混合"), banner);
+        assertTrue(banner.contains("\n共享种子：coop-seed"), banner);
+        assertFalse(banner.contains("\\n"), "Banner must not show a literal backslash-n: " + banner);
     }
 
     @Test
     void bannerIsEmptyWithoutACoopRole() {
         assertEquals("", CoopNewGameChoices.bannerText(CoopConnectionRole.NONE, "host", 1, "seed"));
         assertEquals("", CoopNewGameChoices.bannerText(null, "host", 1, "seed"));
+    }
+
+    @Test
+    void inGameContinueOptionClearlyNamesTheMultiplayerAction() {
+        assertEquals("开始联机 · 房主端口 7777",
+                CoopNewGameChoices.continueLabel(CoopConnectionRole.HOST, "", 7777));
+        assertEquals("加入联机 · 10.0.0.5:7777",
+                CoopNewGameChoices.continueLabel(CoopConnectionRole.GUEST, "10.0.0.5", 7777));
+        assertEquals("继续", CoopNewGameChoices.continueLabel(CoopConnectionRole.NONE, "", 0));
     }
 
     @Test

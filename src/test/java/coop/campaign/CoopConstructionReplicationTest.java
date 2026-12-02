@@ -436,6 +436,7 @@ class CoopConstructionReplicationTest {
         private final List<FakeEntity> entities = new ArrayList<>();
         private final List<FakeEntity> removed = new ArrayList<>();
         private final List<FakeEntity> created = new ArrayList<>();
+        private final Map<String, Object> persistentData = new HashMap<>();
         private int createdCounter;
         private LocationAPI cached;
         private SectorAPI cachedSector;
@@ -547,6 +548,7 @@ class CoopConstructionReplicationTest {
                     SectorAPI.class.getClassLoader(), new Class<?>[]{SectorAPI.class},
                     (proxy, method, args) -> switch (method.getName()) {
                         case "getPlayerFleet" -> player;
+                        case "getPersistentData" -> persistentData;
                         case "getHyperspace" -> locationProxy;
                         case "getAllLocations" -> List.of(locationProxy);
                         case "getEntityById" -> byId(String.valueOf(args[0]));

@@ -63,7 +63,7 @@ final class CoopInflationLatch {
                     dmodIds, sModIds, sModdedBuiltInIds,
                     // Live state, not fitted state: inflation does not mothball or un-mothball
                     // anything, so the freshly-read flag is the true one (2026-09-14, S4-B).
-                    member.mothballed());
+                    member.mothballed(),member.captainLevel(),member.captainPersonality(),member.captainSkills(),member.combatLoadout());
         }
     }
 

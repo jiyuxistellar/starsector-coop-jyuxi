@@ -58,17 +58,11 @@ public class CoopAllyToggleAbility extends BaseToggleAbility {
 
     @Override
     public void createTooltip(TooltipMakerAPI tooltip, boolean expanded) {
-        tooltip.addTitle("Fight Alongside");
-        tooltip.addPara("While this is on, a battle your co-op partner starts can pull your fleet in"
-                + " as an ally. The fleet AI flies your ships; you cannot give them orders or retreat"
-                + " them.", 10f);
-        tooltip.addPara("Damage and losses are real. A ship destroyed while fighting alongside your"
-                + " partner is gone from your fleet, and there is no recovery for it.", 10f);
-        tooltip.addPara("Your partner keeps the spoils: salvage, credits, recovered hulls and the"
-                + " experience.", 10f);
-        tooltip.addPara("Your fleet joins only a fight against a side it is already hostile to."
-                + " Your partner attacking a neutral fleet is their fight alone.", 10f);
-        tooltip.addPara("While this is off, your fleet is never pulled into your partner's battles.",
-                10f);
+        tooltip.addTitle("协同作战");
+        tooltip.addPara("启用后，联机伙伴发起战斗时，你的舰队可能作为盟友加入。舰船由舰队 AI 操作；你无法直接下达命令或命令舰队撤退。", 10f);
+        tooltip.addPara("战斗中的伤害和损失都是真实的。与你的伙伴并肩作战时被摧毁的舰船会从你的舰队中永久移除，无法恢复。", 10f);
+        tooltip.addPara("战利品由你的伙伴获得，包括打捞物、信用点、回收舰体和经验。", 10f);
+        tooltip.addPara("你的舰队只会加入针对其本来就敌对的势力的战斗。伙伴攻击中立舰队时，属于对方自己的战斗。", 10f);
+        tooltip.addPara("关闭后，你的舰队不会被拉入伙伴的战斗。", 10f);
     }
 }

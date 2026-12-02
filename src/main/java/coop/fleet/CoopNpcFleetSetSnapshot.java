@@ -155,7 +155,9 @@ public record CoopNpcFleetSetSnapshot(List<CoopNpcFleetSnapshot> fleets, String 
     private static String structuralRecord(CoopNpcFleetSnapshot fleet) {
         return fleet.coopFleetId() + "|" + fleet.factionId() + "|"
                 + fleet.locationId() + "|" + (fleet.transponderOn() ? "1" : "0")
-                + "|" + fleet.fleetHash() + "|" + fleet.name();
+                + "|" + fleet.fleetHash() + "|" + fleet.name() + (fleet.ziggurat() ? "|ziggurat" : "")
+                + (fleet.nativeLoot() != null ? "|native-loot:" + fleet.nativeLoot().encode()
+                    : fleet.remnantSalvageSeed() == null ? "" : "|remnant-seed:" + fleet.remnantSalvageSeed());
     }
 
     /**

@@ -196,10 +196,9 @@ class CoopAllyLossApplierTest {
                 List.of("Lasher b", "Lasher c", "Lasher d", "Lasher e", "Lasher f", "Lasher g"),
                 List.of(), 0);
 
-        assertEquals("Your fleet fought alongside Frost Pillai. Lost: Wolf a."
-                        + " Damaged: Lasher b, Lasher c, Lasher d, Lasher e and 2 more.",
+        assertEquals("你的舰队与Frost Pillai并肩作战。 损失舰船：Wolf a。 受损舰船：Lasher b、Lasher c、Lasher d、Lasher e等另外 2 艘。",
                 CoopAllyLossApplier.banner("Frost Pillai", report));
-        assertEquals("Your fleet fought alongside your partner and came through untouched.",
+        assertEquals("你的舰队与你的联机伙伴并肩作战，未受到损伤或损失。",
                 CoopAllyLossApplier.banner("  ", CoopAllyLossApplier.Report.nothing()));
     }
 

@@ -30,11 +30,11 @@ class CoopConnectingDialogTest {
 
         plugin.init(dialog.proxy());
 
-        assertTrue(dialog.text.paragraphs.contains("  done: Connecting (1/5)"));
-        assertTrue(dialog.text.paragraphs.contains("  done: Checking versions (2/5)"));
-        assertTrue(dialog.text.paragraphs.contains("> Locking the sector (3/5)"));
-        assertTrue(dialog.text.paragraphs.contains("  Syncing the world (4/5)"));
-        assertEquals("Waiting 0:04.", dialog.live.text(),
+        assertTrue(dialog.text.paragraphs.contains("  已完成：正在连接 (1/5)"));
+        assertTrue(dialog.text.paragraphs.contains("  已完成：正在检查版本 (2/5)"));
+        assertTrue(dialog.text.paragraphs.contains("> 正在锁定星区 (3/5)"));
+        assertTrue(dialog.text.paragraphs.contains("  正在同步世界 (4/5)"));
+        assertEquals("等待中：0:04。", dialog.live.text(),
                 "never a static frame: the counter is what separates slow from dead");
     }
 
@@ -52,8 +52,8 @@ class CoopConnectingDialogTest {
         now.addAndGet(CoopConnectingDialog.MIN_RENDER_INTERVAL_MILLIS);
         plugin.advance(0f);
 
-        assertEquals("Waiting 1:05.", dialog.live.text());
-        assertEquals(List.of("Waiting 1:05."), dialog.live.setTexts);
+        assertEquals("等待中：1:05。", dialog.live.text());
+        assertEquals(List.of("等待中：1:05。"), dialog.live.setTexts);
         assertEquals(afterInit, dialog.text.clears,
                 "the clock moving is not a reason to rebuild the phase list under it");
     }
@@ -68,7 +68,7 @@ class CoopConnectingDialogTest {
 
         assertEquals(CoopConnectingDialog.failureHeadline(CoopConnectingDialog.Failure.HOST_REFUSED),
                 dialog.text.paragraphs.get(0));
-        assertTrue(dialog.text.paragraphs.contains("Lobby already has a guest"));
+        assertTrue(dialog.text.paragraphs.contains("联机大厅已有一名加入者。"));
 
         // The three headlines are genuinely three, never one string with a swapped reason.
         assertEquals(3, java.util.Set.of(
@@ -91,9 +91,9 @@ class CoopConnectingDialogTest {
         String terminal = CoopConnectingDialog.failureRemedy(
                 CoopConnectingDialog.Failure.HOST_REFUSED, false);
 
-        assertTrue(retryable.contains("retrying"), retryable);
-        assertTrue(retryable.contains("Cancel"), retryable);
-        assertTrue(terminal.contains("Nothing here retries on its own"), terminal);
+        assertTrue(retryable.contains("自动重试"), retryable);
+        assertTrue(retryable.contains("取消"), retryable);
+        assertTrue(terminal.contains("不会自动重试"), terminal);
 
         // And the two render differently rather than collapsing onto one cached panel.
         CoopConnectingDialog.View terminalView = new CoopConnectingDialog.View(

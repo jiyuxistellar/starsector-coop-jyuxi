@@ -51,7 +51,7 @@ import java.util.function.LongSupplier;
  * no parse, no allocation. The only always-on work is the {@code int} increment in
  * {@link #pollFrame()} that drives the toggle poll — the same deal {@code CoopFrameProfiler} makes.
  *
- * <p><b>Threading.</b> Campaign thread only. The send hook runs inside
+ * <p><b>Threading.</b> Statistics stay on the campaign thread. The send hook runs inside
  * {@code CoopNetService.flushDatagramsLocked} and the receive hook inside
  * {@code CoopNetPump.drainFleetDatagrams}; both are reached only from the pump's
  * {@code EveryFrameScript.advance()} (the transport has no reader thread — it polls its channels
@@ -59,10 +59,13 @@ import java.util.function.LongSupplier;
  * is justified. {@link #enabled} and {@link #sampleInterval} are {@code volatile} only because the
  * JVM properties behind them could in principle be flipped from elsewhere.
  *
- * <p><b>Sandbox.</b> {@code CoopLog} and in-memory counters only — no {@code java.io}, no
- * {@code java.lang.reflect}; the mod classloader blocks both.
+ * <p>Production log output uses a lazy, bounded diagnostic worker so a slow disk appender cannot
+ * stall combat. It retains full sampled lines when capacity is available and reports any diagnostic
+ * drops under pressure. Size histograms stay on the campaign thread. The injected-sink constructor
+ * remains synchronous for deterministic callers. No game APIs or transport operations run on the
+ * output worker; its logger is resolved on construction. No {@code java.io} or reflection is used.
  */
-public final class CoopWiretap {
+public final class CoopWiretap implements AutoCloseable {
 
     public static final String PROPERTY = CoopOptionsRegistry.DEBUG_WIRETAP;
     public static final String MEMORY_FLAG = "$coopWiretap";
@@ -91,11 +94,12 @@ public final class CoopWiretap {
     /** Log every Nth datagram per stream; always >= 1. */
     private static volatile int sampleInterval = readSampleInterval();
     /** The session's wiretap, so the transport's send hook can find it. Campaign thread. */
-    private static CoopWiretap active;
+    private static volatile CoopWiretap active;
     private static int pollFrames;
 
     private final LongSupplier clockMillis;
     private final Consumer<String> logSink;
+    private volatile boolean closed;
     private final Map<CoopMessages.Type, Stream> sent = new EnumMap<>(CoopMessages.Type.class);
     private final Map<CoopMessages.Type, Stream> received = new EnumMap<>(CoopMessages.Type.class);
     /** Phase 20 M4: composed datagrams sent over TCP instead of UDP for being over budget, per type. */
@@ -105,7 +109,7 @@ public final class CoopWiretap {
     private long nextSummaryAtMillis;
 
     public CoopWiretap(LongSupplier clockMillis) {
-        this(clockMillis, message -> CoopLog.info(CoopWiretap.class, message));
+        this(clockMillis, new CoopWiretapAsyncSink(CoopLog.getLogger(CoopWiretap.class)::info));
     }
 
     /** Injected-sink form; tests drive this one so they never touch a logger or a socket. */
@@ -123,8 +127,18 @@ public final class CoopWiretap {
      */
     public static CoopWiretap installFresh(LongSupplier clockMillis) {
         CoopWiretap wiretap = new CoopWiretap(clockMillis);
-        active = wiretap;
+        CoopWiretap previous;
+        synchronized (CoopWiretap.class) { previous = active; active = wiretap; }
+        if (previous != null) previous.close();
         return wiretap;
+    }
+
+    /** Release this pump's diagnostic worker without touching a replacement pump's registration. */
+    @Override public void close() {
+        if (closed) return;
+        closed = true;
+        synchronized (CoopWiretap.class) { if (active == this) active = null; }
+        if (logSink instanceof CoopWiretapAsyncSink output) output.close();
     }
 
     /** The flag every hot-path call site branches on. */
@@ -171,7 +185,7 @@ public final class CoopWiretap {
      * parsed (for the type and sections), so the receive path never parses twice.
      */
     public void recordReceive(String wire, CoopMessages.Datagram datagram) {
-        if (!enabled) {
+        if (!enabled || closed) {
             return;
         }
         record(received, "RX", datagram, utf8Bytes(wire));
@@ -179,7 +193,7 @@ public final class CoopWiretap {
 
     /** Instance form of {@link #noteSend(String, int)}; the parse happens here, only when enabled. */
     public void recordSend(String wire, int wireBytes) {
-        if (!enabled) {
+        if (!enabled || closed) {
             return;
         }
         // Deliberately not defended: compose() built this string, so a parse failure is a real
@@ -193,7 +207,7 @@ public final class CoopWiretap {
      * question the summary answers is "which stream is too big", and a single total cannot say.
      */
     public void recordEscalation(CoopMessages.Type type) {
-        if (!enabled || type == null) {
+        if (!enabled || closed || type == null) {
             return;
         }
         escalated.merge(type, 1L, Long::sum);
@@ -204,6 +218,7 @@ public final class CoopWiretap {
      * game process reports its own numbers rather than folding both together.
      */
     public void sessionStarted() {
+        if (closed) return;
         sent.clear();
         received.clear();
         escalated.clear();
@@ -214,6 +229,7 @@ public final class CoopWiretap {
 
     /** Session-edge entry: final summary (the one that answers the Phase 20.1 spike), then reset. */
     public void sessionEnded() {
+        if (closed) return;
         if (enabled) {
             summarize("session end");
         }
@@ -222,6 +238,7 @@ public final class CoopWiretap {
 
     /** Emits the periodic summary when the window is up. Called once per pump frame while enabled. */
     void tick() {
+        if (closed) return;
         long now = clockMillis.getAsLong();
         if (now < nextSummaryAtMillis) {
             return;
@@ -242,6 +259,16 @@ public final class CoopWiretap {
         if (!isSampled(index, sampleInterval)) {
             return;
         }
+        // Combat can emit dozens of datagrams per frame. Default sampled tracing must
+        // not turn compressed binary traffic into megabytes of synchronous log output.
+        // sample=1 remains an explicit, expensive full-packet debugging mode.
+        boolean compactCombat = datagram.type() == CoopMessages.Type.COMBAT_AUTHORITY_FRAME && sampleInterval > 1;
+        if (compactCombat) {
+            long now = clockMillis.getAsLong();
+            if (stream.lastCombatTraceAt != Long.MIN_VALUE && now >= stream.lastCombatTraceAt
+                    && now - stream.lastCombatTraceAt < 250) {stream.traceSuppressed++;return;}
+            stream.lastCombatTraceAt = now;
+        }
         List<CoopMessages.DatagramSection> sections = datagram.sections();
         // The newest section is this tick's payload; the older one is the previous tick's, already
         // printed by the previous sampled line, so printing it again would only double the log.
@@ -252,11 +279,12 @@ public final class CoopWiretap {
                 + " n=" + (index + 1)
                 + " epoch=" + newest.epoch()
                 + " gameMs=" + newest.sentGameTimeMillis()
-                + " body=" + oneLine(newest.body()));
+                + " body=" + (compactCombat ? "<compressed chars=" + newest.body().length() + ">" : oneLine(newest.body())));
     }
 
     /** Emits the summary block. Silent when nothing has been seen, so an idle session stays quiet. */
     void summarize(String reason) {
+        if (closed) return;
         if (sent.isEmpty() && received.isEmpty()) {
             return;
         }
@@ -270,6 +298,13 @@ public final class CoopWiretap {
         for (Map.Entry<CoopMessages.Type, Long> entry : escalated.entrySet()) {
             logSink.accept("Coop wiretap sizes TX " + entry.getKey() + " escalatedToTcp="
                     + entry.getValue() + " (over " + WAN_BUDGET_BYTES + "B, sent on the reliable wire)");
+        }
+        if (logSink instanceof CoopWiretapAsyncSink output) {
+            var stats = output.snapshot();
+            logSink.accept("Coop wiretap async queuedLines=" + stats.queuedLines()
+                    + " queuedPayloadBytes=" + stats.queuedPayloadBytes() + " offered=" + stats.offered()
+                    + " written=" + stats.written() + " droppedTraceLines=" + stats.dropped()
+                    + " failedWrites=" + stats.failed());
         }
     }
 
@@ -288,6 +323,7 @@ public final class CoopWiretap {
             for (int i = 0; i < BUCKET_LABELS.length; i++) {
                 line.append(' ').append(BUCKET_LABELS[i]).append('=').append(stream.buckets[i]);
             }
+            if (stream.traceSuppressed > 0) line.append(" traceLinesSuppressed=").append(stream.traceSuppressed);
             logSink.accept(line.toString());
         }
     }
@@ -388,7 +424,7 @@ public final class CoopWiretap {
 
     /** Test seam: mirrors {@link #installFresh(LongSupplier)} without touching the real logger. */
     static void setActiveForTesting(CoopWiretap wiretap) {
-        active = wiretap;
+        synchronized (CoopWiretap.class) { active = wiretap; }
     }
 
     /** Test seam for the sample rate; production only sets it from the JVM property. */
@@ -399,6 +435,7 @@ public final class CoopWiretap {
     /** One {@code (direction, type)} stream's size distribution. Plain fields: campaign thread only. */
     private static final class Stream {
         private long count;
+        private long lastCombatTraceAt = Long.MIN_VALUE, traceSuppressed;
         private long totalBytes;
         private long overBudget;
         private int minBytes = Integer.MAX_VALUE;

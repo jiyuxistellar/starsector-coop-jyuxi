@@ -38,8 +38,9 @@ import java.util.Objects;
  * script classloader and crashes in-game even though it compiles and unit-tests green (see
  * {@code CoopBarSync.resolveHandles()}, whose lazy-resolve + {@code Throwable}-catch shape this
  * copies). The toggle flag is the private static {@code boolean} field literally named
- * {@code class} on {@code com.fs.starfarer.settings.StarfarerSettings} (yes, the Java keyword; it is
- * distinct from the separate field {@code class.class}). Its accessors are {@code Oo0000()} (getter)
+ * {@code class} on the reviewed Windows {@code com.fs.starfarer.settings.StarfarerSettings}
+ * (distinct from {@code class.class}); the reviewed Linux/macOS builds call this field
+ * {@code Õ00000}. Its Windows accessors are {@code Oo0000()} (getter)
  * and {@code ö00000(boolean)} (setter, U+00F6 followed by five zeros) — recorded here for the record
  * only: we deliberately resolve the FIELD with {@code findStaticGetter}/{@code findStaticSetter}
  * rather than the methods, because five different static {@code (boolean)} setters on that class
@@ -287,13 +288,35 @@ public final class CoopFastForwardLock {
         // sandbox the way privateLookupIn does.
         Class<?> settingsClass = Class.forName("com.fs.starfarer.settings.StarfarerSettings",
                 false, campaignStateClass.getClassLoader());
-        MethodHandles.Lookup settingsLookup =
-                MethodHandles.privateLookupIn(settingsClass, MethodHandles.lookup());
-        // The toggle-mode flag. Field, not method: see the class doc — Oo0000()/ö00000(boolean) are
-        // the accessors, but five distinct static (boolean) setters are indistinguishable by name.
-        MethodHandle toggleGetter = settingsLookup.findStaticGetter(settingsClass, "class", boolean.class);
-        MethodHandle toggleSetter = settingsLookup.findStaticSetter(settingsClass, "class", boolean.class);
-        return new EngineHandles(campaignStateClass, ffGetter, ffSetter, toggleGetter, toggleSetter);
+        ToggleHandles toggle = resolveToggleHandles(settingsClass);
+        return new EngineHandles(campaignStateClass, ffGetter, ffSetter, toggle.getter(), toggle.setter());
+    }
+
+    private record ToggleHandles(MethodHandle getter, MethodHandle setter) {}
+
+    /** The two inspected 0.98a-RC8 field names, never a search among arbitrary booleans.
+     * All three original JARs read/write this field in the same toggle getter/setter and initialize
+     * it at bytecode offset 104. Requiring exactly one reviewed field also rejects ambiguity. */
+    private static ToggleHandles resolveToggleHandles(Class<?> settingsClass)
+            throws ReflectiveOperationException {
+        MethodHandles.Lookup lookup = MethodHandles.privateLookupIn(settingsClass, MethodHandles.lookup());
+        ToggleHandles resolved = null;
+        NoSuchFieldException lastMiss = null;
+        for (String name : new String[]{"class", "Õ00000"}) {
+            ToggleHandles candidate;
+            try {
+                candidate = new ToggleHandles(lookup.findStaticGetter(settingsClass, name, boolean.class),
+                        lookup.findStaticSetter(settingsClass, name, boolean.class));
+            } catch (NoSuchFieldException miss) {
+                lastMiss = miss;
+                continue;
+            }
+            if (resolved != null) throw new NoSuchFieldException("ambiguous reviewed fast-forward toggle profile");
+            resolved = candidate;
+        }
+        if (resolved == null) throw lastMiss == null
+                ? new NoSuchFieldException("unsupported fast-forward toggle profile") : lastMiss;
+        return resolved;
     }
 
     /**

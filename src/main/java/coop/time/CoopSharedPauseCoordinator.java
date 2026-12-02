@@ -1,12 +1,16 @@
 package coop.time;
 
+import java.util.LinkedHashMap;
+import java.util.Map;
+
 /**
  * Phase 11: shared pause coordinator. A small, foundational extension of the Phase 7 time lock that
  * lets either player assert a <b>shared</b> pause so both clocks stop together and never desync.
  *
  * <p><b>Authority model.</b> The host is authoritative. It tracks the intents and computes the
  * effective pause as their OR:
- * <pre>effectivePaused = hostPauseIntent || guestKeyPauseIntent || guestScreenPauseIntent || eitherInCombat</pre>
+ * <pre>effectivePaused = hostPauseIntent || hostScreenPauseIntent || anyGuestKeyPause || anyGuestScreenPause || eitherInCombat
+ *                 || reconnectHold || encounterHandoffHold</pre>
  * The host applies {@code effectivePaused} to its own {@code Sector} clock; the value then rides the
  * existing Phase 7 {@code TIME_SNAPSHOT} to the guest, whose clock always follows the host snapshot.
  * The guest never calls {@code setPaused} locally to drive divergence — it only reports its
@@ -40,13 +44,49 @@ package coop.time;
  * interleave around input dispatch.
  */
 public final class CoopSharedPauseCoordinator {
+    /** Maximum hold if an ENGAGE_GUEST handoff never produces a guest screen or battle. */
+    public static final long ENCOUNTER_HANDOFF_HOLD_TIMEOUT_MILLIS = 30_000L;
+
     // ---- Host authority state (also the guest's view of its own reported intents) ----
+    private static final String LEGACY_GUEST_ID = "legacy-guest";
+
+    /** Independent pause intents and sequence watermark for each remote player. */
+    private static final class GuestIntentState {
+        private boolean keyPauseIntent;
+        private boolean screenPauseIntent;
+        private long appliedSeq = Long.MIN_VALUE;
+    }
+
     private boolean hostPauseIntent;
-    private boolean guestKeyPauseIntent;     // guest manual pause — host MAY override
-    private boolean guestScreenPauseIntent;  // guest screen-open pause — host may NOT override
+    // UI auto-pause is transient and must never become a sticky manual host pause.
+    private boolean hostScreenPauseIntent;
+    public synchronized void setHostScreenPauseIntent(boolean paused) { hostScreenPauseIntent = paused; }
+    public synchronized boolean hostScreenPauseIntent() { return hostScreenPauseIntent; }
+    private final Map<String, GuestIntentState> guestIntents = new LinkedHashMap<>();
     private boolean eitherInCombat;
+    private java.util.Set<String> guestsInCombat=java.util.Set.of();
+    /** Combat owns a separate UI: discard the preceding campaign screen/key level, not its sequence watermark. */
+    public synchronized void setGuestsInCombat(java.util.Set<String> players) {
+        for(String player:players)if(!guestsInCombat.contains(player)){
+            GuestIntentState intent=guestIntents.get(normalizePlayerId(player));
+            if(intent!=null){intent.screenPauseIntent=false;intent.keyPauseIntent=false;}
+        }
+        guestsInCombat=java.util.Set.copyOf(players);
+    }
     private boolean reconnectHold;
-    private long appliedGuestSeq = Long.MIN_VALUE;
+
+    /** Temporary host-side clock hold between sending an encounter handoff and observing the guest UI. */
+    private boolean encounterHandoffHold;
+    private boolean encounterHandoffScreenObserved;
+    private long encounterHandoffStartedAtMillis = Long.MIN_VALUE;
+
+    public enum EncounterHandoffRelease {
+        NONE,
+        GUEST_SCREEN_OBSERVED,
+        BATTLE_STARTED,
+        RECONNECT_HOLD_TAKES_OVER,
+        TIMEOUT
+    }
 
     // ---- Guest local outgoing state ----
     private boolean guestScreenLevel;        // current local screen-open state (change-detected)
@@ -79,7 +119,7 @@ public final class CoopSharedPauseCoordinator {
     public synchronized void onHostPauseKey() {
         if (observedPaused) {
             hostPauseIntent = false;
-            guestKeyPauseIntent = false;
+            clearGuestKeyIntents();
         } else {
             hostPauseIntent = true;
         }
@@ -91,8 +131,8 @@ public final class CoopSharedPauseCoordinator {
 
     /**
      * Apply a guest manual (key) pause intent with last-writer-wins debounce: an intent whose
-     * {@code seq} is not strictly greater than the last applied seq is stale and ignored. Returns true
-     * if applied.
+     * {@code seq} is not strictly greater than that sender's last applied seq is stale and ignored.
+     * Returns true if applied.
      *
      * <p><b>Phase 20 M6 latency audit — why this cannot strand the host's clock.</b> The failure this
      * debounce would produce is "the guest unpaused, the host stayed paused" (or the reverse): an
@@ -101,41 +141,84 @@ public final class CoopSharedPauseCoordinator {
      * {@code activeChannel}, JSON-line framed, and the pump drains that channel in arrival order —
      * so at 200 ms RTT with 2% loss the loss becomes a retransmit, i.e. <em>delay</em>, and delay
      * cannot reorder a byte stream. The guest stamps every intent from one monotonic
-     * {@link #nextLocalSeq()} counter shared by both sources, so seqs arrive strictly increasing and
-     * <em>every</em> intent is applied; the debounce never actually discards anything in production.
+     * {@link #nextLocalSeq()} counter shared by both sources, so seqs from one sender arrive strictly
+     * increasing and <em>every</em> intent is applied; the debounce never actually discards anything
+     * in production.
      * It is kept as the guard for the one case that can go backwards — a resumed session whose peer is
-     * a fresh process counting from zero, which {@link #resetGuestIntentWatermark()} handles — and for
-     * any future carriage that is not a single ordered stream.
+     * a fresh process counting from zero, which {@link #resetGuestIntentWatermark(String)} handles —
+     * and for any future carriage that is not a single ordered stream.
      *
      * <p>The two sources sharing one watermark is safe for the same reason: they also share the
      * sender's counter, so a SCREEN intent can never carry a seq that makes a later KEY intent look
      * stale.
      */
     public synchronized boolean applyGuestKeyPauseIntent(boolean paused, long seq) {
-        if (seq <= appliedGuestSeq) {
+        return applyGuestKeyPauseIntent(LEGACY_GUEST_ID, paused, seq);
+    }
+
+    /**
+     * Applies a key-pause intent for one sender. Each player has an independent sequence watermark,
+     * so a newly joined or reconnected peer starting at a low sequence cannot be mistaken for stale
+     * traffic from another player's stream.
+     */
+    public synchronized boolean applyGuestKeyPauseIntent(String playerId, boolean paused, long seq) {
+        GuestIntentState intent = guestIntentFor(playerId);
+        if (seq <= intent.appliedSeq) {
             return false;
         }
-        appliedGuestSeq = seq;
-        guestKeyPauseIntent = paused;
+        intent.appliedSeq = seq;
+        intent.keyPauseIntent = paused && !guestsInCombat.contains(normalizePlayerId(playerId));
         return true;
     }
 
-    /** Apply a guest screen-open pause intent with the same last-writer-wins debounce. */
+    /** Apply a guest screen-open pause intent with the same per-sender last-writer-wins debounce. */
     public synchronized boolean applyGuestScreenPauseIntent(boolean paused, long seq) {
-        if (seq <= appliedGuestSeq) {
+        return applyGuestScreenPauseIntent(LEGACY_GUEST_ID, paused, seq);
+    }
+
+    public synchronized boolean applyGuestScreenPauseIntent(String playerId, boolean paused, long seq) {
+        GuestIntentState intent = guestIntentFor(playerId);
+        if (seq <= intent.appliedSeq) {
             return false;
         }
-        appliedGuestSeq = seq;
-        guestScreenPauseIntent = paused;
+        intent.appliedSeq = seq;
+        intent.screenPauseIntent = paused && !guestsInCombat.contains(normalizePlayerId(playerId));
+        if (intent.screenPauseIntent && encounterHandoffHold) {
+            encounterHandoffScreenObserved = true;
+        }
         return true;
     }
 
+    /** True if any remote player currently asserts a manual pause. */
     public synchronized boolean guestKeyPauseIntent() {
-        return guestKeyPauseIntent;
+        for (var entry : guestIntents.entrySet()) {
+            GuestIntentState intent=entry.getValue();
+            if (intent.keyPauseIntent && !guestsInCombat.contains(entry.getKey())) {
+                return true;
+            }
+        }
+        return false;
     }
 
+    /** True if any remote player currently holds a screen-open pause. */
     public synchronized boolean guestScreenPauseIntent() {
-        return guestScreenPauseIntent;
+        for (var entry : guestIntents.entrySet()) {
+            GuestIntentState intent=entry.getValue();
+            if (intent.screenPauseIntent && !guestsInCombat.contains(entry.getKey())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public synchronized boolean guestKeyPauseIntent(String playerId) {
+        GuestIntentState intent = guestIntents.get(normalizePlayerId(playerId));
+        return intent != null && intent.keyPauseIntent;
+    }
+
+    public synchronized boolean guestScreenPauseIntent(String playerId) {
+        GuestIntentState intent = guestIntents.get(normalizePlayerId(playerId));
+        return intent != null && intent.screenPauseIntent;
     }
 
     /**
@@ -149,18 +232,58 @@ public final class CoopSharedPauseCoordinator {
      * ignoring the guest's pause key and screen opens for the first several presses, with nothing in
      * the log to say why.
      *
-     * <p>Safe to do unconditionally at resume: the socket that could have carried an older intent is
-     * gone with the old connection, so there is nothing in flight for the watermark to protect
-     * against. The intents themselves are deliberately left alone — the world's pause state must
-     * survive the outage, only the sequencing does not.
+     * <p>Use the player-specific overload when a host accepts a returning guest. The no-argument
+     * overload remains for legacy callers that truly reset the whole session. The intent values are
+     * deliberately left alone — the world's pause state must survive the outage, only sequencing does
+     * not.
      */
     public synchronized void resetGuestIntentWatermark() {
-        appliedGuestSeq = Long.MIN_VALUE;
+        for (GuestIntentState intent : guestIntents.values()) {
+            intent.appliedSeq = Long.MIN_VALUE;
+        }
     }
 
-    /** Host override: force-clear the guest's manual (key) pause only; never the screen pause. */
+    /** Reset only the returning player's watermark; other players' in-flight ordering is untouched. */
+    public synchronized void resetGuestIntentWatermark(String playerId) {
+        GuestIntentState intent = guestIntents.get(normalizePlayerId(playerId));
+        if (intent != null) {
+            intent.appliedSeq = Long.MIN_VALUE;
+        }
+    }
+
+    /** Host override: force-clear every guest's manual pause only; screen pauses remain authoritative. */
     public synchronized void forceClearGuestKeyPauseIntent() {
-        guestKeyPauseIntent = false;
+        clearGuestKeyIntents();
+    }
+
+    /** Clear one player's manual pause without affecting other players' intent. */
+    public synchronized void forceClearGuestKeyPauseIntent(String playerId) {
+        GuestIntentState intent = guestIntents.get(normalizePlayerId(playerId));
+        if (intent != null) {
+            intent.keyPauseIntent = false;
+        }
+    }
+
+    /** Remove one peer's intent after its membership ends; unrelated peers keep their pause state. */
+    public synchronized boolean removeGuestIntent(String playerId) {
+        return guestIntents.remove(normalizePlayerId(playerId)) != null;
+    }
+
+    private GuestIntentState guestIntentFor(String playerId) {
+        return guestIntents.computeIfAbsent(normalizePlayerId(playerId), ignored -> new GuestIntentState());
+    }
+
+    private void clearGuestKeyIntents() {
+        for (GuestIntentState intent : guestIntents.values()) {
+            intent.keyPauseIntent = false;
+        }
+    }
+
+    private static String normalizePlayerId(String playerId) {
+        if (playerId == null || playerId.trim().isEmpty()) {
+            throw new IllegalArgumentException("playerId must not be blank");
+        }
+        return playerId.trim();
     }
 
     /** Phase 14 hook: combat start/end. */
@@ -186,10 +309,86 @@ public final class CoopSharedPauseCoordinator {
         return reconnectHold;
     }
 
+    /**
+     * Starts a short host-side pause immediately when an ENGAGE_GUEST handoff is sent. This closes
+     * the interval between the host sending the request and receiving the guest's blocking-screen
+     * pause intent. The clock hold is transferred to that screen (or to the combat/reconnect intent)
+     * once observed; it has a timeout so a lost handoff cannot freeze the campaign forever.
+     */
+    /**
+     * Begins the temporary encounter hold while preserving a campaign pause already visible in the
+     * engine but not represented by any coordinator intent. The existing effective state must be
+     * sampled before installing the new hold, otherwise the hold masks the external pause.
+     *
+     * @return true when a pre-existing unrepresented pause was latched as host intent
+     */
+    public synchronized boolean beginEncounterHandoffHold(boolean campaignWasPaused, long nowMillis) {
+        boolean previouslyEffectivelyPaused = effectivePaused();
+        setEncounterHandoffHold(true, nowMillis);
+        boolean capturedExternalPause = campaignWasPaused && !previouslyEffectivelyPaused;
+        if (capturedExternalPause) {
+            hostPauseIntent = true;
+        }
+        return capturedExternalPause;
+    }
+
+    /** Low-level setter, primarily used for state transitions and focused tests. */
+    public synchronized void setEncounterHandoffHold(boolean held, long nowMillis) {
+        if (!held) {
+            clearEncounterHandoffHold();
+            return;
+        }
+        if (!encounterHandoffHold) {
+            encounterHandoffStartedAtMillis = nowMillis;
+            encounterHandoffScreenObserved = guestScreenPauseIntent();
+        }
+        encounterHandoffHold = true;
+    }
+
+    public synchronized boolean encounterHandoffHold() {
+        return encounterHandoffHold;
+    }
+
+    /**
+     * Transfer or expire the handoff hold. Caller supplies the deadline so tests and the pump use
+     * the same deterministic state transition. A screen-open edge is remembered even if open+close
+     * arrive before this method runs, avoiding an unnecessary timeout after a declined encounter.
+     */
+    public synchronized EncounterHandoffRelease advanceEncounterHandoffHold(long nowMillis,
+                                                                             long timeoutMillis) {
+        if (!encounterHandoffHold) {
+            return EncounterHandoffRelease.NONE;
+        }
+        if (encounterHandoffScreenObserved) {
+            clearEncounterHandoffHold();
+            return EncounterHandoffRelease.GUEST_SCREEN_OBSERVED;
+        }
+        if (eitherInCombat) {
+            clearEncounterHandoffHold();
+            return EncounterHandoffRelease.BATTLE_STARTED;
+        }
+        if (reconnectHold) {
+            clearEncounterHandoffHold();
+            return EncounterHandoffRelease.RECONNECT_HOLD_TAKES_OVER;
+        }
+        if (timeoutMillis >= 0L && nowMillis >= encounterHandoffStartedAtMillis
+                && nowMillis - encounterHandoffStartedAtMillis >= timeoutMillis) {
+            clearEncounterHandoffHold();
+            return EncounterHandoffRelease.TIMEOUT;
+        }
+        return EncounterHandoffRelease.NONE;
+    }
+
+    private void clearEncounterHandoffHold() {
+        encounterHandoffHold = false;
+        encounterHandoffScreenObserved = false;
+        encounterHandoffStartedAtMillis = Long.MIN_VALUE;
+    }
+
     /** The host-authoritative effective pause: the OR of all intents. */
     public synchronized boolean effectivePaused() {
-        return hostPauseIntent || guestKeyPauseIntent || guestScreenPauseIntent || eitherInCombat
-                || reconnectHold;
+        return hostPauseIntent || hostScreenPauseIntent || guestKeyPauseIntent() || guestScreenPauseIntent() || eitherInCombat
+                || reconnectHold || encounterHandoffHold;
     }
 
     /* ===================== Guest side ===================== */
@@ -247,12 +446,13 @@ public final class CoopSharedPauseCoordinator {
 
     /** Clear all transient intent state on session end so nothing leaks across sessions. */
     public synchronized void reset() {
+        guestsInCombat=java.util.Set.of();
         hostPauseIntent = false;
-        guestKeyPauseIntent = false;
-        guestScreenPauseIntent = false;
+        hostScreenPauseIntent = false;
+        guestIntents.clear();
         eitherInCombat = false;
         reconnectHold = false;
-        appliedGuestSeq = Long.MIN_VALUE;
+        clearEncounterHandoffHold();
         guestScreenLevel = false;
         pendingGuestKeyPress = false;
         localSeqCounter = 0L;

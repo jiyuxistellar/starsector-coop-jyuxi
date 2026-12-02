@@ -44,14 +44,10 @@ import java.util.Objects;
  *       slower source of truth for state that already self-heals in 100 ms.</li>
  * </ul>
  *
- * <h2>Why survivors carry ships and not ship ids</h2>
- * A guest mirror's {@code FleetMemberAPI}s are minted locally by
- * {@code CoopFleetMirror.addMirrorMember}, so their {@code fleetMemberId}s mean nothing to the host.
- * Survivors therefore travel as the {@link CoopFleetSnapshot.Member} records the shared capture
- * produces, and {@code CoopBattleResultReconciler} matches them against the host's real roster by
- * <em>variant multiset</em> (falling back to hull id). Which particular Wolf died does not matter;
- * how many of them are left does. {@code fleetMemberId} rides along unused so the encoding stays the
- * same shape as every other roster payload.
+ * <h2>Survivor identity</h2>
+ * A guest mirror can translate its locally created member IDs back to the original host IDs.
+ * When every survivor has a known original ID, reconciliation keeps those exact ships.
+ * Legacy and incomplete mirror rosters continue to match by variant or hull.
  *
  * <p><b>Delimited body, no arrays.</b> Same constraint and same shape as {@link CoopBattleStatus}:
  * the flat {@link coop.net.CoopMessages} envelope parser has no JSON arrays, so the lists ride as one
@@ -71,7 +67,12 @@ public record CoopBattleResult(String battleId, String engagingPlayerId, String 
      * An empty {@code members} list means the fleet is effectively dead and the reconciler treats it
      * as destroyed — an escape/disengage that left it damaged but crewed is the normal case.
      */
-    public record SurvivingFleet(String coopFleetId, List<CoopFleetSnapshot.Member> members) {
+    public record SurvivingFleet(String coopFleetId, List<CoopFleetSnapshot.Member> members,
+                                 boolean hostMemberIds) {
+        public SurvivingFleet(String coopFleetId, List<CoopFleetSnapshot.Member> members) {
+            this(coopFleetId, members, false);
+        }
+
         public SurvivingFleet {
             coopFleetId = CoopDelimited.normalize(coopFleetId);
             members = members == null ? List.of() : Collections.unmodifiableList(new ArrayList<>(members));
@@ -125,7 +126,8 @@ public record CoopBattleResult(String battleId, String engagingPlayerId, String 
             lines.add(DESTROYED_TOKEN + FIELD_SEPARATOR + CoopDelimited.field(id));
         }
         for (SurvivingFleet fleet : survivingFleets) {
-            lines.add(FLEET_TOKEN + FIELD_SEPARATOR + CoopDelimited.field(fleet.coopFleetId()));
+            lines.add(FLEET_TOKEN + FIELD_SEPARATOR + CoopDelimited.field(fleet.coopFleetId())
+                    + (fleet.hostMemberIds() ? FIELD_SEPARATOR + "host" : ""));
             for (CoopFleetSnapshot.Member member : fleet.members()) {
                 lines.add(MEMBER_TOKEN
                         + FIELD_SEPARATOR + CoopDelimited.field(member.fleetMemberId())
@@ -148,6 +150,7 @@ public record CoopBattleResult(String battleId, String engagingPlayerId, String 
         List<SurvivingFleet> survivors = new ArrayList<>();
         String currentFleetId = null;
         List<CoopFleetSnapshot.Member> currentMembers = null;
+        boolean hostMemberIds = false;
         for (String line : body.split(RECORD_SEPARATOR, -1)) {
             if (line.isEmpty()) {
                 continue;
@@ -158,9 +161,10 @@ public record CoopBattleResult(String battleId, String engagingPlayerId, String 
                 destroyed.add(fields.size() > 1 ? fields.get(1) : "");
             } else if (FLEET_TOKEN.equals(token)) {
                 if (currentFleetId != null) {
-                    survivors.add(new SurvivingFleet(currentFleetId, currentMembers));
+                    survivors.add(new SurvivingFleet(currentFleetId, currentMembers, hostMemberIds));
                 }
                 currentFleetId = fields.size() > 1 ? fields.get(1) : "";
+                hostMemberIds = fields.size() > 2 && fields.get(2).equals("host");
                 currentMembers = new ArrayList<>();
             } else if (MEMBER_TOKEN.equals(token)) {
                 if (currentMembers == null) {
@@ -179,7 +183,7 @@ public record CoopBattleResult(String battleId, String engagingPlayerId, String 
             // Any other token is a record type this build does not know: ignore it.
         }
         if (currentFleetId != null) {
-            survivors.add(new SurvivingFleet(currentFleetId, currentMembers));
+            survivors.add(new SurvivingFleet(currentFleetId, currentMembers, hostMemberIds));
         }
         return new CoopBattleResult(battleId, engagingPlayerId, outcome, engagingFleetSize,
                 destroyed, survivors);

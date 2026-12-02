@@ -271,10 +271,10 @@ public final class CoopStorageUnlockSync {
             @Override
             public MarketAPI findMarket(String marketId) {
                 SectorAPI sector = Global.getSector();
-                if (sector == null || sector.getEconomy() == null || marketId == null) {
+                if (sector == null || marketId == null) {
                     return null;
                 }
-                return sector.getEconomy().getMarket(marketId);
+                return CoopMarketLookup.find(sector,marketId);
             }
 
             @Override

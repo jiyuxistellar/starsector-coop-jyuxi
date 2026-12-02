@@ -714,8 +714,12 @@ public final class CoopLinkQuality {
      */
     public DeathVerdict evaluateLinkDeath(long nowMillis, boolean peerInCombat,
                                           long lastSaveCheckpointMillis) {
-        long tcpSilence = tcpSilenceMillis(nowMillis);
-        long udpSilence = udpSilenceMillis(nowMillis);
+        return evaluateLinkDeath(nowMillis, peerInCombat, lastSaveCheckpointMillis,
+                tcpSilenceMillis(nowMillis), udpSilenceMillis(nowMillis));
+    }
+
+    DeathVerdict evaluateLinkDeath(long nowMillis, boolean peerInCombat, long lastSaveCheckpointMillis,
+                                   long tcpSilence, long udpSilence) {
         boolean recentSave = lastSaveCheckpointMillis > 0L
                 && nowMillis - lastSaveCheckpointMillis <= DEATH_SAVE_EXEMPT_MILLIS;
         boolean localStalled = localStallSeen

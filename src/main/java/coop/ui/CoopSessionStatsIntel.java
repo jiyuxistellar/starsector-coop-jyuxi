@@ -73,7 +73,7 @@ import java.util.function.Supplier;
 public class CoopSessionStatsIntel extends BaseIntelPlugin implements CoopIntelFacts {
 
     /** The entry's title, and its sort string. Sorts after "Coop Session" in the same bucket. */
-    public static final String NAME = "Coop Stats";
+    public static final String NAME = "联机统计";
 
     /** Sector-memory key holding the pin state across the remove/recreate cycle. */
     public static final String PIN_MEMORY_KEY = "$coopStatsPinned";
@@ -82,7 +82,7 @@ public class CoopSessionStatsIntel extends BaseIntelPlugin implements CoopIntelF
     public static final Object BUTTON_REFRESH = new Object();
 
     /** Rendered instead of the page when anything at all goes wrong building it. */
-    static final String UNAVAILABLE_LINE = "Coop session statistics are unavailable.";
+    static final String UNAVAILABLE_LINE = "暂时无法读取联机统计数据。";
 
     /** Log-once guard for a broken render. Static: one warning per process, not one per open. */
     private static boolean renderFailureLogged;
@@ -366,8 +366,8 @@ public class CoopSessionStatsIntel extends BaseIntelPlugin implements CoopIntelF
         if (stats == null || stats.isEmpty()) {
             return CoopSessionStatsView.NO_DATA_LINE;
         }
-        return "Day " + CoopSessionStatsView.formatDays(stats.daysElapsed())
-                + ", flown together " + CoopSessionStatsView.formatDuration(
+        return "第 " + CoopSessionStatsView.formatDays(stats.daysElapsed())
+                + " 天，共同飞行 " + CoopSessionStatsView.formatDuration(
                         stats.timeFlownTogetherSeconds());
     }
 
@@ -420,7 +420,7 @@ public class CoopSessionStatsIntel extends BaseIntelPlugin implements CoopIntelF
             return;
         }
 
-        info.addSectionHeading("This session", Alignment.MID, 12f);
+        info.addSectionHeading("本次联机", Alignment.MID, 12f);
         float pad = 6f;
         for (String line : view.headline()) {
             info.addPara(line, highlight, pad);
@@ -436,10 +436,10 @@ public class CoopSessionStatsIntel extends BaseIntelPlugin implements CoopIntelF
 
     private void renderCards(TooltipMakerAPI info, CoopSessionStatsView view, Color gray,
                             Color highlight) {
-        info.addSectionHeading("Records", Alignment.MID, 12f);
+        info.addSectionHeading("记录", Alignment.MID, 12f);
         List<CoopSessionStatsView.Card> cards = view.cards();
         if (cards.isEmpty()) {
-            info.addPara("Nothing has run long enough to be a record yet.", gray, 6f);
+            info.addPara("目前还没有达到纪录的数据。", gray, 6f);
             return;
         }
         float pad = 6f;
@@ -510,7 +510,7 @@ public class CoopSessionStatsIntel extends BaseIntelPlugin implements CoopIntelF
     }
 
     private void renderLedger(TooltipMakerAPI info, CoopSessionStatsView view, Color gray) {
-        info.addSectionHeading("Hulls lost", Alignment.MID, 12f);
+        info.addSectionHeading("损失舰船", Alignment.MID, 12f);
         float pad = 6f;
         for (String line : view.ledger()) {
             info.addPara(BULLET + line, gray, pad);
@@ -519,7 +519,7 @@ public class CoopSessionStatsIntel extends BaseIntelPlugin implements CoopIntelF
     }
 
     private void renderFooter(TooltipMakerAPI info, CoopSessionStatsView view, Color gray) {
-        info.addSectionHeading("How these are counted", Alignment.MID, 12f);
+        info.addSectionHeading("统计方式说明", Alignment.MID, 12f);
         float pad = 6f;
         for (String line : view.footer()) {
             info.addPara(line, gray, pad);
@@ -537,7 +537,7 @@ public class CoopSessionStatsIntel extends BaseIntelPlugin implements CoopIntelF
         try {
             // No keyboard shortcut: the intel screen already binds most letters, and a page whose
             // only action is "draw the same thing again" is not worth a collision.
-            ButtonAPI button = info.addButton("Refresh", BUTTON_REFRESH,
+            ButtonAPI button = info.addButton("刷新", BUTTON_REFRESH,
                     Misc.getBasePlayerColor(), Misc.getDarkPlayerColor(),
                     Math.max(80f, Math.min(width, 200f)), 20f, 20f);
             if (button == null) {

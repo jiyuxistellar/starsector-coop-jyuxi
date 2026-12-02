@@ -1,5 +1,7 @@
 package coop.launcher;
 
+import coop.diagnostics.CoopReportNames;
+
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
@@ -8,6 +10,10 @@ import java.io.InputStreamReader;
 import java.io.BufferedReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.StandardOpenOption;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
@@ -15,9 +21,12 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
 import java.util.function.LongSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -30,12 +39,8 @@ import org.json.JSONObject;
  * Packs one zip with everything a co-op bug report needs, so the player does not have to know which
  * of nine files under two folders the answer is in.
  *
- * <p>Two things get edited on the way in and nothing else does: {@code coop.password} is blanked in
- * the packed copy of the settings file, and any {@code -Dcoop.password=} token is dropped from the
- * packed copy of {@code vmparams}. Both edits are noted in {@code report.txt}, because a player who
- * is about to post an archive in public should be able to see what was taken out of it. Everything
- * else - the logs above all - is packed byte for byte; a report that has been tidied up is a report
- * that no longer shows the bug.
+ * <p>The archive redacts known credentials in logs, blanks the lobby password in the settings
+ * copy, and removes the password option from the packed copy of {@code vmparams}.
  *
  * <p><b>Those two files fail closed.</b> Either the edit is proven to have worked - the blanked
  * settings file is re-parsed and asserted to hold no password, the scrubbed {@code vmparams} is
@@ -50,9 +55,8 @@ import org.json.JSONObject;
  * design. That is said out loud in the status pane rather than scrubbed: the address is the single
  * most useful line in a connectivity report.
  *
- * <p>Logs are streamed in 64 KB chunks and opened with shared access, so a 50 MB
- * {@code starsector.log} that the running game is still writing to packs without either loading it
- * whole or locking the game out of it.
+ * <p>Log entries are streamed from the length captured when each source is opened. The exporter
+ * can read the available part of a running game's log while keeping memory proportional to a line.
  */
 public final class CoopBugReport {
 
@@ -65,7 +69,6 @@ public final class CoopBugReport {
     /** The two files the engine writes last when it saves, and so the two worth timing. */
     static final List<String> SAVE_MARKER_FILES = List.of("descriptor.xml", "campaign.xml");
 
-    private static final DateTimeFormatter STAMP = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss");
     private static final DateTimeFormatter HUMAN_TIME =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
 
@@ -112,7 +115,7 @@ public final class CoopBugReport {
     private CoopBugReport() {
     }
 
-    /** Writes the report to the desktop (or the install root) using the wall clock. */
+    /** Writes the report directly to the OS Desktop using the wall clock. */
     public static Result write(CoopInstallLayout layout, String role, boolean includeSave)
             throws IOException {
         return write(layout, role, includeSave, defaultOutputFolder(layout),
@@ -129,9 +132,8 @@ public final class CoopBugReport {
         Objects.requireNonNull(outputFolder, "outputFolder");
         long now = clock.getAsLong();
         String roleTag = roleTag(role);
-        String stamp = LocalDateTime.ofInstant(Instant.ofEpochMilli(now), ZoneId.systemDefault())
-                .format(STAMP);
-        File zipFile = new File(outputFolder, "coop-report-" + roleTag + "-" + stamp + ".zip");
+        String installedVersion = CoopInstallCheck.readJarAttribute(layout.coopJar(),
+                "Implementation-Version");
 
         List<Planned> planned = new ArrayList<>();
         List<String> missing = new ArrayList<>();
@@ -139,9 +141,17 @@ public final class CoopBugReport {
 
         String modFolder = "mods/" + layout.modRoot().getName() + "/";
 
-        plainFile(planned, missing, "starsector-core/starsector.log", layout.starsectorLog());
-        plainFile(planned, missing, "starsector-core/starsector.log.1", rolledLog(layout));
-        plainFile(planned, missing, modFolder + "coop-launcher.log", layout.launcherLog());
+        Map<String, Path> logFiles = new LinkedHashMap<>();
+        logFiles.put("starsector-core/starsector.log", layout.starsectorLog().toPath());
+        logFiles.put("starsector-core/starsector.log.1", rolledLog(layout).toPath());
+        logFiles.put(modFolder + "coop-launcher.log", layout.launcherLog().toPath());
+        Path console = layout.installRoot().toPath().resolve("browser-game-output.log");
+        if (Files.isRegularFile(console, LinkOption.NOFOLLOW_LINKS)) {
+            logFiles.put("browser-game-output.log", console);
+        }
+        for (String name : List.of(coop.util.CoopPerformanceHistory.CURRENT, coop.util.CoopPerformanceHistory.PREVIOUS)) {
+            logFiles.put("starsector-core/" + name, layout.starsectorCore().toPath().resolve(name));
+        }
         plainFile(planned, missing, modFolder + "mod_info.json", layout.modInfo());
         plainFile(planned, missing, "mods/enabled_mods.json", layout.enabledMods());
 
@@ -171,17 +181,44 @@ public final class CoopBugReport {
         }
 
         Doctor doctor = readDoctor(layout);
-        byte[] report = reportText(layout, roleTag, now, planned, missing, notes, doctor, save,
-                includeSave, saveInFlight).getBytes(StandardCharsets.UTF_8);
 
         List<String> entries = new ArrayList<>();
-        entries.add("report.txt");
-        File parent = zipFile.getParentFile();
-        if (parent != null) {
-            parent.mkdirs();
+        Files.createDirectories(outputFolder.toPath());
+        File zipFile;
+        java.io.OutputStream archiveOutput;
+        while (true) {
+            zipFile = new File(outputFolder, CoopReportNames.filename(roleTag, installedVersion,
+                    Instant.ofEpochMilli(now), ZoneId.systemDefault(),
+                    UUID.randomUUID().toString().replace("-", "").substring(0, 12)));
+            try {
+                archiveOutput = Files.newOutputStream(zipFile.toPath(),
+                        StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+                break;
+            } catch (FileAlreadyExistsException collision) {
+                // Concurrent exports must not overwrite an existing report.
+            }
         }
-        try (ZipOutputStream zip = new ZipOutputStream(Files.newOutputStream(zipFile.toPath()))) {
-            writeEntry(zip, "report.txt", report, now);
+        try (ZipOutputStream zip = new ZipOutputStream(archiveOutput)) {
+            var logExport = new CoopReportLog(optionsPassword);
+            Map<String, Long> logSizes = new LinkedHashMap<>();
+            List<String> logRanges = new ArrayList<>();
+            for (var source : logFiles.entrySet()) {
+                String entry = source.getKey();
+                var range = logExport.pack(zip, entry, source.getValue());
+                if (range == null) {
+                    missing.add(entry);
+                } else {
+                    entries.add(entry);
+                    logSizes.put(entry, range.endByte());
+                    logRanges.add(range.json(entry));
+                }
+            }
+            planned.add(new Planned("logs/export-ranges.json", null,
+                    CoopReportLog.formatRanges(logRanges).getBytes(StandardCharsets.UTF_8)));
+            String report = reportText(layout, roleTag, now, planned, logSizes, missing, notes,
+                    doctor, save, includeSave, saveInFlight);
+            writeEntry(zip, "report.txt", logExport.redact(report).getBytes(StandardCharsets.UTF_8), now);
+            entries.add("report.txt");
             for (Planned item : planned) {
                 if (item.bytes() != null) {
                     writeEntry(zip, item.entry(), item.bytes(), now);
@@ -190,28 +227,23 @@ public final class CoopBugReport {
                 }
                 entries.add(item.entry());
             }
+        } catch (IOException | RuntimeException failure) {
+            try { Files.deleteIfExists(zipFile.toPath()); }
+            catch (IOException cleanupFailure) { failure.addSuppressed(cleanupFailure); }
+            throw failure;
         }
         return new Result(zipFile, entries, missing, notes, saveInFlight);
     }
 
     // ---- the folder the zip lands in --------------------------------------------------------
 
-    /** The player's desktop when there is one, otherwise the install root. */
-    static File defaultOutputFolder(CoopInstallLayout layout) {
-        String home = System.getProperty("user.home", "");
-        if (!home.isEmpty()) {
-            File desktop = new File(home, "Desktop");
-            if (desktop.isDirectory()) {
-                return desktop;
-            }
-        }
-        return layout.installRoot();
+    /** Physical OS Desktop, including Windows redirection; unavailable Desktop is an explicit failure. */
+    static File defaultOutputFolder(CoopInstallLayout layout) throws IOException {
+        return coop.diagnostics.CoopDesktopDirectory.directory().toFile();
     }
 
     static String roleTag(String role) {
-        String trimmed = role == null ? "" : role.trim().toLowerCase(Locale.ROOT)
-                .replaceAll("[^a-z0-9]", "");
-        return trimmed.isEmpty() ? "unknown" : trimmed;
+        return CoopReportNames.role(role);
     }
 
     // ---- scrubbing ---------------------------------------------------------------------------
@@ -467,7 +499,8 @@ public final class CoopBugReport {
                 }
                 closeBlock();
             }
-            if (line.contains(CoopLogTail.DOCTOR_HEADER)) {
+            if (line.contains(CoopLogTail.DOCTOR_HEADER)
+                    || line.contains(CoopLogTail.LEGACY_DOCTOR_HEADER)) {
                 current = new ArrayList<>();
                 current.add(line);
             }
@@ -500,7 +533,7 @@ public final class CoopBugReport {
     // ---- report.txt ----------------------------------------------------------------------------
 
     private static String reportText(CoopInstallLayout layout, String roleTag, long now,
-                                     List<Planned> planned, List<String> missing,
+                                     List<Planned> planned, Map<String, Long> logSizes, List<String> missing,
                                      List<String> notes, Doctor doctor, File save,
                                      boolean includeSave, boolean saveInFlight) {
         StringBuilder text = new StringBuilder();
@@ -509,6 +542,7 @@ public final class CoopBugReport {
         line(text, "Written", LocalDateTime.ofInstant(Instant.ofEpochMilli(now),
                 ZoneId.systemDefault()).format(HUMAN_TIME));
         line(text, "Role", roleTag);
+        line(text, "Role source", "launcher selection (not a verified live game session)");
         String modVersion = CoopInstallCheck.readJarAttribute(layout.coopJar(),
                 "Implementation-Version");
         String modCommit = CoopInstallCheck.readJarAttribute(layout.coopJar(), "Coop-Git-Commit");
@@ -557,6 +591,9 @@ public final class CoopBugReport {
         }
 
         text.append("\r\nFiles packed\r\n");
+        for (var log : logSizes.entrySet()) {
+            text.append("  ").append(log.getKey()).append("  ").append(log.getValue()).append(" source bytes\r\n");
+        }
         for (Planned item : planned) {
             long size = item.bytes() != null ? item.bytes().length : item.source().length();
             text.append("  ").append(item.entry()).append("  ").append(size).append(" bytes\r\n");

@@ -23,6 +23,11 @@ public interface CoopNpcMirror {
     default void advanceMotion(double cursorSeconds) {
     }
 
+    /** Compatible extension: local dt must not include a sender-clock re-seat. */
+    default void advanceMotion(double cursorSeconds, double gameDtSeconds) {
+        advanceMotion(cursorSeconds);
+    }
+
     /**
      * Re-asserts the mirror's per-frame engagement shield ({@code setNoEngaging}), which is what keeps
      * it out of engine-formed battles — the driving paths never touch it, so this pass is the whole
@@ -60,6 +65,11 @@ public interface CoopNpcMirror {
      */
     default boolean isMirrorFleet(Object candidate) {
         return false;
+    }
+
+    /** Original host member ID of a ship created by this NPC mirror. */
+    default String hostMemberId(String engineMemberId) {
+        return "";
     }
 
     /** Removes the mirror fleet from the world. Idempotent. */

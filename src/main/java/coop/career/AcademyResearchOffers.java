@@ -1,0 +1,134 @@
+package coop.career;
+
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
+
+import com.fs.starfarer.api.Global;
+import com.fs.starfarer.api.campaign.CampaignFleetAPI;
+import com.fs.starfarer.api.campaign.SectorAPI;
+import com.fs.starfarer.api.campaign.rules.MemKeys;
+import com.fs.starfarer.api.characters.PersonAPI;
+import com.fs.starfarer.api.impl.campaign.ids.People;
+import com.fs.starfarer.api.impl.campaign.missions.academy.GADeliverVIP;
+import com.fs.starfarer.api.impl.campaign.missions.academy.GADerelictArtifact;
+import com.fs.starfarer.api.impl.campaign.missions.academy.GAProbePackage;
+import com.fs.starfarer.api.impl.campaign.missions.hub.BaseHubMission;
+import com.fs.starfarer.api.impl.campaign.missions.hub.BaseMissionHub;
+import com.fs.starfarer.api.impl.campaign.missions.hub.HubMission;
+
+/** The officer's own native offers retain their stock eligibility, generation and cooldown. */
+final class AcademyResearchOffers {
+    static final String REQUEST = "academy.research.request";
+    static final String OFFER = "academy.research.offer.";
+    static final String REFRESH = "RESEARCH_OFFERS";
+    static final String ACCEPT = "ACCEPT_RESEARCH";
+
+    private record Contact(PersonAPI officer, BaseMissionHub hub) {}
+    private final SectorAPI sector;
+    private final Map<HubMission, String> identities = new IdentityHashMap<>();
+
+    AcademyResearchOffers(SectorAPI sector) {
+        this.sector = sector;
+    }
+
+    List<CareerBoard.Card> cards(String player, CampaignFleetAPI actor) {
+        var contact = contact(actor);
+        if (contact == null) return List.of();
+        var nativeOffers = nativeOffers(contact);
+        var offered = available(nativeOffers);
+        identities.keySet().retainAll(nativeOffers);
+        String market = contact.officer().getMarket().getId();
+        if (offered.isEmpty() && canRefresh(contact)) {
+            return List.of(CareerBoard.Card.of(REQUEST, 2, "塞贝斯蒂安的研究委托", "查询银河学院当前的原生研究委托",
+                    player, market, "可查询", Long.toString(BaseMissionHub.getLastOpenedTimestamp(contact.officer())),
+                    List.of(new CareerBoard.Choice(REFRESH, "询问当前委托"))));
+        }
+        return offered.stream().map(mission -> {
+            String title = mission instanceof GADeliverVIP ? "贵宾运输"
+                    : mission instanceof GADerelictArtifact ? "废船物件回收"
+                    : mission instanceof GAProbePackage ? "回收探测器仪器包" : "取得遗迹数据";
+            var key = OFFER + identities.computeIfAbsent(mission, unused -> UUID.randomUUID().toString());
+            int reward = ((BaseHubMission) mission).getCreditsReward();
+            return CareerBoard.Card.of(key, 2, title, "原生报酬 " + reward + " 信用点",
+                    "", market, "可接取", mission.getMissionId(),
+                    List.of(new CareerBoard.Choice(ACCEPT, "接取这份委托")));
+        }).toList();
+    }
+
+    boolean refresh(CampaignFleetAPI actor) {
+        var contact = contact(actor);
+        if (contact == null || !canRefresh(contact)) return false;
+        BaseMissionHub.setDaysSinceLastOpened(contact.officer());
+        contact.hub().updateOfferedMissions(null, Map.of(MemKeys.LOCAL, Global.getFactory().createMemory()));
+        return true;
+    }
+
+    BaseHubMission accept(CareerBoard.Card card, CampaignFleetAPI actor, String player) {
+        var contact = contact(actor);
+        if (contact == null) return null;
+        for (HubMission entry : available(nativeOffers(contact))) {
+            String id = identities.get(entry);
+            if (id == null || !card.id().equals(OFFER + id)) continue;
+            if (entry instanceof GADeliverVIP vip && CoopKallichorePatrol.mirror(player) == actor) {
+                CoopAcademyVipAmbush.bind(vip, player);
+            }
+            if (entry instanceof GAProbePackage probe && CoopKallichorePatrol.mirror(player) == actor) {
+                CoopAcademyProbePather.bind(probe, player);
+            }
+            if (entry instanceof CoopAcademyRuinsMission ruins) {
+                ruins.bindPirateRange(CoopKallichorePatrol.mirror(player) == actor ? player : null);
+            }
+            // Native accept updates both timed and recently-accepted cooldown trackers.
+            contact.hub().accept(null, Map.of(MemKeys.LOCAL, Global.getFactory().createMemory()), entry.getMissionId());
+            if (!(entry instanceof BaseHubMission mission) || mission.getCurrentStage() == null
+                    || nativeOffers(contact).contains(entry)) {
+                throw new IllegalStateException("Native Academy research acceptance not confirmed");
+            }
+            identities.remove(entry);
+            return mission;
+        }
+        return null;
+    }
+
+    private Contact contact(CampaignFleetAPI actor) {
+        if (actor == null || sector.getImportantPeople() == null || sector.getCharacterData() == null) return null;
+        var global = sector.getMemoryWithoutUpdate();
+        if (global.getBoolean("$asebSayBairdWantsToTalk") || global.getBoolean("$gaATG_missionCompleted")
+                || !sector.getCharacterData().getMemoryWithoutUpdate().getBoolean("$metBaird")) return null;
+        var officer = sector.getImportantPeople().getPerson(People.SEBESTYEN);
+        if (officer == null || officer.getMarket() == null
+                || !NativeCareerMissions.near(actor, officer.getMarket().getPrimaryEntity())) return null;
+        var ui = sector.getCampaignUI();
+        if (ui != null && ui.getCurrentInteractionDialog() != null) return null;
+        var directory = officer.getMarket().getCommDirectory();
+        var contact = directory == null ? null : directory.getEntryForPerson(officer);
+        if (contact == null || contact.isHidden() || !(BaseMissionHub.get(officer) instanceof BaseMissionHub hub)) return null;
+        return new Contact(officer, hub);
+    }
+
+    private boolean canRefresh(Contact contact) {
+        if (!nativeOffers(contact).isEmpty()) return false;
+        float elapsed = BaseMissionHub.getDaysSinceLastOpened(contact.officer());
+        return elapsed < 0f || elapsed >= BaseMissionHub.UPDATE_INTERVAL;
+    }
+
+    private List<HubMission> nativeOffers(Contact contact) {
+        // RC8 restores the hub with its transient offer list uninitialized until first opened.
+        var offers = contact.hub().getOfferedMissions();
+        return offers == null ? List.of() : offers;
+    }
+
+    private List<HubMission> available(List<HubMission> offers) {
+        return offers.stream().filter(Objects::nonNull)
+                .filter(mission -> (mission instanceof CoopAcademyRuinsMission || mission instanceof GADeliverVIP
+                        || mission instanceof GADerelictArtifact artifact
+                        && CoopAcademyArtifactPickup.direct(CoopAcademyArtifactPickup.nativeVariant(artifact))
+                        || mission instanceof GAProbePackage probe && CoopAcademyProbe.supported(probe))
+                        && ((BaseHubMission) mission).getCurrentStage() == null)
+                .filter(mission -> coop.rewards.CoopMissionPolicy.acceptsSpec(mission.getClass().getName(), mission.getMissionId()))
+                .toList();
+    }
+}

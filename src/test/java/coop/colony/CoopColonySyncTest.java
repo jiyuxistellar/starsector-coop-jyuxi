@@ -9,10 +9,16 @@ import com.fs.starfarer.api.campaign.econ.EconomyAPI;
 import com.fs.starfarer.api.campaign.econ.Industry;
 import com.fs.starfarer.api.campaign.econ.MarketAPI;
 import com.fs.starfarer.api.campaign.econ.MarketConditionAPI;
+import com.fs.starfarer.api.campaign.econ.MarketConditionPlugin;
 import com.fs.starfarer.api.campaign.econ.SubmarketAPI;
 import com.fs.starfarer.api.campaign.rules.MemoryAPI;
 import com.fs.starfarer.api.characters.MarketConditionSpecAPI;
 import com.fs.starfarer.api.impl.campaign.econ.impl.ConstructionQueue;
+import com.fs.starfarer.api.impl.campaign.ids.Conditions;
+import com.fs.starfarer.api.impl.campaign.intel.bases.LuddicPathCells;
+import com.fs.starfarer.api.impl.campaign.intel.bases.PirateActivity;
+import com.fs.starfarer.api.impl.campaign.intel.bases.PirateBaseIntel;
+import com.thoughtworks.xstream.converters.reflection.SunUnsafeReflectionProvider;
 import com.fs.starfarer.api.impl.campaign.population.PopulationComposition;
 import coop.campaign.CoopStorageUnlock;
 import coop.testing.ApiProxies;
@@ -388,6 +394,55 @@ class CoopColonySyncTest {
     // ---- Apply ---------------------------------------------------------------------------------
 
     @Test
+    void replayingAnOldColonySnapshotCannotLeaveUnboundNativeActivityPlugins() {
+        FakeSector sector = new FakeSector();
+        FakeMarket market = sector.addPlanetWithMarket("planet_eos", "market_planet_eos");
+        Global.setSector(sector.proxy());
+        var event = foundedEvent("host-player:1");
+        var conditions = new ArrayList<>(event.conditions());
+        conditions.add(1, new CoopColonySync.ConditionState(Conditions.PIRATE_ACTIVITY, true));
+        conditions.add(2, new CoopColonySync.ConditionState(Conditions.PATHER_CELLS, true));
+        var oldSnapshot = new CoopColonySync.Event(event.eventId(), event.kind(), event.planetId(), event.marketId(),
+                event.actingPlayerId(), event.name(), event.factionId(), event.size(), event.freePort(),
+                event.surveyLevel(), event.storageUnlocked(), conditions, event.industries(), event.submarkets(), event.queue());
+
+        CoopColonySync.applyToEngine(CoopColonySync.decode(oldSnapshot.encode()));
+        assertDoesNotThrow(() -> market.advanceConditions());
+        assertEquals(event.conditions().stream().map(CoopColonySync.ConditionState::conditionId).toList(),
+                market.conditions.stream().map(FakeCondition::id).toList());
+        assertEquals(List.of("spaceport"), queueIds(market));
+    }
+
+    @Test
+    void loadingAndReplayingPreserveNativeActivityWithIntelAndRemoveOnlyOrphanInstances() {
+        FakeSector sector = new FakeSector();
+        FakeMarket market = sector.addPlanetWithMarket("planet_eos", "market_planet_eos");
+        market.becomeColony();
+        Global.setSector(sector.proxy());
+
+        FakeCondition valid = new FakeCondition(Conditions.PIRATE_ACTIVITY, false);
+        PirateActivity nativeActivity = new PirateActivity() {
+            @Override public void apply(String id) {} // The fixture does not run a real base.
+        };
+        nativeActivity.setParam(new SunUnsafeReflectionProvider().newInstance(PirateBaseIntel.class));
+        valid.plugin = nativeActivity;
+        FakeCondition orphan = new FakeCondition(Conditions.PIRATE_ACTIVITY, true);
+        orphan.plugin = new PirateActivity();
+        FakeCondition cell = new FakeCondition(Conditions.PATHER_CELLS, true);
+        cell.plugin = new LuddicPathCells();
+        var habitable = new FakeCondition("habitable", false);
+        market.conditions.addAll(List.of(valid, orphan, cell, habitable));
+
+        assertEquals(List.of("habitable"), CoopColonySync.captureFounded("host:1", "host", "planet_eos",
+                market.proxy()).conditions().stream().map(CoopColonySync.ConditionState::conditionId).toList());
+        CoopColonyConditions.recoverLoadedMarkets(sector.proxy());
+        assertEquals(List.of(valid, habitable), market.conditions);
+        CoopColonySync.applyToEngine(foundedEvent("guest-player:1"));
+        assertTrue(market.conditions.contains(valid));
+        assertFalse(valid.surveyed());
+    }
+
+    @Test
     void applyingAFoundedColonyBuildsTheSameMarketOnAPlainPlanet() {
         FakeSector sector = new FakeSector();
         FakeMarket market = sector.addPlanetWithMarket("planet_eos", "market_planet_eos");
@@ -736,6 +791,7 @@ class CoopColonySyncTest {
     private static final class FakeCondition {
         private final String id;
         private final boolean decivRemove;
+        private MarketConditionPlugin plugin;
         private boolean surveyed;
         private MarketConditionAPI cached;
 
@@ -776,8 +832,10 @@ class CoopColonySyncTest {
                     MarketConditionAPI.class.getClassLoader(),
                     new Class<?>[]{MarketConditionAPI.class},
                     (proxy, method, args) -> switch (method.getName()) {
-                        case "getId", "getIdForPluginModifications" -> id;
+                        case "getId" -> id;
+                        case "getIdForPluginModifications" -> id + ":" + System.identityHashCode(this);
                         case "getSpec" -> spec;
+                        case "getPlugin" -> plugin;
                         case "isSurveyed" -> surveyed;
                         case "setSurveyed" -> {
                             surveyed = (Boolean) args[0];
@@ -854,6 +912,12 @@ class CoopColonySyncTest {
             size = 3;
         }
 
+        void advanceConditions() {
+            for (FakeCondition condition : conditions) {
+                if (condition.plugin != null) condition.plugin.advance(1f);
+            }
+        }
+
         MarketAPI proxy() {
             if (cached != null) {
                 return cached;
@@ -918,7 +982,7 @@ class CoopColonySyncTest {
                         case "getPopulation" -> population;
                         case "getMemoryWithoutUpdate", "getMemory" -> memory;
                         case "removeSpecificCondition" -> {
-                            conditions.removeIf(condition -> condition.id().equals(args[0]));
+                            conditions.removeIf(condition -> condition.proxy().getIdForPluginModifications().equals(args[0]));
                             yield null;
                         }
                         case "removeIndustry" -> {
@@ -939,8 +1003,19 @@ class CoopColonySyncTest {
                         case "hasCondition" -> conditions.stream()
                                 .anyMatch(condition -> condition.id().equals(args[0]));
                         case "addCondition" -> {
-                            conditions.add(new FakeCondition((String) args[0], false));
-                            yield (String) args[0];
+                            String conditionId = (String) args[0];
+                            FakeCondition condition = new FakeCondition(conditionId, false);
+                            condition.plugin = switch (conditionId) {
+                                case Conditions.PIRATE_ACTIVITY -> new PirateActivity();
+                                case Conditions.PATHER_CELLS -> new LuddicPathCells();
+                                default -> null;
+                            };
+                            conditions.add(condition); // RC8 inserts first, then calls the plugin.
+                            if (condition.plugin != null) {
+                                condition.plugin.init((MarketAPI) proxy, condition.proxy());
+                                condition.plugin.apply(conditionId);
+                            }
+                            yield conditionId;
                         }
                         case "removeCondition" -> {
                             conditions.removeIf(condition -> condition.id().equals(args[0]));
@@ -948,6 +1023,9 @@ class CoopColonySyncTest {
                         }
                         case "reapplyConditions" -> {
                             reappliedConditions = true;
+                            for (FakeCondition condition : conditions) {
+                                if (condition.plugin != null) condition.plugin.apply(condition.id());
+                            }
                             yield null;
                         }
                         case "getIndustries" -> {
@@ -1112,7 +1190,8 @@ class CoopColonySyncTest {
                             FakeMarket market = byMarketId.get((String) args[0]);
                             yield market == null ? null : market.proxy();
                         }
-                        case "getMarketsCopy" -> List.<MarketAPI>of();
+                        case "getMarketsCopy" -> byMarketId.values().stream().filter(market -> market.inEconomy)
+                                .map(FakeMarket::proxy).toList();
                         case "addMarket" -> {
                             for (FakeMarket market : byMarketId.values()) {
                                 if (market.proxy() == args[0]) {

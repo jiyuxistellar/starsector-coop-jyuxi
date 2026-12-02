@@ -33,8 +33,8 @@ import java.util.List;
  * fetches those three and cannot throw. That split is what lets every branch and every sentence be
  * tested with no game running.
  *
- * <p><b>ASCII only</b>, as with every other coop dialog: the mod's bitmap font renders anything else
- * as a box.
+ * <p>The notice uses Simplified Chinese for its instructions while preserving player-provided names,
+ * game dates and campaign IDs verbatim.
  */
 public final class CoopCampaignGuard {
 
@@ -99,21 +99,19 @@ public final class CoopCampaignGuard {
         // co-op one from before its first connect. An invite that names a campaign is one that
         // has been locked already, so under that invite an id-less save is the wrong save too, and
         // the seed lock would only say so several minutes later (seen live 2026-09-20).
-        String head = "This is not the campaign the co-op invite is for."
-                + "\n\nThe invite is for campaign " + shortId(expected)
+        String head = "当前存档并非联机邀请指定的战役。"
+                + "\n\n邀请指定的战役 ID：" + shortId(expected)
                 + (loaded.isEmpty()
-                        ? "; this save has no co-op campaign id, so it has never been in a co-op"
-                                + " session."
-                        : "; this save belongs to campaign " + shortId(loaded) + ".");
-        String tail = "\n\nYou can keep playing this one. The co-op session will turn the connection"
-                + " down until both players are in the same campaign.";
+                        ? "；此存档没有联机战役 ID，因此此前没有加入过联机战役。"
+                        : "；此存档属于战役 " + shortId(loaded) + "。");
+        String tail = "\n\n你仍然可以继续游玩当前战役。联机连接只有在双方进入同一战役后才会建立。";
         if (row == null) {
             return new Notice(Kind.WRONG_CAMPAIGN_NO_SAVE, head
-                    + "\n\nThere is no co-op save for that campaign on this machine. Start a New Game"
-                    + " with the invite's seed to create one." + tail);
+                    + "\n\n这台电脑上没有该战役的联机存档。请使用邀请中的种子新建战役。"
+                    + tail);
         }
         return new Notice(Kind.WRONG_CAMPAIGN, head
-                + "\n\nThe save to load is " + describe(row) + "." + tail);
+                + "\n\n建议加载此存档：" + describe(row) + "。" + tail);
     }
 
     /**
@@ -135,13 +133,11 @@ public final class CoopCampaignGuard {
             return Notice.none();
         }
         return new Notice(Kind.NEW_GAME_ALREADY_IN_FLIGHT,
-                "You already have a save for the campaign this co-op invite is for."
-                        + "\n\nThe save is " + describe(row) + "."
-                        + "\n\nThe seed lock turns a fresh start down as already in flight, so this"
-                        + " new game will not be let into the session. Load that save instead, or"
-                        + " start over on purpose with Start over inside the host's campaign on the"
-                        + " Developer tab of the launcher's Settings window (it loses the other player's"
-                        + " progress).");
+                "这台电脑上已经有该联机邀请对应的战役存档。"
+                        + "\n\n已有存档：" + describe(row) + "。"
+                        + "\n\n种子校验会拒绝重复创建已经存在的战役，因此当前新战役无法加入会话。"
+                        + "请改为加载上面的存档；如果你确实要重新开始，请在启动器“设置”窗口的"
+                        + "“开发者”页签中勾选“重新开始并加入房主当前战役”。这样会丢失另一名玩家的进度。");
     }
 
     /**
@@ -211,20 +207,20 @@ public final class CoopCampaignGuard {
      */
     public static String describe(CoopSaveIndexSchema.Row row) {
         StringBuilder text = new StringBuilder();
-        text.append('"')
-                .append(row.characterName().isEmpty() ? "unnamed character" : row.characterName())
-                .append('"');
+        text.append('“')
+                .append(row.characterName().isEmpty() ? "未命名角色" : row.characterName())
+                .append('”');
         if (row.level() > 0) {
-            text.append(", level ").append(row.level());
+            text.append("，等级 ").append(row.level());
         }
         if (!row.gameDate().isEmpty()) {
-            text.append(", ").append(row.gameDate());
+            text.append("，游戏日期：").append(row.gameDate());
         }
         if (row.savedAtMillis() > 0L) {
-            text.append(", saved ").append(wallClock(row.savedAtMillis()));
+            text.append("，保存时间：").append(wallClock(row.savedAtMillis()));
         }
         if (row.hasSaveDirName()) {
-            text.append(" (folder saves\\").append(row.saveDirName()).append(")");
+            text.append("（存档目录 saves\\").append(row.saveDirName()).append("）");
         }
         return text.toString();
     }

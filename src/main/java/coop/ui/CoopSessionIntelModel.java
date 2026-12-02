@@ -61,7 +61,7 @@ public record CoopSessionIntelModel(CoopConnectionRole localRole,
     public static final String TRANSPORT_TCP_FALLBACK = "TCP_FALLBACK";
 
     /** What every formatter prints when the underlying reading does not exist yet. */
-    public static final String UNKNOWN = "n/a";
+    public static final String UNKNOWN = "未知";
 
     /**
      * Mirrors {@code CoopCadenceTier.DEFAULT.hz()}, which lives in {@code coop.net}. Duplicated for
@@ -243,18 +243,18 @@ public record CoopSessionIntelModel(CoopConnectionRole localRole,
     /** "Host" / "Guest" / "No session"; the page's header word. */
     public static String roleText(CoopConnectionRole role) {
         if (role == null) {
-            return "No session";
+            return "未开始联机";
         }
         return switch (role) {
-            case HOST -> "Host";
-            case GUEST -> "Guest";
-            case NONE -> "No session";
+            case HOST -> "房主";
+            case GUEST -> "加入者";
+            case NONE -> "未开始联机";
         };
     }
 
     /** {@code "42 ms"}, or {@link #UNKNOWN} for null and for the negative wire sentinel. */
     public static String formatRtt(Integer millis) {
-        return millis == null || millis < 0 ? UNKNOWN : millis + " ms";
+        return millis == null || millis < 0 ? UNKNOWN : millis + " 毫秒";
     }
 
     /** {@code "3%"}, or {@link #UNKNOWN} for the negative "not measured" sentinel. */
@@ -269,7 +269,7 @@ public record CoopSessionIntelModel(CoopConnectionRole localRole,
         }
         return switch (transport) {
             case TRANSPORT_UDP -> "UDP";
-            case TRANSPORT_TCP_FALLBACK -> "TCP fallback";
+            case TRANSPORT_TCP_FALLBACK -> "TCP 回退";
             default -> transport;
         };
     }
@@ -298,7 +298,7 @@ public record CoopSessionIntelModel(CoopConnectionRole localRole,
 
     /** The one-phrase verdict on the inbound UDP path. */
     public static String describeUdpPath(boolean udpInboundOk) {
-        return udpInboundOk ? "inbound UDP OK" : "no inbound UDP";
+        return udpInboundOk ? "UDP 入站正常" : "UDP 入站不可用";
     }
 
     /**
@@ -310,10 +310,10 @@ public record CoopSessionIntelModel(CoopConnectionRole localRole,
             return UNKNOWN;
         }
         if (millis < 1000L) {
-            return millis + " ms";
+            return millis + " 毫秒";
         }
         // ROOT locale so the decimal separator is a dot on every machine that runs the mod.
-        return String.format(Locale.ROOT, "%.1f s", millis / 1000.0);
+        return String.format(Locale.ROOT, "%.1f 秒", millis / 1000.0);
     }
 
     /**
@@ -325,20 +325,20 @@ public record CoopSessionIntelModel(CoopConnectionRole localRole,
         long clamped = Math.max(0L, millis);
         long seconds = clamped / 1000L;
         if (seconds < 5L) {
-            return "just now";
+            return "刚刚";
         }
         if (seconds < 60L) {
-            return seconds + "s ago";
+            return seconds + " 秒前";
         }
         long minutes = seconds / 60L;
         if (minutes < 60L) {
-            return minutes + "m ago";
+            return minutes + " 分钟前";
         }
         long hours = minutes / 60L;
         if (hours < 24L) {
-            return hours + "h " + (minutes % 60L) + "m ago";
+            return hours + " 小时 " + (minutes % 60L) + " 分钟前";
         }
-        return (hours / 24L) + "d ago";
+        return (hours / 24L) + " 天前";
     }
 
     /**
@@ -401,20 +401,20 @@ public record CoopSessionIntelModel(CoopConnectionRole localRole,
         String tier = tierName == null || tierName.isEmpty() ? "NONE" : tierName;
         if (mapped) {
             return cgnat
-                    ? "mapped via " + tier + ", but CGNAT makes the mapped port unreachable"
-                    : "mapped via " + tier;
+                    ? "已通过 " + tier + " 映射端口，但运营商级 NAT 会导致该端口无法从外部访问"
+                    : "已通过 " + tier + " 映射端口";
         }
         if (!finished) {
-            return "still negotiating with the router";
+            return "正在与路由器协商端口映射";
         }
         String failure = failureText == null ? "" : failureText.trim();
-        return failure.isEmpty() ? "no mapping (not attempted)" : "no mapping (" + failure + ")";
+        return failure.isEmpty() ? "未映射（尚未尝试）" : "未映射（" + failure + "）";
     }
 
     /** The address the guest should be given, or a plain statement that there is not one yet. */
     public static String reachabilityEndpointText(String externalEndpoint) {
         return externalEndpoint == null || externalEndpoint.isEmpty()
-                ? "not discovered" : externalEndpoint;
+                ? "尚未检测到" : externalEndpoint;
     }
 
     /**
@@ -424,13 +424,13 @@ public record CoopSessionIntelModel(CoopConnectionRole localRole,
     public static String cgnatText(boolean cgnat, String externalAddress) {
         String address = externalAddress == null ? "" : externalAddress.trim();
         if (cgnat) {
-            String subject = address.isEmpty() ? "the router's external address" : address;
-            return "yes - " + subject + " is private; no IPv4 port forward can reach you";
+            String subject = address.isEmpty() ? "路由器的外部地址" : address;
+            return "是——" + subject + "属于私有地址，IPv4 端口转发无法让外网连接到你";
         }
         if (address.isEmpty()) {
-            return "unknown (no external address was discovered)";
+            return "未知（尚未检测到外部地址）";
         }
-        return "no - " + address + " is a public address";
+        return "否——" + address + "是公网地址";
     }
 
     // ---- one-line summaries ----------------------------------------------------------------------
@@ -441,13 +441,13 @@ public record CoopSessionIntelModel(CoopConnectionRole localRole,
      */
     public static String listLine(CoopSessionIntelModel model) {
         CoopSessionIntelModel value = model == null ? empty() : model;
-        String state = value.sessionState().isEmpty() ? "no session" : value.sessionState();
+        String state = value.sessionState().isEmpty() ? "未开始联机" : value.sessionState();
         LinkSample link = value.localLink();
         if (link == null || link.rttMillis() == null || link.rttMillis() < 0) {
             return state;
         }
-        String line = state + " - " + formatRtt(link.rttMillis());
-        return link.onFallback() ? line + " (TCP fallback)" : line;
+        String line = state + " · " + formatRtt(link.rttMillis());
+        return link.onFallback() ? line + "（TCP 回退）" : line;
     }
 
     private static String text(String value) {

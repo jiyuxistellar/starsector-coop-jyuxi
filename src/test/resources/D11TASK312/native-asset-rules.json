@@ -1,0 +1,26 @@
+{
+  "hmdf": {
+    "ruleId": "hmdfPostAccept",
+    "script": "ShowPersonVisual\r\nRemoveCommodity credits $hmdf_price\r\nAddShip $hmdf_member\r\nCall $hmdf_ref2 repSuccess\r\nCall $hmdf_ref2 addContacts",
+    "assets": [
+      "RemoveCommodity credits $hmdf_price",
+      "AddShip $hmdf_member"
+    ]
+  },
+  "sShip": {
+    "ruleId": "sShipPostAccept",
+    "script": "ShowPersonVisual\r\nRemoveCommodity credits $sShip_price\r\nAddShip $sShip_member\r\nCall $sShip_ref2 repSuccess\r\nCall $sShip_ref2 addContacts",
+    "assets": [
+      "RemoveCommodity credits $sShip_price",
+      "AddShip $sShip_member"
+    ]
+  },
+  "hijack": {
+    "ruleId": "hijackOperation2",
+    "script": "RemoveCommodity credits $hijack_price\r\nAddShip $hijack_member\r\nCall $hijack_ref repSuccess\r\nCall $hijack_ref addContacts",
+    "assets": [
+      "RemoveCommodity credits $hijack_price",
+      "AddShip $hijack_member"
+    ]
+  }
+}

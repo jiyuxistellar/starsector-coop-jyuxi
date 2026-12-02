@@ -140,7 +140,7 @@ class CoopAllyBattlePumpTest {
 
         pump.advance(0f);
 
-        assertEquals("Your fleet is fighting alongside Host against Hegemony Patrol",
+        assertEquals("你的舰队正在与Host并肩对抗Hegemony Patrol。",
                 coop.ui.CoopHudNotice.current(1000L));
     }
 
@@ -153,7 +153,7 @@ class CoopAllyBattlePumpTest {
 
         pump.advance(0f);
 
-        assertEquals("Your fleet is fighting alongside Host", coop.ui.CoopHudNotice.current(1000L));
+        assertEquals("你的舰队正在与Host并肩作战。", coop.ui.CoopHudNotice.current(1000L));
     }
 
     @Test
@@ -187,11 +187,9 @@ class CoopAllyBattlePumpTest {
         assertEquals(0.4f, fleet.hullFraction("member-2"), 0.0001f);
         assertEquals(0.3f, fleet.cr("member-2"), 0.0001f);
         assertEquals(1, fleet.finishes, "the applier closed the writes out exactly once");
-        assertEquals("Your fleet fought alongside Host. Lost: Wolf ISS Kestrel."
-                        + " Damaged: Lasher ISS Tinker.",
+        assertEquals("你的舰队与Host并肩作战。 损失舰船：Wolf ISS Kestrel。 受损舰船：Lasher ISS Tinker。",
                 coop.ui.CoopHudNotice.current(1000L));
-        assertEquals(List.of("Your fleet fought alongside Host. Lost: Wolf ISS Kestrel."
-                + " Damaged: Lasher ISS Tinker."), ui.messages);
+        assertEquals(List.of("你的舰队与Host并肩作战。 损失舰船：Wolf ISS Kestrel。 受损舰船：Lasher ISS Tinker。"), ui.messages);
     }
 
     @Test
@@ -253,7 +251,7 @@ class CoopAllyBattlePumpTest {
 
         pump.advance(0f);
 
-        assertEquals("Your fleet fought alongside Host and came through untouched.",
+        assertEquals("你的舰队与Host并肩作战，未受到损伤或损失。",
                 coop.ui.CoopHudNotice.current(1000L));
         assertTrue(ui.messages.isEmpty());
     }

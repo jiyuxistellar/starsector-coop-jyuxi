@@ -17,10 +17,10 @@ class CoopLobbyViewTest {
 
     private static CoopLobbyView view(long countdownRemaining, long elapsedMillis, int rtt) {
         return new CoopLobbyView(CoopConnectionRole.HOST,
-                List.of(new CoopLobbyView.Row("Alice", "Ready", true),
-                        new CoopLobbyView.Row("Bob", "Not ready", false)),
-                List.of("Connection: direct", "Endpoint: 91.77.0.1:7777", "Link: " + rtt + " ms over UDP"),
-                countdownRemaining, elapsedMillis, false, false, "Waiting for Bob...", false, false, false);
+                List.of(new CoopLobbyView.Row("Alice", "准备就绪", true),
+                        new CoopLobbyView.Row("Bob", "尚未准备", false)),
+                List.of("连接方式：直连", "连接端点：91.77.0.1:7777", "链路：" + rtt + " 毫秒 · UDP"),
+                countdownRemaining, elapsedMillis, false, false, "等待 Bob……", false, false, false);
     }
 
     @Test
@@ -41,10 +41,10 @@ class CoopLobbyViewTest {
     @Test
     void aRosterThatMovesIsStructural() {
         CoopLobbyView moved = new CoopLobbyView(CoopConnectionRole.HOST,
-                List.of(new CoopLobbyView.Row("Alice", "Ready", true),
-                        new CoopLobbyView.Row("Bob", "Ready", false)),
-                List.of("Connection: direct", "Endpoint: 91.77.0.1:7777", "Link: 42 ms over UDP"),
-                -1L, 12_000L, false, false, "Waiting for Bob...", false, false, false);
+                List.of(new CoopLobbyView.Row("Alice", "准备就绪", true),
+                        new CoopLobbyView.Row("Bob", "准备就绪", false)),
+                List.of("连接方式：直连", "连接端点：91.77.0.1:7777", "链路：42 毫秒 · UDP"),
+                -1L, 12_000L, false, false, "等待 Bob……", false, false, false);
 
         assertNotEquals(view(-1L, 12_000L, 42).structuralKey(), moved.structuralKey());
     }
@@ -53,24 +53,24 @@ class CoopLobbyViewTest {
     void theLiveVerdictLineIsSplitOutOfTheStableBlock() {
         CoopLobbyView view = view(-1L, 12_000L, 42);
 
-        assertEquals(List.of("Connection: direct", "Endpoint: 91.77.0.1:7777"), view.stableVerdictLines());
-        assertEquals("Link: 42 ms over UDP", view.liveVerdictLine());
+        assertEquals(List.of("连接方式：直连", "连接端点：91.77.0.1:7777"), view.stableVerdictLines());
+        assertEquals("链路：42 毫秒 · UDP", view.liveVerdictLine());
     }
 
     @Test
     void aViewWithNoLinkSampleYetHasNoLiveVerdictLine() {
         CoopLobbyView view = new CoopLobbyView(CoopConnectionRole.GUEST, List.of(),
-                List.of("Connection: direct"), -1L, 3_000L, false, false, "", false, false, false);
+                List.of("连接方式：直连"), -1L, 3_000L, false, false, "", false, false, false);
 
         assertEquals("", view.liveVerdictLine());
-        assertEquals("Waiting 0:03.", view.liveLine());
+        assertEquals("已等待 0:03。", view.liveLine());
     }
 
     @Test
     void theCountdownDisplacesTheElapsedCounterInTheLiveLine() {
-        assertEquals("Waiting 0:12. - Link: 42 ms over UDP", view(-1L, 12_000L, 42).liveLine());
-        assertEquals("Starting in 3... - Link: 42 ms over UDP", view(2_400L, 12_000L, 42).liveLine());
-        assertEquals("Starting... - Link: 42 ms over UDP", view(0L, 12_000L, 42).liveLine());
+        assertEquals("已等待 0:12。 · 链路：42 毫秒 · UDP", view(-1L, 12_000L, 42).liveLine());
+        assertEquals("即将开始：3 秒 · 链路：42 毫秒 · UDP", view(2_400L, 12_000L, 42).liveLine());
+        assertEquals("正在开始…… · 链路：42 毫秒 · UDP", view(0L, 12_000L, 42).liveLine());
     }
 
     @Test
@@ -81,7 +81,7 @@ class CoopLobbyViewTest {
             assertEquals(at3s, view(remaining, 12_000L + remaining, 42).liveLine(),
                     "millisecond " + remaining + " must read the same as the whole second above it");
         }
-        assertTrue(at3s.startsWith("Starting in 3..."));
+        assertTrue(at3s.startsWith("即将开始：3 秒"));
         assertNotEquals(at3s, view(2_000L, 12_000L, 42).liveLine());
     }
 }

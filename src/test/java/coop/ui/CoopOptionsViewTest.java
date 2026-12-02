@@ -19,6 +19,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class CoopOptionsViewTest {
 
     private static final String PAUSE = CoopOptionsRegistry.PAUSE_ON_GUEST_SCREENS;
+    private static final String EDITABLE_POLICY = CoopOptionsRegistry.ALLOW_GUEST_PAUSE;
 
     /** Reader over plain maps: policy values, pending flags, the local stack, and -D. */
     private static final class FakeReader implements CoopOptionsView.Reader {
@@ -92,12 +93,12 @@ class CoopOptionsViewTest {
         CoopOptionsView hostView = CoopOptionsView.of(CoopConnectionRole.HOST, true, new FakeReader());
         CoopOptionsView guestView = CoopOptionsView.of(CoopConnectionRole.GUEST, true, new FakeReader());
 
-        CoopOptionsView.Row hostRow = row(hostView, PAUSE);
+        CoopOptionsView.Row hostRow = row(hostView, EDITABLE_POLICY);
         assertTrue(hostRow.editable());
         assertEquals(CoopOptionsView.Control.TOGGLE, hostRow.control());
         assertEquals(CoopOptionsView.TAG_CAMPAIGN, hostRow.sourceTag());
 
-        CoopOptionsView.Row guestRow = row(guestView, PAUSE);
+        CoopOptionsView.Row guestRow = row(guestView, EDITABLE_POLICY);
         assertFalse(guestRow.editable(), "the button is absent, not an error");
         assertEquals(CoopOptionsView.Control.NONE, guestRow.control());
         assertEquals(CoopOptionsView.TAG_HOST_SETTING, guestRow.sourceTag());
@@ -107,7 +108,7 @@ class CoopOptionsViewTest {
     void aClientThatHasNotStartedHostingStillOwnsItsOwnCampaignsRules() {
         CoopOptionsView view = CoopOptionsView.of(CoopConnectionRole.NONE, false, new FakeReader());
 
-        assertTrue(row(view, PAUSE).editable(),
+        assertTrue(row(view, EDITABLE_POLICY).editable(),
                 "setting the rules before opening the session is the normal path");
     }
 
@@ -136,13 +137,13 @@ class CoopOptionsViewTest {
     void aCommandLineValueIsReadOnlyWhereItIsTheValueInForce() {
         FakeReader reader = new FakeReader();
         reader.policyInstalled = false;
-        reader.commandLine.add(PAUSE);
+        reader.commandLine.add(EDITABLE_POLICY);
         reader.commandLine.add(CoopOptionsRegistry.HUD_CORNER);
 
         CoopOptionsView view = CoopOptionsView.of(CoopConnectionRole.HOST, false, reader);
 
-        assertEquals(CoopOptionsView.TAG_COMMAND_LINE, row(view, PAUSE).sourceTag());
-        assertFalse(row(view, PAUSE).editable());
+        assertEquals(CoopOptionsView.TAG_COMMAND_LINE, row(view, EDITABLE_POLICY).sourceTag());
+        assertFalse(row(view, EDITABLE_POLICY).editable());
         assertEquals(CoopOptionsView.TAG_COMMAND_LINE, row(view, CoopOptionsRegistry.HUD_CORNER).sourceTag());
         assertFalse(row(view, CoopOptionsRegistry.HUD_CORNER).editable());
     }
@@ -155,16 +156,16 @@ class CoopOptionsViewTest {
     @Test
     void aSeededPolicyRowIgnoresACommandLineThatNoLongerRulesIt() {
         FakeReader reader = new FakeReader();
-        reader.policy.put(PAUSE, "true");
-        reader.local.put(PAUSE, "false");
-        reader.commandLine.add(PAUSE);
+        reader.policy.put(EDITABLE_POLICY, "true");
+        reader.local.put(EDITABLE_POLICY, "false");
+        reader.commandLine.add(EDITABLE_POLICY);
         reader.commandLine.add(CoopOptionsRegistry.HUD_CORNER);
 
         CoopOptionsView view = CoopOptionsView.of(CoopConnectionRole.HOST, false, reader);
 
-        assertEquals("true", row(view, PAUSE).rawValue(), "the campaign's value is the one in force");
-        assertEquals(CoopOptionsView.TAG_CAMPAIGN, row(view, PAUSE).sourceTag());
-        assertTrue(row(view, PAUSE).editable(), "the host owns its campaign's rules");
+        assertEquals("true", row(view, EDITABLE_POLICY).rawValue(), "the campaign's value is the one in force");
+        assertEquals(CoopOptionsView.TAG_CAMPAIGN, row(view, EDITABLE_POLICY).sourceTag());
+        assertTrue(row(view, EDITABLE_POLICY).editable(), "the host owns its campaign's rules");
         // Client tier is unchanged: there the command line really is the top of the stack.
         assertEquals(CoopOptionsView.TAG_COMMAND_LINE, row(view, CoopOptionsRegistry.HUD_CORNER).sourceTag());
         assertFalse(row(view, CoopOptionsRegistry.HUD_CORNER).editable());
@@ -179,7 +180,7 @@ class CoopOptionsViewTest {
         CoopOptionsView view = CoopOptionsView.of(CoopConnectionRole.NONE, false, reader);
 
         assertEquals(CoopOptionsView.TAG_LOCAL, row(view, CoopOptionsRegistry.HUD_CORNER).sourceTag());
-        assertEquals("BL", row(view, CoopOptionsRegistry.HUD_CORNER).valueText());
+        assertEquals("左下", row(view, CoopOptionsRegistry.HUD_CORNER).valueText());
         assertEquals(CoopOptionsView.TAG_DEFAULT,
                 row(view, CoopOptionsRegistry.FEED_VERBOSITY).sourceTag());
     }
@@ -187,15 +188,27 @@ class CoopOptionsViewTest {
     // ---- notes -----------------------------------------------------------------------------------
 
     @Test
-    void aPendingPolicyChangeSaysWhenItWillApply() {
+    void legacyPauseValueRemainsVisibleButCannotChangeFixedPageRules() {
+        for (var role : CoopConnectionRole.values()) for (String value : new String[]{"true", "false"}) {
+            FakeReader reader = new FakeReader();
+            reader.policy.put(PAUSE, value); reader.pending.add(PAUSE);
+            var row = row(CoopOptionsView.of(role, true, reader), PAUSE);
+            assertEquals(value, row.rawValue());
+            assertEquals(CoopOptionsView.Control.NONE, row.control());
+            assertFalse(row.editable()); assertFalse(row.confirm());
+            assertEquals("", row.pendingNote(), "legacy ACK state cannot imply a future pause rule change");
+            assertEquals(CoopOptionsView.NOTE_FIXED_CORE_PAUSE, row.note());
+        }
+    }
+
+    @Test
+    void otherPendingPolicyChangesStillExplainTheirApplyBoundary() {
         FakeReader reader = new FakeReader();
-        reader.policy.put(PAUSE, "false");
-        reader.pending.add(PAUSE);
-
-        CoopOptionsView.Row row = row(CoopOptionsView.of(CoopConnectionRole.HOST, true, reader), PAUSE);
-
-        assertTrue(row.pendingNote().startsWith("pending"), row.pendingNote());
-        assertTrue(row.pendingNote().contains("next screen open/close"), row.pendingNote());
+        String key = CoopOptionsRegistry.RECONNECT_GRACE_SECONDS;
+        reader.pending.add(key);
+        var pending = row(CoopOptionsView.of(CoopConnectionRole.HOST, true, reader), key).pendingNote();
+        assertTrue(pending.startsWith("等待生效"), pending);
+        assertTrue(pending.contains("next drop"), pending);
     }
 
     @Test
@@ -204,9 +217,9 @@ class CoopOptionsViewTest {
 
         for (String key : CoopOptionsView.INERT_KEYS) {
             CoopOptionsView.Row row = row(view, key);
-            assertTrue(row.note().startsWith("no effect in this build"), key + ": " + row.note());
+            if (key.equals(PAUSE)) assertEquals(CoopOptionsView.NOTE_FIXED_CORE_PAUSE, row.note());
+            else assertTrue(row.note().startsWith("当前版本中暂未生效"), key + ": " + row.note());
         }
-        assertEquals("", row(view, PAUSE).note(), "the one wired policy key has no caveat");
     }
 
     @Test
@@ -214,7 +227,7 @@ class CoopOptionsViewTest {
         CoopOptionsView view = CoopOptionsView.of(CoopConnectionRole.HOST, false, new FakeReader());
 
         for (String key : CoopOptionsView.LAUNCH_READ_POLICY_KEYS) {
-            assertTrue(row(view, key).note().contains("at launch"), key);
+            assertTrue(row(view, key).note().contains("启动时"), key);
         }
     }
 
@@ -235,7 +248,7 @@ class CoopOptionsViewTest {
         CoopOptionsView.Row row = row(CoopOptionsView.of(CoopConnectionRole.NONE, false, reader),
                 CoopOptionsRegistry.PASSWORD);
 
-        assertEquals("set", row.valueText());
+        assertEquals("已设置", row.valueText());
         assertFalse(row.valueText().contains("hunter2"));
         assertEquals(CoopOptionsView.Control.CLEAR, row.control());
     }
@@ -280,14 +293,13 @@ class CoopOptionsViewTest {
     // ---- confirmation ----------------------------------------------------------------------------
 
     @Test
-    void exactlyTwoKeysAskForConfirmationAndEachNamesTheTradeOff() {
-        assertEquals(Set.of(CoopOptionsRegistry.PAUSE_ON_GUEST_SCREENS, CoopOptionsRegistry.PASSWORD),
+    void onlyEditablePasswordClearAsksForConfirmation() {
+        assertEquals(Set.of(CoopOptionsRegistry.PASSWORD),
                 CoopOptionsView.CONFIRM_REQUIRED);
 
-        assertTrue(CoopOptionsView.confirmPrompt(PAUSE, "true")
-                .contains("world moves while your partner reads"));
+        assertEquals("", CoopOptionsView.confirmPrompt(PAUSE, "true"));
         assertTrue(CoopOptionsView.confirmPrompt(CoopOptionsRegistry.PASSWORD, "x")
-                .contains("Anyone who can reach your host port"));
+                .contains("任何能够连接到房主端口的玩家都可能加入"));
         assertEquals("", CoopOptionsView.confirmPrompt(CoopOptionsRegistry.HUD_CORNER, "TR"));
     }
 
@@ -304,7 +316,7 @@ class CoopOptionsViewTest {
             assertFalse(row.editable(), key);
             assertFalse(CoopOptionsView.CONFIRM_REQUIRED.contains(key),
                     key + " has no control left to confirm");
-            assertTrue(row.note().contains("at launch"), key + ": " + row.note());
+            assertTrue(row.note().contains("启动时"), key + ": " + row.note());
         }
     }
 
@@ -316,7 +328,7 @@ class CoopOptionsViewTest {
 
         assertEquals(Set.of(CoopOptionsRegistry.HUD_DISABLE, CoopOptionsRegistry.HUD_CORNER,
                 CoopOptionsRegistry.FEED_VERBOSITY, CoopOptionsRegistry.PARTNER_COLOR,
-                CoopOptionsRegistry.MARK_KEY), keys);
+                CoopOptionsRegistry.MARK_KEY, CoopOptionsRegistry.VIDEO_FALLBACK_ENABLED), keys);
         for (CoopOptionsRegistry.Option option
                 : CoopOptionsRegistry.byTier(CoopOptionsRegistry.Tier.LAUNCH)) {
             assertFalse(keys.contains(option.key()),
@@ -330,27 +342,32 @@ class CoopOptionsViewTest {
         String host = CoopOptionsView.resetPrompt(false);
 
         for (String prompt : new String[]{guest, host}) {
-            assertTrue(prompt.contains("link hud corner"), prompt);
-            assertTrue(prompt.contains("session password"), prompt);
-            assertTrue(prompt.contains("are not touched"), prompt);
+            assertTrue(prompt.contains("联机状态显示位置"), prompt);
+            assertTrue(prompt.contains("联机密码"), prompt);
+            assertTrue(prompt.contains("不会更改"), prompt);
         }
-        assertTrue(guest.contains("session rules belong to the host"), guest);
-        assertTrue(host.contains("session rule in the first section"), host);
+        assertTrue(guest.contains("房主负责管理的战役规则不会更改"), guest);
+        assertTrue(host.contains("本页第一部分中的战役规则将恢复为默认值"), host);
     }
 
     // ---- feed lines ------------------------------------------------------------------------------
 
     @Test
     void theFeedLineReadsDifferentlyOnEachSide() {
-        assertEquals("Co-op: Pause while a guest reads a screen set to off.",
+        assertEquals("联机：旧界面暂停设置（已停用）已设置为关闭。",
                 CoopOptionsView.changeLine(PAUSE, "false", true));
-        assertEquals("Co-op: the host set Pause while a guest reads a screen to off.",
+        assertEquals("联机：房主将旧界面暂停设置（已停用）设置为关闭。",
                 CoopOptionsView.changeLine(PAUSE, "false", false));
     }
 
     @Test
     void aResetGetsOneLineWithTheSameWordingOnBothSides() {
-        assertEquals("Co-op: the host reset the session rules.", CoopOptionsView.RESET_LINE);
+        assertEquals("联机：房主重置了战役规则。", CoopOptionsView.RESET_LINE);
+    }
+
+    @Test
+    void partnerMarkerLabelUsesTheLaunchersAmericanEnglishSpelling() {
+        assertEquals("联机伙伴标记颜色", CoopOptionsView.label(CoopOptionsRegistry.PARTNER_COLOR));
     }
 
     @Test

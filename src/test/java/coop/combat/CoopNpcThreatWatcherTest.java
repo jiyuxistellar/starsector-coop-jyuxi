@@ -51,13 +51,22 @@ class CoopNpcThreatWatcherTest {
     }
 
     @Test
-    void aHostileVanillaIsNotHuntingIsNeverHandedOffInTheVanillaModel() {
-        // Sitting on top of the mirror is not consent: if TacticalModule has not targeted it, every
-        // vanilla gate (visibility, isAllowedToEngage, patience, personality) said no.
+    void directContactHandsOffEvenBeforeTacticalModuleTargetsTheMirror() {
+        // A guest can pilot their real fleet directly into a hostile. The host-side mirror reaches
+        // the contact envelope before the NPC AI has necessarily updated its target; requiring that
+        // target update here permits an AI battle/autoresolve race. At contact the vanilla pure
+        // encounter pick still vetoes fleets that would not fight, and distant untargeted fleets are
+        // still ignored.
         FleetView adjacent = hostile(10f, true, false, true, true, 0f);
+        FleetView approaching = hostile(CONTACT + 100f, true, false, true, true, 0f);
+        FleetView wouldNotEngage = hostile(10f, true, false, false, true, 0f);
 
-        assertEquals(Action.NONE, CoopNpcThreatWatcher.decide(
+        assertEquals(Action.ENGAGE_GUEST, CoopNpcThreatWatcher.decide(
                 adjacent, VANILLA_MODEL, TRANSPONDER_ON, NO_BATTLE, READY, READY, READY));
+        assertEquals(Action.NONE, CoopNpcThreatWatcher.decide(
+                approaching, VANILLA_MODEL, TRANSPONDER_ON, NO_BATTLE, READY, READY, READY));
+        assertEquals(Action.NONE, CoopNpcThreatWatcher.decide(
+                wouldNotEngage, VANILLA_MODEL, TRANSPONDER_ON, NO_BATTLE, READY, READY, READY));
     }
 
     @Test
@@ -368,20 +377,26 @@ class CoopNpcThreatWatcherTest {
     // ---- contact threshold ------------------------------------------------------------------------
 
     @Test
-    void contactIsTheSumOfBothRadiiPlusOneScanOfClosingSpeed() {
+    void contactIsTheSumOfBothRadiiPlusAnUnknownRttSafetyMarginBeforeTelemetry() {
         // Vanilla measures fleet distance edge to edge (BaseCampaignEntity:1118-1120) and its own
-        // "still engaged" test is dist <= combinedRadius (StrategicModule:519-538).
-        assertEquals(400f, CoopNpcThreatWatcher.contactDistance(150f, 150f), 0.001f);
-        assertEquals(CoopNpcThreatWatcher.CONTACT_MARGIN_SU,
-                CoopNpcThreatWatcher.contactDistance(0f, 0f), 0.001f);
-        // 340 su/s (the fastest chaser the spike clocked) x 250 ms = 85 su, rounded up to 100.
+        // "still engaged" test is dist <= combinedRadius (StrategicModule:519-538). Before PONGs,
+        // an unknown remote link must not be treated as zero latency.
+        float expectedUnknown = CoopNpcThreatWatcher.SPIKE_CLOSING_SPEED_SU_PER_SEC
+                * (2L * CoopNpcThreatWatcher.UNKNOWN_RTT_FALLBACK_MILLIS
+                + CoopNpcThreatWatcher.SCAN_INTERVAL_MILLIS
+                + CoopNpcThreatWatcher.PROCESSING_SLACK_MILLIS) / 1000f;
+        assertEquals(300f + expectedUnknown,
+                CoopNpcThreatWatcher.contactDistance(150f, 150f), 0.001f);
+        assertEquals(expectedUnknown, CoopNpcThreatWatcher.contactDistance(0f, 0f)
+                - 0f, 0.001f);
+        // The flat margin remains the floor once a live measured link is slow enough.
         assertTrue(CoopNpcThreatWatcher.CONTACT_MARGIN_SU
                 >= 340f * (CoopNpcThreatWatcher.SCAN_INTERVAL_MILLIS / 1000f));
     }
 
     @Test
-    void negativeRadiiCannotProduceAShorterThanMarginContact() {
-        assertEquals(CoopNpcThreatWatcher.CONTACT_MARGIN_SU,
+    void negativeRadiiCannotProduceAShorterThanTheUnknownRttMargin() {
+        assertEquals(CoopNpcThreatWatcher.contactDistance(0f, 0f),
                 CoopNpcThreatWatcher.contactDistance(-500f, -500f), 0.001f);
     }
 
@@ -532,9 +547,9 @@ class CoopNpcThreatWatcherTest {
     // ---- model routing ----------------------------------------------------------------------------
 
     @Test
-    void theSameFleetRoutesDifferentlyUnderTheTwoModels() {
-        // Vanilla is not hunting, but every synthesized gate passes: the fallback chases, the primary
-        // model stays out of it. This is the flag's whole behavioural difference.
+    void theSameDistantFleetRoutesDifferentlyUnderTheTwoModels() {
+        // Vanilla is not hunting and remains outside the contact envelope: the fallback chases, while
+        // the primary model waits for either vanilla's hunt signal or actual contact proximity.
         FleetView notHunted = new FleetView("fleet-a", "Raiders", "pirates", true, true, false, true,
                 true, false, true, 0f, 1.5f, 800f, CONTACT, NOT_PURSUING, 0f, 0, UNKNOWN_CLOSING);
 

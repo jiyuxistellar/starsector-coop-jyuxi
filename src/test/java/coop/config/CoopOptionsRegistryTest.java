@@ -87,6 +87,8 @@ class CoopOptionsRegistryTest {
             }
         }
         assertEquals(Set.of(
+                "coop.nexWorldgen",
+                "coop.nexWorldgenIdentity",
                 "coop.adoptCampaignId",
                 "coop.expectedCampaignId",
                 "coop.allowGameVersionMismatch",
@@ -101,6 +103,7 @@ class CoopOptionsRegistryTest {
                 "coop.debug.wiretap",
                 "coop.debug.wiretapSample",
                 "coop.debug.frameProfile",
+                "coop.combat.syncWorkers",
                 "coop.debug.interactionDelayMs",
                 // Launcher memory for the Agent bridge checkbox. -D-only for the same reason the
                 // rest of this set is: the launcher's settings file is its only channel, and the
@@ -216,12 +219,13 @@ class CoopOptionsRegistryTest {
     }
 
     @Test
-    void maxGuestsIsPinnedToOneForV1() {
+    void maxGuestsSupportsThreeAndClampsLargerValues() {
         Option option = CoopOptionsRegistry.require("coop.maxGuests");
         assertEquals(Type.INT, option.type());
         assertEquals(1, option.min());
-        assertEquals(1, option.max());
-        assertEquals("1", option.coerce("3").value());
+        assertEquals(3, option.max());
+        assertEquals("3", option.coerce("3").value());
+        assertEquals("3", option.coerce("4").value());
     }
 
     @Test

@@ -73,7 +73,8 @@ public final class CoopNetStartupConfig {
     public static final String HUD_CORNER_PROPERTY = CoopOptionsRegistry.HUD_CORNER;
 
     /** The only supported guest count in v1. */
-    public static final int MAX_GUESTS_V1 = 1;
+    /** Four-player development candidate: one host and at most three guests. */
+    public static final int MAX_GUESTS_V1 = 3;
 
     /** Long enough for a NAT rebind or a Wi-Fi roam, short enough not to strand a player. */
     public static final int DEFAULT_RECONNECT_GRACE_SECONDS = 60;
@@ -382,12 +383,8 @@ public final class CoopNetStartupConfig {
                     + MAX_GUESTS_V1);
             return MAX_GUESTS_V1;
         }
-        if (requested != MAX_GUESTS_V1) {
-            warnAboutMaxGuestsOnce(MAX_GUESTS_PROPERTY + "=" + requested
-                    + " is not supported in v1 and has been clamped to " + MAX_GUESTS_V1
-                    + ". The transport is N-ready; the gameplay arbitration for more than one guest"
-                    + " is a later phase.");
-        }
+        if(requested>=1 && requested<=MAX_GUESTS_V1)return requested;
+        warnAboutMaxGuestsOnce(MAX_GUESTS_PROPERTY+"="+requested+" is outside 1..3; using "+MAX_GUESTS_V1);
         return MAX_GUESTS_V1;
     }
 

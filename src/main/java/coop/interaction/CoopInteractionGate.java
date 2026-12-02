@@ -90,10 +90,16 @@ public final class CoopInteractionGate {
      * active claim held by any other player, or null if the local player is free to interact.
      */
     public synchronized CoopInteractionClaim blockingClaimFor(String localPlayerId) {
+        return blockingClaimFor(localPlayerId, claim -> true);
+    }
+
+    /** Market claims remain exclusive per entity, but need not lock movement sector-wide. */
+    public synchronized CoopInteractionClaim blockingClaimFor(String localPlayerId,
+            java.util.function.Predicate<CoopInteractionClaim> blocksWorldInput) {
         String normPlayer = requireText(localPlayerId, "localPlayerId");
         CoopInteractionClaim earliest = null;
         for (CoopInteractionClaim claim : claimsByEntity.values()) {
-            if (claim.playerId().equals(normPlayer)) {
+            if (claim.playerId().equals(normPlayer) || !blocksWorldInput.test(claim)) {
                 continue;
             }
             if (earliest == null || claim.hostSeq() < earliest.hostSeq()) {
@@ -101,6 +107,10 @@ public final class CoopInteractionGate {
             }
         }
         return earliest;
+    }
+
+    public synchronized java.util.List<CoopInteractionClaim> claims() {
+        return java.util.List.copyOf(claimsByEntity.values());
     }
 
     public synchronized boolean isBlockedFor(String localPlayerId) {

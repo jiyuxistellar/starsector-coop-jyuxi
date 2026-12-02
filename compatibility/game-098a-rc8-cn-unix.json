@@ -1,0 +1,99 @@
+{
+  "game": "0.98a-RC8",
+  "coop": "0.2.133",
+  "platforms": [
+    "linux",
+    "macos"
+  ],
+  "repository": "https://github.com/TruthOriginem/Starsector-Localization-CN",
+  "platformCoreDirectory": {
+    "linux": "directory containing starsector.sh",
+    "macos": "Starsector.app/Contents/Resources/Java"
+  },
+  "rule": "Match all four JAR hashes as a single revision and independently verify platform native libraries and launcher integrity.",
+  "revisions": [
+    {
+      "date": "2026.10.20",
+      "coreSha256": {
+        "starfarer_obf.jar": "40c328006dc1cd2d5290bd4b661a635cbe9c395ad301979317af3c45893fbfc6",
+        "starfarer.api.jar": "769c8e9478df6303f3be1fb2514049e3d40453bc5478f4e0271da7c836e3ee2e",
+        "fs.common_obf.jar": "b04b6f0203241f70e513fcd25b97b905e073eaa8acf8d2eacc83efe5966d6d13",
+        "fs.sound_obf.jar": "81df15baebf134eb3a9feca017223fa3e4a310704c7ab180f5aa1bbd4cc409fc"
+      },
+      "sources": [
+        {
+          "branch": "master",
+          "commit": "c0601e94e0bfc6419c9725bef3488a47bb4b424c",
+          "tree": "https://github.com/TruthOriginem/Starsector-Localization-CN/tree/c0601e94e0bfc6419c9725bef3488a47bb4b424c/localization"
+        },
+        {
+          "branch": "font-simsong",
+          "commit": "29e537b50d79d2cda15b7fd004b2f0f3c9f401e8",
+          "tree": "https://github.com/TruthOriginem/Starsector-Localization-CN/tree/29e537b50d79d2cda15b7fd004b2f0f3c9f401e8/localization"
+        },
+        {
+          "branch": "font-zongyi",
+          "commit": "e7e755e05449007bfb5615abc394118dc14485ff",
+          "tree": "https://github.com/TruthOriginem/Starsector-Localization-CN/tree/e7e755e05449007bfb5615abc394118dc14485ff/localization"
+        }
+      ]
+    },
+    {
+      "date": "2026.10.15",
+      "coreSha256": {
+        "starfarer_obf.jar": "2e207732388bfb8290406362647c3578e00a4fdb6c1a4b9ef04a68001f69ed82",
+        "starfarer.api.jar": "769c8e9478df6303f3be1fb2514049e3d40453bc5478f4e0271da7c836e3ee2e",
+        "fs.common_obf.jar": "b04b6f0203241f70e513fcd25b97b905e073eaa8acf8d2eacc83efe5966d6d13",
+        "fs.sound_obf.jar": "81df15baebf134eb3a9feca017223fa3e4a310704c7ab180f5aa1bbd4cc409fc"
+      },
+      "sources": [
+        {
+          "branch": "master",
+          "commit": "9d7cc14c5dffc8437f677143d1f3895cf3a1f5fa",
+          "tree": "https://github.com/TruthOriginem/Starsector-Localization-CN/tree/9d7cc14c5dffc8437f677143d1f3895cf3a1f5fa/localization"
+        }
+      ]
+    },
+    {
+      "date": "2026.09.01",
+      "coreSha256": {
+        "starfarer_obf.jar": "dfbf01e4fa3cbb4a61e881c6a3ad0afe64f88587a2bb467ae5b4b27078f77715",
+        "starfarer.api.jar": "3711ca2f5346bb86869c92cece2dc853df45e850beb9660895e389f8b3e4bdb2",
+        "fs.common_obf.jar": "50ffba7d95b6ae7d22939c69fa6fb46f2c5817330ff6f59dc1f31ece9f25cd5b",
+        "fs.sound_obf.jar": "81df15baebf134eb3a9feca017223fa3e4a310704c7ab180f5aa1bbd4cc409fc"
+      },
+      "sources": [
+        {
+          "branch": "master",
+          "commit": "a67041ff366b864058f328903467a98d6b9cbef1",
+          "tree": "https://github.com/TruthOriginem/Starsector-Localization-CN/tree/a67041ff366b864058f328903467a98d6b9cbef1/localization"
+        }
+      ]
+    }
+  ],
+  "nativeEngineWithChineseResources": {
+    "label": "远星汉化组中文资源（平台原版引擎）",
+    "resource": "data/strings/strings.json",
+    "knownResourceSha256": [
+      "dd9ed36fd8ede07e3abfc6c373eaa6b89a64a55dc0e9e7b4c0a096087d732409",
+      "e7ea5f0d0f1b3ad1649dd0e7215ffa120c8a51baf93de9b13e81e5f8aeb1636f"
+    ],
+    "effect": "Display only. Does not grant engine or network eligibility."
+  },
+  "linuxOptimizedBranch": {
+    "profile": "linux-cn-startup-2026.10.20-0.98a-RC8",
+    "branch": "startup-optimization",
+    "date": "2026.10.20",
+    "testedCommit": "376da1439bab8e022a1dc537014f63b69b5f93d8",
+    "platform": "linux",
+    "label": "远星汉化组中文引擎 v2026.10.20（启动优化版）",
+    "coreSha256": {
+      "fs.common_obf.jar": "8731d6ce8759b67dae92b465a958e68b05ac8b50eccafa9d7fa99ae405e29cba",
+      "fs.sound_obf.jar": "14562a3e15bc53ce2f4051afc8aa9067ea4adab0443f42b6319d7841dea98162",
+      "starfarer.api.jar": "769c8e9478df6303f3be1fb2514049e3d40453bc5478f4e0271da7c836e3ee2e",
+      "starfarer_obf.jar": "ca5d6badb38f501731a0a1a3d55160e3159773a94490cd44fb5a6c47a1a7aff4"
+    },
+    "nativeRuntime": "Use the Linux installation’s native libraries and bundled Java.",
+    "verification": "Linux launcher preflight and private engine interface probes."
+  }
+}

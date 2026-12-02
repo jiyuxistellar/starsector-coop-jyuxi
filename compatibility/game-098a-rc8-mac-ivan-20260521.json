@@ -1,0 +1,19 @@
+{
+  "gameVersion": "0.98a-RC8",
+  "platform": "macos",
+  "edition": "Ivan Mac 汉化版（2026.05.21）",
+  "profile": "macos-cn-ivan-20260521-0.98a-RC8",
+  "bundle": "Starsector 2 CN.app",
+  "source": "https://www.fossic.org/thread-19881-1-1.html",
+  "attachmentName": "Starsector.app.7z",
+  "attachmentDate": "2026-05-21",
+  "attachmentSizeBytes": 240404715,
+  "attachmentSha256": "d6248ef168d137b68e0b8d81d53dc9410abc799f9b6a106e77dd78c9faa59794",
+  "coreSha256": {
+    "starfarer_obf.jar": "2c41eb71acd5862438a3e032b0659d738cc90313ee8ec12a6902314c9a78cd5a",
+    "starfarer.api.jar": "16dda4c8932158a441b36110d8d1c6dd4b7cf899a88dfc01be68759b32c2db69",
+    "fs.common_obf.jar": "10d89e113f6d1627cc7bc90b692e8a7f450fdd820c5a4ac5edaecd6710afe708",
+    "fs.sound_obf.jar": "79e5bc71236333541674e2b9093642ac5a2d68d9e55cb8a71f299fd389ba1573"
+  },
+  "matchesOnly": "All four core hashes on macOS, plus normal Java, platform native library, launcher integrity and multiplayer checks."
+}

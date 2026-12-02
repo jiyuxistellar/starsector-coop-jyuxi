@@ -40,15 +40,15 @@ public final class CoopLobbyRoster {
      * belonged to was over. The remaining is the only number a player can act on, and the only one
      * this roster accepts - see {@link #markReconnecting(String, long, long)}.
      */
-    public static final String STATE_CONNECTING = "Connecting...";
-    public static final String STATE_READY = "Ready";
-    public static final String STATE_NOT_READY = "Not ready";
-    public static final String STATE_SYNCING_PREFIX = "Syncing ";
-    public static final String STATE_RECONNECTING_PREFIX = "Reconnecting ";
+    public static final String STATE_CONNECTING = "正在连接……";
+    public static final String STATE_READY = "准备就绪";
+    public static final String STATE_NOT_READY = "尚未准备";
+    public static final String STATE_SYNCING_PREFIX = "同步中 ";
+    public static final String STATE_RECONNECTING_PREFIX = "正在重连 ";
     /** The Start option's label when nothing blocks it. */
-    public static final String START_LABEL = "Start session";
+    public static final String START_LABEL = "开始联机";
     /** Prefix of the blocked label; the blocking player's name is named in the label itself. */
-    public static final String START_WAITING_PREFIX = "Waiting for ";
+    public static final String START_WAITING_PREFIX = "等待玩家准备：";
 
     /** One player's row. Mutable inside the roster, read-only to everybody else. */
     public static final class Row {
@@ -373,7 +373,13 @@ public final class CoopLobbyRoster {
     /** The Start option's label: named blocking condition, or the plain start. */
     public String startLabel() {
         String blocking = blockingName();
-        return blocking == null ? START_LABEL : START_WAITING_PREFIX + blocking + "...";
+        if (blocking == null) {
+            return START_LABEL;
+        }
+        if ("a player to connect".equals(blocking)) {
+            return "等待玩家连接……";
+        }
+        return START_WAITING_PREFIX + blocking + "……";
     }
 
     /** The row's state word, exactly as the lobby renders it. */
@@ -552,7 +558,7 @@ public final class CoopLobbyRoster {
 
     private static String displayName(String value) {
         if (value == null || value.trim().isEmpty()) {
-            return "Player";
+            return "玩家";
         }
         return value.trim();
     }

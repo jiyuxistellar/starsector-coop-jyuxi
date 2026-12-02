@@ -323,6 +323,166 @@ class CoopNetServiceTest {
     }
 
     @Test
+    void campaignTokenDoesNotProveEveryPeerOnAMultiSlotHost() throws Exception {
+        int port = reserveLocalPort();
+        CoopNetService host = new CoopNetService(System::currentTimeMillis, 2);
+        CoopNetService guestA = new CoopNetService();
+        CoopNetService guestB = new CoopNetService();
+        guestA.setLocalSenderId("guest-a");
+        guestB.setLocalSenderId("guest-b");
+        try {
+            host.startHost(port);
+            guestA.connect("127.0.0.1", port);
+            guestB.connect("127.0.0.1", port);
+            waitUntil(() -> {
+                host.flushOutbound();
+                guestA.flushOutbound();
+                guestB.flushOutbound();
+                return host.isConnected() && guestA.isConnected() && guestB.isConnected();
+            }, "both guests attached to the multi-slot host");
+
+            guestA.send(CoopMessages.ping(null, guestA.nextSeq(), 1_000L));
+            guestB.send(CoopMessages.ping(null, guestB.nextSeq(), 1_001L));
+            guestA.flushOutbound();
+            guestB.flushOutbound();
+            java.util.Set<String> identities = new java.util.HashSet<>();
+            waitUntil(() -> {
+                host.flushOutbound();
+                CoopMessages.Message message;
+                while ((message = host.pollInbound()) != null) {
+                    if (message.senderId() != null) {
+                        identities.add(message.senderId());
+                    }
+                }
+                return identities.contains("guest-a") && identities.contains("guest-b");
+            }, "the host learned both TCP-bound identities");
+
+            // The session token is shared by all guests in a campaign. It must not authenticate a
+            // replacement or a never-accepted guest merely because another guest completed a handshake.
+            host.setExpectedSessionToken(TOKEN);
+            assertFalse(isPeerProven(host, "guest-a"));
+            assertFalse(isPeerProven(host, "guest-b"));
+
+            assertTrue(host.markPeerProven("guest-a"));
+            assertTrue(isPeerProven(host, "guest-a"));
+            assertFalse(isPeerProven(host, "guest-b"),
+                    "proving guest A must not waive guest B's handshake deadline or write gate");
+
+            host.send(CoopMessages.worldDelta(SESSION_ID, host.nextSeq(), 1_100L,
+                    "ship-1", "SYNC", true, "", "guest-a"));
+            host.send(CoopMessages.ping(SESSION_ID, host.nextSeq(), 1_101L));
+            List<CoopMessages.Message> receivedA = new ArrayList<>();
+            List<CoopMessages.Message> receivedB = new ArrayList<>();
+            waitUntil(() -> {
+                host.flushOutbound();
+                guestA.flushOutbound();
+                guestB.flushOutbound();
+                CoopMessages.Message message;
+                while ((message = guestA.pollInbound()) != null) receivedA.add(message);
+                while ((message = guestB.pollInbound()) != null) receivedB.add(message);
+                return receivedA.stream().anyMatch(m -> m.type() == CoopMessages.Type.WORLD_DELTA)
+                        && receivedB.stream().anyMatch(m -> m.type() == CoopMessages.Type.PING);
+            }, "only the proven guest receives gameplay traffic");
+            assertTrue(receivedA.stream().anyMatch(m -> m.type() == CoopMessages.Type.WORLD_DELTA));
+            assertFalse(receivedB.stream().anyMatch(m -> m.type() == CoopMessages.Type.WORLD_DELTA),
+                    "unproven guest B must not receive session gameplay traffic");
+
+            assertTrue(host.markPeerProven("guest-b"));
+            waitUntil(() -> {
+                host.flushOutbound();
+                guestB.flushOutbound();
+                CoopMessages.Message message;
+                while ((message = guestB.pollInbound()) != null) receivedB.add(message);
+                return receivedB.stream().anyMatch(m -> m.type() == CoopMessages.Type.WORLD_DELTA);
+            }, "guest B receives the held gameplay message only after its own proof");
+        } finally {
+            guestA.shutdown();
+            guestB.shutdown();
+            host.shutdown();
+        }
+    }
+
+    private static boolean isPeerProven(CoopNetService service, String playerId) {
+        for (int i = 0; i < service.peerCapacity(); i++) {
+            CoopPeerLink peer = service.peerForTest(i);
+            if (playerId.equals(peer.senderId())) {
+                return peer.proven();
+            }
+        }
+        return false;
+    }
+
+    @Test
+    void removingOneNamedPeerDoesNotCloseTheOtherPeer() throws Exception {
+        int port = reserveLocalPort();
+        CoopNetService host = new CoopNetService(System::currentTimeMillis, 2);
+        CoopNetService guestA = new CoopNetService();
+        CoopNetService guestB = new CoopNetService();
+        guestA.setLocalSenderId("guest-a");
+        guestB.setLocalSenderId("guest-b");
+        java.util.Set<String> observed = new java.util.HashSet<>();
+        try {
+            host.startHost(port);
+            guestA.connect("127.0.0.1", port);
+            guestB.connect("127.0.0.1", port);
+            waitUntil(() -> {
+                host.flushOutbound();
+                guestA.flushOutbound();
+                guestB.flushOutbound();
+                return host.isConnected() && guestA.isConnected() && guestB.isConnected();
+            }, "host accepted both guests");
+
+            // The first stamped TCP message binds each transport slot to a player identity.
+            guestA.send(CoopMessages.ping(null, guestA.nextSeq(), 1_000L));
+            guestB.send(CoopMessages.ping(null, guestB.nextSeq(), 1_001L));
+            guestA.flushOutbound();
+            guestB.flushOutbound();
+            waitUntil(() -> {
+                host.flushOutbound();
+                CoopMessages.Message message;
+                while ((message = host.pollInbound()) != null) {
+                    if (message.senderId() != null) {
+                        observed.add(message.senderId());
+                    }
+                }
+                return observed.contains("guest-a") && observed.contains("guest-b");
+            }, "host learned both sender identities");
+
+            // Model the real exit path: SESSION_LEAVE is flushed and the guest's process closes the
+            // socket immediately afterwards. The host may have already observed EOF by the time the
+            // pump handles that queued message, so terminal cleanup must also forget a detached slot.
+            guestA.send(CoopMessages.sessionLeave(null, guestA.nextSeq(), 1_102L,
+                    CoopMessages.LEAVE_REASON_MENU));
+            guestA.flushOutbound();
+            guestA.shutdown();
+            waitUntil(() -> {
+                host.flushOutbound();
+                CoopMessages.Message message;
+                while ((message = host.pollInbound()) != null) {
+                    if (message.type() == CoopMessages.Type.SESSION_LEAVE
+                            && "guest-a".equals(message.senderId())) {
+                        return true;
+                    }
+                }
+                return false;
+            }, "host received guest-a SESSION_LEAVE");
+
+            assertTrue(host.removePeerConnection("guest-a", "test clean leave"));
+            assertFalse(host.sendToPeerIfConnected("guest-a",
+                            CoopMessages.pong(null, host.nextSeq(), 1_100L, 1L)),
+                    "the departed player's slot and route must be forgotten");
+            assertTrue(host.sendToPeerIfConnected("guest-b",
+                            CoopMessages.pong(null, host.nextSeq(), 1_101L, 1L)),
+                    "removing one peer must leave the other connection routable");
+            assertTrue(host.isConnected(), "the host must remain connected to guest-b");
+        } finally {
+            guestA.shutdown();
+            guestB.shutdown();
+            host.shutdown();
+        }
+    }
+
+    @Test
     void droppingWithNoActiveConnectionIsANoOp() {
         CoopNetService service = new CoopNetService();
 
@@ -1031,11 +1191,40 @@ class CoopNetServiceTest {
             guest.flushOutbound();
             assertNull(waitForMessage(host, "host inbound unstamped ping").senderId());
 
-            // An already-stamped message is left alone — the relay case Phase 27 will need.
+            // The send-side primitive preserves explicit stamps. A future relay path must carry a
+            // separate host-authenticated origin envelope; receivers pin direct TCP sender identity.
             guest.setLocalSenderId("guest-player-uuid");
             guest.send(CoopMessages.ping(null, guest.nextSeq(), 1100L).withSenderId("someone-else"));
             guest.flushOutbound();
             assertEquals("someone-else", waitForMessage(host, "host inbound relayed ping").senderId());
+        } finally {
+            guest.shutdown();
+            host.shutdown();
+        }
+    }
+
+    @Test
+    void aTcpConnectionCannotChangeItsBoundSenderIdentity() throws Exception {
+        int port = reserveLocalPort();
+        CoopNetService host = new CoopNetService();
+        CoopNetService guest = new CoopNetService();
+        try {
+            host.startHost(port);
+            guest.setLocalSenderId("guest-player");
+            guest.connect("127.0.0.1", port);
+            waitUntil(() -> bothConnected(host, guest), "host and guest connected");
+
+            guest.send(CoopMessages.ping(null, guest.nextSeq(), 1000L));
+            guest.flushOutbound();
+            assertEquals("guest-player", waitForMessage(host, "initial identity is pinned").senderId());
+
+            guest.send(CoopMessages.ping(null, guest.nextSeq(), 1100L).withSenderId("other-player"));
+            guest.flushOutbound();
+            waitUntil(() -> {
+                host.flushOutbound();
+                return host.datagramStats().invalidFrames() > 0;
+            }, "identity-changing frame is rejected");
+            assertNull(host.pollInbound(), "a mismatched sender identity must never reach message dispatch");
         } finally {
             guest.shutdown();
             host.shutdown();
@@ -1366,6 +1555,17 @@ class CoopNetServiceTest {
         CoopNetService service = new CoopNetService();
         try {
             assertEquals(1, service.peerCapacity());
+        } finally {
+            service.shutdown();
+        }
+    }
+
+    @Test
+    void transportPeerTableCanAllocateTheFourGuestSlotsNeededByTheFivePlayerTarget() {
+        CoopNetService service = new CoopNetService(System::currentTimeMillis,
+                coop.session.CoopPeerSessionRegistry.MAX_GUESTS_TARGET);
+        try {
+            assertEquals(4, service.peerCapacity());
         } finally {
             service.shutdown();
         }

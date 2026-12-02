@@ -330,7 +330,7 @@ public final class CoopLinkHud implements CampaignUIRenderingListener {
         }
         fontLoadAttempted = true;
         try {
-            CoopBitmapFont loaded = CoopBitmapFont.load(FONT_PATH);
+            CoopBitmapFont loaded = CoopBitmapFont.load(CoopNativeChineseFonts.hudAsset(FONT_PATH));
             separator = loaded.hasGlyph(CoopHudState.SEPARATOR_DOT_CODE_POINT)
                     ? CoopHudState.SEPARATOR_DOT
                     : CoopHudState.SEPARATOR_PIPE;

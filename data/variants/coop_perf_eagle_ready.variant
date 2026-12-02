@@ -1,0 +1,66 @@
+{
+  "displayName": "性能测试整备型",
+  "fluxCapacitors": 0,
+  "fluxVents": 29,
+  "goalVariant": true,
+  "hullId": "eagle",
+  "hullMods": [
+    "targetingunit",
+    "missile_autoloader"
+  ],
+  "permaMods": [
+    "coop_test_supplies_01"
+  ],
+  "sMods": [],
+  "variantId": "coop_perf_eagle_ready",
+  "weaponGroups": [
+    {
+      "autofire": false,
+      "mode": "LINKED",
+      "weapons": {
+        "WS 007": "heavyneedler",
+        "WS 008": "heavyneedler"
+      }
+    },
+    {
+      "autofire": false,
+      "mode": "ALTERNATING",
+      "weapons": {
+        "WS 001": "atropos",
+        "WS 002": "atropos"
+      }
+    },
+    {
+      "autofire": false,
+      "mode": "LINKED",
+      "weapons": {
+        "WS 013": "heavymortar"
+      }
+    },
+    {
+      "autofire": true,
+      "mode": "LINKED",
+      "weapons": {
+        "WS 009": "ionbeam"
+      }
+    },
+    {
+      "autofire": true,
+      "mode": "LINKED",
+      "weapons": {
+        "WS 005": "gravitonbeam",
+        "WS 006": "gravitonbeam"
+      }
+    },
+    {
+      "autofire": true,
+      "mode": "LINKED",
+      "weapons": {
+        "WS 003": "pdlaser",
+        "WS 004": "pdlaser",
+        "WS 010": "pdburst",
+        "WS 012": "pdburst"
+      }
+    }
+  ]
+}

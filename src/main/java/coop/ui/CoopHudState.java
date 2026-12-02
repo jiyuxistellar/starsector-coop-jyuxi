@@ -90,27 +90,33 @@ public record CoopHudState(String roleBadge,
                            long remainingSeconds) {
     }
 
-    public static final String BADGE_HOST = "HOST";
-    public static final String BADGE_GUEST = "GUEST";
-    public static final String BADGE_COOP = "COOP";
+    public static final String BADGE_HOST = "房主";
+    public static final String BADGE_GUEST = "加入者";
+    public static final String BADGE_COOP = "联机";
 
-    public static final String STATUS_NO_SESSION = "no session";
-    public static final String STATUS_WAITING_FOR_GUEST = "waiting for guest";
-    public static final String STATUS_CONNECTING = "connecting";
-    public static final String STATUS_HANDSHAKING = "handshaking";
-    public static final String STATUS_SESSION_ACTIVE = "session active";
+    public static final String STATUS_NO_SESSION = "未联机";
+    public static final String STATUS_WAITING_FOR_GUEST = "等待加入者";
+    public static final String STATUS_CONNECTING = "正在连接";
+    public static final String STATUS_HANDSHAKING = "正在握手";
+    public static final String STATUS_SESSION_ACTIVE = "联机中";
     /**
      * Phase 21: the session exists and is fully handshaken, but the players have not started it yet.
      * The clock is held by the coop pause hold for exactly as long as this reads.
      */
-    public static final String STATUS_IN_LOBBY = "in lobby";
-    public static final String STATUS_REJECTED = "connection rejected";
+    public static final String STATUS_IN_LOBBY = "联机大厅";
+    public static final String STATUS_REJECTED = "连接被拒绝";
     /** Prefix of the reason-carrying form; see {@link #rejectedStatus}. */
-    public static final String STATUS_REJECTED_PREFIX = "rejected: ";
+    public static final String STATUS_REJECTED_PREFIX = "拒绝原因：";
     /** Host side of a 12b reconnect hold: the peer dropped after a live session and time is held. */
-    public static final String STATUS_GUEST_DISCONNECTED_HOLDING = "guest disconnected, holding";
+    public static String battlePresenceStatus(String status,boolean connected,boolean inBattle,String playerName) {
+        if (!connected || !inBattle || !STATUS_SESSION_ACTIVE.equals(status)) return status;
+        String player=playerName==null || playerName.isBlank() ? "联机伙伴" : playerName;
+        return player + " 战斗中";
+    }
+
+    public static final String STATUS_GUEST_DISCONNECTED_HOLDING = "加入者断开，暂停等待重连";
     /** Guest side of the same drop. */
-    public static final String STATUS_RECONNECTING = "reconnecting";
+    public static final String STATUS_RECONNECTING = "正在重连";
 
     /** Raw holder token: the host's own pause intent. */
     public static final String HOLDER_HOST = "host";
@@ -151,7 +157,22 @@ public record CoopHudState(String roleBadge,
         if (reason == null || reason.trim().isEmpty()) {
             return STATUS_REJECTED;
         }
-        return STATUS_REJECTED_PREFIX + reason.trim();
+        return STATUS_REJECTED_PREFIX + displayRejectReason(reason.trim());
+    }
+
+    private static String displayRejectReason(String raw) {
+        if (raw.equals("Host lobby is not active")) return "房主尚未启动联机大厅";
+        if (raw.equals("Host lobby is not accepting guests")) return "房主当前不接受加入者";
+        if (raw.equals("Host cannot join its own lobby as a guest")) return "房主不能以加入者身份加入自己的大厅";
+        if (raw.equals("Lobby already has a guest")) return "联机大厅已有一名加入者";
+        if (raw.equals("Player is already connected to this lobby")) return "该玩家已连接到此大厅";
+        if (raw.startsWith("Lobby is full (maximum ") && raw.endsWith(" guests)")) {
+            String count = raw.substring("Lobby is full (maximum ".length(), raw.length() - " guests)".length());
+            return "联机大厅已满（最多允许 " + count + " 名加入者）";
+        }
+        String lower = raw.toLowerCase(java.util.Locale.ROOT);
+        if (lower.contains("password")) return "大厅密码不正确";
+        return raw;
     }
 
     /**
@@ -184,20 +205,36 @@ public record CoopHudState(String roleBadge,
         }
         if (localRole == CoopConnectionRole.HOST) {
             return switch (raw) {
-                case HOLDER_HOST -> "you";
-                case HOLDER_GUEST -> "guest";
-                case HOLDER_GUEST_SCREEN -> "guest's screen";
-                default -> raw;
+                case HOLDER_HOST -> "你";
+                case HOLDER_GUEST -> "加入者";
+                case HOLDER_GUEST_SCREEN -> "加入者界面";
+                case HOLDER_COMBAT -> "战斗中";
+                case HOLDER_RECONNECT -> "等待重连";
+                default -> displayUnknownHolder(raw);
             };
         }
         if (localRole == CoopConnectionRole.GUEST) {
             return switch (raw) {
-                case HOLDER_GUEST -> "you";
-                case HOLDER_GUEST_SCREEN -> "your screen";
-                default -> raw;
+                case HOLDER_GUEST -> "你";
+                case HOLDER_GUEST_SCREEN -> "你的界面";
+                case HOLDER_HOST -> "房主";
+                case HOLDER_COMBAT -> "战斗中";
+                case HOLDER_RECONNECT -> "等待重连";
+                default -> displayUnknownHolder(raw);
             };
         }
-        return raw;
+        return displayUnknownHolder(raw);
+    }
+
+    private static String displayUnknownHolder(String raw) {
+        return switch (raw) {
+            case "host" -> "房主";
+            case "guest" -> "加入者";
+            case "guest screen" -> "加入者界面";
+            case "combat" -> "战斗中";
+            case "reconnect" -> "等待重连";
+            default -> raw;
+        };
     }
 
     /** Preferred separator: U+00B7 MIDDLE DOT, used when the loaded font actually has that glyph. */
@@ -222,13 +259,13 @@ public record CoopHudState(String roleBadge,
 
         String holder = state.pauseHolder();
         if (holder != null && !holder.isEmpty()) {
-            line.append(sep).append("paused by ").append(holder);
+            line.append(sep).append("暂停方：").append(displayPauseHolder(holder));
         }
 
         Integer drift = state.clockDriftGameHours();
         if (drift != null && drift != 0) {
-            line.append(sep).append("guest ").append(Math.abs(drift)).append('h')
-                    .append(drift > 0 ? " behind" : " ahead");
+            line.append(sep).append(drift > 0 ? "加入者落后 " : "加入者超前 ")
+                    .append(Math.abs(drift)).append(" 小时");
         }
 
         // Link segment, session only. The transport is the thing that changes how the game feels, so
@@ -237,13 +274,13 @@ public record CoopHudState(String roleBadge,
         if (transport != null && !transport.isEmpty()) {
             Integer rtt = state.rttMillis();
             if (rtt != null) {
-                line.append(sep).append(rtt).append(" ms");
+                line.append(sep).append(rtt).append(" 毫秒");
             }
             Integer loss = state.lossPercent();
             if (loss != null) {
-                line.append(sep).append("loss ").append(loss).append('%');
+                line.append(sep).append("丢包 ").append(loss).append('%');
             }
-            line.append(sep).append(transport);
+            line.append(sep).append(displayTransport(transport));
             Integer cadence = state.cadenceHz();
             if (cadence != null && cadence != DEFAULT_CADENCE_HZ) {
                 line.append(sep).append(cadence).append(" Hz");
@@ -252,8 +289,35 @@ public record CoopHudState(String roleBadge,
         return line.toString();
     }
 
+    /** Defensive display mapping for the wire vocabulary, even if a caller skipped displayHolder. */
+    private static String displayPauseHolder(String raw) {
+        if (raw == null) return "";
+        return switch (raw.toLowerCase(java.util.Locale.ROOT)) {
+            case "host" -> "房主";
+            case "guest" -> "加入者";
+            case "guest screen" -> "加入者界面";
+            case "guest's screen" -> "加入者界面";
+            case "combat" -> "战斗中";
+            case "reconnect" -> "等待重连";
+            case "you" -> "你";
+            case "your screen" -> "你的界面";
+            default -> raw;
+        };
+    }
+
+    private static String displayTransport(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return "";
+        }
+        return switch (raw.toLowerCase(java.util.Locale.ROOT)) {
+            case "udp" -> "UDP";
+            case "tcp fallback" -> "TCP 回退";
+            default -> raw;
+        };
+    }
+
     /** Prefix of both net-fault lines; also what makes the line greppable in a screenshot. */
-    public static final String NET_FAULT_PREFIX = "NET FAULT ";
+    public static final String NET_FAULT_PREFIX = "网络故障：";
 
     /**
      * The second HUD line: the {@code netfault} countdown, or {@code ""} when no fault is scheduled
@@ -273,11 +337,16 @@ public record CoopHudState(String roleBadge,
         if (fault == null) {
             return "";
         }
-        String mode = fault.mode() == null ? "" : fault.mode();
+        String mode = switch (fault.mode() == null ? "" : fault.mode()) {
+            case "discard" -> "随机丢弃消息";
+            case "loss" -> "模拟丢包";
+            case "" -> "";
+            default -> fault.mode();
+        };
         if (fault.armed()) {
-            return NET_FAULT_PREFIX + mode + " " + fault.seconds() + "s IN " + fault.startsInSeconds();
+            return NET_FAULT_PREFIX + mode + "，" + fault.startsInSeconds() + " 秒后开始，持续 " + fault.seconds() + " 秒";
         }
-        return NET_FAULT_PREFIX + mode + " " + fault.remainingSeconds() + "s LEFT";
+        return NET_FAULT_PREFIX + mode + "，剩余 " + fault.remainingSeconds() + " 秒";
     }
 
     /** Convenience for the renderer: the fault line for this whole state, or {@code ""}. */

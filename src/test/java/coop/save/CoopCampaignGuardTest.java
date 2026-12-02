@@ -49,10 +49,9 @@ class CoopCampaignGuardTest {
             CoopCampaignGuard.Notice notice = CoopCampaignGuard.onLoad("camp-invited", loaded, INDEX);
             assertEquals(CoopCampaignGuard.Kind.WRONG_CAMPAIGN, notice.kind());
             String message = notice.message();
-            assertTrue(message.contains("has no co-op campaign id"), message);
+            assertTrue(message.contains("此存档没有联机战役 ID"), message);
             assertTrue(message.contains("Kaz Alba"), message);
-            assertTrue(message.contains("keep playing"), message);
-            assertAscii(message);
+            assertTrue(message.contains("仍然可以继续游玩当前战役"), message);
         }
         assertEquals(CoopCampaignGuard.Kind.WRONG_CAMPAIGN_NO_SAVE,
                 CoopCampaignGuard.onLoad("camp-invited", "", List.of()).kind());
@@ -65,14 +64,13 @@ class CoopCampaignGuardTest {
 
         assertEquals(CoopCampaignGuard.Kind.WRONG_CAMPAIGN, notice.kind());
         String message = notice.message();
-        assertTrue(message.contains("not the campaign the co-op invite is for"), message);
+        assertTrue(message.contains("并非联机邀请指定的战役"), message);
         assertTrue(message.contains("Kaz Alba"), message);
-        assertTrue(message.contains("level 12"), message);
+        assertTrue(message.contains("等级 12"), message);
         assertTrue(message.contains("Cycle 206, Kerenth 12"), message);
         assertTrue(message.contains("save_Kaz_9f2"), message);
         // Warn, then proceed: the text has to say the player may carry on.
-        assertTrue(message.contains("keep playing"), message);
-        assertAscii(message);
+        assertTrue(message.contains("仍然可以继续游玩当前战役"), message);
     }
 
     @Test
@@ -81,10 +79,9 @@ class CoopCampaignGuardTest {
                 CoopCampaignGuard.onLoad("camp-invited", "camp-other", List.of());
 
         assertEquals(CoopCampaignGuard.Kind.WRONG_CAMPAIGN_NO_SAVE, notice.kind());
-        assertTrue(notice.message().contains("no co-op save for that campaign on this machine"),
+        assertTrue(notice.message().contains("没有该战役的联机存档"),
                 notice.message());
-        assertTrue(notice.message().contains("New Game"), notice.message());
-        assertAscii(notice.message());
+        assertTrue(notice.message().contains("新建战役"), notice.message());
     }
 
     @Test
@@ -106,11 +103,10 @@ class CoopCampaignGuardTest {
                 CoopCampaignGuard.onNewGame("camp-invited", INDEX, false);
 
         assertEquals(CoopCampaignGuard.Kind.NEW_GAME_ALREADY_IN_FLIGHT, notice.kind());
-        assertTrue(notice.message().contains("already in flight"), notice.message());
+        assertTrue(notice.message().contains("已经有该联机邀请对应的战役存档"), notice.message());
         assertTrue(notice.message().contains("Kaz Alba"), notice.message());
-        assertTrue(notice.message().contains("Start over inside the host's campaign"),
+        assertTrue(notice.message().contains("重新开始并加入房主当前战役"),
                 notice.message());
-        assertAscii(notice.message());
     }
 
     @Test
@@ -134,7 +130,7 @@ class CoopCampaignGuardTest {
         String described = CoopCampaignGuard.describe(
                 new CoopSaveIndexSchema.Row("camp-a", "", "", 0, 0L, "", 0L, null, "", "", "", ""));
 
-        assertEquals("\"unnamed character\"", described);
+        assertEquals("“未命名角色”", described);
     }
 
     @Test
@@ -144,12 +140,14 @@ class CoopCampaignGuardTest {
         assertTrue(stamp.matches("\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}"), stamp);
     }
 
-    /** The mod's bitmap font draws anything outside ASCII as a box; an em dash has shipped as "?". */
-    private static void assertAscii(String message) {
-        for (int i = 0; i < message.length(); i++) {
-            char c = message.charAt(i);
-            assertTrue(c == '\n' || (c >= 0x20 && c < 0x7F),
-                    "non-ASCII character at " + i + " in: " + message);
-        }
+    @Test
+    void userFacingNoticesUseSimplifiedChinese() {
+        String loadNotice = CoopCampaignGuard.onLoad("camp-invited", "camp-other", INDEX).message();
+        String newGameNotice = CoopCampaignGuard.onNewGame("camp-invited", INDEX, false).message();
+        assertTrue(loadNotice.contains("联机邀请指定的战役"), loadNotice);
+        assertTrue(loadNotice.contains("建议加载此存档"), loadNotice);
+        assertTrue(newGameNotice.contains("重新开始并加入房主当前战役"), newGameNotice);
+        assertTrue(newGameNotice.contains("另一名玩家的进度"), newGameNotice);
     }
+
 }

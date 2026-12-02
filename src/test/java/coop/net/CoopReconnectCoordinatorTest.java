@@ -179,6 +179,22 @@ class CoopReconnectCoordinatorTest {
     }
 
     @Test
+    void retriesOnAnOpenSocketUntilTheGuestReceivesAnAnswer() {
+        CoopReconnectCoordinator reconnect = coordinator();
+        reconnect.beginGuestReconnect(SESSION, GUEST, 1_000L);
+        assertTrue(reconnect.resumeRequestDue(1_000L));
+        reconnect.markResumeRequestSent(1_000L);
+        assertFalse(reconnect.resumeRequestDue(1_999L));
+        assertTrue(reconnect.resumeRequestDue(2_000L));
+        reconnect.markResumeRequestSent(2_000L);
+        reconnect.noteChannelDown();
+        assertTrue(reconnect.resumeRequestDue(2_050L), "the replacement socket need not wait for a retry");
+        reconnect.markResumeRequestSent(2_050L);
+        reconnect.resume();
+        assertFalse(reconnect.resumeRequestDue(5_000L));
+    }
+
+    @Test
     void aGuestRejectRunsTheOrdinaryTeardown() {
         CoopReconnectCoordinator reconnect = coordinator();
         reconnect.beginGuestReconnect(SESSION, GUEST, 1_000L);

@@ -132,21 +132,66 @@ final class CoopNewGameChoices {
 
     /** Banner shown above the new-game options panel. Empty when this is not a coop launch. */
     static String bannerText(CoopConnectionRole role, String host, int port, String seedString) {
+        return bannerText(role, host, port, seedString, "normal", "mixed");
+    }
+
+    /** Explicit new-game instructions shown above the in-game Continue option. */
+    static String bannerText(CoopConnectionRole role, String host, int port, String seedString,
+                             String sectorSize, String starAge) {
+        String seed = trimToEmpty(seedString);
+        String size = localizedSectorSize(sectorSize);
+        String age = localizedStarAge(starAge);
         if (role == CoopConnectionRole.GUEST) {
-            // Rewritten in Phase 31. The old text said the settings "come from the host", which is
-            // not what happens: this client generates its own sector from the seed it was given -
-            // by the host's invite, through coop.newGameSeed - and the seed lock verifies the two
-            // sectors match afterwards. Nothing is fetched from the host at this point.
-            return "Joining coop host " + trimToEmpty(host) + ":" + port
-                    + ". The seed " + trimToEmpty(seedString) + " came from the host's invite, and"
-                    + " sector size and star age are pinned to match the host, so all three fields"
-                    + " below are locked.";
+            // The guest generates locally. Keep protocol/settings values in English internally,
+            // but show the player a Simplified Chinese explanation.
+            return "加入联机 · 房主 " + trimToEmpty(host) + ":" + port
+                    + "\n共享种子：" + seed
+                    + "\n星区大小：" + size + "\n恒星年龄：" + age
+                    + "\n本机将使用上述完全相同的设置生成星区。"
+                    + " 点击下方的“加入联机”选项继续。"
+                    + " 生成完成后仍需通过星区指纹检查；输入相同并不保证第三方模组一定生成完全相同的内容。";
         }
         if (role == CoopConnectionRole.HOST) {
-            return "Hosting a coop game on port " + port + ". Seed " + trimToEmpty(seedString)
-                    + "; sector size and star age are pinned so the guest can generate the same sector.";
+            return "创建联机 · 房主监听端口 " + port
+                    + "\n共享种子：" + seed
+                    + "\n星区大小：" + size + "\n恒星年龄：" + age
+                    + "\n点击下方的“开始联机”选项生成房主的星区。"
+                    + " 任一玩家新建战役前，请先分享启动器生成的邀请链接。";
         }
         return "";
+    }
+
+    /** Display labels are localized; stored values remain the game's original enum vocabulary. */
+    static String localizedSectorSize(String value) {
+        String normalized = trimToEmpty(value).toLowerCase(Locale.ROOT);
+        return switch (normalized) {
+            case "small" -> "小型";
+            case "normal" -> "标准";
+            default -> trimToEmpty(value);
+        };
+    }
+
+    /** Display labels are localized; stored values remain the game's original enum vocabulary. */
+    static String localizedStarAge(String value) {
+        String normalized = trimToEmpty(value).toLowerCase(Locale.ROOT);
+        return switch (normalized) {
+            case "young" -> "年轻";
+            case "average" -> "普通";
+            case "old" -> "古老";
+            case "mixed", "any" -> "混合";
+            default -> trimToEmpty(value);
+        };
+    }
+
+    /** The in-game Continue option is relabelled so the role is visible without hovering. */
+    static String continueLabel(CoopConnectionRole role, String host, int port) {
+        if (role == CoopConnectionRole.GUEST) {
+            return "加入联机 · " + trimToEmpty(host) + ":" + port;
+        }
+        if (role == CoopConnectionRole.HOST) {
+            return "开始联机 · 房主端口 " + port;
+        }
+        return "继续";
     }
 
     static String pinnedLogLine(String seedString, String sectorSize, StarAge sectorAge, CoopConnectionRole role) {

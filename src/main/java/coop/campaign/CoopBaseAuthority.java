@@ -15,6 +15,7 @@ import com.fs.starfarer.api.impl.campaign.intel.bases.PirateBaseIntel;
 import coop.net.CoopConnectionRole;
 import coop.net.CoopMessages;
 import coop.net.CoopNetService;
+import coop.net.CoopMessageTransport;
 import coop.session.CoopSessionState;
 import coop.util.CoopLog;
 
@@ -74,7 +75,7 @@ public final class CoopBaseAuthority {
      */
     static final long GUEST_RECONCILE_INTERVAL_MILLIS = 5000L;
 
-    private final CoopNetService service;
+    private final CoopMessageTransport service;
     private final CoopSessionState sessionState;
     private final LongSupplier clockMillis;
     /**
@@ -105,10 +106,20 @@ public final class CoopBaseAuthority {
 
     public CoopBaseAuthority(CoopNetService service, CoopSessionState sessionState,
                              LongSupplier clockMillis) {
+        this((CoopMessageTransport) service, sessionState, clockMillis);
+    }
+
+    public CoopBaseAuthority(CoopMessageTransport service, CoopSessionState sessionState,
+                             LongSupplier clockMillis) {
         this(service, sessionState, clockMillis, new CoopMarketIds());
     }
 
     public CoopBaseAuthority(CoopNetService service, CoopSessionState sessionState,
+                             LongSupplier clockMillis, CoopMarketIds marketIds) {
+        this((CoopMessageTransport) service, sessionState, clockMillis, marketIds);
+    }
+
+    public CoopBaseAuthority(CoopMessageTransport service, CoopSessionState sessionState,
                              LongSupplier clockMillis, CoopMarketIds marketIds) {
         this.service = Objects.requireNonNull(service, "service");
         this.sessionState = Objects.requireNonNull(sessionState, "sessionState");
@@ -867,6 +878,10 @@ public final class CoopBaseAuthority {
             if (systemId.isEmpty()) {
                 return null;
             }
+            if (coop.seed.CoopWorldIdentity.reserved(systemId)) {
+                LocationAPI resolved = coop.seed.CoopWorldIdentityRegistry.resolveLocation(sector, systemId);
+                return resolved instanceof StarSystemAPI system ? system : null;
+            }
             List<StarSystemAPI> systems = sector.getStarSystems();
             if (systems == null) {
                 return null;
@@ -899,7 +914,7 @@ public final class CoopBaseAuthority {
                 if (system == null || tier == null) {
                     return null;
                 }
-                return CoopBaseRecord.pirate(system.getId(), factionId(pirate.getMarket()),
+                return CoopBaseRecord.pirate(coop.seed.CoopWorldIdentityRegistry.locationKey(system), factionId(pirate.getMarket()),
                         tier.name(), marketId(pirate.getMarket()));
             }
             if (intel instanceof LuddicPathBaseIntel path) {
@@ -910,7 +925,7 @@ public final class CoopBaseAuthority {
                 if (system == null) {
                     return null;
                 }
-                return CoopBaseRecord.pather(system.getId(), factionId(path.getMarket()),
+                return CoopBaseRecord.pather(coop.seed.CoopWorldIdentityRegistry.locationKey(system), factionId(path.getMarket()),
                         path.isLarge(), marketId(path.getMarket()));
             }
         } catch (RuntimeException | LinkageError ex) {

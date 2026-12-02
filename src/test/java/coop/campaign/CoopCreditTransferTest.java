@@ -49,7 +49,7 @@ class CoopCreditTransferTest {
 
         assertEquals(100_000L, engine.credits);
         assertTrue(link.sent.isEmpty(), "nothing may reach the wire that the wallet did not cover");
-        assertTrue(engine.feed.stream().anyMatch(line -> line.contains("not enough credits")),
+        assertTrue(engine.feed.stream().anyMatch(line -> line.contains("信用点不足")),
                 "the refusal has to be visible in game, not only in the log: " + engine.feed);
     }
 
@@ -109,18 +109,18 @@ class CoopCreditTransferTest {
     @Test
     void theWordingIsChosenFromTheReasonPrefixAndNeverEchoesTheRawReason() {
         transfer.receive("ledger-a", 1_000, CoopCreditTransfer.REASON_GIFT);
-        assertEquals("Ayo sent you 1,000 credits.", engine.feed.get(0));
+        assertEquals("Ayo向你转入了 1,000 信用点。", engine.feed.get(0));
 
-        // Credit red-team P2-2: this used to render "Received 180,000 credits (bounty:pirate_9)."
+        // Credit red-team P2-2: keep the internal bounty id out of the Chinese player-facing text.
         // and would have shown Phase 34's internal bounty ids to the player.
         transfer.receive("ledger-b", 180_000, "bounty:pirate_9");
-        assertEquals("Bounty payout: 180,000 credits.", engine.feed.get(1));
+        assertEquals("悬赏奖励：180,000 信用点。", engine.feed.get(1));
 
         transfer.receive("ledger-c", 25, "some_future_sender:internal_id_42");
-        assertEquals("Received 25 credits.", engine.feed.get(2));
+        assertEquals("收到 25 信用点。", engine.feed.get(2));
 
         transfer.receive("ledger-d", 25, "whatever");
-        assertEquals("Received 25 credits.", engine.feed.get(3));
+        assertEquals("收到 25 信用点。", engine.feed.get(3));
 
         assertTrue(engine.feed.stream().noneMatch(line -> line.contains("pirate_9")
                         || line.contains("internal_id_42")),
@@ -133,7 +133,7 @@ class CoopCreditTransferTest {
 
         transfer.receive("ledger-a", 1_000, CoopCreditTransfer.REASON_GIFT);
 
-        assertEquals("Your co-op partner sent you 1,000 credits.", engine.feed.get(0));
+        assertEquals("你的联机伙伴向你转入了 1,000 信用点。", engine.feed.get(0));
     }
 
     @Test
@@ -205,7 +205,7 @@ class CoopCreditTransferTest {
 
         // CoopFeed.post is dropped when there is no campaign UI - mid-battle, between screens - and
         // the player would see a balance change with no explanation anywhere (credit red-team P2-3).
-        assertEquals(List.of("Ayo sent you 1,000 credits."), engine.intel);
+        assertEquals(List.of("Ayo向你转入了 1,000 信用点。"), engine.intel);
     }
 
     // ---- P1-1/P1-2/P1-4: refunds -------------------------------------------------------------------
@@ -219,10 +219,10 @@ class CoopCreditTransferTest {
         assertTrue(transfer.refund(ledgerId, 25_000, "queue-cap"));
 
         assertEquals(100_000L, engine.credits, "an undelivered gift is the sender's money again");
-        assertEquals("Your 25,000 credits to Ayo could not be delivered and were returned.",
+        assertEquals("向 Ayo 转出的 25,000 信用点未能送达，已退回你的账户。",
                 engine.feed.get(engine.feed.size() - 1));
         assertTrue(engine.intel.contains(
-                "Your 25,000 credits to Ayo could not be delivered and were returned."));
+                "向 Ayo 转出的 25,000 信用点未能送达，已退回你的账户。"));
 
         assertFalse(transfer.refund(ledgerId, 25_000, "shutdown"),
                 "a second notification for the same grant must pay nothing");

@@ -91,6 +91,32 @@ class CoopPeerLinkTest {
     }
 
     @Test
+    void repeatedOverflowChecksDoNotRescanAQueueKnownToContainOnlySemanticEvents() {
+        CoopPeerLink link = link();
+        for (int i = 0; i < 2_000; i++) {
+            link.enqueue(CoopMessages.interactionClaim(SESSION, i + 1L, 1_000L,
+                    "entity-" + i, "Entity", "player-a"));
+        }
+        CoopMessages.Message snapshot = snapshot(9_000L);
+        link.enqueue(snapshot);
+
+        assertSame(snapshot, link.dropOldestCoalescable(), "the initial full scan can still remove a snapshot");
+        assertNull(link.dropOldestCoalescable(), "the next full scan proves that only semantic events remain");
+        long scansAfterNegativeResult = link.coalescableDropScanPassesForTest();
+
+        for (int i = 0; i < 10_000; i++) {
+            assertNull(link.dropOldestCoalescable());
+        }
+        assertEquals(scansAfterNegativeResult, link.coalescableDropScanPassesForTest(),
+                "known-empty scans must return in O(1) rather than repeatedly walking the growing queue");
+
+        CoopMessages.Message nextSnapshot = snapshot(9_001L);
+        link.enqueue(nextSnapshot);
+        assertSame(nextSnapshot, link.dropOldestCoalescable(),
+                "enqueueing a new coalescable snapshot invalidates the negative cache");
+    }
+
+    @Test
     void aMessageWithNoCoalescingKeyIsNeverReplaced() {
         CoopPeerLink link = link();
         CoopMessages.Message claim = CoopMessages.interactionClaim(SESSION, 1L, 1000L,

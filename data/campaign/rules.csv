@@ -1,20 +1,27 @@
 id,trigger,conditions,script,text,options,notes
-"# Coop mod rule additions. Starsector merges a mod's data/campaign/rules.csv onto the vanilla",,,,,,
+coopObserveStoryAbility,DialogOptionSelected,RoomStoryAbilityRule matches score:1000010,RoomStoryAbilityRule observe,,,
+coopStockDerelictExplore,DialogOptionSelected,"$option == salExplore
+$hasDefenders
+CoopStockDerelictExplore eligible score:25",CoopStockDerelictExplore open,,,
+# Coop mod rule additions. Starsector merges a mod's data/campaign/rules.csv onto the vanilla,,,,,,
 "# ruleset, so only the added/overriding rows live here.",,,,,,
+,,,,,,
+coopDwellerHullmodAnalysis,MostLuddicEthosRefresh,,CoopDwellerHullmod begin,,,
+coopDwellerHullmodReceipt,DialogOptionSelected,CoopDwellerHullmod terminal score:1002000,CoopDwellerHullmod finish,,,
 ,,,,,,
 "# How the merge works (verified against the 0.98a bytecode, not assumed):",,,,,,
 "#   - Rules.load calls the merged-CSV loader in LoadingUtils with idColumns=[""id""] on",,,,,,
 "#     ""data/campaign/rules.csv"".",,,,,,
-"#   - That loader walks the resource-source list and keeps the FIRST row it sees for a given id;",,,,,,
-"#     any later source's row with the same id is dropped outright.",,,,,,
-"#   - StarfarerLauncher registers every enabled mod path into the resource loader (com.fs.util.C)",,,,,,
+#   - That loader walks the resource-source list and keeps the FIRST row it sees for a given id;,,,,,,
+#     any later source's row with the same id is dropped outright.,,,,,,
+#   - StarfarerLauncher registers every enabled mod path into the resource loader (com.fs.util.C),,,,,,
 "#     at index ZERO, i.e. ahead of the core data dir. So mod rows come first, and a mod row whose",,,,,,
-"#     id matches a vanilla row REPLACES it; the vanilla row never reaches the rule engine.",,,,,,
+#     id matches a vanilla row REPLACES it; the vanilla row never reaches the rule engine.,,,,,,
 "#   - Rules.load skips any row whose id starts with '#', which is what makes these comment rows",,,,,,
-"#     (and vanilla's own #ngcDisableSpacerOption) inert. Rows whose id columns are all empty are",,,,,,
+#     (and vanilla's own #ngcDisableSpacerOption) inert. Rows whose id columns are all empty are,,,,,,
 "#     dropped by the loader, so blank ',,,,,,' separator lines are safe.",,,,,,
-"#   - Duplicate ids WITHIN one file are a hard RuntimeException at load. Vanilla gets away with",,,,,,
-"#     six rows all keyed '#' because the CSV parser drops a row whose RAW first character is an",,,,,,
+#   - Duplicate ids WITHIN one file are a hard RuntimeException at load. Vanilla gets away with,,,,,,
+#     six rows all keyed '#' because the CSV parser drops a row whose RAW first character is an,,,,,,
 "#     unquoted '#' before the loader ever sees it. Our comment rows are QUOTED, so their first",,,,,,
 "#     character is '""' -- they survive the parser and do occupy an id. So keep every comment line",,,,,,
 "#     below textually unique, and use empty rows (not repeated quoted '#' rows) as spacers.",,,,,,
@@ -23,7 +30,7 @@ id,trigger,conditions,script,text,options,notes
 "# Grants a Ziggurat + 1,000,000 credits + crew/supplies/fuel so two clients can get into a",,,,,,
 "# real fight without grinding an early game first. Chains into NGCDifficultyOptions, exactly",,,,,,
 "# like the vanilla explorer/merc/freelancer options, so the rest of creation is unchanged.",,,,,,
-"# MUST be gated or removed before any public release -- see docs/PHASE14_SPIKE_NOTES.md.",,,,,,
+# MUST be gated or removed before any public release -- see docs/PHASE14_SPIKE_NOTES.md.,,,,,,
 coopZigguratStart,AddNewGameChoices,,"SetTooltip coopZiggurat ""COOP TEST START - not intended for normal play.\n\nA Ziggurat-class phase battleship (Experimental variant), 1,000,000 credits, and a full complement of crew, supplies and fuel.\n\nExists so a coop session can start with something worth fighting over.""",,"6:coopZiggurat:COOP TEST - a phase experiment survivor, commanding a Ziggurat (1,000,000 credits)",
 coopZigguratPicked,NewGameOptionSelected,$option == coopZiggurat,"NGCAddShip ziggurat_Experimental
 NGCAddCredits 1000000
@@ -38,50 +45,50 @@ FireAll NGCDifficultyOptions",,,
 "# merge notes at the top). Vanilla ngcDifficulty is the ONLY rule with trigger NGCDifficultyOptions,",,,,,,
 "# and NGCDifficultyOptions is fired only from rules.csv (ngcExplorerPicked, ngcMercPicked,",,,,,,
 "# ngcRandomPicked, ngcKitePicked, ngcShepherdPicked and our coopZigguratPicked) -- no engine code",,,,,,
-"# fires it. Replacing the row therefore removes the question outright instead of racing it.",,,,,,
+# fires it. Replacing the row therefore removes the question outright instead of racing it.,,,,,,
 ,,,,,,
-"# Why replace rather than add a second row: FireAll <trigger> runs EVERY matching rule (it collects",,,,,,
+# Why replace rather than add a second row: FireAll <trigger> runs EVERY matching rule (it collects,,,,,,
 "# rules.getAllMatching and calls runScript on each, unlike FireBest which applies only the single",,,,,,
 "# best match). An added row with a fresh id would run ALONGSIDE the vanilla question, not instead",,,,,,
-"# of it. Sharing the id is what makes this exclusive.",,,,,,
+# of it. Sharing the id is what makes this exclusive.,,,,,,
 ,,,,,,
 "# The script body is the vanilla ngcSkipTutorialPicked body with NGCSetDifficulty normal in front,",,,,,,
 "# so picking an occupation (and, for the Wolf/Wayfarer starts, a second ship) drops the player",,,,,,
 "# straight into the campaign. This also bypasses the vanilla NGCCanSkipTutorial gate, which is",,,,,,
-"# intended -- a fresh profile can still start coop. The spacer start (option 5) never fires",,,,,,
-"# NGCDifficultyOptions: ngcSpacerPicked already sets normal itself and ngcSpacerContinue already",,,,,,
+# intended -- a fresh profile can still start coop. The spacer start (option 5) never fires,,,,,,
+# NGCDifficultyOptions: ngcSpacerPicked already sets normal itself and ngcSpacerContinue already,,,,,,
 "# runs this same skip body, so it is untouched and already compliant. (It is also hidden unless",,,,,,
-"# enableSpacerStart is turned on -- settings.json defaults it to false.)",,,,,,
+# enableSpacerStart is turned on -- settings.json defaults it to false.),,,,,,
 ,,,,,,
-"# WHY FORCE NORMAL. Difficulty is stored per client (CharacterCreationData.setDifficulty ->",,,,,,
+# WHY FORCE NORMAL. Difficulty is stored per client (CharacterCreationData.setDifficulty ->,,,,,,
 "# SectorAPI.setDifficulty, persisted as <difficulty> in saves/save_*/descriptor.xml) and is read",,,,,,
-"# through Misc.isEasy(). A host/guest mismatch would give an asymmetric world. What 'easy' changes",,,,,,
+# through Misc.isEasy(). A host/guest mismatch would give an asymmetric world. What 'easy' changes,,,,,,
 "# in 0.98a, from settings.json + the Misc.isEasy() call sites:",,,,,,
-"#   - easyPlayerDamageTakenMult 0.75 / easyPlayerDamageDealtMult 1 (settings.json): player ships",,,,,,
+#   - easyPlayerDamageTakenMult 0.75 / easyPlayerDamageDealtMult 1 (settings.json): player ships,,,,,,
 "#     take 25% less damage. Combat-engine side, so it would be per-client -- two players in the",,,,,,
-"#     same fight with different survivability.",,,,,,
-"#   - easySensorBonus 500 (settings.json; SettingsAPI.setEasySensorBonus): +500 sensor range.",,,,,,
+#     same fight with different survivability.,,,,,,
+#   - easySensorBonus 500 (settings.json; SettingsAPI.setEasySensorBonus): +500 sensor range.,,,,,,
 "#     Detection is dist <= observer.getMaxSensorRangeToDetect(target), so this changes which NPC",,,,,,
 "#     fleets each client sees -- i.e. it desyncs the replicated fleet view, not just the HUD.",,,,,,
-"#   - easySalvageMult 1.5 (settings.json): applied in FleetEncounterContext.gatherLoot (battle",,,,,,
+#   - easySalvageMult 1.5 (settings.json): applied in FleetEncounterContext.gatherLoot (battle,,,,,,
 "#     salvage), CoreScript debris-field value, and SalvageEntity.generateSalvage (every salvage",,,,,,
 "#     drop). Loot quantity feeds the shared world state, so this is world-shaping, not cosmetic.",,,,,,
-"#   - easyOfficerLevelMult 1 (settings.json): FleetFactoryV3 officer levels on generated NPC",,,,,,
+#   - easyOfficerLevelMult 1 (settings.json): FleetFactoryV3 officer levels on generated NPC,,,,,,
 "#     fleets. A no-op at the vanilla default of 1, but it is host-authoritative world generation.",,,,,,
-"#   - ha_maxMonthlyProgressEasy 30 vs ha_maxMonthlyProgress (HostileActivityEventIntel",,,,,,
-"#     .getMaxMonthlyProgress): hostile-activity event pacing. World-shaping.",,,,,,
+#   - ha_maxMonthlyProgressEasy 30 vs ha_maxMonthlyProgress (HostileActivityEventIntel,,,,,,
+#     .getMaxMonthlyProgress): hostile-activity event pacing. World-shaping.,,,,,,
 "#   - CampaignTutorialScript guard-fleet composition -- moot here, the tutorial is skipped.",,,,,,
 "# So a mismatch would produce a host-difficulty-shaped shared world (salvage, NPC fleets, event",,,,,,
-"# pacing) with per-client combat and sensor modifiers layered on top. Symmetric Normal instead.",,,,,,
+# pacing) with per-client combat and sensor modifiers layered on top. Symmetric Normal instead.,,,,,,
 ,,,,,,
-"# WHY FORCE THE TUTORIAL SKIP. The vanilla tutorial rewrites Galatia system state",,,,,,
+# WHY FORCE THE TUTORIAL SKIP. The vanilla tutorial rewrites Galatia system state,,,,,,
 "# (TutorialMissionIntel, respawn flags, the Ancyra/Jangala contacts), which would diverge host and",,,,,,
-"# guest in a seed-locked coop campaign. Nothing else fires NGCTutorialOptions once the vanilla",,,,,,
+# guest in a seed-locked coop campaign. Nothing else fires NGCTutorialOptions once the vanilla,,,,,,
 "# ngcEasyPicked/ngcNormalPicked rules are unreachable, so the tutorial question is never asked.",,,,,,
 ,,,,,,
 "# Caveat: if a third mod also defines trigger NGCDifficultyOptions under a different id, FireAll",,,,,,
-"# would run both it and this row. Coop v1 is not built for third-party content mods.",,,,,,
-"# Revisit at Phase 23 packaging -- see docs/PHASE14_SPIKE_NOTES.md.",,,,,,
+# would run both it and this row. Coop v1 is not built for third-party content mods.,,,,,,
+# Revisit at Phase 23 packaging -- see docs/PHASE14_SPIKE_NOTES.md.,,,,,,
 ngcDifficulty,NGCDifficultyOptions,,"NGCSetDifficulty normal
 $ngcSkipTutorial = true
 NGCAddCharacterPoints 1
@@ -89,13 +96,13 @@ NGCSetStartingLocation Corvus -2500 3000
 NGCAddStandardStartingScript
 NGCDone",,,
 ,,,,,,
-"# (3) DEV-MODE QUICK STARTS REMOVED. The two vanilla >>(dev) quick start options are gated on",,,,,,
-"# $global.isDevMode and run their own script bodies straight to NGCDone -- they never fire",,,,,,
+# (3) DEV-MODE QUICK STARTS REMOVED. The two vanilla >>(dev) quick start options are gated on,,,,,,
+# $global.isDevMode and run their own script bodies straight to NGCDone -- they never fire,,,,,,
 "# NGCDifficultyOptions, so the forced-normal/skip-tutorial row above cannot reach them. They also",,,,,,
-"# set NGCSetWithTimePass false and drop the player in hyperspace at -10000/-10000 with a hand-built",,,,,,
+# set NGCSetWithTimePass false and drop the player in hyperspace at -10000/-10000 with a hand-built,,,,,,
 "# fleet, i.e. a different starting world state per client if only one player picks one. Four rows,",,,,,,
 "# all replaced by id: the two AddNewGameChoices rows stop the options from being offered at all,",,,,,,
-"# and the two NewGameOptionSelected rows are neutered as well so a stale $option value cannot",,,,,,
+# and the two NewGameOptionSelected rows are neutered as well so a stale $option value cannot,,,,,,
 "# reach the vanilla script body. $coopDevStartsDisabled is never set anywhere, and a missing",,,,,,
 "# memory key evaluates false, so all four conditions are permanently unsatisfiable.",,,,,,
 initNewGameChoicesDev,AddNewGameChoices,$coopDevStartsDisabled,,,,
@@ -106,52 +113,52 @@ ngcDevStartOption2,NewGameOptionSelected,$coopDevStartsDisabled,,,,
 "# (4) GALATIA ACADEMY STORY CHAIN, OFF ON THE GUEST. The ga* missions (GAIntro, GAIntro2,",,,,,,
 "# GATalkToBaird, GATalkToSebestyen, GAKallichore, GAFindingCoureuse, GAProjectZiggurat,",,,,,,
 "# GAAtTheGates, GADetectHyperspaceOddity, and the Sebestyen contact jobs in",,,,,,
-"# person_missions.csv) run entirely inside one engine. Their state is per-client memory --",,,,,,
+# person_missions.csv) run entirely inside one engine. Their state is per-client memory --,,,,,,
 "# $player.metBaird, $global.gaKA_completed, the mission handles under $global.ga*_ref -- and",,,,,,
-"# the places they use are generated locally by whichever mission needs them. None of that is",,,,,,
-"# on the wire. A guest who starts the chain therefore gets a private second storyline the host",,,,,,
+# the places they use are generated locally by whichever mission needs them. None of that is,,,,,,
+# on the wire. A guest who starts the chain therefore gets a private second storyline the host,,,,,,
 "# never sees, in a world the two clients no longer agree on. Until a phase replicates story",,,,,,
 "# state, the host plays the chain and the guest rides along in the shared world.",,,,,,
 ,,,,,,
 "# The flag is $coopIsGuest on sector memory, published by coop.campaign.CoopStoryChainGate",,,,,,
 "# from the prologue CoopModPlugin runs for both onNewGame and onGameLoad, so it is in place",,,,,,
-"# before the rules engine can fire anything. It is SET on a guest launch and UNSET on every",,,,,,
+# before the rules engine can fire anything. It is SET on a guest launch and UNSET on every,,,,,,
 "# other launch, never written as false: sector memory rides the save, the same save changes",,,,,,
 "# hands between the two roles (a guest rejoins by loading the host autosave), and false would",,,,,,
 "# leave the answer to whoever wrote it last. A missing key evaluates false, so the host reads",,,,,,
-"# !$global.coopIsGuest as true and takes the vanilla path unchanged.",,,,,,
+# !$global.coopIsGuest as true and takes the vanilla path unchanged.,,,,,,
 ,,,,,,
 "# Every row below is the vanilla row copied verbatim with that one condition appended,",,,,,,
-"# replacing the vanilla row by id (see the merge notes at the top of this file). They are the",,,,,,
-"# ROOT entries: the points the chain can be reached from with no prior academy state at all.",,,,,,
+# replacing the vanilla row by id (see the merge notes at the top of this file). They are the,,,,,,
+# ROOT entries: the points the chain can be reached from with no prior academy state at all.,,,,,,
 "# Everything downstream tests state only a root entry can write, so gating these keeps the",,,,,,
-"# chain from ever starting rather than stopping it halfway:",,,,,,
-"#   - goToTheGABarEventOption / goToGA_barEvent: the day-180 bar academician. The first adds",,,,,,
+# chain from ever starting rather than stopping it halfway:,,,,,,
+#   - goToTheGABarEventOption / goToGA_barEvent: the day-180 bar academician. The first adds,,,,,,
 "#     the bar offer, the second answers it, runs GenGAIntroAcademician and opens the",,,,,,
 "#     ga_recruiter conversation that ends in BeginMission gaIntro. Both, so an offer that is",,,,,,
-"#     already on a bar screen cannot be taken either.",,,,,,
-"#   - gaAddOptionMeetProvost: the Request a meeting with the provost option while docked at",,,,,,
+#     already on a bar screen cannot be taken either.,,,,,,
+#   - gaAddOptionMeetProvost: the Request a meeting with the provost option while docked at,,,,,,
 "#     station_galatia_academy. It is what sets $player.metBaird, unhides Baird and Sebestyen",,,,,,
-"#     and leads to BeginMission gaTTS. The other two academy dock options (the infodump and",,,,,,
+#     and leads to BeginMission gaTTS. The other two academy dock options (the infodump and,,,,,,
 "#     Leave) are untouched, so the guest can still dock there and get out.",,,,,,
-"#   - gaIntro2surveyOpen: the instrument package a planet survey can turn up on its own",,,,,,
+#   - gaIntro2surveyOpen: the instrument package a planet survey can turn up on its own,,,,,,
 "#     (RollProbability 0.3), which starts gaIntro2 with no academy contact anywhere in it.",,,,,,
-"#   - gaDHOhookStart / gaDHOhookStartDev: the comm-relay message from Academician Elek on",,,,,,
-"#     docking after day 365. Vanilla leaves the $player.metBaird condition on this rule",,,,,,
+#   - gaDHOhookStart / gaDHOhookStartDev: the comm-relay message from Academician Elek on,,,,,,
+#     docking after day 365. Vanilla leaves the $player.metBaird condition on this rule,,,,,,
 "#     commented out, so it really is an independent way in, not a continuation.",,,,,,
 "#   - gaDHOjustFoundArrayStart: finding the modified sensor array yourself, the other way",,,,,,
-"#     into gaDHO.",,,,,,
+#     into gaDHO.,,,,,,
 "#   - hamatsu_PostShipRecoverySpecial: recovering the Hamatsu, which begins gaRH.",,,,,,
 "#   - gaDevMenuOption: the dev-mode GA test menu at the academy, whose options start gaTTB,",,,,,,
-"#     gaDHO and gaATG outright.",,,,,,
+#     gaDHO and gaATG outright.,,,,,,
 ,,,,,,
-"# Deliberately NOT replaced. The tutorial-only academy rows and gaMeetHegLieutenantOnCoatl",,,,,,
+# Deliberately NOT replaced. The tutorial-only academy rows and gaMeetHegLieutenantOnCoatl,,,,,,
 "# cannot fire at all: section (2) above forces the tutorial skip, so $global.isInTutorial and",,,,,,
-"# $global.metTseenKeDuringTutorial are never set on either client. The academy shuttle-fleet",,,,,,
-"# conversation (academyFleetConv*) is flavour text that starts nothing. GS_ACADEMY_* is a",,,,,,
+# $global.metTseenKeDuringTutorial are never set on either client. The academy shuttle-fleet,,,,,,
+# conversation (academyFleetConv*) is flavour text that starts nothing. GS_ACADEMY_* is a,,,,,,
 "# salvage encounter that sets $global.foundGAabyssExpedition, which no rule reads as a",,,,,,
 "# precondition. And the repeatable Sebestyen jobs need him as a contact, which only the",,,,,,
-"# meeting above can arrange.",,,,,,
+# meeting above can arrange.,,,,,,
 ,,,,,,
 goToTheGABarEventOption,AddBarEvents,"!$market.isHidden
 $global.daysSinceStart > 180
@@ -224,35 +231,385 @@ gaDevMenuOption,PopulateOptions,"$id == station_galatia_academy
 $global.isDevMode
 !$global.coopIsGuest",SetOptionColor gaDev_optionsMenu gray,,200:gaDev_optionsMenu:>> (dev) GA test options,
 ,,,,,,
-"# (5) FACTION COMMISSIONS, OFF ON THE GUEST. Same flag, same mechanism as section (4).",,,,,,
-"# A commission is run by a FactionCommissionIntel: it is registered as a sector script and a",,,,,,
-"# listener, it pays the monthly salary, it posts and settles commission bounties, and it undoes",,,,,,
-"# its own reputation changes when the commission ends. None of that is on the wire, and a",,,,,,
-"# second copy on the guest would pay a second salary and terminate twice. So the host signs",,,,,,
-"# and coop.campaign.CoopCommissionSync mirrors the ONE key vanilla actually reads for shared",,,,,,
-"# submarket access -- $fcm_faction -- onto the guest, which is what makes the guest's military",,,,,,
-"# submarket agree with the host's. That model assumed the guest would never sign one. Nothing",,,,,,
-"# enforced it: the guest could dock at any faction market and take a commission through",,,,,,
-"# vanilla, giving it a private salary, private bounties, and an $fcm_faction its own intel",,,,,,
-"# would later CLEAR out from under the mirrored value.",,,,,,
+# D11BZ: additive commission guards; native/Nex option rows are no longer overridden.,,,,,,
+coopGuestCommissionAskGuard,DialogOptionSelected,"$option == cmsn_askCommission
+$global.coopIsGuest score:1000000
+!CoopPersonalCommissionContact issuer",CoopPersonalCommissionContact unavailable,,,
+coopGuestCommissionAcceptGuard,DialogOptionSelected,"$option == cmsn_accept
+$global.coopIsGuest score:1000000",CoopPersonalCommissionContact sign,,,
+coopGuestCommissionResignGuard,DialogOptionSelected,"$option == cmsn_resignCommission
+$global.coopIsGuest score:1000000
+!CoopPersonalCommissionContact issuer",CoopPersonalCommissionContact unavailable,,,
+coopGuestCommissionResignConfirmGuard,DialogOptionSelected,"$option == cmsn_resignConfirm
+$global.coopIsGuest score:1000000",CoopPersonalCommissionContact resign,,,
+coopGuestCommissionReturn,DialogOptionSelected,"$option == coopCommissionBack
+$global.coopIsGuest",CoopPersonalCommissionContact back,,,
 ,,,,,,
-"# Two rows, both PopulateOptions, both copied verbatim with the guest condition appended.",,,,,,
-"# They are the only entries in vanilla rules.csv that offer these two options, so gating them",,,,,,
-"# removes the whole conversation branch rather than stopping it halfway; every cmsn_* row",,,,,,
-"# downstream is a DialogOptionSelected on an option the guest is never shown.",,,,,,
-"#   - cmsn_askForCommissionOpt: offers cmsn_askCommission, the only way into Commission accept.",,,,,,
-"#   - cmsn_resignCommissionOpt: offers cmsn_resignCommission, the only way into Commission",,,,,,
-"#     resign. Gated for the mirror's sake, not the host's: its vanilla condition is",,,,,,
-"#     'Commission hasFactionCommission', which reads the very $fcm_faction the mirror writes,",,,,,,
-"#     so on a guest it is TRUE for the host's commission. Vanilla would have offered the guest",,,,,,
-"#     the option to resign a commission that belongs to the other client's intel, and unset the",,,,,,
-"#     mirrored key on the way out.",,,,,,
+coopBattlePerformanceStart,AddNewGameChoices,,"SetTooltip coopBattlePerformance ""战斗性能测试开局。\n\n15 艘完好舰船，采用本体武装预设与后勤整备装配，10,000,000 信用点。\n\n7,190 船员、5,870 补给、6,910 燃料。""",,7:coopBattlePerformance:战斗性能测试开局,
+coopBattlePerformancePicked,NewGameOptionSelected,$option == coopBattlePerformance,"NGCAddShip coop_perf_ziggurat_ready
+NGCAddShip coop_perf_falcon_ready
+NGCAddShip coop_perf_colossus3_ready
+NGCAddShip coop_perf_prometheus_ready
+NGCAddShip coop_perf_eagle_ready
+NGCAddShip coop_perf_dominator_assault_ready
+NGCAddShip coop_perf_atlas_ready
+NGCAddShip coop_perf_dominator_support_ready
+NGCAddShip coop_perf_executor_ready
+NGCAddShip coop_perf_eagle_ready
+NGCAddShip coop_perf_eagle_ready
+NGCAddShip coop_perf_dominator_xiv_ready
+NGCAddShip coop_perf_onslaught_ready
+NGCAddShip coop_perf_legion_ready
+NGCAddShip coop_perf_astral_ready
+NGCAddCredits 10000000
+NGCAddCargo RESOURCES crew 7190
+NGCAddCargo RESOURCES supplies 5870
+NGCAddCargo RESOURCES fuel 6910
+FireAll NGCDifficultyOptions
+CoopPerformanceResources",,,
+
+# The artifact lives in native mission flags. Only its local delivery-right holder may trigger the native greeting.,,,,,,
+coopAcademyArtifactReturnGuard,PickGreeting,"$gaDA_returnHere score:1000000
+CoopAcademyArtifactHeldElsewhere",ShowPersonVisual,请通过生涯情报中的任务交付入口归还物件。,cutCommLink:结束通话,
+coopAcademyArtifactPickupGuard,OpenInteractionDialog,"$gaDA_entity score:1000000
+CoopAcademyArtifactPickup",ShowDefaultVisual,请由当前执行人通过生涯情报确认废船回收。,defaultLeave:离开,
+coopAcademyInstrumentPickupGuard,OpenInteractionDialog,"$gaProbe_probe score:1000000
+CoopAcademyProbe",ShowDefaultVisual,请由当前执行人通过生涯情报处理探测器。,defaultLeave:离开,
+coopAcademyInstrumentObservationGuard,DialogOptionSelected,"$option == gaProbe_missing2
+$entity.gaProbe_probe score:1000000
+CoopAcademyProbe",ShowDefaultVisual,请由当前执行人通过生涯情报检查探测器。,defaultLeave:离开,
+coopAcademyDamagedInstrumentPickupGuard,DialogOptionSelected,"$option == gaProbe_blewUp4
+$entity.gaProbe_probe score:1000000
+CoopAcademyProbe",ShowDefaultVisual,请由当前执行人通过生涯情报回收受损探测器的仪器包。,defaultLeave:离开,
+coopAcademyProbePatherOpenGuard,OpenCommLink,"$entity.gaProbe_patherPermanentFlag score:1000000
+CoopAcademyProbe",,请由当前执行人通过生涯情报回应受损舰队。,cutCommLinkNoText:结束通话,
+coopAcademyProbePatherPoliteGuard,DialogOptionSelected,"$option == gaProbe_endPolite
+$entity.gaProbe_patherPermanentFlag score:1000000
+CoopAcademyProbe",,请由当前执行人回应受损舰队。,cutCommLinkNoText:结束通话,
+coopAcademyProbePatherRudeGuard,DialogOptionSelected,"$option == gaProbe_endRude
+$entity.gaProbe_patherPermanentFlag score:1000000
+CoopAcademyProbe",,请由当前执行人回应受损舰队。,cutCommLinkNoText:结束通话,
+coopAcademyProbePatherDeclineGuard,DialogOptionSelected,"$option == gaProbe_denyAid
+$entity.gaProbe_patherPermanentFlag score:1000000
+CoopAcademyProbe",,请由当前执行人决定是否提供物资。,cutCommLinkNoText:结束通话,
+coopAcademyProbePatherAidGuard,DialogOptionSelected,"$option == gaProbe_giveAid
+$entity.gaProbe_patherPermanentFlag score:1000000
+CoopAcademyProbe",,请由当前执行人决定是否提供物资。,cutCommLinkNoText:结束通话,
+coopAcademyProbePatherAttackGuard,DialogOptionSelected,"$option == gaProbe_attackNow
+$entity.gaProbe_patherPermanentFlag score:1000000
+CoopAcademyProbe",,请由当前执行人回应受损舰队。,cutCommLinkNoText:结束通话,
+coopAcademyInstrumentScavengerOpenGuard,OpenCommLink,"$entity.gaProbe_scavenger score:1000000
+CoopAcademyProbe",,请由当前执行人通过生涯情报联系拾荒舰队。,cutCommLinkNoText:结束通话,
+coopAcademyInstrumentScavengerEarlyGuard,DialogOptionSelected,"$option == gaProbe_confront2
+$entity.gaProbe_scavenger score:1000000
+CoopAcademyProbe",,请由当前执行人通过生涯情报联系拾荒舰队。,cutCommLinkNoText:结束通话,
+coopAcademyInstrumentScavengerContactGuard,DialogOptionSelected,"$option == gaProbe_confrontAfter3
+$entity.gaProbe_scavenger score:1000000
+CoopAcademyProbe",,请由当前执行人通过生涯情报接收仪器包。,cutCommLinkNoText:结束通话,
+coopAcademyInstrumentGreetingGuard,PickGreeting,"$gaProbe_returnHere score:1000000
+CoopAcademyProbe",ShowPersonVisual,请由有权玩家通过生涯情报向塞贝斯蒂安汇报。,cutCommLinkNoText:结束通话,
+coopAcademyInstrumentDeliveryGuard,DialogOptionSelected,"$option == gaProbe_finish
+$id == sebestyen score:1000000
+CoopAcademyProbe",ShowPersonVisual,请由有权玩家通过生涯情报交接仪器包。,cutCommLinkNoText:结束通话,
+coopAcademyDamagedInstrumentDeliveryGuard,DialogOptionSelected,"$option == gaProbe_itsNothing
+$id == sebestyen score:1000000
+CoopAcademyProbe",ShowPersonVisual,请由有权玩家通过生涯情报交接仪器包。,cutCommLinkNoText:结束通话,
+coopAcademyInstrumentHazardBonusGuard,DialogOptionSelected,"$option == gaProbe_returnHazard
+$id == sebestyen score:1000000
+CoopAcademyProbe",ShowPersonVisual,请由有权玩家通过生涯情报申请危险补贴。,cutCommLinkNoText:结束通话,
+coopAcademyInstrumentHazardFinishGuard,DialogOptionSelected,"$option == gaProbe_returnHazard1
+$id == sebestyen score:1000000
+CoopAcademyProbe",ShowPersonVisual,请由有权玩家通过生涯情报申请危险补贴并交接仪器包。,cutCommLinkNoText:结束通话,
+coopAcademyInstrumentReportGuard,DialogOptionSelected,"$option == gaProbe_returnMissing1
+$id == sebestyen score:1000000
+CoopAcademyProbe",ShowPersonVisual,请由记录者通过生涯情报向塞贝斯蒂安提交遥测报告。,cutCommLinkNoText:结束通话,
 ,,,,,,
-cmsn_askForCommissionOpt,PopulateOptions,"$isPerson
-Commission personCanGiveCommission
-!Commission hasFactionCommission
-!$global.coopIsGuest",,,"20:cmsn_askCommission:""I'd like to be commissioned by $theFaction""",
-cmsn_resignCommissionOpt,PopulateOptions,"$isPerson
-Commission personCanGiveCommission
-Commission hasFactionCommission
-!$global.coopIsGuest",,,"20:cmsn_resignCommission:""I'd like to resign my $faction commission""",
+coopZigguratRemoteWreckGuard,OpenInteractionDialog,"$ziggurat score:1000000
+CoopZigguratVictory",ShowDefaultVisual,这艘战后残骸已登记给本次遭遇的发起人。,defaultLeave:离开,
+,,,,,,
+coopKallichoreArroyoGuard,DialogOptionSelected,"$option == gaKA_arroyoProvost2
+$id == arroyo score:1000000
+CoopKallichoreAction",,请由有权玩家通过任务情报确认会面。,cutCommLink:结束通话,
+coopKallichoreChaletContactGuard,DialogOptionSelected,"$option == gaKA_arroyoLeave
+$market.id == eochu_bres score:1000000
+CoopKallichoreAction",,请由有权玩家通过任务情报确认别墅到访。,defaultLeave:离开,
+coopKallichoreChaletLeaveGuard,DialogOptionSelected,"$option == gaKA_arroyoLeave1
+$market.id == eochu_bres score:1000000
+CoopKallichoreAction",,请由有权玩家通过任务情报确认别墅到访。,defaultLeave:离开,
+coopKallichoreRelayGuard,DialogOptionSelected,"$option == daKA_installHack2
+$id == aztlan_relay score:1000000
+CoopKallichoreAction",,请由有权玩家通过任务情报安装装置。,defaultLeave:离开,
+coopKallichoreGargoyleGuard,DialogOptionSelected,"$option == gaKA_gargoyleCont8
+$id == gargoyle score:1000000
+CoopKallichoreAction",,请由有权玩家通过任务情报联系石像鬼。,cutCommLink:结束通话,
+coopKallichoreHardwareGuard,DialogOptionSelected,"$option == gaKA_visitStorage5
+$market.id == new_maxios score:1000000
+CoopKallichoreAction",,请由有权玩家通过任务情报领取入侵装置。,defaultLeave:离开,
+coopKallichoreArchiveGuard,DialogOptionSelected,"$option == gaKA_gargoyleOrderShuttle
+$id == gargoyle score:1000000
+CoopKallichoreAction",,请由有权玩家通过任务情报领取卡利科里档案。,cutCommLink:结束通话,
+coopKallichoreDeliveryGuard,OpenInteractionDialog,"$id == station_galatia_academy
+$market.gaKA_returnHere score:1000000
+CoopKallichoreAction","ShowDefaultVisual
+FireAll PopulateOptions",请由档案持有人通过生涯情报向拜尔德交付档案。,,
+coopKallichoreDeliveryPaymentGuard,DialogOptionSelected,"$option == gaKA_return8
+$id == station_galatia_academy score:1000000
+CoopKallichoreAction","ShowDefaultVisual
+FireAll PopulateOptions",请由档案持有人通过生涯情报结算档案交付。,,
+coopKallichoreDeliveryFinishGuardA,DialogOptionSelected,"$option == gaKA_return10a
+$id == station_galatia_academy score:1000000
+CoopKallichoreAction","ShowDefaultVisual
+FireAll PopulateOptions",请由档案持有人通过生涯情报完成交付。,,
+coopKallichoreDeliveryFinishGuardB,DialogOptionSelected,"$option == gaKA_return13b
+$id == station_galatia_academy score:1000000
+CoopKallichoreAction","ShowDefaultVisual
+FireAll PopulateOptions",请由档案持有人通过生涯情报完成交付。,,
+coopKallichorePatrolHailGuard,BeginFleetEncounter,"$gaKA_patrol score:1000000
+CoopKallichorePatrolDialog HAIL",FleetDesc,,,
+coopKallichorePatrolCommGuard,OpenCommLink,"$entity.gaKA_patrol score:1000000
+CoopKallichorePatrolDialog OPEN",,这次巡逻队盘查属于档案执行人。,cutCommLinkNoText:结束通话,
+coopKallichorePatrolOptionGuard,DialogOptionSelected,"$entity.gaKA_patrol score:1000000
+CoopKallichorePatrolDialog $local.option",,巡逻队盘查的执行权或遭遇已变化。,cutCommLinkNoText:结束通话,
+coopAcademyTransverseExtractionGuard,OpenInteractionDialog,"$gaTJ_targetPlanet score:1000000
+NativeTransverseJump",ShowDefaultVisual,请由有权玩家通过生涯情报接回研究人员。,defaultLeave:离开,
+coopAcademyTransverseReturnGuard,PickGreeting,"$gaTJ_needToReturn
+$id == sebestyen score:1000000
+NativeTransverseJump",ShowPersonVisual,请由营救执行人通过生涯情报交接研究人员。,cutCommLinkNoText:结束通话,
+coopAcademyTransverseOptionGuard,DialogOptionSelected,"NativeTransverseJump $local.option score:1000000",,该营救阶段属于已经登记的执行人。,defaultLeave:离开,
+coopStrandedJumpOpening,StrandedInDeepSpace,CoopStrandedJump initial score:1002000,CoopStrandedJump open,,,
+coopStrandedJumpReceipt,DialogOptionSelected,"$option == strandedInDeepSpace3c
+CoopStrandedJump terminal score:1002000",CoopStrandedJump finish,,,
+
+# The remote Baird meeting progresses through the host-owned career Intel actions.,,,,,,
+coopRemoteBairdShuttleGuard,DialogOptionSelected,"$option == gaBairdShuttle
+$id == station_galatia_academy score:1000000
+CoopBairdShuttleHeldElsewhere",,"由获授权的玩家通过生涯情报继续这次会谈。",defaultLeave:离开,
+,,,,,,
+coopCareerJanusChoiceGuard,DialogOptionSelected,"$option == gaATG_conclusion
+CoopCareerJanusGuard score:1000000","AddText ""请在待处理战后／剧情事项中，由有权玩家继续结尾剧情。""",,defaultLeave:离开,
+
+# The current research execution right is checked before the stock data pickup paths.,,,,,,
+coopDecivNativeRaidOpen,OpenInteractionDialog,CoopDecivGroundRaid open score:1002000,"ShowDefaultVisual
+CoopDecivGroundRaid menu",,,
+coopDecivNativeRaidBack,CoopDecivGroundRaidMenu,CoopDecivGroundRaid open,"ShowDefaultVisual
+CoopDecivGroundRaid menu",,,
+coopDecivNativeRaidPrepare,DialogOptionSelected,"$option == coopDecivNativeRaidPrepare
+CoopDecivGroundRaid open score:1002000",CoopDecivGroundRaid prepare,,,
+coopDecivNativeRaidCancel,DialogOptionSelected,"$option == coopDecivNativeRaidCancel
+CoopDecivGroundRaid open score:1002000",CoopDecivGroundRaid cancel,,,
+coopDecivNativeRaidConfirm,DialogOptionSelected,"$option == mktRaidConfirm
+CoopDecivGroundRaid isolated score:1002000",CoopDecivGroundRaid confirm,,,
+coopDecivNativeRaidContinue,DialogOptionSelected,"$option == mktRaidConfirmContinue
+CoopDecivGroundRaid isolated score:1002000",CoopDecivGroundRaid continue,,,
+coopDecivNativeRaidFinished,CoopDecivGroundRaidFinished,,,陆战队掩护回收小组取得了银河学院指定的数据核心。,,
+coopRuinsPickupGuard,DialogOptionSelected,"$option == gaData_get score:1000000
+CoopRuinsDataHeldElsewhere",,请从生涯情报继续本人获授权的研究委托。,defaultLeave:离开,
+coopRuinsDistractPreviewGuard,GADataAdjustOptions,"$gaData_variation == DECIV
+$gaData_targetPlanet score:1000000
+CoopRuinsDataHeldElsewhere",SetEnabled gaData_getAvoidCombat false,,,
+coopRuinsDistractGuard,DialogOptionSelected,"$option == gaData_getAvoidCombat score:1000000
+CoopRuinsDataHeldElsewhere",,请从生涯情报继续本人获授权的研究委托。,defaultLeave:离开,
+coopRuinsRaidGuard,DialogOptionSelected,"$option == mktRaidNonMarket
+$gaData_targetPlanet score:1000000
+CoopRuinsDataHeldElsewhere",,研究委托的当前执行人已变化。,defaultLeave:离开,
+coopRuinsPirateHailGuard,OpenCommLink,"$entity.gaData_pirateConv score:1000000
+CoopRuinsDataHeldElsewhere",,请由获授权的玩家通过生涯情报处理原版海盗会谈。,cutCommLink:结束通讯,
+coopRuinsPirateTermsGuard,DialogOptionSelected,"$gaData_pirate score:1000000
+CoopRuinsDataHeldElsewhere $option",,研究委托的当前执行人已变化。,cutCommLink:结束通讯,
+
+# The same native destination cannot complete a passenger owned by another room player.,,,,,,
+coopVipDockGuard,MarketPostDock,"$market.gaVIP_target score:1000000
+CoopAcademyVipHeldElsewhere","$menuState = main 0
+FireAll PopulateOptions",,,
+coopVipDeliveryGuard,DialogOptionSelected,"$option == gaVIP_completeDelivery score:1000000
+CoopAcademyVipHeldElsewhere","$menuState = main 0
+FireAll PopulateOptions",请在生涯情报中由贵宾持有人确认交接。,,
+coopVipPirateSurrenderGuard,DialogOptionSelected,"$option == gaVIP_gaveVIPtoPirateCont score:1000000
+CoopAcademyVipHeldElsewhere pirate",,当前舰队没有把这位贵宾交给海盗的权限。,cutCommLinkNoText:关闭通讯,
+coopVipMercSurrenderGuard,DialogOptionSelected,"$option == gaVIP_mercTransferCont score:1000000
+CoopAcademyVipHeldElsewhere merc",,当前舰队没有把这位贵宾交给佣兵的权限。,cutCommLinkNoText:关闭通讯,
+coopKantaRetaliationOtherSeat,OpenCommLink,"$entity.gaVIP_kantaConsequences score:2000000
+$entity.coopVipKantaSchedule
+!$global.coopIsGuest",,这支舰队只回应原委托的执行人。,cutCommLinkNoText:关闭通讯,
+coopGuestKantaRetaliationOpen,OpenCommLink,"$entity.gaVIP_kantaConsequences score:2000000
+$global.coopIsGuest
+CoopKantaParley enter",CoopKantaParley open,,,
+coopGuestKantaRetaliationBluff,DialogOptionSelected,"$entity.gaVIP_kantaConsequences score:2000000
+$global.coopIsGuest
+$option == gaVIP_revTrick
+CoopKantaParley enter",CoopKantaParley select $option,,,
+coopGuestKantaRetaliationRefusal,DialogOptionSelected,"$entity.gaVIP_kantaConsequences score:2000000
+$global.coopIsGuest
+$option == gaVIP_revTrick3
+CoopKantaParley enter",CoopKantaParley select $option,,,
+
+# The original sector retains the sensor task when another player takes the assignment.,,,,,,
+coopSensorDeliveryGuard,DialogOptionSelected,"$option == aem_runPackage score:1000000
+CoopSensorDeliveryGuard",,委托已经交给其他玩家。请由当前执行者在生涯情报中完成。,defaultLeave:离开,
+
+# Procurement uses the stock payout and transition after rechecking the live delivery.,,,,,,
+coopProcurementDeliveryGuard,DialogOptionSelected,"$option == proCom_deliver score:1000000
+CoopProcurementDeliveryGuard",,这份交货的联系人、期限或货物数量已变化。请结束通讯后重新联系对方。,,
+
+# Conventional freight still settles through the stock market dialog.,,,,,,
+delivery_checkCompletion,MarketPostDock,"$tradeMode != NONE
+CoopLegacyFreightDeliveryGuard checkCompletion score:100",,,deliveryMission_continue:Continue,
+delivery_checkCompletionCont,DialogOptionSelected,$option == deliveryMission_continue,CoopLegacyFreightDeliveryGuard completeMissions,,,
+delivery_completedButNoDocking,MarketPostDock,"!$delivery_noCompleteShown
+$tradeMode == NONE
+CoopLegacyFreightDeliveryGuard checkCompletion score:100","$delivery_noCompleteShown = true 0
+FireBest MarketPostDock",You're unable to complete your delivery contract at this time.,,
+
+# Receipt ownership is observed around the same stock contact acceptance.,,,,,,
+coopGuestRemnantNativeAccept,DialogOptionSelected,"$option == contact_accept score:1000000
+$missionId == nex_remcb
+CoopGuestRemnantAcceptance eligible","FireBest ContactPrintAcceptText
+Call $mHub accept $missionId
+CoopGuestRemnantAcceptance accepted
+FireBest ContactPostAccept
+Call $mHub returnToList",,,
+
+coopGuestMilitaryBountyBar,DialogOptionSelected,"$option == contact_acceptBar score:1000000
+$global.coopIsGuest
+$missionId == mcb
+CoopGuestMilitaryBountyAcceptance eligible bar",CoopGuestMilitaryBountyAcceptance request bar,,mcb_showOptionsBar:返回军事赏金列表,
+coopGuestMilitaryBountyContact,DialogOptionSelected,"$option == contact_accept score:1000000
+$global.coopIsGuest
+$missionId == mcb
+CoopGuestMilitaryBountyAcceptance eligible contact",CoopGuestMilitaryBountyAcceptance request contact,,mcb_showOptions:返回军事赏金列表,
+
+# Preserve the original AI core picker while recording the acting fleet.,,,,,,
+coopNativeAiCoreReceipt,DialogOptionSelected,$option == aiCores_selectCores score:1000000,CoopAICoreTurnIn selectCores,,,
+,,,,,,
+coopKnightBranchGuard,DialogOptionSelected,"$market.id == mazalot score:1000000
+CoopSideStoryChoiceGuard $option","AddText ""请选择有权执行此剧情的玩家，在生涯情报中作出决定。""",,,
+,,,,,,
+coopEventideInvitationGuard,DialogOptionSelected,"$market.id == eventide score:1000000
+CoopSideStoryChoiceGuard $option","AddText ""请由拥有剧情执行权的玩家在生涯情报中处理邀请。""",,,
+coopEventideDuelReadback,MarketPostOpen,"$market.id == eventide score:1000000
+CoopSideStoryChoiceGuard COOP_EVENTIDE_MARKET_RETURN",,,,
+coopGuestEventideAcceptance,DialogOptionSelected,"$option == soe_meetCaspian6 score:2000000
+$global.coopIsGuest","AddText ""此邀请由房主接取，执行人可在事件湖的生涯情报中确认出席。""",,cutCommLink:结束通话,
+coopGuestEventideSelection,DialogOptionSelected,"$market.id == eventide score:2000000
+$global.coopIsGuest
+CoopGuestEventide intercept $option",CoopGuestEventide select $option,,,
+coopGuestEventideDuelResult,SOEDuelFinished,"$market.id == eventide score:2000000
+$global.coopIsGuest
+CoopGuestEventide interceptResult",CoopGuestEventide result,,,
+,,,,,,
+coopPlanetkillerRelayGuard,DialogOptionSelected,"$tag:comm_relay score:1000000
+CoopSideStoryChoiceGuard $option","AddText ""请由拥有委任和剧情执行权的玩家在生涯情报中使用通讯中继。""",,,
+,,,,,,
+coopPlanetkillerCacheGuard,BeginSalvage,"$core_pkCache score:1000000
+CoopSideStoryChoiceGuard PK_CACHE_SALVAGE","AddText ""请由拥有剧情执行权的玩家在生涯情报中回收藏匿点。""",,defaultLeave:Leave,
+coopPlanetkillerCacheChoiceGuard,DialogOptionSelected,"$core_pkCache score:1000000
+$option == pk_salvage2
+CoopSideStoryChoiceGuard $option","AddText ""请由拥有剧情执行权的玩家在生涯情报中回收藏匿点。""",,defaultLeave:Leave,
+,,,,,,
+coopBeholderVisitGuard,DialogOptionSelected,"$id == beholder_station score:1000000
+$global.lpp_inProgress
+!$global.lpp_visitedShrineBeholderStation
+CoopSideStoryChoiceGuard $option","AddText ""请由拥有剧情执行权的玩家在生涯情报中确认参访。""",,,
+,,,,,,
+coopJangalaVisitGuard,DialogOptionSelected,"$market.id == jangala score:1000000
+$global.lpp_inProgress
+!$global.lpp_visitedShrineJangala
+CoopSideStoryChoiceGuard $option","AddText ""请由拥有剧情执行权的玩家在生涯情报中确认参访。""",,,
+,,,,,,
+coopVolturnVisitGuard,DialogOptionSelected,"$market.id == volturn score:1000000
+$global.lpp_inProgress
+!$global.lpp_visitedShrineVolturn
+CoopSideStoryChoiceGuard $option","AddText ""请由拥有剧情执行权的玩家在生涯情报中确认参访。""",,,
+,,,,,,
+coopKillaVisitGuard,DialogOptionSelected,"$id == killa score:1000000
+$global.lpp_inProgress
+!$global.lpp_visitedShrineKilla
+CoopSideStoryChoiceGuard $option","AddText ""请由拥有剧情执行权的玩家在生涯情报中确认参访。""",,,
+,,,,,,
+coopGileadVisitGuard,DialogOptionSelected,"$market.id == gilead score:1000000
+$global.lpp_inProgress
+CoopSideStoryChoiceGuard $option","AddText ""请由拥有剧情执行权的玩家在生涯情报中确认参访和献书。""",,defaultLeave:Leave,
+,,,,,,
+coopHesperusStealthGuard,DialogOptionSelected,"$market.id == hesperus
+$option == lpp_hesperusSneakStart score:1000000
+$global.lpp_inProgress
+CoopSideStoryChoiceGuard $option","AddText ""请由拥有剧情执行权的玩家在生涯情报中确认潜入。""",,,
+coopHesperusBarBribeGuard,DialogOptionSelected,"$market.id == hesperus
+$option == lpp_hesperusShrineSneakBribe score:1000000
+$global.lpp_inProgress
+CoopSideStoryChoiceGuard $option","AddText ""请由拥有剧情执行权的玩家在生涯情报中确认贿赂交通管制员。""",,,
+coopHesperusPaidVisitGuard,DialogOptionSelected,"$market.id == hesperus
+$option == lpp_hesperusShrineWrapUp score:1000000
+$global.lpp_inProgress
+$global.lpp_didHesperusShrineBribe
+!$global.lpp_visitedShrineHesperus
+CoopSideStoryChoiceGuard $option","AddText ""请由取得交通管制员许可的玩家在生涯情报中继续参访。""",,,
+coopHesperusVisitGuard,DialogOptionSelected,"$market.id == hesperus score:1000000
+$market.allowedToVisitShrine
+$global.lpp_inProgress
+!$global.lpp_hesperusWait
+!$global.lpp_didHesperusShrineBribe
+!$global.lpp_snuckIntoHesperusShrine
+!$market.bribedIntoHesperus
+!$market.snuckIntoHesperus
+!$global.lpp_visitedShrineHesperus
+CoopSideStoryChoiceGuard $option","AddText ""请由拥有剧情执行权的玩家在生涯情报中确认获准参访。""",,,
+,,,,,,
+coopGuestHegemonyPlanetkillerPaid,DialogOptionSelected,"$option == pk_hegPay3 score:1000000
+$global.coopIsGuest
+CoopRecoveredPlanetkillerTurnIn enter",CoopRecoveredPlanetkillerTurnIn execute,,,
+coopGuestHegemonyPlanetkillerReserve,DialogOptionSelected,"$option == pk_hegFree3 score:1000000
+$global.coopIsGuest
+CoopRecoveredPlanetkillerTurnIn enter",CoopRecoveredPlanetkillerTurnIn execute,,,
+coopGuestTriTachyonPlanetkillerPaid,DialogOptionSelected,"$option == pk_ttPay score:1000000
+$global.coopIsGuest
+CoopRecoveredPlanetkillerTurnIn enter",CoopRecoveredPlanetkillerTurnIn execute,,,
+coopGuestArroyoPlanetkiller,DialogOptionSelected,"$option == pk_turnInArroyo3deal score:1000000
+$global.coopIsGuest
+CoopRecoveredPlanetkillerTurnIn enter",CoopRecoveredPlanetkillerTurnIn execute,,,
+coopGuestArroyoPlanetkillerLow,DialogOptionSelected,"$option == pk_turnInArroyo3dealLow score:1000000
+$global.coopIsGuest
+CoopRecoveredPlanetkillerTurnIn enter",CoopRecoveredPlanetkillerTurnIn execute,,,
+coopGuestDiktatPlanetkillerPaid,DialogOptionSelected,"$option == pk_diktatCredits2 score:1000000
+$global.coopIsGuest
+CoopRecoveredPlanetkillerTurnIn enter",CoopRecoveredPlanetkillerTurnIn execute,,,
+coopGuestDiktatPlanetkillerComply,DialogOptionSelected,"$option == pk_diktatComply score:1000000
+$global.coopIsGuest
+CoopRecoveredPlanetkillerTurnIn enter",CoopRecoveredPlanetkillerTurnIn execute,,,
+coopGuestDiktatPlanetkillerGladly,DialogOptionSelected,"$option == pk_diktatComplyHappy score:1000000
+$global.coopIsGuest
+CoopRecoveredPlanetkillerTurnIn enter",CoopRecoveredPlanetkillerTurnIn execute,,,
+coopGuestExecutorNegotiateStock,DialogOptionSelected,"$option == pk_executorInsist2 score:1000000
+$global.coopIsGuest
+CoopExecutorNegotiation enter",CoopExecutorNegotiation negotiate,,,
+coopGuestExecutorNegotiateClean,DialogOptionSelected,"$option == pk_executorSpecial score:1000000
+$global.coopIsGuest
+CoopExecutorNegotiation enter",CoopExecutorNegotiation negotiate,,,
+coopGuestDiktatPlanetkillerExecutorReady,PickGreeting,"$isPerson
+!$player.turnedInPlanetkiller
+PlayerHasCargo planetkiller
+$demandedExecutor == true score:1000000
+!$global.preparingExecutor
+$personFaction.id == sindrian_diktat
+$global.coopIsGuest
+CoopRecoveredPlanetkillerTurnIn enter",CoopRecoveredPlanetkillerTurnIn execute,,cutCommLink:结束通话,
+coopGuestPatherPlanetkiller,DialogOptionSelected,"$option == pk_givePKPather score:1000000
+$global.coopIsGuest
+CoopRecoveredPlanetkillerTurnIn enter",CoopRecoveredPlanetkillerTurnIn execute,,,
+coopGuestKnightsPlanetkiller,DialogOptionSelected,"$option == pkHandIn_hesp6 score:1000000
+$global.coopIsGuest
+CoopRecoveredPlanetkillerTurnIn enter",CoopRecoveredPlanetkillerTurnIn execute,,,
+
+coopZigguratBlackmailEnter,DialogOptionSelected,"$option == gaPZ_sellFakes score:1000000
+CoopZigguratBlackmail",,等待档案执行人的交易回执。,cutCommLinkNoText:结束通话,
+coopZigguratBlackmailStartPaid,DialogOptionSelected,"$option == gaPZSellFakes3 score:1000000
+CoopZigguratBlackmail",,等待档案执行人的交易回执。,cutCommLinkNoText:结束通话,
+coopZigguratBlackmailPaid,DialogOptionSelected,"$option == gaPZSellFakes3c score:1000000
+CoopZigguratBlackmail",,等待档案执行人的交易回执。,cutCommLinkNoText:结束通话,
+coopZigguratBlackmailFree,DialogOptionSelected,"$option == gaPZSellFakes2 score:1000000
+CoopZigguratBlackmail",,等待档案执行人的交易回执。,cutCommLinkNoText:结束通话,
+coopZigguratBlackmailThreat,DialogOptionSelected,"$option == gaPZSellFakes1b score:1000000
+CoopZigguratBlackmail",,等待档案执行人的交易回执。,cutCommLinkNoText:结束通话,
+
+coopRemoteZigguratPatrolHail,BeginFleetEncounter,CoopZigguratPostPatrolGuard score:1000000,FleetDesc,,,
+coopRemoteZigguratPatrolComm,OpenCommLink,CoopZigguratPostPatrolGuard score:1000000,,巡逻队正在与泽古拉特的持有人交涉。,cutCommLinkNoText:结束通话,

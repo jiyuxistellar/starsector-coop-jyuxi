@@ -1,0 +1,29 @@
+{
+  "gameVersion": "0.98a-RC8",
+  "localizationVersion": "2026.10.15",
+  "localizationBranch": "startup-optimization",
+  "archiveName": "Starsector.zip",
+  "archiveSha256": "a677d3458cd335d4ab960b92ba2696d2676e2c886b9762d80f0c32066b9eac2e",
+  "coreJars": {
+    "fs.common_obf.jar": "8731d6ce8759b67dae92b465a958e68b05ac8b50eccafa9d7fa99ae405e29cba",
+    "txw2-3.0.2.jar": "b4bcf94fb0a759456e2521724513baec94b78e93127544af162e3cff08d93343",
+    "jinput.jar": "36b6fbede7a2d2f00949a87b9de83007a1c6b4ce5a96978279c0cc612a9adef5",
+    "jogg-0.0.7.jar": "ed7946260897d97c468a4749b3d9d5e436a268fa948bc32e75a7487130e89379",
+    "jorbis-0.0.15.jar": "d049b2a1c6ddefde3a5cbff320c96fdd5aefa09b0d3bbea3fe44839f7e6713f9",
+    "starfarer.api.jar": "769c8e9478df6303f3be1fb2514049e3d40453bc5478f4e0271da7c836e3ee2e",
+    "webp-imageio-0.1.6.jar": "3d30473ef5cadf126a25b2613cbe36218ba7d4184be873edc8f28a183a9fb29d",
+    "commons-compiler.jar": "69094456b227ec07d908938c8f90eb57e51ca6d0e82f96475770af7224b508b2",
+    "log4j-1.2.9.jar": "d2b9dfb297bcaa7be1fcdd702642a9c9713d7847dca8704e9c15bd829f0ab1bf",
+    "lwjgl_util.jar": "6f4a261384e1688a3359420efce5275c8693b822a8c6eaa1e20d5cc126a51571",
+    "commons-compiler-jdk.jar": "172b75b7d7d4f91cd0abbcc52b65bb2a6fba2bd30cf1486b1b8e295394085da4",
+    "janino.jar": "60f05562c22b6de06641a1f76148692ef336ad1f6712fe6a76f9e2611f766344",
+    "json.jar": "63c3541f323f3dfdd595da9257a2099b6a6c39f35a6b3909d86c48a8aa456911",
+    "jaxb-api-2.4.0-b180830.0359-sources.jar": "80bf9ccae5e202fd898340ba1e8daf061d3e539d21c6dbd238a4cac919b84f15",
+    "starfarer_obf.jar": "8d4de3c9430b6a183dac0df83b229ced26f0a6c19e015ee5070ee76ee04f3fc5",
+    "fs.sound_obf.jar": "14562a3e15bc53ce2f4051afc8aa9067ea4adab0443f42b6319d7841dea98162",
+    "lwjgl.jar": "527d509f60132e5b2653c7fc0f8cf299d6f698f4a8013342bef47705dc57ed3f",
+    "xstream-1.4.10.jar": "a1587f35fa617513607c86ec9e6e4de5eb8acdf9a3a6d7f7458f8a8c40b00858",
+    "jaxb-api-2.4.0-b180830.0359.jar": "56b9e9702753763007435162ea788055efcfefc86ab920f032c0411dc547b836"
+  },
+  "nativeWindowsAcceptance": false
+}

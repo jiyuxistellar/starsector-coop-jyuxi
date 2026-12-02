@@ -385,7 +385,7 @@ class CoopCampaignReplicatorStorageReconcileTest {
                         .filter(m -> m.type() == CoopMessages.Type.MARKET_SNAPSHOT).toList(),
                 "a frame the transport would silently drop must not be handed to it");
         assertTrue(market.feed.stream().anyMatch(m ->
-                        m.startsWith("Coop: storage at Jangala is too large to share (")),
+                        m.startsWith("联机：市场“Jangala”的“storage”库存过大，无法共享（")),
                 "the host's player has to be told: " + market.feed);
         assertTrue(appender.messages().stream().anyMatch(m -> m.contains("MARKET_SNAPSHOT refused")),
                 appender.messages().toString());

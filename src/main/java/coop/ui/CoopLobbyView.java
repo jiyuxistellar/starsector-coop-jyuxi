@@ -55,7 +55,7 @@ public record CoopLobbyView(CoopConnectionRole localRole,
      * wording ever changes, the line simply goes back to being structural and the lobby is a little
      * flashier, which is the safe direction for a mismatch to fail in.
      */
-    public static final String LIVE_VERDICT_PREFIX = "Link: ";
+    public static final String LIVE_VERDICT_PREFIX = "链路：";
 
     public CoopLobbyView {
         rows = rows == null ? List.of() : List.copyOf(rows);
@@ -127,12 +127,12 @@ public record CoopLobbyView(CoopConnectionRole localRole,
         String status;
         if (countingDown()) {
             int seconds = countdownSeconds();
-            status = seconds > 0 ? "Starting in " + seconds + "..." : "Starting...";
+            status = seconds > 0 ? "即将开始：" + seconds + " 秒" : "正在开始……";
         } else {
-            status = "Waiting " + elapsedText() + ".";
+            status = "已等待 " + elapsedText() + "。";
         }
         String link = liveVerdictLine();
-        return link.isEmpty() ? status : status + " - " + link;
+        return link.isEmpty() ? status : status + " · " + link;
     }
 
     /**

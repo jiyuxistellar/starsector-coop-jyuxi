@@ -39,8 +39,8 @@ import java.util.function.Supplier;
  * reader, not the player. There is no "OK" button, no "error"/"failed"/"invalid" wording and no
  * exclamation marks anywhere in these strings - the session did not do anything wrong, it stopped.
  *
- * <p><b>ASCII only.</b> The mod's bitmap font renders anything outside ASCII as a box, and an em dash
- * has already shipped as a "?" once. Hyphens and plain quotes only.
+ * <p><b>Localized display.</b> Player-facing prose uses Simplified Chinese. Protocol codes, seeds,
+ * fingerprints, version identifiers and the log filename remain unchanged so they can be searched.
  *
  * <p><b>Total.</b> Every engine call is wrapped, exactly as {@link CoopReconnectDialogPlugin} does it:
  * a dialog that cannot render must never take down the frame that is trying to end the session
@@ -63,14 +63,14 @@ public abstract class CoopDesyncDialog implements InteractionDialogPlugin, CoopD
      * {@code CoopLauncherAppTest} pins the two together - the launcher cannot use this constant
      * directly, because its source set is compiled without the game API this class extends.
      */
-    public static final String ADOPT_CAMPAIGN_CHECKBOX = "Start over inside the host's campaign (guest)";
+    public static final String ADOPT_CAMPAIGN_CHECKBOX = "重新开始并加入房主当前战役（加入者）";
 
     /** Where {@link #ADOPT_CAMPAIGN_CHECKBOX} lives, so the player knows where to look for it. */
-    public static final String ADOPT_CAMPAIGN_LOCATION = "the Developer tab of the launcher's Settings window";
+    public static final String ADOPT_CAMPAIGN_LOCATION = "启动器“设置”窗口的“开发者”选项卡";
 
-    static final String OPTION_CLOSE_TEXT = "Close";
-    static final String OPTION_RETRY_TEXT = "Try again";
-    static final String OPTION_SUPPORT_TEXT = "Open support thread";
+    static final String OPTION_CLOSE_TEXT = "关闭";
+    static final String OPTION_RETRY_TEXT = "重试";
+    static final String OPTION_SUPPORT_TEXT = "打开支持页面";
 
     private static final Object OPTION_CLOSE = new Object();
     private static final Object OPTION_RETRY = new Object();
@@ -144,7 +144,7 @@ public abstract class CoopDesyncDialog implements InteractionDialogPlugin, CoopD
         CoopDesyncReason value = reason == null
                 ? CoopDesyncReason.classify(null, CoopDesyncReason.Source.OTHER)
                 : reason;
-        return "Co-op: " + shortCause(value) + " (" + value.code() + ") - see the dialog";
+        return "联机状态：" + shortCause(value) + "（" + value.code() + "），请查看提示框";
     }
 
     /**
@@ -159,14 +159,14 @@ public abstract class CoopDesyncDialog implements InteractionDialogPlugin, CoopD
                 ? CoopDesyncReason.classify(null, CoopDesyncReason.Source.OTHER)
                 : reason;
         return switch (value.kind()) {
-            case SEED -> value.campaignIdMismatch() ? "campaign mismatch" : "seed mismatch";
-            case MODS -> "mod mismatch";
-            case GAME -> "game version mismatch";
+            case SEED -> value.campaignIdMismatch() ? "战役 ID 不一致" : "种子或星区不一致";
+            case MODS -> "模组配置不一致";
+            case GAME -> "游戏版本不兼容";
             // 0.1.1: the one session ending that is not a failure to resume anything, and the feed
             // banner beside the dialog must not call a deliberate quit one.
             case SESSION -> value.sessionCause() == CoopDesyncReason.SessionCause.PARTNER_LEFT
-                    ? "partner left the game" : "session not resumed";
-            case UNMAPPED -> "session ended";
+                    ? "联机伙伴已退出游戏" : "联机会话未能恢复";
+            case UNMAPPED -> "联机会话已结束";
         };
     }
 
@@ -200,8 +200,7 @@ public abstract class CoopDesyncDialog implements InteractionDialogPlugin, CoopD
     }
 
     String closeOptionTooltip() {
-        return "Closes this dialog. The co-op session has already stopped; your own campaign stays"
-                + " loaded.";
+        return "关闭此提示框。联机会话已停止，你自己的战役仍保持加载。";
     }
 
     // ------------------------------------------------------- plugin lifecycle
@@ -320,7 +319,7 @@ public abstract class CoopDesyncDialog implements InteractionDialogPlugin, CoopD
                 options.addOption(OPTION_RETRY_TEXT, OPTION_RETRY, retryOptionTooltip());
             }
             options.addOption(OPTION_SUPPORT_TEXT, OPTION_SUPPORT,
-                    "Opens the co-op issue tracker in your browser. The game keeps running behind it.");
+                    "在浏览器中打开联机模组的问题反馈页面；游戏会继续在后台运行。");
             options.addOption(closeOptionText(), OPTION_CLOSE, closeOptionTooltip());
         } catch (Throwable ex) {
             CoopLog.warn(getClass(), "Coop desync dialog could not render its options", ex);
@@ -328,7 +327,7 @@ public abstract class CoopDesyncDialog implements InteractionDialogPlugin, CoopD
     }
 
     String retryOptionTooltip() {
-        return "Asks the host for the session once more. Nothing is lost if it is turned down again.";
+        return "再次向房主请求加入会话。即使再次被拒绝，也不会丢失进度。";
     }
 
     /**
@@ -337,8 +336,8 @@ public abstract class CoopDesyncDialog implements InteractionDialogPlugin, CoopD
      * be able to retype what they are looking for.
      */
     final String supportParagraph() {
-        return "Support code " + reason.code() + ". The full detail is in " + LOG_FILE
-                + " - search it for: " + CoopDoctorMarker.searchString(reason);
+        return "支持代码：" + reason.code() + "。完整详情位于 " + LOG_FILE
+                + "，请搜索：" + CoopDoctorMarker.searchString(reason);
     }
 
     private void openSupportThread() {
@@ -362,7 +361,7 @@ public abstract class CoopDesyncDialog implements InteractionDialogPlugin, CoopD
 
     /** "you" / "the host" / "the guest", from the reading side. */
     final String partner() {
-        return role == CoopConnectionRole.HOST ? "the guest" : "the host";
+        return role == CoopConnectionRole.HOST ? "加入者" : "房主";
     }
 
     private String localOf(String hostValue, String guestValue) {
@@ -377,11 +376,11 @@ public abstract class CoopDesyncDialog implements InteractionDialogPlugin, CoopD
     final String sideBySide(String label, String hostValue, String guestValue) {
         String local = orUnknown(localOf(hostValue, guestValue));
         String remote = orUnknown(remoteOf(hostValue, guestValue));
-        return label + " - yours " + local + ", " + partner() + "'s " + remote + ".";
+        return label + "（本机：" + local + "；" + partner() + "：" + remote + "）。";
     }
 
     private static String orUnknown(String value) {
-        return value == null || value.trim().isEmpty() ? "not reported" : value.trim();
+        return value == null || value.trim().isEmpty() ? "未报告" : value.trim();
     }
 
     /** The index behind {@link #saveToLoadParagraph}; null when it could not be read. Never throws. */
@@ -416,15 +415,15 @@ public abstract class CoopDesyncDialog implements InteractionDialogPlugin, CoopD
      */
     static String saveToLoadParagraph(String hostCampaignId, List<CoopSaveIndexSchema.Row> index) {
         if (index == null) {
-            return "The co-op save list on this machine could not be read, so the save cannot be named"
-                    + " here. Load the save you last played in a session with the host.";
+            return "无法读取本机的联机存档列表，因此无法确定应加载哪个存档。"
+                    + "请加载你上次与房主联机时使用的存档。";
         }
         CoopSaveIndexSchema.Row row = CoopSaveIndex.newestForCampaign(index, hostCampaignId);
         if (row == null) {
-            return "No save on this machine belongs to the host's campaign. The way in from here is a"
-                    + " New Game on the host's seed, launched with the checkbox below ticked.";
+            return "本机没有属于房主当前战役的存档。请使用房主的种子新建战役，"
+                    + "并在启动器中勾选下方的“" + ADOPT_CAMPAIGN_CHECKBOX + "”选项后启动。";
         }
-        return "Most likely fix: load the save " + CoopCampaignGuard.describe(row) + ".";
+        return "建议加载此存档：" + CoopCampaignGuard.describe(row) + "。";
     }
 
     // ------------------------------------------------------------ the three
@@ -444,10 +443,10 @@ public abstract class CoopDesyncDialog implements InteractionDialogPlugin, CoopD
         String title() {
             if (reason.campaignIdMismatch()) {
                 return role == CoopConnectionRole.HOST
-                        ? "The guest's save is not from this co-op campaign."
-                        : "This save is not from the host's co-op campaign.";
+                        ? "加入者加载的存档不属于当前联机战役。"
+                        : "当前存档不属于房主的联机战役。";
             }
-            return "Your sector and " + partner() + "'s sector are not the same.";
+            return "你所在的星区与" + partner() + "所在的星区不一致。";
         }
 
         @Override
@@ -455,45 +454,36 @@ public abstract class CoopDesyncDialog implements InteractionDialogPlugin, CoopD
             List<String> body = new ArrayList<>();
             if (reason.campaignIdMismatch()) {
                 if (role == CoopConnectionRole.HOST) {
-                    body.add("Co-op stamps a campaign with an id the first time a session runs in it."
-                            + " The save the guest loaded carries a different id, or none, so it is a"
-                            + " different campaign even when the seed matches.");
-                    body.add("Most likely fix: the guest loads the co-op save from this campaign - the"
-                            + " one written while you were in a session together. Your lobby is"
-                            + " already waiting.");
-                    body.add("If the guest meant to start over inside your campaign instead, they tick"
-                            + " \"" + ADOPT_CAMPAIGN_CHECKBOX + "\" in " + ADOPT_CAMPAIGN_LOCATION
-                            + " and launch again. That gives them a fresh world and leaves their old"
-                            + " save's progress behind.");
+                    body.add("联机模组会在某个战役首次进入联机时写入唯一战役 ID。"
+                            + "加入者加载的存档使用了不同的 ID 或没有该 ID，因此它属于另一个战役，"
+                            + "即使种子相同也是如此。");
+                    body.add("建议加入者加载本战役的联机存档，也就是双方曾一起联机时保存的那份存档。"
+                            + "你的联机大厅已经在等待。");
+                    body.add("如果加入者确实想加入你的当前战役，请在" + ADOPT_CAMPAIGN_LOCATION
+                            + "勾选“" + ADOPT_CAMPAIGN_CHECKBOX + "”并重新启动。"
+                            + "这会在加入者一侧创建新的联机进度，不会带入其旧存档中的进度。");
                     return body;
                 }
-                body.add("Co-op stamps a campaign with an id the first time a session runs in it. The"
-                        + " save loaded here carries a different id, so it is a different campaign even"
-                        + " when the seed matches.");
+                body.add("联机模组会在某个战役首次进入联机时写入唯一战役 ID。"
+                        + "当前存档的 ID 与房主不同，因此它属于另一个战役，即使种子相同也是如此。");
                 body.add(saveToLoadParagraph(reason.hostCampaignId(), readSaveIndex()));
-                body.add("If you meant to start over inside the host's campaign instead, tick \""
-                        + ADOPT_CAMPAIGN_CHECKBOX + "\" in " + ADOPT_CAMPAIGN_LOCATION
-                        + " and launch again. That accepts a fresh world on this side and leaves this"
-                        + " save's progress behind.");
+                body.add("如果你想加入房主当前战役，请在" + ADOPT_CAMPAIGN_LOCATION
+                        + "勾选“" + ADOPT_CAMPAIGN_CHECKBOX + "”并重新启动。"
+                        + "这会在本机开始新的联机进度，不会保留当前存档中的进度。");
                 return body;
             }
-            body.add("A co-op session needs both players in a sector built from the same seed. These"
-                    + " two were built differently, so the same place is not in the same location on"
-                    + " the two maps and nothing can be kept in step.");
+            body.add("联机会话要求双方使用相同种子生成星区。当前双方的星区生成结果不同，"
+                    + "因此同一个地点在两张地图上的位置可能不同，双方无法保持同步。");
             String hostSeed = reason.hostSeed();
             if (role == CoopConnectionRole.HOST) {
-                body.add("Most likely fix: " + partner() + " starts a new campaign from your seed."
-                        + " Read it out to them: " + (reason.hostSeed().isEmpty()
-                        ? "it is on the co-op line of your log" : reason.hostSeed()));
+                body.add("建议" + partner() + "使用你的种子新建战役。请把种子告诉对方："
+                        + (reason.hostSeed().isEmpty() ? "可在你的联机日志中找到" : reason.hostSeed()));
             } else if (!hostSeed.isEmpty()) {
-                body.add("Most likely fix: start a new campaign here and type the host's seed into the"
-                        + " seed field on the New Game screen: " + hostSeed);
+                body.add("建议在本机新建战役，并在新游戏界面的种子字段中输入房主的种子：" + hostSeed);
             } else {
-                body.add("Most likely fix: ask the host for their seed and start a new campaign here"
-                        + " with it typed into the seed field on the New Game screen.");
+                body.add("建议向房主索取种子，然后在本机新建战役，并在新游戏界面的种子字段中输入该种子。");
             }
-            body.add("Otherwise: both of you load the co-op saves written during an earlier session."
-                    + " Those already share a sector.");
+            body.add("另一个办法是双方加载此前联机时保存的存档。这些存档已经共享同一星区。");
             return body;
         }
 
@@ -501,19 +491,18 @@ public abstract class CoopDesyncDialog implements InteractionDialogPlugin, CoopD
         List<String> technicalParagraphs() {
             List<String> detail = new ArrayList<>();
             if (reason.campaignIdMismatch()) {
-                detail.add(sideBySide("Campaign id", reason.hostCampaignId(),
-                        reason.guestCampaignId().isEmpty() ? "none stored" : reason.guestCampaignId()));
+                detail.add(sideBySide("战役 ID", reason.hostCampaignId(),
+                        reason.guestCampaignId().isEmpty() ? "未记录" : reason.guestCampaignId()));
                 return detail;
             }
             if (!reason.hostSeed().isEmpty() || !reason.guestSeed().isEmpty()) {
-                detail.add(sideBySide("Seed", reason.hostSeed(), reason.guestSeed()));
+                detail.add(sideBySide("种子", reason.hostSeed(), reason.guestSeed()));
             }
             String hostShort = CoopDesyncReason.shortFingerprint(reason.hostFingerprint());
             String guestShort = CoopDesyncReason.shortFingerprint(reason.guestFingerprint());
             if (!hostShort.isEmpty() || !guestShort.isEmpty()) {
-                detail.add(sideBySide("Sector fingerprint", hostShort, guestShort)
-                        + " Those are the first 8 characters; read them to each other to confirm you"
-                        + " are looking at the same difference.");
+                detail.add(sideBySide("星区指纹", hostShort, guestShort)
+                        + "以上是指纹的前 8 个字符，请双方互相核对，以确认差异所在。");
             }
             return detail;
         }
@@ -532,54 +521,61 @@ public abstract class CoopDesyncDialog implements InteractionDialogPlugin, CoopD
 
         @Override
         String title() {
-            return "The two installs do not have the same mods.";
+            if(creationSettingsOnly())return "双方的势力争霸开局设置不一致。";
+            return "双方安装的模组列表不一致。";
+        }
+
+        private boolean creationSettingsOnly(){
+            return !reason.modRows().isEmpty()&&reason.modRows().stream().allMatch(
+                    row->row.verdict()==CoopDesyncReason.ModVerdict.CREATION_SETTINGS_DIFFER)
+                    &&reason.hiddenModRows()==0&&!reason.gameVersionMismatch()&&!reason.coopBuildMismatch()
+                    &&reason.ironModeSide().isEmpty()&&!reason.manifestUnreadable();
         }
 
         @Override
         List<String> bodyParagraphs() {
             List<String> body = new ArrayList<>();
-            body.add("Co-op compares every enabled mod before a session starts. One difference is"
-                    + " enough to change the world the two of you are meant to share, so the session"
-                    + " stops here rather than drifting apart later.");
+            if(creationSettingsOnly()){
+                body.add("双方存档记录的势力争霸共享开局选项存在差异。请核对下方列出的选项，并使用房主对应战役的邀请导入设置。");
+            }else{
+                body.add("联机模组会在建立会话前比较双方所有已启用的模组。只要有一处差异，"
+                        + "就可能改变双方共享的世界，因此联机会在此处停止，避免之后发生状态分叉。");
+            }
             if (!reason.ironModeSide().isEmpty()) {
-                body.add("Iron Mode is on for " + ironSideText() + ". Co-op has to save on demand, so"
-                        + " the campaign has to be started without Iron Mode.");
+                body.add(ironSideText() + "启用了铁人模式。联机需要按需保存，因此必须在关闭铁人模式的情况下开始战役。");
             }
             if (reason.gameVersionMismatch()) {
-                body.add(sideBySide("Starsector version", reason.hostGameVersion(),
+                body.add(sideBySide("Starsector 版本", reason.hostGameVersion(),
                         reason.guestGameVersion())
-                        + " Both players need the same game version before the mods matter.");
+                        + "双方必须先使用相同的游戏版本。");
             }
             if (reason.coopBuildMismatch()) {
-                body.add(sideBySide("Co-op mod build", reason.hostCoopBuild(), reason.guestCoopBuild())
-                        + " Copy the same build to both machines.");
+                body.add(sideBySide("联机模组构建版本", reason.hostCoopBuild(), reason.guestCoopBuild())
+                        + "请在两台电脑上安装完全相同的版本。");
             }
             for (CoopDesyncReason.ModRow row : reason.modRows()) {
-                body.add("- " + row.displayName() + ": " + row.verdictText(role)
-                        + " - " + row.remedyText(role));
+                body.add("- " + row.displayName() + "：" + row.verdictText(role)
+                        + "；" + row.remedyText(role));
             }
             if (reason.hiddenModRows() > 0) {
-                body.add("... and " + reason.hiddenModRows() + " more. The full list is in " + LOG_FILE + ".");
+                body.add("另外还有 " + reason.hiddenModRows() + " 项差异。完整列表见 " + LOG_FILE + "。");
             }
             if (reason.modRows().isEmpty() && reason.manifestUnreadable()) {
-                body.add("The other side's mod list could not be read at all, so there is no per-mod"
-                        + " list to show here. The raw text is in " + LOG_FILE + ".");
+                body.add("无法读取对方的模组清单，因此不能在此逐项显示差异。原始信息见 " + LOG_FILE + "。");
             }
             if (reason.hasSameVersionDifferentContents()) {
-                body.add("A mod above reports the same version on both sides but its files differ."
-                        + " That is a real difference, not a display quirk: a partial download or a"
-                        + " hand-edited file will do it. Reinstall it from the same download the other"
-                        + " player used.");
+                body.add("上方有一个模组虽然版本号相同，但文件内容不同。这是真实差异，并非显示问题；"
+                        + "下载不完整或手动编辑文件都可能造成这种情况。请使用与另一名玩家相同的安装包重新安装该模组。");
             }
-            body.add("Co-op never downloads mods for you. Change the mod set in the launcher on the"
-                    + " side that needs it, then start the session again.");
+            if(creationSettingsOnly())body.add("请核对共享开局选项后重新建立联机。旧档缺失的剧情开局历史无法从当前菜单还原。");
+            else body.add("联机模组不会自动替你下载模组。请在需要修正的一方启动器中调整模组列表，然后重新建立联机。");
             return body;
         }
 
         private String ironSideText() {
             boolean localIsHost = role == CoopConnectionRole.HOST;
             boolean ironIsHost = "host".equals(reason.ironModeSide());
-            return ironIsHost == localIsHost ? "this campaign" : partner() + "'s campaign";
+            return ironIsHost == localIsHost ? "当前战役" : partner() + "的战役";
         }
     }
 
@@ -603,7 +599,7 @@ public abstract class CoopDesyncDialog implements InteractionDialogPlugin, CoopD
 
         @Override
         String title() {
-            return "This Starsector version does not match the mod.";
+            return "当前 Starsector 版本与联机模组不兼容。";
         }
 
         @Override
@@ -611,29 +607,24 @@ public abstract class CoopDesyncDialog implements InteractionDialogPlugin, CoopD
             String mod = orUnknownVersion(reason.modGameVersion());
             String game = orUnknownVersion(reason.installedGameVersion());
             List<String> body = new ArrayList<>();
-            body.add("The co-op mod was built for Starsector " + mod + ". This game is "
-                    + game + ". Part of the mod is compiled against the game's own code, so a"
-                    + " different version does not just look wrong, it behaves in ways nothing here"
-                    + " has ever been tested against.");
-            body.add("Install Starsector " + mod + " on both PCs, or wait for a release of the mod"
-                    + " built for " + game + ".");
-            body.add("Testers can set the developer flag Allow game version mismatch in the"
-                    + " Developer tab of the launcher's Settings window. That runs co-op on this version"
-                    + " anyway and is not"
-                    + " supported.");
-            body.add("Nothing was started: no port was opened and no connection was made. Your"
-                    + " campaign is unaffected and plays as single player.");
+            body.add("此联机模组是为 Starsector " + mod + " 构建的，而当前游戏版本为 " + game
+                    + "。模组中的部分功能依赖游戏自身代码，因此不同版本可能产生未经过测试的行为。");
+            body.add("请在两台电脑上安装 Starsector " + mod + "，或等待针对当前游戏版本 "
+                    + game + " 发布的联机模组版本。");
+            body.add("测试人员可以在启动器“设置”的“开发者”选项卡中启用“允许游戏版本不匹配”。"
+                    + "此选项会强行允许在当前版本运行联机模组，但不受支持。");
+            body.add("本次没有启动联机：未打开端口，也没有建立连接。你的战役未受影响，仍可作为单人战役继续游玩。");
             return body;
         }
 
         @Override
         List<String> technicalParagraphs() {
-            return List.of("Mod built for " + orUnknownVersion(reason.modGameVersion())
-                    + ", game reports " + orUnknownVersion(reason.installedGameVersion()) + ".");
+            return List.of("模组目标游戏版本：" + orUnknownVersion(reason.modGameVersion())
+                    + "；当前游戏版本：" + orUnknownVersion(reason.installedGameVersion()) + "。");
         }
 
         private static String orUnknownVersion(String value) {
-            return value == null || value.trim().isEmpty() ? "an unknown version" : value.trim();
+            return value == null || value.trim().isEmpty() ? "未知版本" : value.trim();
         }
     }
 
@@ -657,16 +648,13 @@ public abstract class CoopDesyncDialog implements InteractionDialogPlugin, CoopD
         @Override
         String title() {
             return switch (cause()) {
-                case GRACE_EXPIRED -> "The co-op session was not resumed: the reconnect window closed"
-                        + " before the link came back.";
-                case DIFFERENT_CAMPAIGN -> partner() + " is holding a different session than the one"
-                        + " this game tried to resume.";
-                case SLOT_TAKEN -> "That place in the session belongs to a different player.";
-                case HOST_IN_GRACE -> partner() + " is still holding the session for the player who"
-                        + " dropped.";
-                case ENDED_BY_PLAYER -> "The co-op session was ended by hand.";
-                case PARTNER_LEFT -> partner() + " left the game.";
-                case OTHER -> "The co-op session ended.";
+                case GRACE_EXPIRED -> "联机会话未能恢复：重连等待窗口已关闭，连接未能及时恢复。";
+                case DIFFERENT_CAMPAIGN -> partner() + "当前运行的会话与本次尝试恢复的会话不同。";
+                case SLOT_TAKEN -> "该会话名额已被另一名玩家占用。";
+                case HOST_IN_GRACE -> partner() + "仍在为断线玩家保留会话。";
+                case ENDED_BY_PLAYER -> "联机会话已被手动结束。";
+                case PARTNER_LEFT -> partner() + "已退出游戏。";
+                case OTHER -> "联机会话已结束。";
             };
         }
 
@@ -676,53 +664,37 @@ public abstract class CoopDesyncDialog implements InteractionDialogPlugin, CoopD
             switch (cause()) {
                 case GRACE_EXPIRED -> {
                     body.add(reason.graceSeconds() >= 0
-                            ? "Co-op held the world for " + reason.graceSeconds() + " seconds waiting"
-                            + " for the connection to come back. It did not return in that time, so"
-                            + " the session was released."
-                            : "Co-op held the world open waiting for the connection to come back. The"
-                            + " window ran out before it returned, so the session was released.");
-                    body.add("Start a fresh session: whoever dropped loads their co-op save and"
-                            + " connects again; the other side's lobby is already waiting. Both saves"
-                            + " carry the same campaign, so the progress up to the last co-op save is"
-                            + " still there.");
+                            ? "联机暂停了共享世界 " + reason.graceSeconds() + " 秒，等待连接恢复。等待时间内连接未恢复，因此已释放该会话。"
+                            : "联机一直暂停共享世界并等待连接恢复，但等待窗口已耗尽，连接仍未恢复，因此已释放该会话。");
+                    body.add("请重新建立联机：断线的一方加载联机存档并重新连接，另一方的大厅已经在等待。"
+                            + "双方存档属于同一个战役，因此上次联机存档之前的进度仍然保留。");
                 }
                 case DIFFERENT_CAMPAIGN -> {
-                    body.add("That usually means " + partner() + " restarted, or loaded a different"
-                            + " save, while this side was away.");
-                    body.add("Load the co-op save that matches the campaign " + partner() + " is"
-                            + " running now, then connect again.");
+                    body.add("这通常意味着" + partner() + "重新启动了游戏，或在本机离开期间加载了另一份存档。");
+                    body.add("请加载与" + partner() + "当前运行战役对应的联机存档，然后重新连接。");
                 }
                 case SLOT_TAKEN -> {
-                    body.add(partner() + " is keeping that place for a different player id than this"
-                            + " one - usually a second copy of the game, or a different launch of it.");
-                    body.add("Close the other copy and connect again, or start a fresh session"
-                            + " together.");
+                    body.add(partner() + "为另一个玩家 ID 保留了该名额，而不是当前玩家的 ID。"
+                            + "这通常表示游戏被打开了第二个实例，或使用了不同的启动会话。");
+                    body.add("请关闭另一个游戏实例后重新连接，或与对方重新建立会话。");
                 }
                 case HOST_IN_GRACE -> {
-                    body.add("One player is admitted at a time, and that window is still open. It"
-                            + " closes on its own when it runs out"
+                    body.add("当前仍在等待另一位玩家，且重连保留窗口尚未关闭。窗口耗尽后会自动关闭"
                             + (reason.graceSeconds() >= 0
-                            ? ", which takes up to " + reason.graceSeconds() + " seconds." : "."));
-                    body.add("Wait a moment, then try again.");
+                            ? "，最多还需 " + reason.graceSeconds() + " 秒。" : "。"));
+                    body.add("请稍等片刻后重试。");
                 }
                 case ENDED_BY_PLAYER -> {
-                    body.add("Somebody pressed the end option on the reconnect dialog rather than"
-                            + " waiting the window out.");
-                    body.add("The host can load its co-op save and start a new session whenever you"
-                            + " are both ready.");
+                    body.add("有人在重连对话框中选择了结束联机，而不是继续等待。");
+                    body.add("双方准备就绪后，房主可以加载联机存档并随时重新建立会话。");
                 }
                 case PARTNER_LEFT -> {
-                    body.add("They quit to the menu or closed the game, and said so on the way out,"
-                            + " so co-op ended the session straight away instead of holding your"
-                            + " world open waiting for them.");
-                    body.add("Nothing went wrong and nothing was lost. Start a fresh session"
-                            + " whenever you are both ready: load your co-op saves and connect"
-                            + " again.");
+                    body.add("收到对方游戏离开会话的通知，本次联机已结束。");
+                    body.add("双方准备就绪后，可以各自加载最近的联机存档并重新连接。");
                 }
                 case OTHER -> {
-                    body.add("The link is down and the session was released.");
-                    body.add("Start a fresh session: whoever dropped loads their co-op save and"
-                            + " connects again; the other side's lobby is already waiting.");
+                    body.add("连接已断开，联机会话已释放。");
+                    body.add("请重新建立联机：断线的一方加载联机存档并重新连接，另一方的大厅已经在等待。");
                 }
             }
             return body;
@@ -730,7 +702,7 @@ public abstract class CoopDesyncDialog implements InteractionDialogPlugin, CoopD
 
         @Override
         List<String> technicalParagraphs() {
-            return List.of("Reported reason: " + firstLine(reason.rawReason()));
+            return List.of("报告的原因：" + firstLine(reason.rawReason()));
         }
     }
 
@@ -749,16 +721,14 @@ public abstract class CoopDesyncDialog implements InteractionDialogPlugin, CoopD
 
         @Override
         String title() {
-            return "Co-op session ended (" + shorten(firstLine(reason.rawReason())) + ")";
+            return "联机会话已结束（" + shorten(firstLine(reason.rawReason())) + "）";
         }
 
         @Override
         List<String> bodyParagraphs() {
             return List.of(
-                    "Co-op does not have a specific message for that one. The text in brackets above"
-                            + " is exactly what was reported.",
-                    "Start a fresh session: whoever dropped loads their co-op save and connects"
-                            + " again; the other side's lobby is already waiting.");
+                    "联机模组尚无针对该情况的专用说明；上方括号中的内容是系统收到的原始原因。",
+                    "请重新建立联机：断线的一方加载联机存档并重新连接，另一方的大厅已经在等待。");
         }
 
         @Override
@@ -769,7 +739,7 @@ public abstract class CoopDesyncDialog implements InteractionDialogPlugin, CoopD
                 // Already fully visible in the title; repeating it verbatim adds nothing.
                 return List.of();
             }
-            return List.of("Reported reason: " + raw.replace('\n', ' '));
+            return List.of("报告的原因：" + raw.replace('\n', ' '));
         }
 
         private static String shorten(String value) {

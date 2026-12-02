@@ -9,6 +9,14 @@ group = 'coop'
 // at runtime); read it here too so build.gradle can never drift from it the way a second hardcoded
 // literal could.
 version = new groovy.json.JsonSlurper().parse(file('mod_info.json')).version.toString()
+def coopReleaseMetadata = new groovy.json.JsonSlurper().parse(file('release.json'))
+if (coopReleaseMetadata.keySet() != (['browserRevision'] as Set)
+        || !(coopReleaseMetadata.browserRevision instanceof String)
+        || !(coopReleaseMetadata.browserRevision ==~ /[A-Za-z][A-Za-z0-9]*(\.[A-Za-z0-9]+)*/)) {
+    throw new GradleException('release.json must contain only a valid browserRevision')
+}
+def coopBrowserVersion = coopReleaseMetadata.browserRevision == 'release' ? project.version.toString() :
+        project.version.toString() + '-' + coopReleaseMetadata.browserRevision
 
 def resolveGitCommit = {
     try {
@@ -48,7 +56,7 @@ def generatedForksBuildInfoDir = layout.buildDirectory.dir('generated/sources/co
 
 java {
     toolchain {
-        languageVersion = JavaLanguageVersion.of(17)
+        languageVersion = JavaLanguageVersion.of(21)
     }
 }
 
@@ -59,6 +67,8 @@ java {
 def starsectorCoreSetting = project.findProperty('starsectorCore') ?: System.getenv('STARSECTOR_CORE')
 def starsectorCore = starsectorCoreSetting ? file(starsectorCoreSetting.toString()) : file('../../starsector-core')
 def starsectorJars = files(
+    "${starsectorCore}/starfarer_obf.jar",
+    "${starsectorCore}/fs.common_obf.jar",
     "${starsectorCore}/starfarer.api.jar",
     "${starsectorCore}/xstream-1.4.10.jar",
     "${starsectorCore}/log4j-1.2.9.jar",
@@ -73,6 +83,8 @@ def starsectorJars = files(
 // (lwjgl + json on top of the base set). compileOnly: the real classes ship in starfarer.api.jar
 // at runtime; our fork only overrides them via classpath order.
 def forksCompileClasspath = files(
+    "${starsectorCore}/starfarer_obf.jar",
+    "${starsectorCore}/fs.common_obf.jar",
     "${starsectorCore}/starfarer.api.jar",
     "${starsectorCore}/xstream-1.4.10.jar",
     "${starsectorCore}/log4j-1.2.9.jar",
@@ -81,12 +93,41 @@ def forksCompileClasspath = files(
     "${starsectorCore}/json.jar"
 )
 
+// Optional offline compatibility jars from the installed mod set. This permits building and
+// testing against Nexerelin/LazyLib/MagicLib APIs without downloading from Maven. They remain
+// external mods at runtime and are never shaded into coop.jar.
+def starsectorModsSetting = project.findProperty('starsectorMods') ?: System.getenv('STARSECTOR_MODS')
+def starsectorModsDir = starsectorModsSetting ? file(starsectorModsSetting.toString()) : file('offline-mods')
+def starsectorModJars = (starsectorModsDir != null && starsectorModsDir.isDirectory())
+        ? fileTree(dir: starsectorModsDir, includes: ['**/jars/**/*.jar'],
+                   excludes: ['**/coop.jar', '**/coop-forks.jar', '**/coop-launcher.jar', '**/CoopBrowser/**']) : files()
+
+// The adapter is loaded only by the Nex compatibility path. A vanilla-only source build omits it.
+if (!starsectorModJars.files.any { it.name == 'ExerelinCore.jar' }) {
+    sourceSets.main.java.exclude('coop/career/NexGroundTurnListener.java')
+    sourceSets.main.java.exclude('coop/career/NexAllianceVoteListener.java')
+}
+
 dependencies {
     compileOnly starsectorJars
     testImplementation starsectorJars
-    testImplementation 'org.junit.jupiter:junit-jupiter:5.10.3'
-    testRuntimeOnly 'org.junit.jupiter:junit-jupiter-engine:5.10.3'
-    testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.10.3'
+    if (!starsectorModJars.isEmpty()) {
+        compileOnly starsectorModJars
+        testImplementation starsectorModJars
+    }
+    def junitJars = [
+        'junit-jupiter-5.10.3.jar', 'junit-jupiter-api-5.10.3.jar',
+        'junit-jupiter-params-5.10.3.jar', 'junit-jupiter-engine-5.10.3.jar',
+        'junit-platform-commons-1.10.3.jar', 'junit-platform-engine-1.10.3.jar',
+        'junit-platform-launcher-1.10.3.jar', 'opentest4j-1.3.0.jar',
+        'apiguardian-api-1.1.2.jar'
+    ].collect { file("local-test-deps/lib/${it}") }
+    if (junitJars.every { it.isFile() }) {
+        testImplementation files(junitJars)
+    } else {
+        testImplementation 'org.junit.jupiter:junit-jupiter:5.10.3'
+        testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.10.3'
+    }
 }
 
 // FlatLaf (Apache-2.0) for the desktop launcher's UI. Resolved into its own configuration rather
@@ -97,7 +138,7 @@ configurations {
 }
 
 dependencies {
-    flatlaf 'com.formdev:flatlaf:3.6'
+    flatlaf files('local-test-deps/lib/flatlaf-3.6.jar')
 }
 
 tasks.register('generateCoopBuildInfo') {
@@ -242,6 +283,10 @@ test {
     )
 }
 
+tasks.named('processResources') {
+    from('data/config/coop_native_knight_labels.tsv') { into 'data/config' }
+}
+
 jar {
     archiveFileName = 'coop.jar'
     destinationDirectory = file('jars')
@@ -264,6 +309,59 @@ jar {
     }
 }
 
+// Source-backed engine forks recovered from the user-provided 0.1.25 complete source archive.
+// The expected source inventory and SHA-256 checks protect the source-based build from another
+// silent omission. The binary payload is compiled from forks/; no prebuilt .class files are merged.
+def engineForkChecksums = file('forks/ENGINE_FORK_SHA256SUMS.txt')
+def expectedEngineForkSources = [
+    'com/fs/starfarer/api/impl/campaign/enc/AbyssalRogueStellarObjectEPEC.java',
+    'com/fs/starfarer/api/impl/campaign/fleets/DisposableFleetManager.java',
+    'com/fs/starfarer/api/impl/campaign/fleets/PlayerVisibleFleetManager.java',
+    'com/fs/starfarer/api/impl/campaign/fleets/RouteManager.java',
+    'com/fs/starfarer/api/impl/campaign/fleets/SourceBasedFleetManager.java',
+    'com/fs/starfarer/api/impl/campaign/intel/events/DisposableHostileActivityFleetManager.java',
+    'com/fs/starfarer/api/impl/campaign/world/GateHaulerLocation.java',
+    'com/fs/starfarer/api/impl/campaign/world/NamelessRock.java',
+    'com/fs/starfarer/api/impl/combat/threat/DisposableThreatFleetManager.java',
+    'com/fs/starfarer/api/util/Misc.java'
+] as Set
+
+tasks.register('verifyEngineForkSources') {
+    inputs.files(fileTree('forks') { include '**/*.java' }, engineForkChecksums)
+    doLast {
+        if (!engineForkChecksums.isFile()) {
+            throw new GradleException("Missing engine-fork class checksum inventory: ${engineForkChecksums}")
+        }
+        def actualSources = fileTree('forks').matching { include '**/*.java' }.files.collect {
+            file('forks').toPath().relativize(it.toPath()).toString().replace(File.separator, '/')
+        }.toSet()
+        if (actualSources != expectedEngineForkSources) {
+            throw new GradleException("Engine-fork Java source inventory mismatch. Missing=${expectedEngineForkSources - actualSources}; extra=${actualSources - expectedEngineForkSources}")
+        }
+        def expectedClasses = [:]
+        engineForkChecksums.eachLine('UTF-8') { line ->
+            def text = line.trim()
+            if (text && !text.startsWith('#')) {
+                def match = (text =~ /^([0-9a-fA-F]{64})\s+(.+)$/)
+                if (!match.matches()) throw new GradleException("Malformed engine-fork checksum line: ${line}")
+                def rel = match[0][2].trim().replace('\\', '/')
+                if (!rel.startsWith('com/fs/starfarer/') || !rel.endsWith('.class') || rel.contains('..') || rel.startsWith('/')) {
+                    throw new GradleException("Invalid engine-fork class path in checksum manifest: ${rel}")
+                }
+                expectedClasses[rel] = match[0][1].toLowerCase(Locale.ROOT)
+            }
+        }
+        if (expectedClasses.size() != 32) {
+            throw new GradleException("Expected exactly 32 engine-fork classes, checksum manifest contains ${expectedClasses.size()}")
+        }
+        logger.lifecycle("Verified ${actualSources.size()} source-backed engine-fork Java files and ${expectedClasses.size()} expected class outputs")
+    }
+}
+
+tasks.named('compileForksJava').configure {
+    dependsOn tasks.named('verifyEngineForkSources')
+}
+
 tasks.register('forksJar', Jar) {
     archiveFileName = 'coop-forks.jar'
     destinationDirectory = file('jars')
@@ -278,6 +376,47 @@ tasks.register('forksJar', Jar) {
     }
 }
 
+tasks.register('verifyEngineForkArtifact') {
+    dependsOn tasks.named('forksJar')
+    doLast {
+        def builtJar = file('jars/coop-forks.jar')
+        def jar = new java.util.jar.JarFile(builtJar)
+        try {
+            def names = jar.entries().findAll { !it.directory }.collect { it.name }.toSet()
+            def expectedEngine = [:]
+            engineForkChecksums.eachLine('UTF-8') { line ->
+                def text = line.trim()
+                if (text && !text.startsWith('#')) {
+                    def match = (text =~ /^([0-9a-fA-F]{64})\s+(.+)$/)
+                    if (match.matches()) expectedEngine[match[0][2].trim().replace('\\', '/')] = match[0][1].toLowerCase(Locale.ROOT)
+                }
+            }
+            def actualEngine = names.findAll { it.startsWith('com/fs/starfarer/') && it.endsWith('.class') } as Set
+            if (!actualEngine.equals(expectedEngine.keySet())) {
+                throw new GradleException("Built coop-forks.jar engine class inventory mismatch. expected=${expectedEngine.size()} actual=${actualEngine.size()}; missing=${expectedEngine.keySet() - actualEngine}; extra=${actualEngine - expectedEngine.keySet()}")
+            }
+            expectedEngine.each { rel, expectedHash ->
+                def entry = jar.getJarEntry(rel)
+                if (entry == null) throw new GradleException("Built coop-forks.jar is missing ${rel}")
+                def actualHash = java.security.MessageDigest.getInstance('SHA-256')
+                        .digest(jar.getInputStream(entry).bytes).encodeHex().toString()
+                if (actualHash != expectedHash) throw new GradleException("Compiled engine-fork bytes differ from reviewed baseline: ${rel}; expected=${expectedHash} actual=${actualHash}")
+            }
+            ['coop/presence/CoopPresenceRegistry.class', 'coop/presence/CoopSpawnSpacing.class',
+             'coop/rng/CoopRandom.class', 'coop/build/CoopForksBuildInfo.class'].each { required ->
+                if (!names.contains(required)) throw new GradleException("Built coop-forks.jar is missing ${required}")
+            }
+            def attrs = jar.manifest.mainAttributes
+            if (attrs.getValue('Implementation-Version') != project.version.toString()) {
+                throw new GradleException("coop-forks.jar version does not match mod version ${project.version}")
+            }
+            logger.lifecycle("Verified source-compiled coop-forks.jar: ${actualEngine.size()} checksum-matching engine forks + current Coop helpers, version ${project.version}")
+        } finally {
+            jar.close()
+        }
+    }
+}
+
 tasks.register('copyLauncherLibs', Copy) {
     // FlatLaf is a launcher runtime dependency, not shaded into coop-launcher.jar: "Coop
     // Launcher.cmd" puts it on the classpath as jars/flatlaf.jar instead. Renamed off its version
@@ -286,6 +425,28 @@ tasks.register('copyLauncherLibs', Copy) {
     from(configurations.flatlaf)
     into file('jars')
     rename { 'flatlaf.jar' }
+}
+
+// The launcher verifies this release's shipped data against an inventory independent of either installation copy.
+def gameInventory = layout.buildDirectory.file('generated/coop-resources/coop/launcher/gamefiles.sha256')
+tasks.register('generateCoopGameInventory') {
+    def assets = files(fileTree('data'), fileTree('graphics'))
+    inputs.files(assets)
+    outputs.file(gameInventory)
+    doLast {
+        def target = gameInventory.get().asFile
+        target.parentFile.mkdirs()
+        def rows = assets.files.findAll { it.isFile() }.collect { asset ->
+            def name = project.relativePath(asset).replace(File.separatorChar, '/' as char)
+            def digest = java.security.MessageDigest.getInstance('SHA-256').digest(asset.bytes).encodeHex()
+            [name, digest.toString()]
+        }.sort { a, b -> a[0] <=> b[0] }
+        target.setText(rows.collect { it[1] + '  ' + it[0] }.join('\n') + '\n', 'UTF-8')
+    }
+}
+tasks.named('processLauncherResources') {
+    dependsOn 'generateCoopGameInventory'
+    from(layout.buildDirectory.dir('generated/coop-resources'))
 }
 
 tasks.register('launcherJar', Jar) {
@@ -300,6 +461,7 @@ tasks.register('launcherJar', Jar) {
         attributes(
             'Implementation-Title': 'Starsector Coop V1 Launcher',
             'Implementation-Version': project.version.toString(),
+            'Coop-Launcher-Revision': coopBrowserVersion,
             'Coop-Build-Time': Instant.now().toString(),
             'Coop-Git-Commit': coopGitCommit,
             'Main-Class': 'coop.launcher.CoopLauncherApp'
@@ -310,5 +472,12 @@ tasks.register('launcherJar', Jar) {
 // Building the mod always produces all three jars.
 tasks.named('build').configure {
     dependsOn 'forksJar'
+    dependsOn 'verifyEngineForkArtifact'
     dependsOn 'launcherJar'
+}
+
+test {
+    testLogging {
+        events 'started', 'passed', 'failed', 'skipped'
+    }
 }

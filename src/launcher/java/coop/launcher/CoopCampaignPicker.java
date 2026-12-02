@@ -10,7 +10,7 @@ import java.util.function.Function;
  * cards. No Swing in here on purpose: what the player is told about which save to load is the part
  * worth testing, and a window is a bad place to test it from.
  *
- * <p><b>The drop-down.</b> "New campaign" is always first, because a first-time host has nothing
+ * <p><b>The drop-down.</b> "新建战役" is always first, because a first-time host has nothing
  * else. After it comes one entry per campaign this player has a save for, newest campaign first,
  * each naming that campaign's newest surviving save. A campaign this player has only ever been the
  * guest in is left out: hosting it would put the wrong side in charge of the world.
@@ -93,7 +93,7 @@ public final class CoopCampaignPicker {
     public static Entry newCampaignEntry(String seed) {
         String trimmed = text(seed);
         return new Entry(NEW_CAMPAIGN_ID,
-                trimmed.isEmpty() ? "New campaign" : "New campaign (seed " + trimmed + ")", "",
+                trimmed.isEmpty() ? "新建战役" : "新建战役（种子 " + trimmed + "）", "",
                 trimmed, "", "");
     }
 
@@ -162,7 +162,7 @@ public final class CoopCampaignPicker {
         if (selected == null || selected.newCampaign()) {
             return "";
         }
-        return "folder " + selected.folderName();
+        return "存档目录：" + selected.folderName();
     }
 
     /**
@@ -174,25 +174,21 @@ public final class CoopCampaignPicker {
     public static String hint(String campaignId, CoopSaveIndexReader.Index index, ZoneId zone) {
         String wanted = text(campaignId);
         if (wanted.isEmpty()) {
-            return "Start a New Game with the seed above.";
+            return "请使用上方的种子开始新游戏。";
         }
         if (index == null) {
             return noSave();
         }
         switch (index.status()) {
             case ABSENT:
-                // Not an error: an install where nobody has saved a co-op campaign yet looks
-                // exactly like this, and that is the ordinary first session.
-                return "No co-op saves have been recorded on this machine yet: start a New Game"
-                        + " with the seed above.";
+                return "本机尚未记录联机存档。请使用上方的种子开始新游戏。";
             case UNREADABLE:
-                return "The co-op save list (" + CoopSaveIndexReader.INDEX_DISPLAY_PATH + ") could"
-                        + " not be read, so the launcher cannot name a save: " + index.problem()
-                        + ". Launching still works.";
+                return "联机存档列表（" + CoopSaveIndexReader.INDEX_DISPLAY_PATH
+                        + "）无法读取，启动器无法识别存档：" + index.problem() + "。仍然可以继续启动。";
             case TOO_NEW:
-                return "The co-op save list (" + CoopSaveIndexReader.INDEX_DISPLAY_PATH + ") was"
-                        + " written by a newer version of the mod, so the launcher cannot name a"
-                        + " save: " + index.problem() + ". Launching still works.";
+                return "联机存档列表（" + CoopSaveIndexReader.INDEX_DISPLAY_PATH
+                        + "）由较新版本的模组写入，当前启动器无法识别存档：" + index.problem()
+                        + "。仍然可以继续启动。";
             case OK:
             default:
                 break;
@@ -201,32 +197,24 @@ public final class CoopCampaignPicker {
         if (save == null) {
             return noSave();
         }
-        String line = "Load the save \"" + save.characterName() + "\", level " + save.level()
-                + ", saved " + save.savedLocal(zone) + " (folder " + save.saveDirName() + ").";
-        // What the row does not record, the launcher cannot put in the boxes above, and those boxes
-        // are what the invite is built from. Loading a save does not use any of the three - but a
-        // partner without a save of this campaign generates a whole sector out of them.
+        String line = "加载存档“" + save.characterName() + "”，等级 " + save.level()
+                + "，保存时间 " + save.savedLocal(zone) + "（目录：" + save.saveDirName() + "）。";
         boolean noSeed = save.seedString().isEmpty();
         boolean noWorld = !save.hasWorldSettings();
         if (noSeed && noWorld) {
-            line += " This save records neither its seed nor the sector size and star age it was"
-                    + " made with, so none of the three boxes above are this campaign's: your"
-                    + " partner has to load their own save of it rather than start a new game.";
+            line += " 此存档没有记录创建时使用的种子、星区大小和恒星年龄，因此上方三个设置都不代表此战役。"
+                    + "联机伙伴必须加载自己电脑上对应的存档，不能直接新建战役。";
         } else if (noSeed) {
-            line += " This save does not record its seed, so the Seed box above is not this"
-                    + " campaign's: your partner has to load their own save of it rather than start"
-                    + " a new game.";
+            line += " 此存档没有记录种子，因此上方种子并非此战役的种子。"
+                    + "联机伙伴必须加载自己电脑上对应的存档，不能直接新建战役。";
         } else if (noWorld) {
-            line += " This save does not record the sector size and star age it was made with, so"
-                    + " those two boxes above are still your own draft; the seed is this"
-                    + " campaign's.";
+            line += " 此存档没有记录创建时的星区大小和恒星年龄，因此上方两项仍是当前草稿值，种子才属于此战役。";
         }
         return line;
     }
 
     private static String noSave() {
-        return "No co-op save for this campaign on this machine: start a New Game with the seed"
-                + " above.";
+        return "本机没有此战役的联机存档。请使用上方的种子开始新游戏。";
     }
 
     /**
@@ -254,7 +242,7 @@ public final class CoopCampaignPicker {
             return null;
         }
         if (trimmed.length() > 128) {
-            return "it is " + trimmed.length() + " characters long, and a campaign id is a UUID";
+            return "当前值长度为 " + trimmed.length() + " 个字符，而战役 ID 必须是 UUID 格式";
         }
         for (int i = 0; i < trimmed.length(); i++) {
             char character = trimmed.charAt(i);
@@ -263,7 +251,7 @@ public final class CoopCampaignPicker {
                     || (character >= '0' && character <= '9')
                     || character == '-' || character == '_' || character == '.';
             if (!allowed) {
-                return "\"" + character + "\" is not something a campaign id contains";
+                return "\\\"" + character + "\\\" 不是战役 ID 允许使用的字符";
             }
         }
         return null;

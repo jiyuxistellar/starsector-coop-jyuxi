@@ -247,6 +247,57 @@ class CoopClockReconcilerTest {
         assertTrue(clock.timestamp > beforeEngineAdvance);
     }
 
+    @Test
+    void sustainedFourTimesFasterGuestConvergesOnTheRunningHostWithoutRewinding() {
+        FakeClock clock = new FakeClock(BASE);
+        Wall wall = new Wall();
+        CoopClockReconciler reconciler = reconciler(clock, wall);
+        long host = BASE;
+        long maxLead = 0;
+        for (int frame = 0; frame < 18000; frame++) {
+            long previous = clock.timestamp;
+            clock.timestamp += FRAME_MILLIS;
+            host += FRAME_MILLIS / 4;
+            wall.millis += 17;
+            if (frame % 12 == 0) reconciler.onSnapshot(host, false, false, false);
+            reconciler.tick(FRAME_SECONDS, false);
+            assertTrue(clock.timestamp >= previous);
+            maxLead = Math.max(maxLead, clock.timestamp - host);
+        }
+        assertTrue(maxLead < DAY / 2, "unbounded guest lead " + maxLead / (double) DAY);
+    }
+
+    @Test
+    void aRunningFlagCannotWithholdMoreThanTheNativeClockActuallyAdvanced() {
+        FakeClock clock = new FakeClock(BASE + DAY / 2);
+        Wall wall = new Wall();
+        CoopClockReconciler reconciler = reconciler(clock, wall);
+        fillRing(reconciler, clock, -3 * DAY);
+        long prior = clock.timestamp;
+        for (int i = 0; i < 100; i++) {
+            wall.millis += 20;
+            reconciler.tick(FRAME_SECONDS, false);
+        }
+        assertEquals(prior, clock.timestamp);
+        clock.timestamp += 5000;
+        reconciler.tick(FRAME_SECONDS, false);
+        assertTrue(clock.timestamp > prior && clock.timestamp < prior + 5000);
+    }
+
+    @Test
+    void nativeMidnightCannotBeCrossedBackwardsEvenAtARealNegativeCampaignTimestamp() {
+        long midnight = -644000L * DAY;
+        FakeClock clock = new FakeClock(midnight - FRAME_MILLIS + 1000);
+        Wall wall = new Wall();
+        CoopClockReconciler reconciler = reconciler(clock, wall);
+        fillRing(reconciler, clock, -3 * DAY);
+        clock.timestamp += FRAME_MILLIS;
+        reconciler.tick(FRAME_SECONDS, false);
+        assertEquals(midnight, clock.timestamp);
+        reconciler.tick(FRAME_SECONDS, false);
+        assertEquals(midnight, clock.timestamp);
+    }
+
     // ---- snaps ----------------------------------------------------------------------------------
 
     @Test

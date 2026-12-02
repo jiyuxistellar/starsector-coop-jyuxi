@@ -231,7 +231,7 @@ final class CoopFleetCodec {
                 .append(FIELD_SEPARATOR).append(member.mothballed() ? '1' : '0')
                 .append(FIELD_SEPARATOR).append(Integer.toString(member.captainLevel()))
                 .append(FIELD_SEPARATOR).append(escape(member.captainPersonality()))
-                .append(FIELD_SEPARATOR).append(escape(member.captainSkills()));
+                .append(FIELD_SEPARATOR).append(escape(member.captainSkills())).append(FIELD_SEPARATOR).append(escape(member.combatLoadout()));
     }
 
     /**
@@ -243,20 +243,20 @@ final class CoopFleetCodec {
      * wrong ship.
      */
     static CoopFleetSnapshot.Member parseMember(List<String> fields) {
-        if (fields.size() != MEMBER_FIELD_COUNT && fields.size() != MEMBER_FIELD_COUNT_PRE_MOTHBALL
+        if (fields.size() != MEMBER_FIELD_COUNT+1 && fields.size() != MEMBER_FIELD_COUNT && fields.size() != MEMBER_FIELD_COUNT_PRE_MOTHBALL
                 && fields.size() != MEMBER_FIELD_COUNT_PRE_OFFICERS) {
             throw new IllegalArgumentException("Expected " + MEMBER_FIELD_COUNT
                     + " member fields, got " + fields.size());
         }
         boolean mothballed = fields.size() > MEMBER_FIELD_COUNT_PRE_MOTHBALL
                 && "1".equals(fields.get(MEMBER_FIELD_COUNT_PRE_MOTHBALL));
-        boolean officers = fields.size() == MEMBER_FIELD_COUNT;
+        boolean officers = fields.size() >= MEMBER_FIELD_COUNT;
         return new CoopFleetSnapshot.Member(fields.get(0), fields.get(1), fields.get(2), fields.get(3),
                 fields.get(4), parseFiniteFloat(fields.get(5)), parseFiniteFloat(fields.get(6)),
                 fields.get(7), fields.get(8), fields.get(9), mothballed,
                 officers ? parseOfficerLevel(fields.get(11)) : 0,
                 officers ? fields.get(12) : "",
-                officers ? fields.get(13) : "");
+                officers ? fields.get(13) : "", fields.size()>MEMBER_FIELD_COUNT ? fields.get(14) : "");
     }
 
     /**

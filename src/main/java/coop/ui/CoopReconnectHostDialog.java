@@ -1,6 +1,7 @@
 package coop.ui;
 
 import java.util.function.IntSupplier;
+import java.util.function.BooleanSupplier;
 
 /**
  * The host's face of the Phase 20.2 grace window: the guest's link died, the world is held, and here
@@ -24,38 +25,41 @@ public final class CoopReconnectHostDialog extends CoopReconnectDialogPlugin {
      */
     public CoopReconnectHostDialog(String guestName, IntSupplier remainingSeconds,
                                    Runnable onWaitMore, Runnable onEndSession) {
-        super(remainingSeconds, onWaitMore, onEndSession);
-        this.guestName = guestName == null || guestName.trim().isEmpty() ? "The guest" : guestName.trim();
+        this(guestName, remainingSeconds, onWaitMore, onEndSession, () -> true);
+    }
+
+    /** Lifecycle gate supplied by an owner; the original constructor remains always enabled. */
+    public CoopReconnectHostDialog(String guestName, IntSupplier remainingSeconds,
+                                   Runnable onWaitMore, Runnable onEndSession, BooleanSupplier callbackAllowed) {
+        super(remainingSeconds, onWaitMore, onEndSession, callbackAllowed);
+        this.guestName = guestName == null || guestName.trim().isEmpty() ? "加入者" : guestName.trim();
     }
 
     @Override
     String headline() {
-        return guestName + " disconnected. The game is held while they reconnect - nothing in the"
-                + " sector advances until they are back or you end the session.";
+        return guestName + " 已断开连接。正在等待其重连；重连期间游戏会暂停，星区内不会有任何变化。";
     }
 
     @Override
     String countdownText(int seconds) {
         return seconds <= 0
-                ? "Waiting time is up; ending the session."
-                : "Holding for " + seconds + " more second" + (seconds == 1 ? "" : "s") + "...";
+                ? "等待时间已结束，正在结束联机。"
+                : "还将等待 " + seconds + " 秒……";
     }
 
     @Override
     String waitMoreOptionTooltip() {
-        return "Adds five more minutes to the hold. The sector stays frozen while you wait, so nothing"
-                + " is lost by waiting longer, but the hold can run for at most thirty minutes; presses"
-                + " past that do nothing.";
+        return "再等待五分钟。等待期间星区会保持冻结，因此不会因等待而丢失进度；最长等待时间为三十分钟，超过上限的操作不会生效。";
     }
 
     @Override
     String endOptionText() {
-        return "End session now";
+        return "立即结束联机";
     }
 
     @Override
     String endOptionTooltip() {
-        return "Stops waiting immediately and ends the co-op session. Your campaign continues;"
-                + " the guest would have to start a new session to rejoin.";
+        return "立即停止等待并结束联机。你的战役会继续加载；加入者之后必须重新创建会话才能加入。";
     }
+
 }

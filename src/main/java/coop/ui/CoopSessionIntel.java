@@ -5,7 +5,9 @@ import com.fs.starfarer.api.campaign.comm.IntelInfoPlugin;
 import com.fs.starfarer.api.campaign.comm.IntelManagerAPI;
 import com.fs.starfarer.api.impl.campaign.intel.BaseIntelPlugin;
 import com.fs.starfarer.api.ui.Alignment;
+import com.fs.starfarer.api.ui.ButtonAPI;
 import com.fs.starfarer.api.ui.CustomPanelAPI;
+import com.fs.starfarer.api.ui.IntelUIAPI;
 import com.fs.starfarer.api.ui.SectorMapAPI;
 import com.fs.starfarer.api.ui.TooltipMakerAPI;
 import com.fs.starfarer.api.util.Misc;
@@ -42,11 +44,10 @@ import java.util.Set;
  * save's instance is not "the" entry to reuse, it's exactly the stale object this phase exists to
  * get rid of.
  *
- * <p><b>No instance fields, kept anyway.</b> Everything on the page is read live from
- * {@link CoopSessionIntelFeed}. That was originally the plan's defence against a saved instance
- * having nothing to migrate; it is no longer load-bearing since a saved instance should not exist at
- * all, but it costs nothing to keep and it is one less thing to reconsider if the remove/re-add hooks
- * are ever skipped by a bug.
+ * <p><b>No persisted page state.</b> Everything on the page is read live from
+ * {@link CoopSessionIntelFeed}. The optional transient export-directory boundary is used only by
+ * controlled callers; a default or constructor-skipped/reloaded entry has null there and resolves
+ * the actual system Desktop when the export button is pressed. No injected lambda reaches a save.
  *
  * <p><b>Lifecycle flags stay false, for a different reason now.</b> {@link #isEnded()},
  * {@link #isEnding()}, and {@link #shouldRemoveIntel()} all still return values that tell the intel
@@ -103,7 +104,7 @@ import java.util.Set;
 public class CoopSessionIntel extends BaseIntelPlugin {
 
     /** The entry's title, and its sort string. */
-    public static final String NAME = "Coop Session";
+    public static final String NAME = "联机会话";
 
     /**
      * The mod's own intel category. The intel screen builds its filter list out of the tags the
@@ -115,10 +116,25 @@ public class CoopSessionIntel extends BaseIntelPlugin {
      * change that makes both coop entries sit in the same bucket; it is not made here because that
      * file belongs to another worker in this phase.
      */
-    public static final String TAG_COOP = "Coop";
+    public static final String TAG_COOP = "联机";
 
     /** Rendered instead of the page when anything at all goes wrong building it. */
-    static final String UNAVAILABLE_LINE = "Coop session details are unavailable.";
+    static final String UNAVAILABLE_LINE = "暂时无法读取联机会话详情。";
+
+    /** Button id for one-click diagnostic archive export. Identity-compared like the other intel buttons. */
+    public static final Object BUTTON_EXPORT_REPORT = new Object();
+
+    /** Last export result stays visible after the page re-renders. */
+    private static volatile String lastExportStatus = "尚未导出诊断报告。";
+    private static volatile boolean lastExportSucceeded;
+
+    private transient java.util.concurrent.Callable<java.nio.file.Path> reportDirectory;
+
+    public CoopSessionIntel() { }
+
+    CoopSessionIntel(java.util.concurrent.Callable<java.nio.file.Path> reportDirectory) {
+        this.reportDirectory = java.util.Objects.requireNonNull(reportDirectory);
+    }
 
     /** Log-once guard for a broken render. Static: one warning per process, not one per open. */
     private static boolean renderFailureLogged;
@@ -389,13 +405,14 @@ public class CoopSessionIntel extends BaseIntelPlugin {
         Color highlight = Misc.getHighlightColor();
         Color gray = Misc.getGrayColor();
 
-        info.addPara("Role: %s", 10f, highlight,
+        info.addPara("玩家身份：%s", 10f, highlight,
                 CoopSessionIntelModel.roleText(value.localRole()));
-        info.addPara("Session: %s", 3f, highlight,
-                value.sessionState().isEmpty() ? "no session" : value.sessionState());
-        info.addPara("Partner: %s", 3f, highlight,
+        info.addPara("会话状态：%s", 3f, highlight,
+                value.sessionState().isEmpty() ? "未开始联机" : value.sessionState());
+        info.addPara("联机伙伴：%s", 3f, highlight,
                 value.partnerName().isEmpty() ? CoopSessionIntelModel.UNKNOWN : value.partnerName());
 
+        renderExportReportButton(info, width, gray);
         renderLink(info, value, highlight, gray);
         renderPeer(info, value, gray);
         renderReachability(info, value, highlight);
@@ -403,40 +420,102 @@ public class CoopSessionIntel extends BaseIntelPlugin {
         renderHistory(info, value, highlight, gray);
     }
 
-    private void renderLink(TooltipMakerAPI info, CoopSessionIntelModel model, Color highlight,
-                            Color gray) {
-        info.addSectionHeading("Link", Alignment.MID, 12f);
-        CoopSessionIntelModel.LinkSample link = model.localLink();
-        if (link == null) {
-            info.addPara("No link measurements yet.", gray, 6f);
+    private void renderExportReportButton(TooltipMakerAPI info, float width, Color gray) {
+        info.addSectionHeading("诊断报告", Alignment.MID, 8f);
+        info.addPara("一键导出连接状态、链路历史、近期事件以及游戏日志，方便交接和排查。", gray, 4f);
+        info.addPara("报告会保留完整 IP/IPv6 地址和端口；分享前请检查，建议只私下发给协助排查的人。",
+                Misc.getHighlightColor(), 3f);
+        try {
+            ButtonAPI button = info.addButton("一键导出诊断报告", BUTTON_EXPORT_REPORT,
+                    Misc.getBasePlayerColor(), Misc.getDarkPlayerColor(),
+                    Math.max(150f, Math.min(width, 260f)), 24f, 4f);
+            if (button == null) {
+                logRenderFailureOnce(new IllegalStateException("diagnostic export button creation returned null"));
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            logRenderFailureOnce(ex);
+        }
+        Color statusColor = lastExportSucceeded ? Misc.getPositiveHighlightColor() : gray;
+        try {
+            info.addPara("导出状态：%s", 3f, statusColor, lastExportStatus);
+        } catch (RuntimeException | LinkageError ex) {
+            logRenderFailureOnce(ex);
+        }
+    }
+
+    /** Export immediately; this action deliberately has no confirmation dialog so it is one click. */
+    @Override
+    public boolean doesButtonHaveConfirmDialog(Object buttonId) {
+        return false;
+    }
+
+    @Override
+    public void buttonPressConfirmed(Object buttonId, IntelUIAPI ui) {
+        if (buttonId != BUTTON_EXPORT_REPORT) {
             return;
         }
-        info.addPara("Round trip: %s     95th percentile: %s", 6f, linkColor(link),
+        try {
+            CoopDiagnosticReportExporter.ExportResult result = reportDirectory == null
+                    ? CoopDiagnosticReportExporter.exportCurrent()
+                    : CoopDiagnosticReportExporter.exportCurrent(reportDirectory.call());
+            lastExportSucceeded = true;
+            lastExportStatus = "已导出：" + result.archive().toAbsolutePath()
+                    + "（日志 " + result.includedLogFiles() + " 个，" + result.bytesWritten() + " 字节）";
+            CoopLog.info(CoopSessionIntel.class, "Diagnostic report exported to " + result.archive()
+                    + " with " + result.includedLogFiles() + " game log file(s)");
+        } catch (Exception | LinkageError ex) {
+            lastExportSucceeded = false;
+            lastExportStatus = "导出失败：" + (ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage());
+            CoopLog.warn(CoopSessionIntel.class, "Could not export coop diagnostic report", ex);
+        }
+        try {
+            if (ui != null) {
+                ui.updateUIForItem(this);
+            }
+        } catch (RuntimeException | LinkageError ex) {
+            logRenderFailureOnce(ex);
+        }
+    }
+
+    /** Test seam for the visible button status; no UI objects or filesystem changes are needed. */
+    static String lastExportStatusForTest() {
+        return lastExportStatus;
+    }
+
+    private void renderLink(TooltipMakerAPI info, CoopSessionIntelModel model, Color highlight,
+                            Color gray) {
+        info.addSectionHeading("连接状态", Alignment.MID, 12f);
+        CoopSessionIntelModel.LinkSample link = model.localLink();
+        if (link == null) {
+            info.addPara("暂无连接测量数据。", gray, 6f);
+            return;
+        }
+        info.addPara("往返延迟：%s     95 百分位：%s", 6f, linkColor(link),
                 CoopSessionIntelModel.formatRtt(link.rttMillis()),
                 CoopSessionIntelModel.formatRtt(link.p95RttMillis()));
-        info.addPara("Datagram loss: %s", 3f, linkColor(link),
+        info.addPara("UDP 丢包：%s", 3f, linkColor(link),
                 CoopSessionIntelModel.formatLoss(link.lossPercent()));
-        info.addPara("State stream: %s     Path: %s", 3f, transportColor(link),
+        info.addPara("状态流：%s     传输路径：%s", 3f, transportColor(link),
                 CoopSessionIntelModel.describeStateStream(link.transport(), link.cadenceHz()),
                 CoopSessionIntelModel.describeUdpPath(link.udpInboundOk()));
-        info.addPara("TCP quiet for %s", 3f, highlight,
+        info.addPara("TCP 已静默：%s", 3f, highlight,
                 CoopSessionIntelModel.formatDuration(link.tcpSilenceMillis()));
     }
 
     private void renderPeer(TooltipMakerAPI info, CoopSessionIntelModel model, Color gray) {
-        info.addSectionHeading("Peer sees", Alignment.MID, 12f);
+        info.addSectionHeading("对方看到的连接状态", Alignment.MID, 12f);
         CoopSessionIntelModel.LinkSample peer = model.peerLink();
         if (peer == null) {
-            info.addPara("Your partner has not reported a link status yet.", gray, 6f);
+            info.addPara("联机伙伴尚未上报连接状态。", gray, 6f);
             return;
         }
         Long age = model.peerLinkAgeMillis();
-        info.addPara("Reported %s", 6f, gray,
+        info.addPara("上报时间：%s", 6f, gray,
                 age == null ? CoopSessionIntelModel.UNKNOWN : CoopSessionIntelModel.formatAge(age));
-        info.addPara("Round trip: %s     Datagram loss: %s", 3f, linkColor(peer),
+        info.addPara("往返延迟：%s     UDP 丢包：%s", 3f, linkColor(peer),
                 CoopSessionIntelModel.formatRtt(peer.rttMillis()),
                 CoopSessionIntelModel.formatLoss(peer.lossPercent()));
-        info.addPara("State stream: %s     Path: %s", 3f, transportColor(peer),
+        info.addPara("状态流：%s     传输路径：%s", 3f, transportColor(peer),
                 CoopSessionIntelModel.describeStateStream(peer.transport(), peer.cadenceHz()),
                 CoopSessionIntelModel.describeUdpPath(peer.udpInboundOk()));
     }
@@ -447,17 +526,17 @@ public class CoopSessionIntel extends BaseIntelPlugin {
         if (reach == null) {
             return;
         }
-        info.addSectionHeading("Reachability", Alignment.MID, 12f);
-        info.addPara("Port mapping: %s", 6f, highlight, reach.tierText());
-        info.addPara("External endpoint: %s", 3f, highlight, reach.externalEndpoint());
-        info.addPara("Carrier-grade NAT: %s", 3f, highlight, reach.cgnatVerdict());
+        info.addSectionHeading("网络可达性", Alignment.MID, 12f);
+        info.addPara("端口映射：%s", 6f, highlight, reach.tierText());
+        info.addPara("外部连接地址：%s", 3f, highlight, reach.externalEndpoint());
+        info.addPara("运营商级 NAT：%s", 3f, highlight, reach.cgnatVerdict());
     }
 
     private void renderEvents(TooltipMakerAPI info, CoopSessionIntelModel model, Color gray) {
-        info.addSectionHeading("Recent events", Alignment.MID, 12f);
+        info.addSectionHeading("近期事件", Alignment.MID, 12f);
         List<CoopSessionIntelModel.Event> events = model.events();
         if (events.isEmpty()) {
-            info.addPara("Nothing has gone wrong yet.", gray, 6f);
+            info.addPara("目前没有记录到异常。", gray, 6f);
             return;
         }
         float pad = 6f;
@@ -469,24 +548,24 @@ public class CoopSessionIntel extends BaseIntelPlugin {
 
     private void renderHistory(TooltipMakerAPI info, CoopSessionIntelModel model, Color highlight,
                                Color gray) {
-        info.addSectionHeading("History", Alignment.MID, 12f);
+        info.addSectionHeading("连接历史", Alignment.MID, 12f);
         CoopSessionIntelModel.HistoryStats stats = model.stats();
         if (stats.samples() == 0) {
-            info.addPara("No samples yet. One is taken every few seconds while a session is live.",
+            info.addPara("暂无采样数据。联机期间每隔几秒采集一次。",
                     gray, 6f);
             return;
         }
-        info.addPara("Last %s samples, oldest first, about five seconds apart.", 6f, highlight,
+        info.addPara("最近 %s 次采样，按时间从早到晚排列，间隔约五秒。", 6f, highlight,
                 String.valueOf(stats.samples()));
-        info.addPara("RTT", gray, 6f);
+        info.addPara("往返延迟", gray, 6f);
         info.addPara(CoopSessionIntelModel.sparkline(model.rttHistory()), highlight, 2f);
-        info.addPara("min %s / median %s / max %s", 2f, highlight,
+        info.addPara("最小值 %s / 中位数 %s / 最大值 %s", 2f, highlight,
                 CoopSessionIntelModel.formatRtt(stats.minRttMillis()),
                 CoopSessionIntelModel.formatRtt(stats.medianRttMillis()),
                 CoopSessionIntelModel.formatRtt(stats.maxRttMillis()));
-        info.addPara("Loss", gray, 6f);
+        info.addPara("丢包率", gray, 6f);
         info.addPara(CoopSessionIntelModel.sparkline(model.lossHistory()), highlight, 2f);
-        info.addPara("min %s / median %s / max %s", 2f, highlight,
+        info.addPara("最小值 %s / 中位数 %s / 最大值 %s", 2f, highlight,
                 CoopSessionIntelModel.formatLoss(stats.minLossPercent()),
                 CoopSessionIntelModel.formatLoss(stats.medianLossPercent()),
                 CoopSessionIntelModel.formatLoss(stats.maxLossPercent()));

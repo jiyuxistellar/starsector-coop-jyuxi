@@ -62,14 +62,14 @@ class CoopCampaignPickerTest {
                 CoopCampaignPicker.entries("MN-42", CoopSaveIndexReader.Index.absent(), UTC);
 
         assertEquals(1, entries.size());
-        assertEquals("New campaign (seed MN-42)", entries.get(0).label());
+        assertEquals("新建战役（种子 MN-42）", entries.get(0).label());
         assertTrue(entries.get(0).newCampaign());
         assertEquals("", entries.get(0).campaignId());
     }
 
     @Test
     void aSeedlessHostStillGetsANewCampaignEntry() {
-        assertEquals("New campaign", CoopCampaignPicker.newCampaignEntry("  ").label());
+        assertEquals("新建战役", CoopCampaignPicker.newCampaignEntry("  ").label());
     }
 
     @Test
@@ -161,7 +161,7 @@ class CoopCampaignPickerTest {
 
     @Test
     void theFolderLineNamesTheSaveAndIsBlankForANewCampaign() {
-        assertEquals("folder save_a",
+        assertEquals("存档目录：save_a",
                 CoopCampaignPicker.folderLine(entry("cA", "MN-42")));
         assertEquals("", CoopCampaignPicker.folderLine(CoopCampaignPicker.newCampaignEntry("MN-1")));
         assertEquals("", CoopCampaignPicker.folderLine(null));
@@ -181,7 +181,7 @@ class CoopCampaignPickerTest {
 
     @Test
     void aNewCampaignSaysToStartANewGame() {
-        assertEquals("Start a New Game with the seed above.",
+        assertEquals("请使用上方的种子开始新游戏。",
                 CoopCampaignPicker.hint("", ok(), UTC));
     }
 
@@ -190,8 +190,7 @@ class CoopCampaignPickerTest {
         String hint = CoopCampaignPicker.hint("cA",
                 ok(save("cA", "save_ds_140", "Kaz Alba", 12, SAVED, "HOST")), UTC);
 
-        assertEquals("Load the save \"Kaz Alba\", level 12, saved 2026-05-28 18:16"
-                + " (folder save_ds_140).", hint);
+        assertEquals("加载存档“Kaz Alba”，等级 12，保存时间 2026-05-28 18:16（目录：save_ds_140）。", hint);
     }
 
     /**
@@ -203,8 +202,8 @@ class CoopCampaignPickerTest {
         String hint = CoopCampaignPicker.hint("cA",
                 ok(save("cA", "save_ds_140", "Kaz Alba", 12, SAVED, "HOST", "")), UTC);
 
-        assertTrue(hint.startsWith("Load the save \"Kaz Alba\""), hint);
-        assertTrue(hint.contains("does not record its seed"), hint);
+        assertTrue(hint.startsWith("加载存档“Kaz Alba”"), hint);
+        assertTrue(hint.contains("没有记录种子"), hint);
     }
 
     @Test
@@ -219,8 +218,7 @@ class CoopCampaignPickerTest {
 
     @Test
     void aCampaignWithNoSaveOnThisMachineSaysSoAndPointsAtTheSeed() {
-        assertEquals("No co-op save for this campaign on this machine: start a New Game with the"
-                        + " seed above.",
+        assertEquals("本机没有此战役的联机存档。请使用上方的种子开始新游戏。",
                 CoopCampaignPicker.hint("cA", ok(save("cB", "save_b", "Vela", 4, SAVED, "HOST")),
                         UTC));
     }
@@ -231,15 +229,14 @@ class CoopCampaignPickerTest {
         String hint = CoopCampaignPicker.hint("cG",
                 ok(save("cG", "save_g", "Rho", 2, SAVED, "GUEST")), UTC);
 
-        assertTrue(hint.startsWith("Load the save \"Rho\""), hint);
+        assertTrue(hint.startsWith("加载存档“Rho”"), hint);
     }
 
     @Test
     void anInstallWithNoSaveListYetIsToldSoCalmly() {
         String hint = CoopCampaignPicker.hint("cA", CoopSaveIndexReader.Index.absent(), UTC);
 
-        assertEquals("No co-op saves have been recorded on this machine yet: start a New Game with"
-                + " the seed above.", hint);
+        assertEquals("本机尚未记录联机存档。请使用上方的种子开始新游戏。", hint);
     }
 
     @Test
@@ -251,9 +248,9 @@ class CoopCampaignPickerTest {
 
         assertTrue(unreadable.contains(CoopSaveIndexReader.INDEX_DISPLAY_PATH), unreadable);
         assertTrue(unreadable.contains("it is half a file"), unreadable);
-        assertTrue(unreadable.endsWith("Launching still works."), unreadable);
-        assertTrue(tooNew.contains("newer version of the mod"), tooNew);
-        assertTrue(tooNew.endsWith("Launching still works."), tooNew);
+        assertTrue(unreadable.endsWith("仍然可以继续启动。"), unreadable);
+        assertTrue(tooNew.contains("由较新版本的模组写入"), tooNew);
+        assertTrue(tooNew.endsWith("仍然可以继续启动。"), tooNew);
     }
 
     @Test
@@ -334,8 +331,8 @@ class CoopCampaignPickerTest {
         String hint = CoopCampaignPicker.hint("cA",
                 ok(save("cA", "save_a", "Kaz", 12, SAVED, "HOST", "MN-42", "", "")), UTC);
 
-        assertTrue(hint.contains("does not record the sector size and star age"), hint);
-        assertTrue(hint.contains("the seed is this campaign's"), hint);
+        assertTrue(hint.contains("没有记录创建时的星区大小和恒星年龄"), hint);
+        assertTrue(hint.contains("种子才属于此战役"), hint);
     }
 
     @Test
@@ -343,8 +340,8 @@ class CoopCampaignPickerTest {
         String hint = CoopCampaignPicker.hint("cA",
                 ok(save("cA", "save_a", "Kaz", 12, SAVED, "HOST", "", "", "")), UTC);
 
-        assertTrue(hint.contains("records neither its seed nor the sector size and star age"), hint);
-        assertFalse(hint.contains("does not record its seed"), "one sentence, not two: " + hint);
+        assertTrue(hint.contains("没有记录创建时使用的种子、星区大小和恒星年龄"), hint);
+        assertFalse(hint.contains("没有记录种子"), "one sentence, not two: " + hint);
     }
 
     @Test
@@ -352,8 +349,8 @@ class CoopCampaignPickerTest {
         String hint = CoopCampaignPicker.hint("cA",
                 ok(save("cA", "save_a", "Kaz", 12, SAVED, "HOST", "MN-42", "small", "old")), UTC);
 
-        assertTrue(hint.startsWith("Load the save"), hint);
-        assertFalse(hint.contains("does not record"), hint);
-        assertFalse(hint.contains("records neither"), hint);
+        assertTrue(hint.startsWith("加载存档"), hint);
+        assertFalse(hint.contains("没有记录"), hint);
+        assertFalse(hint.contains("没有记录创建时使用的"), hint);
     }
 }

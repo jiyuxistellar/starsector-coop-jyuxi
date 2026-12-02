@@ -45,8 +45,9 @@ public final class CoopConnectingDialog implements InteractionDialogPlugin, Coop
     public static final long CONNECT_TIMEOUT_MILLIS = 30_000L;
 
     private static final Object OPTION_CANCEL = new Object();
+    private static final Object OPTION_GUEST_COPY = new Object();
 
-    static final String TEXT_CANCEL = "Cancel";
+    static final String TEXT_CANCEL = "取消";
 
     /** Cap on re-renders; the phase list changes rarely and the counter only once a second. */
     static final long MIN_RENDER_INTERVAL_MILLIS = 250L;
@@ -58,7 +59,15 @@ public final class CoopConnectingDialog implements InteractionDialogPlugin, Coop
         /** The host answered {@code LOBBY_REJECT} — wrong password, slot taken, grace window. */
         HOST_REFUSED,
         /** Connected, but no {@code LOBBY_ACCEPT} inside {@link #CONNECT_TIMEOUT_MILLIS}. */
-        TIMED_OUT
+        TIMED_OUT,
+        /** No live TCP connection to the selected target within the dial window. */
+        TARGET_UNREACHABLE,
+        LINK_INTERRUPTED,
+        COPIED_HOST_ID;
+
+        public boolean showsTarget() {
+            return this == TARGET_UNREACHABLE || this == LINK_INTERRUPTED || this == TIMED_OUT;
+        }
     }
 
     /**
@@ -91,6 +100,7 @@ public final class CoopConnectingDialog implements InteractionDialogPlugin, Coop
     private final Supplier<View> viewSupplier;
     private final Supplier<Long> clock;
     private final Runnable onCancel;
+    private final java.util.function.BooleanSupplier onGuestCopy;
 
     private InteractionDialogAPI dialog;
     /** The half of the view a rebuild is needed for; null until one has succeeded. */
@@ -115,6 +125,12 @@ public final class CoopConnectingDialog implements InteractionDialogPlugin, Coop
      *                     ordinary disconnect it would see anyway.
      */
     public CoopConnectingDialog(Supplier<View> viewSupplier, Supplier<Long> clock, Runnable onCancel) {
+        this(viewSupplier, clock, onCancel, null);
+    }
+
+    public CoopConnectingDialog(Supplier<View> viewSupplier, Supplier<Long> clock, Runnable onCancel,
+                                java.util.function.BooleanSupplier onGuestCopy) {
+        this.onGuestCopy = onGuestCopy;
         this.viewSupplier = viewSupplier == null ? () -> null : viewSupplier;
         this.clock = clock == null ? () -> 0L : clock;
         this.onCancel = onCancel == null ? () -> { } : onCancel;
@@ -168,7 +184,7 @@ public final class CoopConnectingDialog implements InteractionDialogPlugin, Coop
         }
         renderText(view);
         liveLine.update(elapsedLine(view));
-        if (!renderOptions()) {
+        if (!renderOptions(view)) {
             // The panel was cleared and then nothing went into it. Leaving the view unrecorded is
             // what makes the next frame retry instead of settling on an empty, inescapable dialog.
             return;
@@ -191,14 +207,14 @@ public final class CoopConnectingDialog implements InteractionDialogPlugin, Coop
                 text.addPara(failureHeadline(view.failure()));
                 text.addPara(failureRemedy(view.failure(), view.retrying()));
                 if (!view.detail().isEmpty()) {
-                    text.addPara(view.detail());
+                    text.addPara(view.failure().showsTarget() ? view.detail() : displayFailureDetail(view.detail()));
                 }
                 if (!liveLine.showing()) {
                     text.addPara(elapsedLine(view));
                 }
                 return;
             }
-            text.addPara("Joining the co-op session.");
+            text.addPara("正在加入联机会话……");
             for (CoopJoinPhase phase : CoopJoinPhase.values()) {
                 text.addPara(phaseLine(phase, view.phase()));
             }
@@ -213,9 +229,39 @@ public final class CoopConnectingDialog implements InteractionDialogPlugin, Coop
         }
     }
 
+    /** Translate known protocol rejection phrases at the display edge; logs retain raw tokens. */
+    static String displayFailureDetail(String detail) {
+        if (detail == null || detail.isBlank()) return "";
+        String raw = detail.trim();
+        return switch (raw) {
+            case "Host lobby is not active" -> "房主尚未启动联机大厅。";
+            case "Host lobby is not accepting guests" -> "房主当前不接受新的加入请求。";
+            case "Host cannot join its own lobby as a guest" -> "房主不能以加入者身份加入自己的大厅。";
+            case "Lobby already has a guest" -> "联机大厅已有一名加入者。";
+            case "Player is already connected to this lobby" -> "该玩家已经连接到此联机大厅。";
+            case "Session in reconnect grace", "session in reconnect grace" -> "房主正在等待原加入者重连，请稍后再试。";
+            case "Wrong lobby password", "wrong lobby password", "Password required", "password required" -> "大厅密码不正确或未提供密码。请检查密码后重新连接。";
+            default -> displayCompoundFailureDetail(raw);
+        };
+    }
+
+    private static String displayCompoundFailureDetail(String raw) {
+        String lower = raw.toLowerCase(java.util.Locale.ROOT);
+        if (lower.startsWith("lobby is full (maximum ") && lower.endsWith(" guests)")) {
+            String count = raw.substring("Lobby is full (maximum ".length(), raw.length() - " guests)".length());
+            return "联机大厅已满，最多允许 " + count + " 名加入者。";
+        }
+        if (lower.contains("password")) {
+            return "大厅密码验证失败。请确认房主与加入者使用相同密码后重试。";
+        }
+        // Handshake diagnostics may contain a mod id, version or protocol code. Keep unknown
+        // technical detail visible so localization never erases evidence needed for diagnosis.
+        return raw;
+    }
+
     /** The one line that moves on its own. */
     static String elapsedLine(View view) {
-        return "Waiting " + coop.session.CoopLobbyRoster.formatClock(view.elapsedMillis()) + ".";
+        return "等待中：" + coop.session.CoopLobbyRoster.formatClock(view.elapsedMillis()) + "。";
     }
 
     /** The phase list line: done, current, or still ahead. */
@@ -225,7 +271,7 @@ public final class CoopConnectingDialog implements InteractionDialogPlugin, Coop
             return "  " + phase.displayWord() + counter;
         }
         if (current.atLeast(phase) && current != phase) {
-            return "  done: " + phase.displayWord() + counter;
+            return "  已完成：" + phase.displayWord() + counter;
         }
         if (current == phase) {
             return "> " + phase.displayWord() + counter;
@@ -235,35 +281,44 @@ public final class CoopConnectingDialog implements InteractionDialogPlugin, Coop
 
     static String failureHeadline(Failure failure) {
         return switch (failure) {
-            case VERSION_MISMATCH -> "This install and the host's do not match, so the session cannot start.";
-            case HOST_REFUSED -> "The host turned this connection down.";
-            case TIMED_OUT -> "The host's port answered but the session never started.";
+            case VERSION_MISMATCH -> "本机与房主的模组安装不一致，无法开始联机。";
+            case HOST_REFUSED -> "房主拒绝了本次连接。";
+            case TIMED_OUT -> "已建立 TCP 连接，仍在等待房主的大厅确认。";
+            case LINK_INTERRUPTED -> "TCP 连接曾经建立，在进入联机大厅前中断了。";
+            case COPIED_HOST_ID -> "这份存档的玩家身份与房主相同。";
+            case TARGET_UNREACHABLE -> "尚未与所选目标建立 TCP 连接。";
         };
     }
 
     static String failureRemedy(Failure failure, boolean retrying) {
         return switch (failure) {
-            case VERSION_MISMATCH -> "Match the host's game version and mod list, then reconnect.";
+            case VERSION_MISMATCH -> "请确认双方游戏版本和已启用模组列表一致，然后重新连接。";
             case HOST_REFUSED -> retrying
-                    ? "The host's own words are below. This keeps retrying every 5 seconds; Cancel to stop."
-                    : "The host's own words are below. Nothing here retries on its own -"
-                            + " fix it and relaunch.";
-            case TIMED_OUT -> "Nothing arrived in " + (CONNECT_TIMEOUT_MILLIS / 1000L)
-                    + " seconds. Check that the host is still on the lobby screen, then try again.";
+                    ? "房主返回的信息如下。系统每隔 5 秒自动重试；点击“取消”可停止。"
+                    : "房主返回的信息如下。此处不会自动重试；请修复问题后重新加入。";
+            case LINK_INTERRUPTED -> "请确认房主的大厅和转发入口仍在运行。系统会继续重试当前地址。";
+            case COPIED_HOST_ID -> "如果你使用的是房主存档副本，可选择独立客机身份。房主名下的资产仍归房主。";
+            case TARGET_UNREACHABLE -> "请核对房主发给你的邀请地址和端口，并确认所选联机渠道已连接。系统会继续重试当前地址。";
+            case TIMED_OUT -> "在 " + (CONNECT_TIMEOUT_MILLIS / 1000L)
+                    + " 秒内未收到联机大厅确认。请确认房主仍停留在联机大厅，然后重试。";
         };
     }
 
     /** @return true when the option panel now holds a usable set of options */
-    private boolean renderOptions() {
+    private boolean renderOptions(View view) {
         try {
             OptionPanelAPI options = dialog == null ? null : dialog.getOptionPanel();
             if (options == null) {
                 return false;
             }
             options.clearOptions();
+            if (view.failure() == Failure.COPIED_HOST_ID && onGuestCopy != null) {
+                options.addOption("使用独立客机身份重新加入", OPTION_GUEST_COPY,
+                        "此选择保存在本机。下次以客机加载同一份存档时会沿用此身份。");
+            }
             options.addOption(TEXT_CANCEL, OPTION_CANCEL,
-                    "Stops trying to join. Your campaign stays loaded and paused; the host sees an"
-                            + " ordinary disconnect and nothing more.");
+                    "停止尝试加入。你的战役仍保持加载和暂停；房主只会看到一次普通断开连接，"
+                            + "不会产生其他影响。");
             return true;
         } catch (Throwable ex) {
             CoopLog.warn(getClass(), "Coop connecting dialog could not render its options", ex);
@@ -273,6 +328,13 @@ public final class CoopConnectingDialog implements InteractionDialogPlugin, Coop
 
     @Override
     public void optionSelected(String optionText, Object optionData) {
+        if (optionData == OPTION_GUEST_COPY && onGuestCopy != null) {
+            View current = currentView();
+            if (current == null || current.failure() != Failure.COPIED_HOST_ID) return;
+            if (onGuestCopy.getAsBoolean()) close();
+            else if (dialog != null) dialog.getTextPanel().addPara("未能恢复客机身份，请检查本机游戏数据目录后重试。");
+            return;
+        }
         if (optionData != OPTION_CANCEL) {
             return;
         }

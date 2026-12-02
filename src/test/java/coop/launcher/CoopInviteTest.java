@@ -49,7 +49,8 @@ class CoopInviteTest {
     @Test
     void sectorSizeAndStarAgeRideAlongAndAreLeftOutWhenBlank() {
         String text = CoopInvite.format("203.0.113.9", 7777, "MN-1", "", "Small", "OLD");
-        assertEquals("coop://203.0.113.9:7777/?seed=MN-1&size=small&age=old", text);
+        assertEquals("coop://203.0.113.9:7777/?seed=MN-1&size=small&age=old&world="
+                + CoopWorldSetupCode.create("MN-1", "small", "old"), text);
         CoopInvite.Parsed parsed = CoopInvite.parse(text);
         assertTrue(parsed.ok(), parsed.error());
         assertEquals("small", parsed.invite().sectorSize());
@@ -179,6 +180,33 @@ class CoopInviteTest {
     }
 
     @Test
+    void aWorldSetupCodeTravelsWithCompleteNewCampaignInvites() {
+        String inviteText = CoopInvite.format("host.example", 7777, "MN-42", "pw", "normal", "mixed");
+        assertTrue(inviteText.contains("&world=" + CoopWorldSetupCode.create("MN-42", "normal", "mixed")));
+        CoopInvite.Parsed parsed = CoopInvite.parse(inviteText);
+        assertTrue(parsed.ok(), parsed.error());
+        assertEquals("MN-42", parsed.invite().seed());
+        assertEquals("normal", parsed.invite().sectorSize());
+        assertEquals("mixed", parsed.invite().sectorAge());
+    }
+
+    @Test
+    void aSeedEditedWithoutUpdatingTheWorldCodeIsRejectedBeforeLaunch() {
+        String inviteText = CoopInvite.format("host.example", 7777, "MN-42", "pw", "normal", "mixed");
+        String tampered = inviteText.replace("seed=MN-42", "seed=MN-43");
+        CoopInvite.Parsed parsed = CoopInvite.parse(tampered);
+        assertFalse(parsed.ok());
+        assertTrue(parsed.error().contains("world setup code"), parsed.error());
+    }
+
+    @Test
+    void olderInvitesWithoutWorldCodeRemainReadable() {
+        CoopInvite.Parsed parsed = CoopInvite.parse(
+                "coop://host.example:7777/?seed=MN-42&size=normal&age=mixed");
+        assertTrue(parsed.ok(), parsed.error());
+    }
+
+    @Test
     void abrokenPercentEscapeNamesThePartItBroke() {
         CoopInvite.Parsed parsed = CoopInvite.parse("coop://203.0.113.9:7777/?pw=%zz");
 
@@ -244,7 +272,8 @@ class CoopInviteTest {
         String id = "6f1a3c2e-9b44-4f2a-8d21-0c7e5a9b1f30";
         String text = CoopInvite.format("203.0.113.9", 7777, "MN-1", "pw", "normal", "mixed", id);
 
-        assertEquals("coop://203.0.113.9:7777/?seed=MN-1&pw=pw&size=normal&age=mixed&cid=" + id,
+        assertEquals("coop://203.0.113.9:7777/?seed=MN-1&pw=pw&size=normal&age=mixed&world="
+                        + CoopWorldSetupCode.create("MN-1", "normal", "mixed") + "&cid=" + id,
                 text);
         CoopInvite.Parsed parsed = CoopInvite.parse(text);
         assertTrue(parsed.ok(), parsed.error());

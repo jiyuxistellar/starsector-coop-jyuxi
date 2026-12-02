@@ -12,9 +12,8 @@ import static coop.util.CoopText.requireText;
 /**
  * One hireable person in a market's officer/mercenary/admin pool (Phase 12c gap 2d).
  *
- * <p>The pool is rolled per client by the sector's {@code OfficerManagerEvent}, off
- * {@code Misc.random} and {@code Math.random()}, so host and guest saw different captains at the same
- * bar. The host's pool is canonical: it rides the {@code MARKET_SNAPSHOT} as one
+ * <p>Each client's native {@code OfficerManagerEvent} has its own market rolls. The host's pool
+ * is canonical in co-op and rides the {@code MARKET_SNAPSHOT} as one
  * {@link CoopMarketSync.StockItem} per person (kind {@link CoopMarketSync.ItemKind#OFFICER},
  * {@link CoopMarketSync.ItemKind#MERC} or {@link CoopMarketSync.ItemKind#ADMIN}, quantity 1, this
  * blob in the item's detail field) and the guest strips its own pool and rebuilds the host's.

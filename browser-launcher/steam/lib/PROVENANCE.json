@@ -1,0 +1,13 @@
+{
+  "artifact": "com.code-disaster.steamworks4j:steamworks4j:1.10.0",
+  "source": "https://github.com/code-disaster/steamworks4j",
+  "download": "https://repo.maven.apache.org/maven2/com/code-disaster/steamworks4j/steamworks4j/1.10.0/steamworks4j-1.10.0.jar",
+  "sha256": "2da3d053f0405b6aeb68f94ab281f8eb827e7a9fc66230b7efb077be8aec2d64",
+  "bytes": 1116647,
+  "wrapperLicense": "MIT; see LICENSE-steamworks4j.txt",
+  "steamworksSdk": "1.62, according to upstream CHANGES.md",
+  "nativeLibraries": "Official Steam API and upstream steamworks4j JNI binaries included in the published artifact; Steam API remains Valve software.",
+  "architecture": ["Windows x86-64", "Linux x86-64", "macOS x86-64", "macOS arm64"],
+  "networkApi": "SteamNetworking legacy P2P (modern SteamNetworkingSockets is not provided by this wrapper).",
+  "runtimeQualification": "Binary availability is not platform execution or real Steam P2P acceptance."
+}

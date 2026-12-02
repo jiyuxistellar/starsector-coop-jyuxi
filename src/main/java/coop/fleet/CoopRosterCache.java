@@ -118,7 +118,7 @@ public final class CoopRosterCache {
                     // Structural, so it rides the roster half and never the tick (2026-09-14, S4-B).
                     member.sModdedBuiltInIds(), member.mothballed(),
                     // Likewise the officer (Phase 33): the tick carries CR and hull, nothing else.
-                    member.captainLevel(), member.captainPersonality(), member.captainSkills()));
+                    member.captainLevel(), member.captainPersonality(), member.captainSkills(),member.combatLoadout()));
         }
         return out;
     }

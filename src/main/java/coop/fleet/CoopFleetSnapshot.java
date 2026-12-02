@@ -129,8 +129,10 @@ public record CoopFleetSnapshot(String playerId, String username, String locatio
                          String captainName, float cr, float hullFraction,
                          String dmodIds, String sModIds, String sModdedBuiltInIds,
                          boolean mothballed,
-                         int captainLevel, String captainPersonality, String captainSkills) {
+                         int captainLevel, String captainPersonality, String captainSkills, String combatLoadout) {
         public Member {
+            combatLoadout=normalize(combatLoadout);
+            if(combatLoadout.length()>16384)throw new IllegalArgumentException("loadout too large");
             fleetMemberId = normalize(fleetMemberId);
             hullId = normalize(hullId);
             variantId = normalize(variantId);
@@ -142,6 +144,13 @@ public record CoopFleetSnapshot(String playerId, String username, String locatio
             captainLevel = Math.max(0, captainLevel);
             captainPersonality = normalize(captainPersonality);
             captainSkills = normalize(captainSkills);
+        }
+
+        public Member(String fleetMemberId,String hullId,String variantId,String shipName,String captainName,
+                float cr,float hullFraction,String dmodIds,String sModIds,String sModdedBuiltInIds,boolean mothballed,
+                int captainLevel,String captainPersonality,String captainSkills) {
+            this(fleetMemberId,hullId,variantId,shipName,captainName,cr,hullFraction,dmodIds,sModIds,sModdedBuiltInIds,
+                mothballed,captainLevel,captainPersonality,captainSkills,"");
         }
 
         /**
@@ -259,6 +268,7 @@ public record CoopFleetSnapshot(String playerId, String username, String locatio
                     .append('|').append(member.captainLevel())
                     .append('|').append(member.captainPersonality())
                     .append('|').append(member.captainSkills());
+            if(!member.combatLoadout().isEmpty())canonical.append('|').append(member.combatLoadout());
         }
         return CoopChecksum.sha256Text(canonical.toString());
     }
@@ -276,7 +286,7 @@ public record CoopFleetSnapshot(String playerId, String username, String locatio
                     .thenComparing(Member::mothballed)
                     .thenComparing(Member::captainLevel)
                     .thenComparing(Member::captainPersonality)
-                    .thenComparing(Member::captainSkills);
+                    .thenComparing(Member::captainSkills).thenComparing(Member::combatLoadout);
 
     /**
      * The permutation that puts {@code members} into the hash's canonical order: element {@code k} is

@@ -5,89 +5,181 @@ import com.fs.starfarer.api.campaign.LocationAPI;
 import com.fs.starfarer.api.campaign.SectorAPI;
 import com.fs.starfarer.api.campaign.rules.MemoryAPI;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
- * The one live handle on the remote player's mirror fleet, so nothing has to go looking for it.
+ * Live handles for the partner's player-mirror fleets (Phase 27 M3).
  *
- * <p><b>Why.</b> Three separate hot paths used to hunt the same fleet with the same sector-wide scan —
- * {@code CoopNpcThreatWatcher.tick} (every frame), {@link CoopFullFidelitySystemDriver} (every frame,
- * through {@link CoopGuestPresence}), and {@link CoopNpcFleetReplicator}'s motion send (10 Hz). Each
- * scan walked every location and read {@code getMemoryWithoutUpdate()} on every fleet in it, which is
- * worse than it sounds: that call <em>lazily allocates</em> a {@code Memory} for any entity that does
- * not have one yet, so the scan was also a per-frame allocator over the whole NPC population. And it
- * ran unconditionally, including on a host with no guest connected, where the answer is always null.
+ * <p>Most V1 consumers intentionally ask for {@link #current()}, i.e. the primary remote player's
+ * mirror. The multi-player path also needs {@link #current(String)} and {@link #allCurrent()} so a
+ * second mirror can never overwrite the first player's identity in an unrelated subsystem. The
+ * primary is stable in join order while alive and rolls over only when that player leaves or the
+ * handle becomes invalid.
  *
- * <p><b>How.</b> {@link CoopFleetMirror} is the only thing that ever creates this fleet, so it
- * publishes the reference the moment it builds one and clears it on dispose. Readers get an O(1)
- * {@link #current()} that only validates the handle is still a live world fleet. The single scan that
- * remains is {@link #reresolve(SectorAPI)}, run by {@link CoopGuestPresence}'s 0.5 Hz pass, which is
- * what makes a wrong or missed publish self-heal within two seconds rather than persist.
- *
- * <p><b>Role note.</b> The slot holds <em>this client's</em> {@code $coopMirrorFleet} — the mirror of
- * the other player. On the host that is the guest's mirror, which is what every reader here wants and
- * why the class is named for it; on the guest the same slot holds the host's mirror, and nothing
- * guest-side reads it (all three call paths are host-gated by the pump). Do not add a guest-side
- * reader without renaming this.
- *
- * <p>Campaign thread only, like everything else in the pump's frame.
+ * <p>Campaign-thread only; mirrors are created, advanced, and disposed by the pump on that thread.
  */
 public final class CoopGuestMirrorHandle {
 
-    private static CampaignFleetAPI mirror;
+    private static CampaignFleetAPI legacyMirror;
+    private static String primaryPlayerId;
+    private static final LinkedHashMap<String, CampaignFleetAPI> playerMirrors = new LinkedHashMap<>();
+    private static final Map<CampaignFleetAPI, Map<String, String>> sourceIds = new java.util.WeakHashMap<>();
 
     private CoopGuestMirrorHandle() {
     }
 
-    /** Called by {@link CoopFleetMirror} when it creates (or disposes, with null) the player mirror. */
+    /** Legacy handle used by the single-player path and by the occasional low-frequency re-resolve. */
     public static void publish(CampaignFleetAPI fleet) {
-        mirror = fleet;
+        legacyMirror = fleet;
+    }
+
+    /** Publishes the mirror under its authenticated owner id; the first live owner remains primary. */
+    public static void publish(String playerId, CampaignFleetAPI fleet) {
+        if (playerId == null || playerId.trim().isEmpty() || fleet == null) {
+            publish(fleet);
+            return;
+        }
+        String id = playerId.trim();
+        playerMirrors.put(id, fleet);
+        if (primaryPlayerId == null || !isInWorld(playerMirrors.get(primaryPlayerId))) {
+            primaryPlayerId = id;
+        }
+    }
+
+    /** The roster builder updates this same engine-to-owner map when the live mirror is rebuilt. */
+    public static void publish(String playerId, CampaignFleetAPI fleet, Map<String, String> rosterIds) {
+        publish(playerId, fleet);
+        sourceIds.put(fleet, rosterIds);
+    }
+
+    public static String sourceMemberId(CampaignFleetAPI fleet, String localMemberId) {
+        if (localMemberId == null) return null;
+        var roster = sourceIds.get(fleet);
+        return roster == null ? localMemberId : roster.get(localMemberId);
     }
 
     /** Session end / teardown / game load. */
     public static void clear() {
-        mirror = null;
+        legacyMirror = null;
+        primaryPlayerId = null;
+        playerMirrors.clear();
+        sourceIds.clear();
     }
 
-    /**
-     * Drops the handle only if it is this exact fleet. Called from every {@link CoopFleetMirror}
-     * dispose, including the NPC mirrors' — which must not be able to clear the player mirror's slot.
-     */
+    /** Legacy identity-only clear; an NPC mirror cannot clear a player handle unless it is that exact object. */
     public static void clearIfSame(CampaignFleetAPI fleet) {
-        if (fleet != null && mirror == fleet) {
-            mirror = null;
+        if (fleet == null) {
+            return;
         }
+        if (legacyMirror == fleet) {
+            legacyMirror = null;
+        }
+        List<String> remove = new ArrayList<>();
+        for (Map.Entry<String, CampaignFleetAPI> entry : playerMirrors.entrySet()) {
+            if (entry.getValue() == fleet) {
+                remove.add(entry.getKey());
+            }
+        }
+        for (String id : remove) {
+            playerMirrors.remove(id);
+            if (id.equals(primaryPlayerId)) {
+                primaryPlayerId = null;
+            }
+        }
+        choosePrimaryIfNeeded();
     }
 
-    /**
-     * The mirror fleet, or null. O(1): a field read plus the two engine calls that say whether the
-     * fleet is still in the world. A handle that fails that test is dropped, so the next
-     * {@link #reresolve(SectorAPI)} is what repopulates it.
-     */
+    /** Clears one player's keyed handle without disturbing any other player's mirror. */
+    public static void clearIfSame(String playerId, CampaignFleetAPI fleet) {
+        if (playerId == null || playerId.trim().isEmpty() || fleet == null) {
+            clearIfSame(fleet);
+            return;
+        }
+        String id = playerId.trim();
+        if (playerMirrors.get(id) == fleet) {
+            playerMirrors.remove(id);
+            if (id.equals(primaryPlayerId)) {
+                primaryPlayerId = null;
+            }
+        }
+        if (legacyMirror == fleet) {
+            legacyMirror = null;
+        }
+        choosePrimaryIfNeeded();
+    }
+
+    /** The primary remote player's live mirror, or null. Constant-time in the normal path. */
     public static CampaignFleetAPI current() {
-        CampaignFleetAPI fleet = mirror;
-        if (fleet == null) {
+        choosePrimaryIfNeeded();
+        if (primaryPlayerId != null) {
+            CampaignFleetAPI fleet = playerMirrors.get(primaryPlayerId);
+            if (isInWorld(fleet)) {
+                return fleet;
+            }
+        }
+        if (!isInWorld(legacyMirror)) {
+            legacyMirror = null;
+        }
+        return legacyMirror;
+    }
+
+    /** The live mirror belonging to exactly {@code playerId}; never falls back to another player's fleet. */
+    public static CampaignFleetAPI current(String playerId) {
+        if (playerId == null) {
             return null;
         }
+        CampaignFleetAPI fleet = playerMirrors.get(playerId);
         if (!isInWorld(fleet)) {
-            mirror = null;
+            if (fleet != null && playerMirrors.get(playerId) == fleet) {
+                playerMirrors.remove(playerId);
+                if (playerId.equals(primaryPlayerId)) {
+                    primaryPlayerId = null;
+                }
+                choosePrimaryIfNeeded();
+            }
             return null;
         }
         return fleet;
     }
 
+    /** Immutable live snapshot for consumers that need to walk every accepted remote player. */
+    public static Map<String, CampaignFleetAPI> allCurrent() {
+        List<String> stale = new ArrayList<>();
+        LinkedHashMap<String, CampaignFleetAPI> live = new LinkedHashMap<>();
+        for (Map.Entry<String, CampaignFleetAPI> entry : playerMirrors.entrySet()) {
+            if (isInWorld(entry.getValue())) {
+                live.put(entry.getKey(), entry.getValue());
+            } else {
+                stale.add(entry.getKey());
+            }
+        }
+        for (String id : stale) {
+            playerMirrors.remove(id);
+            if (id.equals(primaryPlayerId)) {
+                primaryPlayerId = null;
+            }
+        }
+        choosePrimaryIfNeeded();
+        return Collections.unmodifiableMap(live);
+    }
+
     /**
-     * Authoritative re-resolve: one sector scan, whose result becomes the handle. Called from
-     * {@link CoopGuestPresence}'s pass (0.5 Hz), which needed a scan of its own anyway — so this
-     * costs nothing new and bounds how long a stale handle can survive.
+     * Authoritative re-resolve: one sector scan, whose result becomes the legacy/primary handle when
+     * no keyed player handle is available. Multi-player consumers should use {@link #current(String)}.
      */
     public static CampaignFleetAPI reresolve(SectorAPI sector) {
         CampaignFleetAPI found = scan(sector);
-        mirror = found;
-        return found;
+        if (primaryPlayerId == null || !isInWorld(playerMirrors.get(primaryPlayerId))) {
+            legacyMirror = found;
+        }
+        return current();
     }
 
-    /** The Phase 8 guest-player mirror, identified by its {@code $coopMirrorFleet} memory flag. */
+    /** The Phase 8 player mirror, identified by its {@code $coopMirrorFleet} memory flag. */
     static CampaignFleetAPI scan(SectorAPI sector) {
         if (sector == null) {
             return null;
@@ -116,7 +208,23 @@ public final class CoopGuestMirrorHandle {
         return null;
     }
 
+    private static void choosePrimaryIfNeeded() {
+        if (primaryPlayerId != null && isInWorld(playerMirrors.get(primaryPlayerId))) {
+            return;
+        }
+        primaryPlayerId = null;
+        for (Map.Entry<String, CampaignFleetAPI> entry : playerMirrors.entrySet()) {
+            if (isInWorld(entry.getValue())) {
+                primaryPlayerId = entry.getKey();
+                return;
+            }
+        }
+    }
+
     private static boolean isInWorld(CampaignFleetAPI fleet) {
+        if (fleet == null) {
+            return false;
+        }
         try {
             if (!fleet.isAlive()) {
                 return false;

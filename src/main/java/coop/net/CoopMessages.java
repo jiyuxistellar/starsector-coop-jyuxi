@@ -36,6 +36,16 @@ public final class CoopMessages {
         PAUSE_INTENT,
         FLEET_SNAPSHOT,
         /**
+         * Phase 27 M4: host-relayed guest fleet motion. The envelope sender is the authenticated
+         * host; each section body carries the original guest player id plus the compact tick. This
+         * keeps the relay distinguishable from the host's own FLEET_SNAPSHOT stream and gives each
+         * remote fleet an independent render/cache identity on receiving guests.
+         *
+         * <p>Datagram-only in normal operation. A packet that exceeds the MTU may be wrapped in the
+         * existing STATE_DATAGRAM TCP fallback, where its stream key must include the origin player.
+         */
+        PLAYER_FLEET_RELAY,
+        /**
          * Phase 20 M4 roster split: the immutable half of a player fleet, on reliable TCP, sent on
          * {@code fleetHash16} change / session start / resume. The 10 Hz {@code FLEET_SNAPSHOT}
          * datagram carries only the volatile tick that references it.
@@ -48,6 +58,16 @@ public final class CoopMessages {
         REP_DELTA,
         GUEST_REP_DELTA,
         PLAYER_REP_SNAPSHOT,
+        /** Phase 34D11-C: host-authored, read-only Nexerelin diplomacy snapshot; periodically refreshed. */
+        NEX_DIPLOMACY_SNAPSHOT,
+        /** Phase 34D11-E: host-authored read-only snapshots for Nexerelin invasion, raid, and offensive-fleet Intel. */
+        NEX_OPERATION_INTEL_SNAPSHOT,
+        /** Phase 34D11-F: host-authored, read-only summary of Nexerelin GroundBattleIntel. */
+        NEX_GROUND_BATTLE_SNAPSHOT,
+        /** Phase 34D11-G: host-authored, read-only summary of Nexerelin CovertActionIntel. */
+        NEX_COVERT_ACTION_SNAPSHOT,
+        NEX_COMMAND,
+        CAREER,
         FACTION_REL_DELTA,
         MISSION_POOL_SNAPSHOT,
         MISSION_CLAIM_REQUEST,
@@ -69,7 +89,31 @@ public final class CoopMessages {
         NPC_FLEET_MOTION,
         BASE_SET,
         BATTLE_BEGIN,
+        /** Phase 34B: reliable, connection-scoped campaign/combat transition handshake. */
+        BATTLE_TRANSITION,
+        BATTLE_ENTRY,
+        STATION_STATE,
+        DELEGATED_BATTLE,
+        ENCOUNTER_CONTINUATION,
+        DEPLOYMENT_POOL,
+        REWARD_POOL,
         BATTLE_STATUS,
+        /** Phase 34D8 model contract: guest-to-authority pilot intent; not sent by the current runtime adapter yet. */
+        COMBAT_INPUT,
+        /** Phase 34D8 model contract: host-authoritative combat snapshot; not sent by the current runtime adapter yet. */
+        COMBAT_AUTHORITY_FRAME,
+        /** Phase 34D11-H: guest request; host validates sequence/revision and applies once. */
+        FLEET_COMMAND_REQUEST,
+        /** Phase 34D11-H: host result/ACK or explicit rejection for a versioned fleet command. */
+        FLEET_COMMAND_RESULT,
+        /** Phase 34D11-H: local-client opt-in for the optional native video fallback. */
+        BATTLE_INVITE_REQUEST,
+        BATTLE_INVITE_DECLINE,
+        COMBAT_ENTITY_ACK, COMBAT_ENTITY_REQUEST, COMBAT_SYNC,
+        COMBAT_PAUSE,
+        COMBAT_VIDEO_CONTROL,
+        /** Phase 34D11-H: bounded latest-wins JPEG spectator frame; never gameplay authority. */
+        COMBAT_VIDEO_FRAME,
         BATTLE_END,
         BATTLE_RESULT,
         ENGAGE_GUEST,
@@ -236,7 +280,7 @@ public final class CoopMessages {
          */
         SAVE_CHECKPOINT_RESULT,
         /**
-         * 0.1.1: either direction, "I am leaving on purpose." Carries a {@code reason} of
+         * 0.1.1: either direction, "This session is ending." Carries a {@code reason} of
          * {@link #LEAVE_REASON_MENU} or {@link #LEAVE_REASON_EXIT}.
          *
          * <p>The engine gives a mod no quit-to-menu and no exit callback (see
@@ -320,7 +364,9 @@ public final class CoopMessages {
          * it. The ledger makes the replay free — {@code CoopAllyLossApplier} is idempotent on its own,
          * and the pump's ledger means a re-send does not even reach it.
          */
-        ALLY_BATTLE_RESULT
+        ALLY_BATTLE_RESULT,
+        HYPERSPACE_WEATHER,
+        COLONY_GOVERNANCE
     }
 
     /**
@@ -373,7 +419,7 @@ public final class CoopMessages {
     public static boolean isReliableOneShot(Type type) {
         return switch (type) {
             case MARKET_TXN, CREDITS_GRANT, WORLD_DELTA, RAID_RESULT, SHIP_LOST,
-                 COLONY_FOUNDED, COLONY_ABANDONED, COLONY_MGMT,
+                 COLONY_FOUNDED, COLONY_ABANDONED, COLONY_MGMT, COLONY_GOVERNANCE,
                  REP_DELTA, GUEST_REP_DELTA, FACTION_REL_DELTA,
                  // A marker no producer ever sends again, whose point is to be in both logs.
                  MARK,
@@ -385,21 +431,24 @@ public final class CoopMessages {
                  SEED_LOCK_REQUEST, SEED_LOCK_ACK, SEED_LOCK_REJECT,
                  SESSION_RESUME_REQUEST, SESSION_RESUME_ACCEPT, SESSION_RESUME_REJECT,
                  READY_STATE, FLEET_ROSTER_REQUEST, RELIABLE_ACK,
-                 TIME_SNAPSHOT, PAUSE_INTENT, FLEET_SNAPSHOT, FLEET_ROSTER, GUEST_SNAPSHOT,
+                 TIME_SNAPSHOT, PAUSE_INTENT, FLEET_SNAPSHOT, PLAYER_FLEET_RELAY,
+                 FLEET_ROSTER, GUEST_SNAPSHOT,
                  ORBIT_SNAPSHOT, NPC_FLEET_SET, NPC_FLEET_MOTION, BASE_SET, STATE_DATAGRAM,
-                 PLAYER_REP_SNAPSHOT, MISSION_POOL_SNAPSHOT,
+                 PLAYER_REP_SNAPSHOT, NEX_DIPLOMACY_SNAPSHOT, NEX_OPERATION_INTEL_SNAPSHOT, NEX_GROUND_BATTLE_SNAPSHOT, NEX_COVERT_ACTION_SNAPSHOT, NEX_COMMAND, CAREER, MISSION_POOL_SNAPSHOT,
                  MISSION_CLAIM_REQUEST, MISSION_CLAIM_ACCEPT, MISSION_CLAIM_REJECT,
                  MARKET_OPEN, MARKET_SNAPSHOT, COLONY_INCOME, EXPEDITION_WARNING,
                  INTERACTION_CLAIM, INTERACTION_ACCEPT, INTERACTION_REJECT, INTERACTION_RELEASE,
                  ABILITY_ACTIVATE, DIALOG_BEGIN,
-                 BATTLE_BEGIN, BATTLE_STATUS, BATTLE_END, BATTLE_RESULT, ENGAGE_GUEST,
+                 STATION_STATE, ENCOUNTER_CONTINUATION, DEPLOYMENT_POOL, DELEGATED_BATTLE, REWARD_POOL, BATTLE_BEGIN, BATTLE_TRANSITION, BATTLE_ENTRY, BATTLE_STATUS, COMBAT_INPUT, COMBAT_AUTHORITY_FRAME,
+                 FLEET_COMMAND_REQUEST, FLEET_COMMAND_RESULT, BATTLE_INVITE_REQUEST, BATTLE_INVITE_DECLINE, COMBAT_ENTITY_ACK, COMBAT_ENTITY_REQUEST, COMBAT_SYNC, COMBAT_PAUSE, COMBAT_VIDEO_CONTROL, COMBAT_VIDEO_FRAME,
+                 BATTLE_END, BATTLE_RESULT, ENGAGE_GUEST,
                  SAVE_CHECKPOINT, SAVE_CHECKPOINT_RESULT, RESPAWN_PLAYER, STALL_NOTICE,
                  SESSION_LEAVE,
                  OPTIONS_SNAPSHOT, OPTIONS_APPLIED, SESSION_STATS, LINK_STATUS,
                  // Phase 33: the announcement half of the ally pair. The result that follows carries
                  // the facts and is reliable; this one costs a HUD line if it is lost.
                  ALLY_BATTLE_JOIN,
-                 PING, PONG, UDP_PROBE, PATH_PROBE -> false;
+                 PING, PONG, UDP_PROBE, PATH_PROBE, HYPERSPACE_WEATHER -> false;
         };
     }
 
@@ -410,6 +459,43 @@ public final class CoopMessages {
      * on the way out instead, so one seam owns it. Nothing routes on it yet — it exists now because
      * the wire format is the expensive thing to change once two installs must agree on it.
      */
+    public static Message battleInvite(String sessionId,long seq,long now,boolean declined,String fleetId,long requestSeq) {
+        return battleInvite(sessionId,seq,now,declined,fleetId,requestSeq,false);
+    }
+    public static Message battleInvite(String sessionId,long seq,long now,boolean declined,String fleetId,long requestSeq,boolean allowSolo) {
+        return battleInvite(sessionId,seq,now,declined,fleetId,requestSeq,allowSolo,"");
+    }
+    public static Message battleInvite(String sessionId,long seq,long now,boolean declined,String fleetId,long requestSeq,boolean allowSolo,String rewardPermit) {
+        return new Message(declined ? Type.BATTLE_INVITE_DECLINE : Type.BATTLE_INVITE_REQUEST,
+            sessionId,seq,now,"{\"fleetId\":\""+escapeJson(fleetId)+"\",\"requestSeq\":"+requestSeq+",\"allowSolo\":"+(allowSolo?1:0)+",\"rewardPermit\":\""+escapeJson(rewardPermit)+"\"}");
+    }
+
+    public static Message combatPause(String sessionId,long seq,long now,String battleId,boolean state,boolean paused,long revision){
+        return new Message(Type.COMBAT_PAUSE,sessionId,seq,now,
+            "{\"battleId\":\""+escapeJson(battleId)+"\",\"action\":\""+(state?"STATE":"TOGGLE")
+            +"\",\"paused\":"+(paused?1:0)+",\"revision\":"+revision+",\"requestSeq\":"+seq+"}");
+    }
+
+    /** A pause snapshot is bound to the existing combat stream and one accepted connection. */
+    public static Message combatPause(String sessionId,long seq,long now,String battleId,boolean paused,long revision,String epoch,String target,String lease){
+        var message=combatPause(sessionId,seq,now,battleId,true,paused,revision);
+        String body=message.payloadJson();
+        return new Message(Type.COMBAT_PAUSE,sessionId,seq,now,body.substring(0,body.length()-1)
+                +",\"epoch\":\""+escapeJson(epoch)+"\",\"target\":\""+escapeJson(target)+"\",\"lease\":\""+escapeJson(lease)+"\"}");
+    }
+
+    public static Message combatEntityRequest(String sessionId,long seq,long now,String battleId,String ids,String lease) {
+        return new Message(Type.COMBAT_ENTITY_REQUEST,sessionId,seq,now,
+            "{\"battleId\":\""+escapeJson(battleId)+"\",\"ids\":\""+escapeJson(ids)+"\",\"lease\":\""+escapeJson(lease)+"\"}");
+    }
+
+    public static Message combatEntityAck(String sessionId, long seq, long now, String battleId,
+            String entityId, long removalTick) {
+        return new Message(Type.COMBAT_ENTITY_ACK,sessionId,seq,now,
+                "{\"battleId\":" + "\"" + escapeJson(battleId) + "\"" + ",\"entityId\":" + "\"" + escapeJson(entityId) + "\""
+                + ",\"removalTick\":" + removalTick + "}");
+    }
+
     public record Message(Type type, String sessionId, long seq, long sentAtMillis, String payloadJson,
                           String senderId) {
         public Message {
@@ -610,11 +696,16 @@ public final class CoopMessages {
                                                String playerId) {
         String session = requireText(sessionId, "sessionId");
         return new Message(Type.SESSION_RESUME_REQUEST, session, seq, sentAtMillis,
-                "{\"sessionId\":\"" + escapeJson(session) + "\","
+                "{\"rosterFlow\":\"2\",\"sessionId\":\"" + escapeJson(session) + "\","
                         + "\"playerId\":\"" + escapeJson(requireText(playerId, "playerId")) + "\"}");
     }
 
     /** Host &rarr; guest: the resume was accepted; the full session-start rebroadcast follows it. */
+    public static Message withResumePeerLease(Message message,String lease){
+        if(message.type()!=Type.SESSION_RESUME_REQUEST&&message.type()!=Type.SESSION_RESUME_ACCEPT)throw new IllegalArgumentException("not a resume message");
+        String body=message.payloadJson();
+        return new Message(message.type(),message.sessionId(),message.seq(),message.sentAtMillis(),body.substring(0,body.length()-1)+",\"peerSessionId\":\""+escapeJson(requireText(lease,"peerSessionId"))+"\"}",message.senderId());
+    }
     public static Message sessionResumeAccept(String sessionId, long seq, long sentAtMillis) {
         String session = requireText(sessionId, "sessionId");
         return new Message(Type.SESSION_RESUME_ACCEPT, session, seq, sentAtMillis,
@@ -661,7 +752,7 @@ public final class CoopMessages {
     public static Message lobbyHello(long seq, long sentAtMillis, CoopPlayerInfo playerInfo) {
         Objects.requireNonNull(playerInfo, "playerInfo");
         return new Message(Type.LOBBY_HELLO, null, seq, sentAtMillis,
-                "{\"playerId\":\"" + escapeJson(playerInfo.playerId()) + "\","
+                "{\"rosterFlow\":\"2\",\"playerId\":\"" + escapeJson(playerInfo.playerId()) + "\","
                         + "\"playerName\":\"" + escapeJson(playerInfo.name()) + "\"}");
     }
 
@@ -674,7 +765,7 @@ public final class CoopMessages {
     public static Message lobbyHello(long seq, long sentAtMillis, CoopPlayerInfo playerInfo, String proof) {
         Objects.requireNonNull(playerInfo, "playerInfo");
         return new Message(Type.LOBBY_HELLO, null, seq, sentAtMillis,
-                "{\"playerId\":\"" + escapeJson(playerInfo.playerId()) + "\","
+                "{\"rosterFlow\":\"2\",\"playerId\":\"" + escapeJson(playerInfo.playerId()) + "\","
                         + "\"playerName\":\"" + escapeJson(playerInfo.name()) + "\","
                         + "\"proof\":\"" + escapeJson(proof == null ? "" : proof) + "\"}");
     }
@@ -740,10 +831,18 @@ public final class CoopMessages {
     }
 
     public static Message handshakeResultAccept(long seq, long sentAtMillis, String sessionId) {
+        // Compatibility for headless fixtures; live handshakes use a fresh host-issued peer lease.
         String acceptedSessionId = requireText(sessionId, "sessionId");
+        return handshakeResultAccept(seq, sentAtMillis, acceptedSessionId, acceptedSessionId);
+    }
+
+    public static Message handshakeResultAccept(long seq, long sentAtMillis, String sessionId, String peerSessionId) {
+        String acceptedSessionId = requireText(sessionId, "sessionId");
+        String acceptedPeerSessionId = requireText(peerSessionId, "peerSessionId");
         return new Message(Type.HANDSHAKE_RESULT, acceptedSessionId, seq, sentAtMillis,
                 "{\"accepted\":\"true\","
                         + "\"sessionId\":\"" + escapeJson(acceptedSessionId) + "\","
+                        + "\"peerSessionId\":\"" + escapeJson(acceptedPeerSessionId) + "\","
                         + "\"diff\":\"\"}");
     }
 
@@ -816,19 +915,33 @@ public final class CoopMessages {
      */
     public static Message pauseIntent(String sessionId, long seq, long sentAtMillis,
                                       PauseSource source, boolean paused, long intentSeq) {
+        return pauseIntent(sessionId, seq, sentAtMillis, source, paused, intentSeq, "");
+    }
+
+    public static Message pauseIntent(String sessionId, long seq, long sentAtMillis, PauseSource source,
+                                      boolean paused, long intentSeq, String battleTarget) {
         Objects.requireNonNull(source, "source");
         return new Message(Type.PAUSE_INTENT, requireText(sessionId, "sessionId"), seq, sentAtMillis,
                 "{\"source\":\"" + source.name() + "\","
                         + "\"paused\":\"" + paused + "\","
-                        + "\"intentSeq\":" + intentSeq + "}");
+                        + "\"intentSeq\":" + intentSeq + battleTargetField(battleTarget) + "}");
     }
 
     public static Message interactionClaim(String sessionId, long seq, long sentAtMillis,
                                            String entityId, String entityName, String playerId) {
+        return interactionClaim(sessionId, seq, sentAtMillis, entityId, entityName, playerId, "");
+    }
+
+    public static Message interactionClaim(String sessionId, long seq, long sentAtMillis, String entityId,
+                                           String entityName, String playerId, String battleTarget) {
         return new Message(Type.INTERACTION_CLAIM, requireText(sessionId, "sessionId"), seq, sentAtMillis,
                 "{\"entityId\":\"" + escapeJson(requireText(entityId, "entityId")) + "\","
                         + "\"entityName\":\"" + escapeJson(entityName == null ? "" : entityName) + "\","
-                        + "\"playerId\":\"" + escapeJson(requireText(playerId, "playerId")) + "\"}");
+                        + "\"playerId\":\"" + escapeJson(requireText(playerId, "playerId")) + "\"" + battleTargetField(battleTarget) + "}");
+    }
+
+    private static String battleTargetField(String id) {
+        return id == null || id.isBlank() ? "" : ",\"battleTarget\":\"" + escapeJson(id) + "\"";
     }
 
     public static Message interactionAccept(String sessionId, long seq, long sentAtMillis,
@@ -880,6 +993,106 @@ public final class CoopMessages {
     public static Message playerRepSnapshot(String sessionId, long seq, long sentAtMillis, String encodedStandings) {
         return new Message(Type.PLAYER_REP_SNAPSHOT, requireText(sessionId, "sessionId"), seq, sentAtMillis,
                 "{\"reps\":\"" + escapeJson(encodedStandings == null ? "" : encodedStandings) + "\"}");
+    }
+
+    /** Host -> guest read-only Nexerelin diplomacy state; the body is a bounded Base64URL snapshot. */
+    /** Saved application requests retry under fresh leases instead of transport replay. */
+    public static Message career(String sessionId,long seq,long now,String payload) {
+        if(payload==null||utf8Length(payload)>180000)throw new IllegalArgumentException("career payload size");
+        return new Message(Type.CAREER,requireText(sessionId,"sessionId"),seq,now,payload);
+    }
+
+    public static Message nexCommand(String sessionId,long seq,long now,String kind,String body) {
+        coop.compat.CoopNexCommandLedger.text(kind,16);
+        if(body==null||body.getBytes(java.nio.charset.StandardCharsets.UTF_8).length>96*1024)throw new IllegalArgumentException("Nex command cap");
+        return new Message(Type.NEX_COMMAND,requireText(sessionId,"sessionId"),seq,now,
+            "{\"kind\":\""+escapeJson(kind)+"\",\"body\":\""+escapeJson(body)+"\"}");
+    }
+
+    public static Message nexDiplomacySnapshot(String sessionId, long seq, long sentAtMillis, String encodedSnapshot) {
+        String body = encodedSnapshot == null ? "" : encodedSnapshot;
+        if (body.length() > coop.compat.CoopNexerelinDiplomacyCodec.MAX_ENCODED_CHARS) {
+            throw new IllegalArgumentException("Nexerelin diplomacy snapshot body exceeds wire cap");
+        }
+        return new Message(Type.NEX_DIPLOMACY_SNAPSHOT, requireText(sessionId, "sessionId"), seq, sentAtMillis,
+                "{\"body\":\"" + escapeJson(body) + "\"}");
+    }
+
+    public static String parseNexDiplomacySnapshot(Message message) {
+        if (message == null || message.type() != Type.NEX_DIPLOMACY_SNAPSHOT) {
+            throw new IllegalArgumentException("not a NEX_DIPLOMACY_SNAPSHOT message");
+        }
+        String body = payload(message).requiredString("body");
+        if (body.length() > coop.compat.CoopNexerelinDiplomacyCodec.MAX_ENCODED_CHARS) {
+            throw new IllegalArgumentException("Nexerelin diplomacy snapshot body exceeds wire cap");
+        }
+        return body;
+    }
+
+    /** Host -> guest bounded, read-only summary of Nexerelin InvasionIntel and NexRaidIntel. */
+    public static Message nexOperationIntelSnapshot(String sessionId, long seq, long sentAtMillis,
+                                                    String encodedSnapshot) {
+        String body = encodedSnapshot == null ? "" : encodedSnapshot;
+        if (body.length() > coop.compat.CoopNexerelinOperationCodec.MAX_ENCODED_CHARS) {
+            throw new IllegalArgumentException("Nexerelin operation snapshot body exceeds wire cap");
+        }
+        return new Message(Type.NEX_OPERATION_INTEL_SNAPSHOT, requireText(sessionId, "sessionId"), seq,
+                sentAtMillis, "{\"body\":\"" + escapeJson(body) + "\"}");
+    }
+
+    public static String parseNexOperationIntelSnapshot(Message message) {
+        if (message == null || message.type() != Type.NEX_OPERATION_INTEL_SNAPSHOT) {
+            throw new IllegalArgumentException("not a NEX_OPERATION_INTEL_SNAPSHOT message");
+        }
+        String body = payload(message).requiredString("body");
+        if (body.length() > coop.compat.CoopNexerelinOperationCodec.MAX_ENCODED_CHARS) {
+            throw new IllegalArgumentException("Nexerelin operation snapshot body exceeds wire cap");
+        }
+        return body;
+    }
+
+    /** Host -> guest bounded read-only view of Nexerelin ground battle status. */
+    public static Message nexGroundBattleSnapshot(String sessionId, long seq, long sentAtMillis,
+                                                   String encodedSnapshot) {
+        String body = encodedSnapshot == null ? "" : encodedSnapshot;
+        if (body.length() > coop.compat.CoopNexerelinGroundBattleCodec.MAX_ENCODED_CHARS) {
+            throw new IllegalArgumentException("Nexerelin ground battle snapshot body exceeds wire cap");
+        }
+        return new Message(Type.NEX_GROUND_BATTLE_SNAPSHOT, requireText(sessionId, "sessionId"), seq,
+                sentAtMillis, "{\"body\":\"" + escapeJson(body) + "\"}");
+    }
+
+    public static String parseNexGroundBattleSnapshot(Message message) {
+        if (message == null || message.type() != Type.NEX_GROUND_BATTLE_SNAPSHOT) {
+            throw new IllegalArgumentException("not a NEX_GROUND_BATTLE_SNAPSHOT message");
+        }
+        String body = payload(message).requiredString("body");
+        if (body.length() > coop.compat.CoopNexerelinGroundBattleCodec.MAX_ENCODED_CHARS) {
+            throw new IllegalArgumentException("Nexerelin ground battle snapshot body exceeds wire cap");
+        }
+        return body;
+    }
+
+    /** Host -> guest bounded read-only view of Nexerelin covert-action status. */
+    public static Message nexCovertActionSnapshot(String sessionId, long seq, long sentAtMillis,
+                                                   String encodedSnapshot) {
+        String body = encodedSnapshot == null ? "" : encodedSnapshot;
+        if (body.length() > coop.compat.CoopNexerelinCovertActionCodec.MAX_ENCODED_CHARS) {
+            throw new IllegalArgumentException("Nexerelin covert-action snapshot body exceeds wire cap");
+        }
+        return new Message(Type.NEX_COVERT_ACTION_SNAPSHOT, requireText(sessionId, "sessionId"), seq,
+                sentAtMillis, "{\"body\":\"" + escapeJson(body) + "\"}");
+    }
+
+    public static String parseNexCovertActionSnapshot(Message message) {
+        if (message == null || message.type() != Type.NEX_COVERT_ACTION_SNAPSHOT) {
+            throw new IllegalArgumentException("not a NEX_COVERT_ACTION_SNAPSHOT message");
+        }
+        String body = payload(message).requiredString("body");
+        if (body.length() > coop.compat.CoopNexerelinCovertActionCodec.MAX_ENCODED_CHARS) {
+            throw new IllegalArgumentException("Nexerelin covert-action snapshot body exceeds wire cap");
+        }
+        return body;
     }
 
     public static Message factionRelDelta(String sessionId, long seq, long sentAtMillis,
@@ -972,6 +1185,14 @@ public final class CoopMessages {
                         + "\"submarketId\":\"" + escapeJson(requireText(submarketId, "submarketId")) + "\","
                         + "\"submarketCount\":" + submarketCount + ","
                         + "\"stock\":\"" + escapeJson(encodedStock == null ? "" : encodedStock) + "\"}");
+    }
+
+    /** Optional metadata for the audited Nex Prism shop; no new message type or transport. */
+    public static Message withMarketPrismHistory(Message snapshot, String history) {
+        if (snapshot.type() != Type.MARKET_SNAPSHOT) throw new IllegalArgumentException("not a market snapshot");
+        String json=snapshot.payloadJson();
+        return new Message(snapshot.type(),snapshot.sessionId(),snapshot.seq(),snapshot.sentAtMillis(),
+                json.substring(0,json.length()-1)+",\"nexPrismPurchases\":\""+escapeJson(history)+"\"}",snapshot.senderId());
     }
 
     public static Message marketTxn(String sessionId, long seq, long sentAtMillis,
@@ -1270,15 +1491,15 @@ public final class CoopMessages {
     }
 
     public static LobbyStatus parseLobbyStatus(Message message) {
-        Map<String, Object> payload = decodePayload(message);
-        Object countdown = payload.get("countdownRemainingMillis");
-        Object elapsed = payload.get("elapsedMillis");
+        Payload payload = payload(message);
+        long countdown = payload.optionalLong("countdownRemainingMillis", -1L);
+        long elapsed = payload.optionalLong("elapsedMillis", 0L);
         return new LobbyStatus(
-                decodeLobbyPlayers(requiredString(payload, "players")),
-                countdown instanceof Long value ? value : -1L,
-                Boolean.parseBoolean(requiredString(payload, "released")),
-                requiredString(payload, "resetReason"),
-                elapsed instanceof Long value ? value : 0L);
+                decodeLobbyPlayers(payload.requiredString("players")),
+                countdown,
+                Boolean.parseBoolean(payload.requiredString("released")),
+                payload.requiredString("resetReason"),
+                elapsed);
     }
 
     static String encodeLobbyPlayers(List<LobbyPlayer> players) {
@@ -1399,9 +1620,9 @@ public final class CoopMessages {
     }
 
     public static OptionsSnapshot parseOptionsSnapshot(Message message) {
-        Map<String, Object> payload = decodePayload(message);
+        Payload payload = payload(message);
         Map<String, String> values = new LinkedHashMap<>();
-        for (Map.Entry<String, Object> entry : payload.entrySet()) {
+        for (Map.Entry<String, Object> entry : payload.raw().entrySet()) {
             String key = entry.getKey();
             if (key == null || !key.startsWith("coop.")) {
                 continue;
@@ -1409,11 +1630,8 @@ public final class CoopMessages {
             Object value = entry.getValue();
             values.put(key, value == null ? "" : String.valueOf(value));
         }
-        Object version = payload.get("policyVersion");
-        int policyVersion = version instanceof Long value ? (int) Math.max(0L, (long) value) : 0;
-        Object changed = payload.get("changedKey");
-        return new OptionsSnapshot(values, policyVersion,
-                changed instanceof String text ? text : "");
+        int policyVersion = (int) Math.max(0L, payload.optionalLong("policyVersion", 0L));
+        return new OptionsSnapshot(values, policyVersion, payload.optionalString("changedKey", ""));
     }
 
     // ---- Session stats + ship-loss reporting -------------------------------------------------------
@@ -1471,14 +1689,18 @@ public final class CoopMessages {
         }
     }
 
+    /** A diagnostic float may be unreadable while the rest of the report remains useful. */
+    private static float tolerantPayloadFloat(Payload payload, String name, float fallback) {
+        try {
+            return payload.requiredFloat(name);
+        } catch (RuntimeException ex) {
+            return fallback;
+        }
+    }
+
     public static ShipLost parseShipLost(Message message) {
         Payload payload = payload(message);
-        float day;
-        try {
-            day = payload.requiredFloat("day");
-        } catch (RuntimeException ex) {
-            day = 0f;
-        }
+        float day = tolerantPayloadFloat(payload, "day", 0f);
         return new ShipLost(
                 payload.optionalString("playerId", ""),
                 payload.optionalString("hullName", ""),
@@ -1493,6 +1715,11 @@ public final class CoopMessages {
     // is entirely local to whoever fights, and a dropped connection is detected locally by each side.
 
     /** Which client-side path opened a coop battle (diagnostics + spectator wording). */
+    /** State transitions around loading the local combat scene and returning to the campaign. */
+    public enum BattleTransitionAction {
+        OFFER, ACCEPT, START, SCENE_READY, COMMIT, RETURN_BEGIN, RETURN_READY, RETURN_COMMIT, ABORT
+    }
+
     public enum BattleKind {
         /** The local player engaged through the normal vanilla interaction dialog. */
         PLAYER,
@@ -1514,6 +1741,12 @@ public final class CoopMessages {
     public static Message battleBegin(String sessionId, long seq, long sentAtMillis,
                                       String battleId, String playerId, String locationName,
                                       String enemySummary, String npcFleetIds, BattleKind kind) {
+        return battleBegin(sessionId,seq,sentAtMillis,battleId,playerId,locationName,enemySummary,npcFleetIds,kind,"");
+    }
+
+    public static Message battleBegin(String sessionId, long seq, long sentAtMillis,
+                                      String battleId, String playerId, String locationName,
+                                      String enemySummary, String npcFleetIds, BattleKind kind, String soloRewardPermit) {
         Objects.requireNonNull(kind, "kind");
         return new Message(Type.BATTLE_BEGIN, requireText(sessionId, "sessionId"), seq, sentAtMillis,
                 "{\"battleId\":\"" + escapeJson(requireText(battleId, "battleId")) + "\","
@@ -1521,7 +1754,65 @@ public final class CoopMessages {
                         + "\"locationName\":\"" + escapeJson(locationName == null ? "" : locationName) + "\","
                         + "\"enemySummary\":\"" + escapeJson(enemySummary == null ? "" : enemySummary) + "\","
                         + "\"npcFleetIds\":\"" + escapeJson(npcFleetIds == null ? "" : npcFleetIds) + "\","
-                        + "\"kind\":\"" + kind.name() + "\"}");
+                        + "\"kind\":\"" + kind.name() + "\""
+                        + (soloRewardPermit.isEmpty() ? "" : ",\"soloRewardPermit\":\"" + escapeJson(soloRewardPermit) + "\"") + "}");
+    }
+
+    /**
+     * Phase 34B: explicit campaign-to-combat and combat-to-campaign transition control. This is a
+     * connection-scoped transaction message: do not replay it on a replacement socket because the
+     * local scene may have changed while the link was down.
+     */
+    public static Message battleTransition(String sessionId, long seq, long sentAtMillis,
+                                           String transitionId, String battleId,
+                                           BattleTransitionAction action, String reason) {
+        return battleTransition(sessionId, seq, sentAtMillis, transitionId, battleId, action,
+                reason, "", "", "");
+    }
+
+    /**
+     * Phase 34C: context-bearing form used for encounter matching. The enemy/location text is a
+     * guard against joining a different simultaneous campaign fight; it is not an authority or a
+     * replacement for the authenticated battle/transition IDs.
+     */
+    public static Message battleTransition(String sessionId, long seq, long sentAtMillis,
+                                           String transitionId, String battleId,
+                                           BattleTransitionAction action, String reason,
+                                           String enemySummary, String locationName,
+                                           String npcFleetIds) {
+        Objects.requireNonNull(action, "action");
+        return new Message(Type.BATTLE_TRANSITION, requireText(sessionId, "sessionId"), seq, sentAtMillis,
+                "{\"transitionId\":\"" + escapeJson(requireText(transitionId, "transitionId")) + "\","
+                        + "\"battleId\":\"" + escapeJson(requireText(battleId, "battleId")) + "\","
+                        + "\"action\":\"" + action.name() + "\","
+                        + "\"reason\":\"" + escapeJson(reason == null ? "" : reason) + "\","
+                        + "\"enemySummary\":\"" + escapeJson(enemySummary == null ? "" : enemySummary) + "\","
+                        + "\"locationName\":\"" + escapeJson(locationName == null ? "" : locationName) + "\","
+                        + "\"npcFleetIds\":\"" + escapeJson(npcFleetIds == null ? "" : npcFleetIds) + "\"}");
+    }
+
+    public record BattleTransitionData(String transitionId, String battleId,
+                                      BattleTransitionAction action, String reason,
+                                      String enemySummary, String locationName, String npcFleetIds) { }
+
+    public static BattleTransitionData parseBattleTransition(Message message) {
+        if (message == null || message.type() != Type.BATTLE_TRANSITION) {
+            throw new IllegalArgumentException("message is not BATTLE_TRANSITION");
+        }
+        Payload payload = payload(message);
+        BattleTransitionAction action;
+        try {
+            action = BattleTransitionAction.valueOf(payload.requiredString("action"));
+        } catch (RuntimeException ex) {
+            throw new IllegalArgumentException("invalid BATTLE_TRANSITION action", ex);
+        }
+        return new BattleTransitionData(
+                requireText(payload.requiredString("transitionId"), "transitionId"),
+                requireText(payload.requiredString("battleId"), "battleId"), action,
+                payload.optionalString("reason", ""),
+                payload.optionalString("enemySummary", ""),
+                payload.optionalString("locationName", ""),
+                payload.optionalString("npcFleetIds", ""));
     }
 
     /**
@@ -1539,7 +1830,127 @@ public final class CoopMessages {
                         + "\"ships\":\"" + escapeJson(ships == null ? "" : ships) + "\"}");
     }
 
-    /** Engaging client &rarr; spectator: the battle is over; release the combat pause, close the panel. */
+    /**
+     * Phase 34D8 protocol envelope for validated pilot intent. The model contract is ready for
+     * transport simulation; runtime application is deliberately deferred until the engine adapter
+     * can prove a matching shared battle and controlled-ship mapping.
+     */
+    public static Message combatInput(String sessionId, long seq, long sentAtMillis,
+                                      coop.combat.CoopCombatInputCommand command) {
+        Objects.requireNonNull(command, "command");
+        if (!requireText(sessionId, "sessionId").equals(command.sessionId())) {
+            throw new IllegalArgumentException("combat input session does not match envelope");
+        }
+        return new Message(Type.COMBAT_INPUT, sessionId, seq, sentAtMillis,
+                "{\"body\":\"" + escapeJson(command.encodeBody()) + "\"}");
+    }
+
+    public static coop.combat.CoopCombatInputCommand parseCombatInput(Message message) {
+        requireMessageType(message, Type.COMBAT_INPUT);
+        coop.combat.CoopCombatInputCommand command = coop.combat.CoopCombatInputCommand
+                .decodeBody(payload(message).requiredString("body"));
+        if (!Objects.equals(message.sessionId(), command.sessionId())) {
+            throw new IllegalArgumentException("combat input session does not match envelope");
+        }
+        return command;
+    }
+
+    /** Phase 34D8 envelope for a host-authored resolved-state frame. */
+    public static Message combatAuthorityFrame(String sessionId, long seq, long sentAtMillis,
+                                               coop.combat.CoopCombatAuthorityFrame frame) {
+        Objects.requireNonNull(frame, "frame");
+        if (!requireText(sessionId, "sessionId").equals(frame.sessionId())) {
+            throw new IllegalArgumentException("combat frame session does not match envelope");
+        }
+        return new Message(Type.COMBAT_AUTHORITY_FRAME, sessionId, seq, sentAtMillis,
+                "{\"body\":\"" + escapeJson(frame.encodeBody()) + "\"}");
+    }
+
+    public static coop.combat.CoopCombatAuthorityFrame parseCombatAuthorityFrame(Message message) {
+        requireMessageType(message, Type.COMBAT_AUTHORITY_FRAME);
+        coop.combat.CoopCombatAuthorityFrame frame = coop.combat.CoopCombatAuthorityFrame
+                .decodeBody(payload(message).requiredString("body"));
+        if (!Objects.equals(message.sessionId(), frame.sessionId())) {
+            throw new IllegalArgumentException("combat frame session does not match envelope");
+        }
+        return frame;
+    }
+
+    /** Versioned fleet-command request; application-level revision/idempotence is handled by the bridge. */
+    public static Message fleetCommandRequest(String sessionId, long seq, long sentAtMillis,
+                                              coop.combat.CoopFleetCommand.Request request) {
+        Objects.requireNonNull(request, "request");
+        if (!requireText(sessionId, "sessionId").equals(request.sessionId()))
+            throw new IllegalArgumentException("fleet command session does not match envelope");
+        return new Message(Type.FLEET_COMMAND_REQUEST, sessionId, seq, sentAtMillis,
+                "{\"body\":\"" + escapeJson(request.encodeBody()) + "\"}");
+    }
+
+    public static coop.combat.CoopFleetCommand.Request parseFleetCommandRequest(Message message) {
+        requireMessageType(message, Type.FLEET_COMMAND_REQUEST);
+        coop.combat.CoopFleetCommand.Request request = coop.combat.CoopFleetCommand.Request
+                .decodeBody(payload(message).requiredString("body"));
+        if (!Objects.equals(message.sessionId(), request.sessionId()))
+            throw new IllegalArgumentException("fleet request session does not match envelope");
+        return request;
+    }
+
+    public static Message fleetCommandResult(String sessionId, long seq, long sentAtMillis,
+                                             coop.combat.CoopFleetCommand.Result result) {
+        Objects.requireNonNull(result, "result");
+        if (!requireText(sessionId, "sessionId").equals(result.sessionId()))
+            throw new IllegalArgumentException("fleet result session does not match envelope");
+        return new Message(Type.FLEET_COMMAND_RESULT, sessionId, seq, sentAtMillis,
+                "{\"body\":\"" + escapeJson(result.encodeBody()) + "\"}");
+    }
+
+    public static coop.combat.CoopFleetCommand.Result parseFleetCommandResult(Message message) {
+        requireMessageType(message, Type.FLEET_COMMAND_RESULT);
+        coop.combat.CoopFleetCommand.Result result = coop.combat.CoopFleetCommand.Result
+                .decodeBody(payload(message).requiredString("body"));
+        if (!Objects.equals(message.sessionId(), result.sessionId()))
+            throw new IllegalArgumentException("fleet result session does not match envelope");
+        return result;
+    }
+
+    /** Control message uses a bounded 0/1 switch and carries no arbitrary command string. */
+    public static Message combatVideoControl(String sessionId, long seq, long sentAtMillis, boolean enabled) {
+        return new Message(Type.COMBAT_VIDEO_CONTROL, requireText(sessionId, "sessionId"), seq, sentAtMillis,
+                "{\"enabled\":\"" + (enabled ? "1" : "0") + "\"}");
+    }
+
+    public static boolean parseCombatVideoControl(Message message) {
+        requireMessageType(message, Type.COMBAT_VIDEO_CONTROL);
+        String enabled = payload(message).requiredString("enabled");
+        if ("1".equals(enabled)) return true;
+        if ("0".equals(enabled)) return false;
+        throw new IllegalArgumentException("invalid video control flag");
+    }
+
+    public static Message combatVideoFrame(String sessionId, long seq, long sentAtMillis,
+                                           coop.combat.CoopCombatVideoFrame frame) {
+        Objects.requireNonNull(frame, "frame");
+        if (!requireText(sessionId, "sessionId").equals(frame.sessionId()))
+            throw new IllegalArgumentException("video frame session does not match envelope");
+        return new Message(Type.COMBAT_VIDEO_FRAME, sessionId, seq, sentAtMillis,
+                "{\"body\":\"" + escapeJson(frame.encodeBody()) + "\"}");
+    }
+
+    public static coop.combat.CoopCombatVideoFrame parseCombatVideoFrame(Message message) {
+        requireMessageType(message, Type.COMBAT_VIDEO_FRAME);
+        coop.combat.CoopCombatVideoFrame frame = coop.combat.CoopCombatVideoFrame.decodeBody(
+                payload(message).requiredString("body"));
+        if (!Objects.equals(message.sessionId(), frame.sessionId()))
+            throw new IllegalArgumentException("video frame session does not match envelope");
+        return frame;
+    }
+
+    private static void requireMessageType(Message message, Type expected) {
+        if (message == null || message.type() != expected) {
+            throw new IllegalArgumentException("expected " + expected + " message");
+        }
+    }
+
     public static Message battleEnd(String sessionId, long seq, long sentAtMillis,
                                     String battleId, String playerId, String outcome) {
         return new Message(Type.BATTLE_END, requireText(sessionId, "sessionId"), seq, sentAtMillis,
@@ -1564,13 +1975,31 @@ public final class CoopMessages {
     public static Message battleResult(String sessionId, long seq, long sentAtMillis,
                                        String battleId, String engagingPlayerId, String outcome,
                                        int engagingFleetSize, String body) {
+        return battleResult(sessionId, seq, sentAtMillis, battleId, engagingPlayerId, outcome,
+                engagingFleetSize, body, "");
+    }
+
+    public static Message battleResult(String sessionId, long seq, long sentAtMillis,
+                                       String battleId, String engagingPlayerId, String outcome,
+                                       int engagingFleetSize, String body, String stationReceiptV1) {
+        return battleResult(sessionId, seq, sentAtMillis, battleId, engagingPlayerId, outcome,
+                engagingFleetSize, body, stationReceiptV1, "");
+    }
+
+    public static Message battleResult(String sessionId, long seq, long sentAtMillis,
+                                       String battleId, String engagingPlayerId, String outcome,
+                                       int engagingFleetSize, String body, String stationReceiptV1, String patrolReceipt) {
+        String patrol = patrolReceipt.isEmpty() ? ""
+                : ",\"patrolReceiptV1\":\"" + escapeJson(patrolReceipt) + "\"";
+        String station = stationReceiptV1.isEmpty() ? ""
+                : ",\"stationReceiptV1\":\"" + escapeJson(stationReceiptV1) + "\"";
         return new Message(Type.BATTLE_RESULT, requireText(sessionId, "sessionId"), seq, sentAtMillis,
                 "{\"battleId\":\"" + escapeJson(requireText(battleId, "battleId")) + "\","
                         + "\"engagingPlayerId\":\""
                         + escapeJson(engagingPlayerId == null ? "" : engagingPlayerId) + "\","
                         + "\"outcome\":\"" + escapeJson(outcome == null ? "" : outcome) + "\","
                         + "\"engagingFleetSize\":" + engagingFleetSize + ","
-                        + "\"body\":\"" + escapeJson(body == null ? "" : body) + "\"}");
+                        + "\"body\":\"" + escapeJson(body == null ? "" : body) + "\"" + station + patrol + "}");
     }
 
     /**
@@ -1580,11 +2009,29 @@ public final class CoopMessages {
      */
     public static Message engageGuest(String sessionId, long seq, long sentAtMillis,
                                       String coopFleetId, String fleetName, String factionId) {
+        // Preserve the existing wire representation for legacy callers. Only the host-watcher variant
+        // needs the extra handoff hold marker; absence is parsed as false by older/newer bridges.
         return new Message(Type.ENGAGE_GUEST, requireText(sessionId, "sessionId"), seq, sentAtMillis,
                 "{\"coopFleetId\":\"" + escapeJson(requireText(coopFleetId, "coopFleetId")) + "\","
                         + "\"fleetName\":\"" + escapeJson(fleetName == null ? "" : fleetName) + "\","
                         + "\"factionId\":\"" + escapeJson(factionId == null ? "" : factionId) + "\","
                         + "\"kind\":\"COMBAT\"}");
+    }
+
+    /**
+     * Host &rarr; guest: variant used when the host has already asserted the short shared-clock
+     * handoff hold. In that case the guest must be allowed to open the encounter choices while the
+     * host-authoritative clock is paused; otherwise the two protections deadlock until hold timeout.
+     */
+    public static Message engageGuest(String sessionId, long seq, long sentAtMillis,
+                                      String coopFleetId, String fleetName, String factionId,
+                                      boolean hostHandoffHold) {
+        return new Message(Type.ENGAGE_GUEST, requireText(sessionId, "sessionId"), seq, sentAtMillis,
+                "{\"coopFleetId\":\"" + escapeJson(requireText(coopFleetId, "coopFleetId")) + "\","
+                        + "\"fleetName\":\"" + escapeJson(fleetName == null ? "" : fleetName) + "\","
+                        + "\"factionId\":\"" + escapeJson(factionId == null ? "" : factionId) + "\","
+                        + "\"kind\":\"COMBAT\","
+                        + "\"hostHandoffHold\":\"" + hostHandoffHold + "\"}");
     }
 
     /**
@@ -2139,7 +2586,7 @@ public final class CoopMessages {
                                                String playerId, String proof) {
         String session = requireText(sessionId, "sessionId");
         return new Message(Type.SESSION_RESUME_REQUEST, session, seq, sentAtMillis,
-                "{\"sessionId\":\"" + escapeJson(session) + "\","
+                "{\"rosterFlow\":\"2\",\"sessionId\":\"" + escapeJson(session) + "\","
                         + "\"playerId\":\"" + escapeJson(requireText(playerId, "playerId")) + "\","
                         + "\"proof\":\"" + escapeJson(proof == null ? "" : proof) + "\"}");
     }
@@ -2529,8 +2976,8 @@ public final class CoopMessages {
     public static final String LEAVE_REASON_EXIT = "exit";
 
     /**
-     * Either direction: "I am leaving on purpose, do not hold the world for me." See
-     * {@link Type#SESSION_LEAVE}.
+     * Announces session closure in either direction. A process shutdown may follow a fatal error.
+     * See {@link Type#SESSION_LEAVE}.
      *
      * <p>The session id is nullable, unlike most session traffic. The exit path writes this from a
      * JVM shutdown hook, on a process that may already have torn its session record down, and a
@@ -2599,12 +3046,7 @@ public final class CoopMessages {
 
     public static Mark parseMark(Message message) {
         Payload payload = payload(message);
-        float day;
-        try {
-            day = payload.requiredFloat("day");
-        } catch (RuntimeException ex) {
-            day = 0f;
-        }
+        float day = tolerantPayloadFloat(payload, "day", 0f);
         return new Mark(
                 payload.optionalString("markerId", ""),
                 day,

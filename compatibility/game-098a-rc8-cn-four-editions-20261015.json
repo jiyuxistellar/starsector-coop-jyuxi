@@ -1,0 +1,213 @@
+{
+  "gameVersion": "0.98a-RC8",
+  "localizationVersion": "2026.10.15",
+  "platform": "windows-x86_64",
+  "java": "17.0.10",
+  "deduplicatedSamplesSha256": "2c04743e8237158831d387c062ef6d6868bc1ec1a62e69777046af5782a54b59",
+  "editions": [
+    {
+      "edition": "hei",
+      "branch": "master",
+      "originalArchiveSha256": "fa08c52a12aff8612b2674a7ef2dcc0d1da1fb15595b01d73cde307fd423bc10",
+      "files": {
+        "graphics/fonts/insignia15LTaa.fnt": {
+          "sha256": "84249d93b16405e59c9e86659a7f27b498479bb5ea66c97047a95f9292c18f9e",
+          "size": 798179
+        },
+        "graphics/fonts/insignia15LTaa_0.png": {
+          "sha256": "9ef4e10dfe0a10cdfed4883d42b955b9cc1b440deda795b77f5fb4d78c42ab2e",
+          "size": 3554573
+        },
+        "graphics/fonts/insignia21LTaa.fnt": {
+          "sha256": "7a2f9be74905b305c1edb8afa50c40d438ff5e5d9af2f76676b51d283b49eecb",
+          "size": 798604
+        },
+        "graphics/fonts/insignia21LTaa_0.png": {
+          "sha256": "e45e15dfb92512f9a12f41d31b9b876c211e9d1d54619df8c27fdfe76639a432",
+          "size": 3926770
+        },
+        "graphics/fonts/insignia25LTaa.fnt": {
+          "sha256": "17752380387adea5daa891761abc8950726026e84e3059bb350a3268065fa204",
+          "size": 798724
+        },
+        "graphics/fonts/insignia25LTaa_0.png": {
+          "sha256": "93f617bb7bdbe60ec8925503091c69fb57948bc018e98da48a6d44281c55ce3e",
+          "size": 5989004
+        },
+        "starfarer_obf.jar": {
+          "sha256": "2e207732388bfb8290406362647c3578e00a4fdb6c1a4b9ef04a68001f69ed82",
+          "size": 6137921
+        },
+        "starfarer.api.jar": {
+          "sha256": "769c8e9478df6303f3be1fb2514049e3d40453bc5478f4e0271da7c836e3ee2e",
+          "size": 7370193
+        },
+        "fs.common_obf.jar": {
+          "sha256": "b04b6f0203241f70e513fcd25b97b905e073eaa8acf8d2eacc83efe5966d6d13",
+          "size": 309414
+        },
+        "fs.sound_obf.jar": {
+          "sha256": "81df15baebf134eb3a9feca017223fa3e4a310704c7ab180f5aa1bbd4cc409fc",
+          "size": 34303
+        }
+      }
+    },
+    {
+      "edition": "song",
+      "branch": "font-simsong",
+      "originalArchiveSha256": "386924f6a76e1852e34a7d54b2985b27251fb834a364eec919b215cdae42afac",
+      "files": {
+        "graphics/fonts/insignia15LTaa.fnt": {
+          "sha256": "2d88449c997e59c5a713c564915598435b96e09b686fa47ee06283474f5ad409",
+          "size": 943661
+        },
+        "graphics/fonts/insignia15LTaa_0.png": {
+          "sha256": "317258389cd17580d982633f47ac7589e476680c59e9827dee24f15d724c602c",
+          "size": 3772528
+        },
+        "graphics/fonts/insignia21LTaa.fnt": {
+          "sha256": "3ad30eca5d99552f2beb01883fb068a219df679f486dc6e15316f2b6e20e23b1",
+          "size": 928324
+        },
+        "graphics/fonts/insignia21LTaa_0.png": {
+          "sha256": "3ac589da001b52ddd60b36d6cede830905067a8e53e2ac1ed08c3830fdb408fa",
+          "size": 4474498
+        },
+        "graphics/fonts/insignia25LTaa.fnt": {
+          "sha256": "1134c531da1bae46952e1f956e688997d1c4e16746f13012c0193b3cf6ed6924",
+          "size": 928243
+        },
+        "graphics/fonts/insignia25LTaa_0.png": {
+          "sha256": "4d13e55ffce33d0839d87e215e4095c8d4bf40fdbe63416b6f837b6b4080a7e9",
+          "size": 4958807
+        },
+        "starfarer_obf.jar": {
+          "sha256": "2e207732388bfb8290406362647c3578e00a4fdb6c1a4b9ef04a68001f69ed82",
+          "size": 6137921
+        },
+        "starfarer.api.jar": {
+          "sha256": "769c8e9478df6303f3be1fb2514049e3d40453bc5478f4e0271da7c836e3ee2e",
+          "size": 7370193
+        },
+        "fs.common_obf.jar": {
+          "sha256": "b04b6f0203241f70e513fcd25b97b905e073eaa8acf8d2eacc83efe5966d6d13",
+          "size": 309414
+        },
+        "fs.sound_obf.jar": {
+          "sha256": "81df15baebf134eb3a9feca017223fa3e4a310704c7ab180f5aa1bbd4cc409fc",
+          "size": 34303
+        }
+      }
+    },
+    {
+      "edition": "zongyi",
+      "branch": "font-zongyi",
+      "originalArchiveSha256": "4cad558b6c952495bf620baaf329ac5658114680b87fbf3258d6cf187614f7b6",
+      "files": {
+        "graphics/fonts/insignia15LTaa.fnt": {
+          "sha256": "9e0e5f78b7070c08dc08a971b90589d7789c6e32d49666dd4091de60ab481f27",
+          "size": 816501
+        },
+        "graphics/fonts/insignia15LTaa_0.png": {
+          "sha256": "3d07d22b23b72f890c7fc0a4fe74f9c82ab5a472006193b40dbb3e1837b35fc1",
+          "size": 832190
+        },
+        "graphics/fonts/insignia21LTaa.fnt": {
+          "sha256": "3f4a074357989e8bc419f280f0b9e393dd54cce36a2a3a910b3316932ed08846",
+          "size": 816932
+        },
+        "graphics/fonts/insignia21LTaa_0.png": {
+          "sha256": "8c80fa878b2453f539a682680d7d9b939be4e9004521a2e79bdb5bac15f1224f",
+          "size": 1011139
+        },
+        "graphics/fonts/insignia25LTaa.fnt": {
+          "sha256": "3b6ffdd7f9f70a85ff467096841cc47c3dd4d26c52459124a8e1802d8aa664bc",
+          "size": 816853
+        },
+        "graphics/fonts/insignia25LTaa_0.png": {
+          "sha256": "db9df54a4fe8660df8f216d1efb4226c8b68337139a8369771e28a45f0729533",
+          "size": 1179645
+        },
+        "starfarer_obf.jar": {
+          "sha256": "2e207732388bfb8290406362647c3578e00a4fdb6c1a4b9ef04a68001f69ed82",
+          "size": 6137921
+        },
+        "starfarer.api.jar": {
+          "sha256": "769c8e9478df6303f3be1fb2514049e3d40453bc5478f4e0271da7c836e3ee2e",
+          "size": 7370193
+        },
+        "fs.common_obf.jar": {
+          "sha256": "b04b6f0203241f70e513fcd25b97b905e073eaa8acf8d2eacc83efe5966d6d13",
+          "size": 309414
+        },
+        "fs.sound_obf.jar": {
+          "sha256": "81df15baebf134eb3a9feca017223fa3e4a310704c7ab180f5aa1bbd4cc409fc",
+          "size": 34303
+        }
+      }
+    },
+    {
+      "edition": "optimized",
+      "branch": "startup-optimization",
+      "originalArchiveSha256": "b2d4a235b1ade89d9459e85a0730733a684bb521934a571f6d425851f6472e65",
+      "files": {
+        "graphics/fonts/insignia15LTaa.fnt": {
+          "sha256": "84249d93b16405e59c9e86659a7f27b498479bb5ea66c97047a95f9292c18f9e",
+          "size": 798179
+        },
+        "graphics/fonts/insignia15LTaa_0.png": {
+          "sha256": "9ef4e10dfe0a10cdfed4883d42b955b9cc1b440deda795b77f5fb4d78c42ab2e",
+          "size": 3554573
+        },
+        "graphics/fonts/insignia21LTaa.fnt": {
+          "sha256": "7a2f9be74905b305c1edb8afa50c40d438ff5e5d9af2f76676b51d283b49eecb",
+          "size": 798604
+        },
+        "graphics/fonts/insignia21LTaa_0.png": {
+          "sha256": "e45e15dfb92512f9a12f41d31b9b876c211e9d1d54619df8c27fdfe76639a432",
+          "size": 3926770
+        },
+        "graphics/fonts/insignia25LTaa.fnt": {
+          "sha256": "17752380387adea5daa891761abc8950726026e84e3059bb350a3268065fa204",
+          "size": 798724
+        },
+        "graphics/fonts/insignia25LTaa_0.png": {
+          "sha256": "93f617bb7bdbe60ec8925503091c69fb57948bc018e98da48a6d44281c55ce3e",
+          "size": 5989004
+        },
+        "graphics/fonts/dyn_font/chars.txt": {
+          "sha256": "df678595d49b1d0e0b49124a0a94f97483f5c5860c672ad5e01cde3f77c49dab",
+          "size": 33472
+        },
+        "graphics/fonts/dyn_font/typefaces.dat": {
+          "sha256": "515de16c7d9313bc42436733f6d2632bc1bc995df0dad62f5be1790294955afa",
+          "size": 9195573
+        },
+        "native/windows/ss_dyn_font.dll": {
+          "sha256": "b86114d8224be4d6317028bb6188f7cfccea08c0c50e3da450e4a8f3366b5477",
+          "size": 2102272
+        },
+        "native/windows/ssime.dll": {
+          "sha256": "19c102bfba0fd79ae15fda1c3058283abf21d9347b02926c19f5f081752a5f3e",
+          "size": 274944
+        },
+        "starfarer_obf.jar": {
+          "sha256": "8d4de3c9430b6a183dac0df83b229ced26f0a6c19e015ee5070ee76ee04f3fc5",
+          "size": 7040544
+        },
+        "starfarer.api.jar": {
+          "sha256": "769c8e9478df6303f3be1fb2514049e3d40453bc5478f4e0271da7c836e3ee2e",
+          "size": 7370193
+        },
+        "fs.common_obf.jar": {
+          "sha256": "8731d6ce8759b67dae92b465a958e68b05ac8b50eccafa9d7fa99ae405e29cba",
+          "size": 310034
+        },
+        "fs.sound_obf.jar": {
+          "sha256": "14562a3e15bc53ce2f4051afc8aa9067ea4adab0443f42b6319d7841dea98162",
+          "size": 34366
+        }
+      }
+    }
+  ]
+}

@@ -254,24 +254,22 @@ class CoopColonyIncomeTest {
 
     @Test
     void theBannerReadsAsCreditsKeptOutOfTheWhole() {
-        assertEquals("Coop: colony income split - kept 12,500 of 25,000 credits.",
+        assertEquals("联机：殖民地收入分摊，你保留 12,500 / 25,000 信用点。",
                 CoopColonyIncome.splitBanner(CoopRewardSplitter.split(25_000L)));
     }
 
     @Test
     void aLosingMonthGetsItsOwnWording() {
-        assertEquals("Coop: colony losses split - paid 5,000 of 10,000 credits.",
+        assertEquals("联机：殖民地亏损分摊，你承担 5,000 / 10,000 信用点。",
                 CoopColonyIncome.splitBanner(CoopRewardSplitter.split(-10_000L)));
     }
 
     @Test
-    void bannerTextIsAsciiOnly() {
+    void bannerUsesSimplifiedChineseAndKeepsCreditAmountsReadable() {
         String banner = CoopColonyIncome.splitBanner(CoopRewardSplitter.split(1_234_567L));
-
-        for (int i = 0; i < banner.length(); i++) {
-            assertTrue(banner.charAt(i) < 128, "non-ASCII character in banner: " + banner);
-        }
+        assertTrue(banner.startsWith("联机：殖民地收入分摊"));
         assertTrue(banner.contains("1,234,567"));
+        assertTrue(banner.contains("信用点"));
     }
 
     /** No colonies and no money is not worth a message. */

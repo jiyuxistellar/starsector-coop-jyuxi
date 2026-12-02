@@ -306,16 +306,18 @@ class CoopWorldDeltaTest {
     // ---- Direction ------------------------------------------------------------------------------
 
     /**
-     * Two kinds a host refuses from a peer. DECIV deletes a colony out of the authoritative world
+     * DECIV deletes a colony out of the authoritative world
      * and the guest's own saturation bombardment already reaches the host as a RAID_RESULT.
      * COMMISSION is the host's own contract: the guest mirrors the memory flag and nothing else, so
-     * a guest-originated one could only be an echo or a desync.
+     * a guest-originated one could only be an echo or a desync. DEFENDER_FINALIZED mirrors the
+     * authoritative site's confirmed defeat after host reconciliation.
      */
     @Test
-    void decivAndCommissionAreTheOnlyHostOnlyKinds() {
+    void worldAuthorityReceiptsAreHostOnly() {
         for (CoopWorldDelta.Kind kind : CoopWorldDelta.Kind.values()) {
             boolean expected = kind == CoopWorldDelta.Kind.DECIV
-                    || kind == CoopWorldDelta.Kind.COMMISSION;
+                    || kind == CoopWorldDelta.Kind.COMMISSION
+                    || kind == CoopWorldDelta.Kind.DEFENDER_FINALIZED;
             assertEquals(expected, kind.hostOnly(), kind.name());
         }
     }

@@ -1,8 +1,5 @@
-blank_issues_enabled: false
+blank_issues_enabled: true
 contact_links:
-  - name: How to report (docs)
-    url: https://github.com/AyoKeito/starsector-coop/blob/main/docs/player/REPORTING.md
-    about: What the bug-report zip contains and where the doctor line is.
-  - name: Known limitations
-    url: https://github.com/AyoKeito/starsector-coop/blob/main/docs/player/LIMITATIONS.md
-    about: Check here first. Some differences between the two screens are accepted, not bugs.
+  - name: 星际共航论坛反馈
+    url: https://www.fossic.org/thread-21822-1-1.html
+    about: 在扩展版原帖反馈游戏版本、主客机角色及复现步骤。请先移除私人连接信息。

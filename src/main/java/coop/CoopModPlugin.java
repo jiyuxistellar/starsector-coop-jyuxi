@@ -4,6 +4,8 @@ import com.fs.starfarer.api.BaseModPlugin;
 import com.fs.starfarer.api.Global;
 import com.thoughtworks.xstream.XStream;
 import coop.campaign.CoopAllyToggleAbility;
+import coop.compat.CoopNexerelinCompat;
+import coop.compat.CoopFleetInteractionCampaignPlugin;
 import coop.campaign.CoopStoryChainGate;
 import coop.fleet.CoopFullFidelitySystemDriver;
 import coop.fleet.CoopGuestMirrorHandle;
@@ -35,6 +37,7 @@ import coop.ui.CoopSessionIntel;
 import coop.config.CoopOptionsPolicy;
 import coop.ui.CoopOptionsPage;
 import coop.ui.CoopSessionStatsIntel;
+import coop.ui.CoopNexerelinOperationsIntel;
 import coop.util.CoopLog;
 
 public class CoopModPlugin extends BaseModPlugin {
@@ -51,8 +54,13 @@ public class CoopModPlugin extends BaseModPlugin {
     public void onApplicationLoad() throws Exception {
         super.onApplicationLoad();
         CoopLog.info(CoopModPlugin.class, "CoopModPlugin loaded");
+        if (Global.getSettings() != null) {
+            coop.compat.CoopNativeAllianceVoteHook.install(Global.getSettings().getModManager());
+        }
+        coop.ui.CoopNativeChineseFonts.install();
         publishLauncherProperties();
         checkGameVersion();
+        coop.career.CoopTechMining.install();
         String newGameSeed = CoopNetStartupConfig.newGameSeedFromSystemProperties();
         if (!newGameSeed.isEmpty()) {
             CoopLog.info(CoopModPlugin.class,
@@ -292,37 +300,24 @@ public class CoopModPlugin extends BaseModPlugin {
      */
     @Override
     public void onNewGame() {
+        finishPreviousGameRuntime();
+        coop.seed.CoopWorldIdentityRegistry.invalidate();
         beginGameSession();
     }
 
     @Override
     public void onGameLoad(boolean newGame) {
+        coop.colony.CoopColonyCapacity.apply(Global.getSector(), 1);
+        if (!newGame) coop.colony.CoopColonyConditions.recoverLoadedMarkets(Global.getSector());
+        if (newGame) coop.compat.CoopNexWorldgenProfile.captureNewCampaign();
+        coop.compat.CoopNexWorldgenProfile.publishCurrent();
         beginGameSession();
-        if (netService != null) {
-            // Graceful session end: loading another game tears this session's transport down, so the
-            // partner gets a last notice before the socket closes (the send is flushed inline). There
-            // is no engine hook for quitting to the menu or exiting, so this is the only graceful end
-            // the mod can observe in-process.
-            //
-            // It is a notice, not a save order. By the time this runs the engine has already replaced
-            // the sector, and the campaign being left was never written - Starsector does not autosave
-            // the current game when you load another one. The guest therefore does NOT autosave on a
-            // "session end" checkpoint (CoopSaveCheckpoint.onCheckpointReceived): doing so would put
-            // its save ahead of the host's last real one, and the guest rejoins by loading that file.
-            CoopSaveCheckpoint.notifySessionEnding();
-            // 0.1.1, after the checkpoint and before the shutdown, so the existing order is
-            // untouched and the last thing the partner reads is why the silence is about to start.
-            // The watchdog latches, so if it already spoke (a quit to the title screen on the way
-            // here) this is a no-op rather than a second leave.
-            if (netPump != null) {
-                netPump.sendSessionLeaveInline(coop.net.CoopMessages.LEAVE_REASON_MENU);
-            }
-            netService.shutdown();
+        try {
+            CoopNexerelinCompat.logRuntimeStatus(Global.getSettings().getModManager());
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopModPlugin.class, "Coop could not inspect optional Nexerelin compatibility", ex);
         }
-        if (netPump != null) {
-            tearDownPreviousPump(netPump);
-            netPump = null;
-        }
+        finishPreviousGameRuntime();
         // The held guest snapshot belongs to the session that just ended; the copy already written
         // into the previous save is untouched, which is the point of it.
         CoopGuestSnapshotStore.clear();
@@ -337,7 +332,8 @@ public class CoopModPlugin extends BaseModPlugin {
         // predates 0.1.4 or not. Idempotent, and the toggle's own state persists with the fleet, so
         // this only ever adds the ability and never resets the player's answer.
         ensureAllyAbility(Global.getSector());
-        netService = new CoopNetService();
+        netService = new CoopNetService(coop.net.CoopNetStartupConfig.maxGuestsFromSystemProperties());
+        netService.setWorldSetupExchange(coop.newgame.CoopWorldSetupPublisher.capture());
         // Before the pump installs: no session can be active yet, so this only ever sees mirrors
         // orphaned by a previous session's save (see CoopMirrorOrphanSweeper).
         CoopMirrorOrphanSweeper.sweep(Global.getSector());
@@ -347,6 +343,10 @@ public class CoopModPlugin extends BaseModPlugin {
         CoopSystemDriveFrameHook.install(Global.getSector());
         CoopNetPump pump = CoopNetPumpInstaller.install(Global.getSector(), netService);
         netPump = pump;
+        // Phase 34D3: wrap only ordinary hostile fleet interactions during a live host session, so
+        // the explicit Engage option can announce the encounter before the native plugin starts it.
+        // The wrapper delegates all options to the vanilla/Nexerelin dialog implementation.
+        CoopFleetInteractionCampaignPlugin.install(Global.getSector());
         // Phase 20.6 milestone 0: the always-on link status line. Cosmetic and self-disabling, so it
         // goes in right after the pump it reads from and before anything that could fail on its own.
         CoopLinkHud.install(Global.getSector(), pump);
@@ -358,6 +358,9 @@ public class CoopModPlugin extends BaseModPlugin {
         // Phase 21: the "Coop Stats" page, on the same transient lifecycle. The counters themselves
         // live in the save under CoopSessionStats.PERSISTENT_KEY; only the page is recreated.
         CoopSessionStatsIntel.ensureRegistered(Global.getSector());
+        // D11-E: transient, read-only InvasionIntel/NexRaidIntel status mirror.
+        CoopNexerelinOperationsIntel.ensureRegistered(Global.getSector());
+        coop.ui.CoopNexerelinCommandIntel.ensureRegistered(Global.getSector());
         // Phase 28 milestone 3: the "Coop Options" page, same transient lifecycle again. The values
         // it edits live in the campaign's persistent data (policy) and in saves/common (local
         // preferences); the page itself is pure UI and holds nothing.
@@ -374,6 +377,7 @@ public class CoopModPlugin extends BaseModPlugin {
         // connect still has the final say. Last in the method because it is advisory: nothing below
         // depends on it, and it must not stand between a load and a working session.
         installExpectedCampaignNotice(newGame);
+        coop.compat.CoopNexUpdateNotice.installGuest(Global.getSector());
         CoopLog.info(CoopModPlugin.class, "CoopNetPump registered");
     }
 
@@ -504,6 +508,33 @@ public class CoopModPlugin extends BaseModPlugin {
         }
     }
 
+    /** Ends only the runtime captured at this campaign-entry boundary. */
+    private void finishPreviousGameRuntime() {
+        CoopNetService previousService = netService;
+        CoopNetPump previousPump = netPump;
+        // Detach before callbacks: repeated or reentrant entry cannot end this runtime twice.
+        netService = null;
+        netPump = null;
+        try {
+            if (previousService != null) {
+                try {
+                    // Notice only: the outgoing campaign was not autosaved, and Global may already
+                    // name the entering sector. This path must not capture its fleet or write a save.
+                    CoopSaveCheckpoint.notifySessionEnding();
+                    if (previousPump != null) {
+                        previousPump.sendSessionLeaveInline(coop.net.CoopMessages.LEAVE_REASON_MENU);
+                    }
+                } finally {
+                    previousService.shutdown();
+                }
+            }
+        } finally {
+            if (previousPump != null) {
+                tearDownPreviousPump(previousPump);
+            }
+        }
+    }
+
     /**
      * The prologue both campaign-entry hooks share. {@code onNewGame} runs before procgen and
      * {@code onGameLoad} runs after it (and is also the one the engine calls for a new game, with
@@ -517,6 +548,8 @@ public class CoopModPlugin extends BaseModPlugin {
      */
     static void beginGameSession() {
         clearPreviousGameStatics();
+        coop.combat.CoopEncounterTargetHolds.clearSavedHolds(Global.getSector());
+        coop.career.NativeDiktatOwnerTransfer.restoreNativeSaveAliases(Global.getSector());
         CoopStoryChainGate.publish(Global.getSector());
     }
 
@@ -546,12 +579,9 @@ public class CoopModPlugin extends BaseModPlugin {
      */
     static void tearDownPreviousPump(CoopNetPump previous) {
         if (previous != null) {
-            // Releasing the router mapping for a port we are about to re-open would undo the new
-            // session's own mapping (Phase 20.3), so this must run before the new pump is built.
-            previous.shutdownPortMapper();
-            // 0.1.1: the outgoing pump's watchdog thread. Its work is done - onGameLoad has already
-            // sent the leave - and a per-game-load thread leak is not a thing to ship.
-            previous.shutdownSessionLeaveWatchdog();
+            // Close the outgoing runtime before the new pump reopens its port and publishes its
+            // own engine-edge callbacks. Socket shutdown and the final leave happened above.
+            previous.close();
         }
         // Red-team B6: the intel page's feed handle is installed by every pump and was never taken
         // down, so the page kept rendering the previous game's session - role, partner name, RTT and
@@ -575,6 +605,8 @@ public class CoopModPlugin extends BaseModPlugin {
         // pump's tally, and leaving it installed would render the previous game's counters over a
         // save that has no coop session in it.
         CoopSessionStatsIntel.clearSource();
+        CoopNexerelinOperationsIntel.clearSource();
+        coop.ui.CoopNexerelinCommandIntel.clearSource();
         // Same shape for the stall hook: with no pump there is nothing to route beforeGameSave to.
         CoopStallNotice.setActive(null);
     }
@@ -605,6 +637,7 @@ public class CoopModPlugin extends BaseModPlugin {
         x.alias("coopStats", CoopSessionStats.class);
         x.alias("coopStatsPlayer", CoopSessionStats.PlayerStats.class);
         x.alias("coopStatsLoss", CoopSessionStats.ShipLoss.class);
+        coop.fleet.CoopNativeFleetLoot.configureXStream(x);
     }
 
     /**
@@ -617,6 +650,10 @@ public class CoopModPlugin extends BaseModPlugin {
      */
     @Override
     public void beforeGameSave() {
+        coop.colony.CoopColonyCapacity.apply(Global.getSector(), 1);
+        coop.compat.CoopNexWorldgenProfile.publishCurrent();
+        coop.campaign.CoopHyperspaceWeatherSync.restoreNativePulses();
+        if (netPump != null) netPump.beforeMarketRestockSave();
         CoopFullFidelitySystemDriver.beginSave();
         CoopGuestSnapshotStore.writeIntoCurrentSector();
         // Phase 21: the tally goes in, the two intel pages come out. Both pages are transient by
@@ -625,7 +662,11 @@ public class CoopModPlugin extends BaseModPlugin {
         CoopSessionStatsStore.writeIntoCurrentSector();
         CoopSessionIntel.remove(Global.getSector());
         CoopSessionStatsIntel.remove(Global.getSector());
+        CoopNexerelinOperationsIntel.remove(Global.getSector());
+        coop.career.CoopCareerIntel.remove(Global.getSector());
+        coop.ui.CoopNexerelinCommandIntel.remove(Global.getSector());
         CoopOptionsPage.remove(Global.getSector());
+        coop.career.NativeDiktatOwnerTransfer.prepareNativeSave(Global.getSector());
         // Red-team B4: both roles announce the stall a save is about to cause, flushed inline, so
         // the partner's link-death rule does not read a guest's manual save as a dead link. Last,
         // because the two calls above are what make the save correct and this one is courtesy.
@@ -648,9 +689,13 @@ public class CoopModPlugin extends BaseModPlugin {
      */
     @Override
     public void onGameSaveFailed() {
+        coop.career.NativeDiktatOwnerTransfer.restoreNativeSaveAliases(Global.getSector());
+        if (netPump != null) netPump.afterMarketRestockSave();
         CoopFullFidelitySystemDriver.endSave();
         CoopSessionIntel.ensureRegistered(Global.getSector());
         CoopSessionStatsIntel.ensureRegistered(Global.getSector());
+        CoopNexerelinOperationsIntel.ensureRegistered(Global.getSector());
+        coop.ui.CoopNexerelinCommandIntel.ensureRegistered(Global.getSector());
         CoopOptionsPage.ensureRegistered(Global.getSector());
         CoopLog.warn(CoopModPlugin.class, "The game reported a failed save; the coop intel pages and"
                 + " the full-fidelity guest-system drive have been put back");
@@ -658,11 +703,15 @@ public class CoopModPlugin extends BaseModPlugin {
 
     @Override
     public void afterGameSave() {
+        coop.career.NativeDiktatOwnerTransfer.restoreNativeSaveAliases(Global.getSector());
+        if (netPump != null) netPump.afterMarketRestockSave();
         CoopFullFidelitySystemDriver.endSave();
         // Phase 21: put the transient pages back, before anything else. The save is written; from
         // here the player is back in the campaign and expects the intel screen intact.
         CoopSessionIntel.ensureRegistered(Global.getSector());
         CoopSessionStatsIntel.ensureRegistered(Global.getSector());
+        CoopNexerelinOperationsIntel.ensureRegistered(Global.getSector());
+        coop.ui.CoopNexerelinCommandIntel.ensureRegistered(Global.getSector());
         CoopOptionsPage.ensureRegistered(Global.getSector());
         // Phase 31: the row that lets the launcher name this save for a co-op invite. Here rather than
         // in beforeGameSave because the folder exists by now, and because a save that threw took

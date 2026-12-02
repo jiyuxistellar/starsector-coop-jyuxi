@@ -1,0 +1,14 @@
+package coop.combat;
+import org.junit.jupiter.api.Test;
+import static org.junit.jupiter.api.Assertions.*;
+class CoopD11AZMotionGuardTest {
+ static CoopCombatSnapshotBuffer.MotionSample sample(long tick,float x,long at){return CoopD11AYBaselineTest.sample(tick,x,100,at);}
+ @Test void appliesNewVelocityWithoutStaleStop(){var f=new CoopCombatEngineReplicaTest.Fixture();var m=new CoopCombatNativeRemoteMotion();var a=sample(1,0,1000);m.apply(f.ship,a,a.state(),1,1000);m.apply(f.ship,a,a.state(),1,1351);assertEquals(100,f.velocity.x);var b=sample(2,40,1400);m.apply(f.ship,b,b.state(),2,1400);assertEquals(100,f.velocity.x);assertTrue(f.location.x>0&&f.location.x<40);assertEquals(2,m.updates());}
+ @Test void staleGuardDoesNotRepeatedlyWrite(){var f=new CoopCombatEngineReplicaTest.Fixture();var m=new CoopCombatNativeRemoteMotion();var a=sample(1,0,1000);m.apply(f.ship,a,a.state(),1,1000);m.apply(f.ship,a,a.state(),1,1351);f.velocity.x=7;m.apply(f.ship,a,a.state(),1,1400);assertEquals(7,f.velocity.x);assertEquals(0,m.stops());}
+ @Test void oldRevisionCannotMoveTheShipBack(){var f=new CoopCombatEngineReplicaTest.Fixture();var m=new CoopCombatNativeRemoteMotion();var a=sample(2,40,1000);m.apply(f.ship,a,a.state(),2,1000);var b=sample(1,0,990);m.apply(f.ship,b,b.state(),1,1010);assertEquals(40,f.location.x);assertEquals(1,m.updates());}
+ @Test void nativeIntegrationSurvivesOneHundredRenderFrames(){var f=new CoopCombatEngineReplicaTest.Fixture();var m=new CoopCombatNativeRemoteMotion();var a=sample(1,0,1000);m.apply(f.ship,a,a.state(),1,1000);for(int i=1;i<=100;i++){f.location.x+=.1f;m.apply(f.ship,a,a.state(),1,1000+i);}assertEquals(10,f.location.x,.0001);assertEquals(1,m.updates());assertEquals(100,m.nativeFrames());}
+ @Test void turretRetainsHullRelativeDirectionAcrossAngleWrap(){assertEquals(15,CoopCombatNativeRemoteMotion.weaponAngle(5,350,0),.001);assertEquals(350,CoopCombatNativeRemoteMotion.weaponAngle(10,20,0),.001);}
+ @Test void freshPositionDiscontinuityDoesNotAccumulateOffsetDebt(){var f=new CoopCombatEngineReplicaTest.Fixture();var m=new CoopCombatNativeRemoteMotion();for(int i=1;i<=20;i++){var a=sample(i,i*1000,1000+i);m.apply(f.ship,a,a.state(),i,1000+i);assertEquals(i*1000,f.location.x);}assertEquals(20,m.updates());}
+ @Test void missingTimestampUsesSequenceGateWithoutStaleFreeze(){var f=new CoopCombatEngineReplicaTest.Fixture();var m=new CoopCombatNativeRemoteMotion();var a=sample(1,0,0);m.apply(f.ship,null,a.state(),1,1000);f.location.x=5;m.apply(f.ship,null,a.state(),1,2000);assertEquals(5,f.location.x);assertEquals(0,m.stops());}
+ @Test void ageAtBoundaryDoesNotStopNativeMotion(){var f=new CoopCombatEngineReplicaTest.Fixture();var m=new CoopCombatNativeRemoteMotion();var a=sample(1,0,1000);m.apply(f.ship,a,a.state(),1,1350);assertEquals(100,f.velocity.x);assertEquals(0,m.stops());}
+}

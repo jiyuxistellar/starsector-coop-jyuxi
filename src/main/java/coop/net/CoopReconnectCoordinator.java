@@ -147,6 +147,8 @@ public final class CoopReconnectCoordinator {
     private long graceStartedAtMillis;
     private long graceEndsAtMillis;
     private boolean resumeRequestSent;
+    private long resumeRetryAtMillis;
+    private static final long RESUME_RETRY_MILLIS = 1000L;
     private long expiredWindowMillis = -1L;
 
     /**
@@ -313,9 +315,19 @@ public final class CoopReconnectCoordinator {
         return state == State.GUEST_RECONNECTING && !resumeRequestSent;
     }
 
-    /** Marks the request as sent so the guest asks once per socket, not once per frame. */
+    /** Marks the initial request as sent on the current socket. */
     public void markResumeRequestSent() {
         resumeRequestSent = true;
+        resumeRetryAtMillis = Long.MAX_VALUE;
+    }
+
+    boolean resumeRequestDue(long nowMillis) {
+        return state == State.GUEST_RECONNECTING && (!resumeRequestSent || nowMillis >= resumeRetryAtMillis);
+    }
+
+    void markResumeRequestSent(long nowMillis) {
+        resumeRequestSent = true;
+        resumeRetryAtMillis = nowMillis + RESUME_RETRY_MILLIS;
     }
 
     /**

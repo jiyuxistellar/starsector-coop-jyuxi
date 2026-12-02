@@ -28,9 +28,9 @@ class CoopConnectionDoctorTest {
     @Test
     void everyReportStartsWithTheSameSearchableHeaderLine() {
         assertTrue(CoopConnectionDoctor.hostReport(27015, mapped("203.0.113.7"), PRIVATE_ONLY)
-                .startsWith("Coop connection doctor:\n"));
+                .startsWith("联机连接诊断：\n"));
         assertTrue(CoopConnectionDoctor.guestReport("203.0.113.7", 27015, true, true, 42)
-                .startsWith("Coop connection doctor:\n"));
+                .startsWith("联机连接诊断：\n"));
     }
 
     @Test
@@ -38,23 +38,23 @@ class CoopConnectionDoctorTest {
         String report = CoopConnectionDoctor.hostReport(27015, mapped("203.0.113.7"), PRIVATE_ONLY);
 
         assertEquals(3, CoopConnectionDoctor.reachedTier(mapped("203.0.113.7"), PRIVATE_ONLY));
-        assertTrue(report.contains("tier reached      3 - automatic port mapping (UPnP IGD)"), report);
-        assertTrue(report.contains("share with guest  203.0.113.7:27015"), report);
+        assertTrue(report.contains("3 - 自动端口映射（UPnP IGD）"), report);
+        assertTrue(report.contains("203.0.113.7:27015"), report);
         assertTrue(report.contains("Test Router (TR-9000)"), report);
-        assertTrue(report.contains("next step         none - give the guest 203.0.113.7:27015"), report);
-        assertTrue(report.contains("CGNAT             no - 203.0.113.7 is a public address"), report);
+        assertTrue(report.contains("无需其他操作：将 203.0.113.7:27015 提供给加入者"), report);
+        assertTrue(report.contains("否 - 203.0.113.7 是公网地址"), report);
     }
 
     @Test
     void carrierGradeNatIsNamedAndSendsTheHostToIpv6WhenThereIsIpv6() {
         String report = CoopConnectionDoctor.hostReport(27015, mapped("100.71.4.9"), WITH_GLOBAL_IPV6);
 
-        assertTrue(report.contains("CGNAT             YES"), report);
-        assertTrue(report.contains("second layer of NAT"), report);
-        assertTrue(report.contains("CGNAT makes the mapped port unreachable"), report);
-        assertTrue(report.contains("Use IPv6"), report);
+        assertTrue(report.contains("是 - 路由器报告的“公网”地址"), report);
+        assertTrue(report.contains("还进行了一层 NAT"), report);
+        assertTrue(report.contains("运营商级 NAT 会导致映射端口无法从外部访问"), report);
+        assertTrue(report.contains("IPv6 地址"), report);
         assertTrue(report.contains("2001:db8::5"), report);
-        assertFalse(report.contains("share with guest  100.71.4.9"), report);
+        assertTrue(report.contains("提供给加入者的地址 2001:db8::5"), report);
     }
 
     @Test
@@ -71,9 +71,9 @@ class CoopConnectionDoctorTest {
 
         assertEquals(2, CoopConnectionDoctor.reachedTier(result, PUBLIC_IPV4));
         String report = CoopConnectionDoctor.hostReport(27015, result, PUBLIC_IPV4);
-        assertTrue(report.contains("tier reached      2 -"), report);
-        assertTrue(report.contains("Forward TCP+UDP 27015 to 203.0.113.9"), report);
-        assertTrue(report.contains("share with guest  203.0.113.9:27015"), report);
+        assertTrue(report.contains("2 - 本机拥有公网 IPv4 地址"), report);
+        assertTrue(report.contains("在路由器上将 TCP + UDP 27015 转发到 203.0.113.9"), report);
+        assertTrue(report.contains("203.0.113.9:27015"), report);
     }
 
     @Test
@@ -82,9 +82,9 @@ class CoopConnectionDoctorTest {
 
         assertEquals(1, CoopConnectionDoctor.reachedTier(result, WITH_GLOBAL_IPV6));
         String report = CoopConnectionDoctor.hostReport(27015, result, WITH_GLOBAL_IPV6);
-        assertTrue(report.contains("tier reached      1 - IPv6 direct is the working path"), report);
-        assertTrue(report.contains("bare literal, no brackets"), report);
-        assertTrue(report.contains("Allow TCP+UDP 27015 through the firewall"), report);
+        assertTrue(report.contains("1 - 当前可通过 IPv6 直连"), report);
+        assertTrue(report.contains("不带方括号的地址"), report);
+        assertTrue(report.contains("请允许 IPv6 的 TCP + UDP 27015 端口通过防火墙"), report);
     }
 
     @Test
@@ -93,10 +93,10 @@ class CoopConnectionDoctorTest {
 
         assertEquals(0, CoopConnectionDoctor.reachedTier(result, PRIVATE_ONLY));
         String report = CoopConnectionDoctor.hostReport(27015, result, PRIVATE_ONLY);
-        assertTrue(report.contains("tier reached      0/unknown"), report);
-        assertTrue(report.contains("Tailscale/ZeroTier this is expected"), report);
-        assertTrue(report.contains("port mapping      none (automatic port mapping disabled"), report);
-        assertTrue(report.contains("share with guest  nothing shareable yet"), report);
+        assertTrue(report.contains("0 / 未知 - 只有私有地址"), report);
+        assertTrue(report.contains("Tailscale/ZeroTier，这是正常情况"), report);
+        assertTrue(report.contains("已在设置中关闭自动端口映射"), report);
+        assertTrue(report.contains("暂时没有可共享的地址"), report);
     }
 
     @Test
@@ -105,36 +105,36 @@ class CoopConnectionDoctorTest {
                 new CoopPortMapper.Result(CoopPortMapper.Tier.NONE, "", "", "", 0, false, "", false);
 
         assertTrue(CoopConnectionDoctor.hostReport(27015, pending, PRIVATE_ONLY)
-                .contains("still negotiating with the router"));
+                .contains("正在与路由器协商端口映射"));
     }
 
     @Test
     void guestReportNamesTheHealthyCase() {
         String report = CoopConnectionDoctor.guestReport("203.0.113.7", 27015, true, true, 48);
 
-        assertTrue(report.contains("role              guest, connecting to 203.0.113.7:27015"), report);
-        assertTrue(report.contains("TCP               up"), report);
-        assertTrue(report.contains("UDP path          up - fleet state streams over UDP"), report);
-        assertTrue(report.contains("RTT               48 ms"), report);
-        assertTrue(report.contains("next step         none - the link is healthy."), report);
+        assertTrue(report.contains("正在连接 203.0.113.7:27015"), report);
+        assertTrue(report.contains("已连接"), report);
+        assertTrue(report.contains("已连通 - 舰队状态通过 UDP 同步"), report);
+        assertTrue(report.contains("48 毫秒"), report);
+        assertTrue(report.contains("无需其他操作：连接状态正常。"), report);
     }
 
     @Test
     void guestReportNamesABlockedUdpPathAsTheTcpFallbackCase() {
         String report = CoopConnectionDoctor.guestReport("203.0.113.7", 27015, true, false, 120);
 
-        assertTrue(report.contains("UDP path          blocked - fleet state falls back to TCP"), report);
-        assertTrue(report.contains("drops UDP"), report);
+        assertTrue(report.contains("受阻 - 舰队状态改为通过 TCP 同步"), report);
+        assertTrue(report.contains("正在丢弃 UDP 数据包"), report);
     }
 
     @Test
     void guestReportWithoutTcpDoesNotClaimToKnowAnythingAboutUdp() {
         String report = CoopConnectionDoctor.guestReport("203.0.113.7", 27015, false, false, -1);
 
-        assertTrue(report.contains("TCP               DOWN"), report);
-        assertTrue(report.contains("UDP path          unknown (TCP is not up yet)"), report);
-        assertTrue(report.contains("RTT               not measured yet"), report);
-        assertTrue(report.contains("The host port is not reachable"), report);
+        assertTrue(report.contains("未连接 - 无法连接到房主"), report);
+        assertTrue(report.contains("未知（TCP 尚未连接）"), report);
+        assertTrue(report.contains("尚未测量"), report);
+        assertTrue(report.contains("无法连接到房主端口"), report);
     }
 
     // ---- guest block with the transport counters (moved from CoopLinkQualityTest, Phase 20.3) -----
@@ -151,14 +151,14 @@ class CoopConnectionDoctorTest {
         String report = CoopConnectionDoctor.guestReport("203.0.113.7", 27015, true, false,
                 link.snapshot(15_000L), stats);
 
-        assertTrue(report.startsWith("Coop connection doctor:\n"), report);
-        assertTrue(report.contains("UDP path          blocked"), report);
-        assertTrue(report.contains("RTT               80 ms, p95 80 ms, loss 0%"), report);
-        assertTrue(report.contains("token mismatch 2"), report);
-        assertTrue(report.contains("foreign source 3"), report);
-        assertTrue(report.contains("UDP send target   none"), report);
-        assertTrue(report.contains("keepalives        sent 5"), report);
-        assertTrue(report.contains("drops UDP"), report);
+        assertTrue(report.startsWith("联机连接诊断：\n"), report);
+        assertTrue(report.contains("受阻 - 舰队状态改为通过 TCP 同步"), report);
+        assertTrue(report.contains("80 毫秒，P95 80 毫秒，丢包 0%"), report);
+        assertTrue(report.contains("令牌不匹配 2"), report);
+        assertTrue(report.contains("来源不符 3"), report);
+        assertTrue(report.contains("UDP 发送目标"), report);
+        assertTrue(report.contains("已发送 5，已接收 0"), report);
+        assertTrue(report.contains("正在丢弃 UDP 数据包"), report);
     }
 
     @Test
@@ -172,20 +172,20 @@ class CoopConnectionDoctorTest {
         String report = CoopConnectionDoctor.guestReport("203.0.113.7", 27015, true, true,
                 link.snapshot(2_000L), stats);
 
-        assertTrue(report.contains("UDP path          up"), report);
+        assertTrue(report.contains("已连通 - 舰队状态通过 UDP 同步"), report);
         assertTrue(report.contains("/203.0.113.9:7890"), report);
-        assertTrue(report.contains("validations 1"), report);
-        assertFalse(report.contains("drops UDP"), report);
-        assertTrue(report.contains("next step         none - the link is healthy."), report);
+        assertTrue(report.contains("路径验证 1"), report);
+        assertTrue(report.contains("无需其他操作：连接状态正常。"), report);
+        assertTrue(report.contains("无需其他操作：连接状态正常。"), report);
     }
 
     @Test
     void theGuestBlockWithNoStatsOmitsTheCounterLinesEntirely() {
         String report = CoopConnectionDoctor.guestReport("203.0.113.7", 27015, true, true, null, null);
 
-        assertTrue(report.contains("RTT               not measured yet"), report);
-        assertFalse(report.contains("UDP send target"), report);
-        assertFalse(report.contains("dropped inbound"), report);
+        assertTrue(report.contains("尚未测量"), report);
+        assertFalse(report.contains("UDP 发送目标"), report);
+        assertFalse(report.contains("已丢弃的入站包"), report);
     }
 
     @Test

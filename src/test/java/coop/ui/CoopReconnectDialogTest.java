@@ -41,7 +41,7 @@ class CoopReconnectDialogTest {
         RecordingDialog dialog = new RecordingDialog();
         plugin.init(dialog.proxy());
 
-        assertEquals(List.of(CoopReconnectDialogPlugin.WAIT_MORE_OPTION_TEXT, "End session now"),
+        assertEquals(List.of(CoopReconnectDialogPlugin.WAIT_MORE_OPTION_TEXT, "立即结束联机"),
                 dialog.options.optionTexts(),
                 "waiting comes first; the destructive option must not be what the eye lands on");
         assertEquals(1, dialog.text.paragraphs.size(),
@@ -56,13 +56,13 @@ class CoopReconnectDialogTest {
 
         assertTrue(reconnect.hostWaiting(), "the window stays open");
         assertEquals(320, reconnect.remainingSeconds(now.get()));
-        assertEquals("Holding for 320 more seconds...", dialog.live.text(),
+        assertEquals("还将等待 320 秒……", dialog.live.text(),
                 "the countdown moves on the click, not a frame later");
         assertEquals(List.of(), dialog.text.replacements,
                 "and it moves by setText; a text-panel write once a second is what players saw"
                         + " as the whole dialog flashing");
         assertEquals(0, dialog.dismissCount, "waiting must not close the dialog");
-        assertEquals(List.of(CoopReconnectDialogPlugin.WAIT_MORE_OPTION_TEXT, "End session now"),
+        assertEquals(List.of(CoopReconnectDialogPlugin.WAIT_MORE_OPTION_TEXT, "立即结束联机"),
                 dialog.options.optionTexts(),
                 "both options must survive the press; an empty panel is the trapped-player bug");
         assertEquals(List.of(), ended);
@@ -86,7 +86,7 @@ class CoopReconnectDialogTest {
         RecordingDialog dialog = new RecordingDialog();
         plugin.init(dialog.proxy());
 
-        assertEquals(List.of(CoopReconnectDialogPlugin.WAIT_MORE_OPTION_TEXT, "Give up"),
+        assertEquals(List.of(CoopReconnectDialogPlugin.WAIT_MORE_OPTION_TEXT, "放弃重连"),
                 dialog.options.optionTexts());
 
         now.set(51_000L);
@@ -95,7 +95,7 @@ class CoopReconnectDialogTest {
 
         assertTrue(reconnect.guestReconnecting());
         assertEquals(310, reconnect.remainingSeconds(now.get()));
-        assertEquals("Retrying for 310 more seconds...", dialog.live.text());
+        assertEquals("还将重试 310 秒……", dialog.live.text());
         assertEquals(0, dialog.dismissCount);
     }
 
@@ -111,7 +111,7 @@ class CoopReconnectDialogTest {
 
         RecordingDialog dialog = new RecordingDialog();
         plugin.init(dialog.proxy());
-        plugin.optionSelected("End session now", dialog.options.dataFor("End session now"));
+        plugin.optionSelected("立即结束联机", dialog.options.dataFor("立即结束联机"));
 
         assertFalse(reconnect.active());
         assertEquals(1, dialog.dismissCount);
@@ -132,8 +132,8 @@ class CoopReconnectDialogTest {
         now.set(31_000L);
         plugin.advance(0.016f);
 
-        assertEquals("Holding for 30 more seconds...", dialog.live.text());
-        assertEquals(List.of("Holding for 30 more seconds..."), dialog.live.setTexts,
+        assertEquals("还将等待 30 秒……", dialog.live.text());
+        assertEquals(List.of("还将等待 30 秒……"), dialog.live.setTexts,
                 "one setText, on the second the number changed");
         assertEquals(1, dialog.text.paragraphs.size(),
                 "the text panel is written once, at init, and never again");

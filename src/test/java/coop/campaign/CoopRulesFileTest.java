@@ -1,5 +1,7 @@
 package coop.campaign;
 
+import com.fs.starfarer.api.campaign.rules.CommandPlugin;
+import org.json.JSONObject;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -12,6 +14,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -37,7 +40,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  */
 class CoopRulesFileTest {
 
-    private static final Path RULES = Path.of("data", "campaign", "rules.csv");
+    private static final Path INSTALL = Path.of(System.getProperty("coop.test.install", "."));
+    private static final Path RULES = INSTALL.resolve("data/campaign/rules.csv");
+    private static final Pattern COOP_COMMAND = Pattern.compile("^\\s*!?(Coop\\w+)(?:\\s|$)");
 
     /** Every academy root entry, mapped to vanilla conditions that must have survived the copy. */
     private static final Map<String, List<String>> ACADEMY_GATE = academyGate();
@@ -48,14 +53,6 @@ class CoopRulesFileTest {
      * them removes the whole branch on a guest; every other {@code cmsn_*} row is a
      * {@code DialogOptionSelected} on an option that is never shown.
      */
-    private static final Map<String, List<String>> COMMISSION_GATE = Map.of(
-            "cmsn_askForCommissionOpt",
-            List.of("$isPerson", "Commission personCanGiveCommission",
-                    "!Commission hasFactionCommission"),
-            "cmsn_resignCommissionOpt",
-            List.of("$isPerson", "Commission personCanGiveCommission",
-                    "Commission hasFactionCommission"));
-
     private static Map<String, List<String>> academyGate() {
         Map<String, List<String>> gate = new LinkedHashMap<>();
         gate.put("goToTheGABarEventOption",
@@ -91,6 +88,55 @@ class CoopRulesFileTest {
     }
 
     @Test
+    void everyCoopRuleCommandCanBeInstantiatedFromTheRegisteredPackages() throws Exception {
+        var settings = new JSONObject(Files.readString(INSTALL.resolve("data/config/settings.json")));
+        var additional = settings.optJSONArray("ruleCommandPackages");
+        var packages = new ArrayList<>(List.of(
+                "com.fs.starfarer.api.impl.campaign.rulecmd",
+                "com.fs.starfarer.api.impl.campaign.rulecmd.salvage",
+                "com.fs.starfarer.api.impl.campaign.rulecmd.newgame",
+                "com.fs.starfarer.api.impl.campaign.rulecmd.missions",
+                "com.fs.starfarer.api.impl.campaign.rulecmd.academy"));
+        if (additional != null) {
+            for (int index = 0; index < additional.length(); index++) packages.add(additional.getString(index));
+        }
+
+        var references = new LinkedHashMap<String, String>();
+        for (var row : rows()) {
+            for (var column : row.subList(2, 4)) {
+                for (var line : column.lines().toList()) {
+                    var command = COOP_COMMAND.matcher(line);
+                    if (command.find()) references.putIfAbsent(command.group(1), row.get(0));
+                }
+            }
+        }
+
+        assertTrue(references.size() > 1, "the shipped rules must reference Coop commands");
+        for (var reference : references.entrySet()) {
+            var matches = new ArrayList<Class<? extends CommandPlugin>>();
+            for (var prefix : packages) {
+                try {
+                    matches.add(Class.forName(prefix + "." + reference.getKey()).asSubclass(CommandPlugin.class));
+                } catch (ClassNotFoundException ignored) {
+                    // RC8 also proceeds to the next package for an absent command.
+                }
+            }
+            assertEquals(1, matches.size(), reference.getValue() + " references " + reference.getKey());
+            matches.get(0).getConstructor().newInstance();
+        }
+    }
+
+    @Test
+    void eventideReadbackWatchesTheNativeMarketReturnWithoutReplacingItsEffects() throws IOException {
+        var readback = rows().stream().filter(row -> row.get(0).equals("coopEventideDuelReadback")).findFirst().orElseThrow();
+        assertEquals("MarketPostOpen", readback.get(1));
+        assertTrue(readback.get(2).contains("$market.id == eventide"));
+        assertTrue(readback.get(2).contains("CoopSideStoryChoiceGuard COOP_EVENTIDE_MARKET_RETURN"));
+        assertEquals(List.of("", "", "", ""), readback.subList(3, 7));
+        assertTrue(rows().stream().noneMatch(row -> row.get(0).equals("soeFightWinPrevail") || row.get(0).equals("soeFightLoseLeave")));
+    }
+
+    @Test
     void noIdIsUsedTwice() throws IOException {
         Set<String> seen = new LinkedHashSet<>();
         List<String> duplicates = new ArrayList<>();
@@ -121,7 +167,14 @@ class CoopRulesFileTest {
      */
     @Test
     void bothCommissionOptionsAreGatedOnTheGuestFlag() throws IOException {
-        assertGated(COMMISSION_GATE);
+        var all=rows();
+        for(String option:List.of("cmsn_askCommission","cmsn_accept","cmsn_resignCommission","cmsn_resignConfirm")) {
+            assertTrue(all.stream().anyMatch(r->r.get(0).startsWith("coopGuestCommission")
+                    && r.get(1).equals("DialogOptionSelected") && r.get(2).contains("$option == "+option)
+                    && r.get(2).contains("$global.coopIsGuest score:1000000")));
+        }
+        assertTrue(all.stream().noneMatch(r->r.get(0).equals("cmsn_askForCommissionOpt")||r.get(0).equals("cmsn_resignCommissionOpt")),
+                "Nex native commission rules must not be overridden by Coop");
     }
 
     @Test
@@ -131,11 +184,9 @@ class CoopRulesFileTest {
             optionsById.put(row.get(0), row.get(5));
         }
         for (String optionId : CoopStoryChainGate.GUEST_GATED_OPTIONS) {
-            assertTrue(optionsById.values().stream().anyMatch(o -> o.contains(optionId + ":")),
-                    "the log names " + optionId + " but no replaced row offers it");
+            assertTrue(rows().stream().anyMatch(r->r.get(2).contains("$option == "+optionId)),
+                    "each hidden commission option also needs a selection-time guard");
         }
-        assertTrue(optionsById.get("cmsn_askForCommissionOpt").contains("cmsn_askCommission:"));
-        assertTrue(optionsById.get("cmsn_resignCommissionOpt").contains("cmsn_resignCommission:"));
     }
 
     private static void assertGated(Map<String, List<String>> gate) throws IOException {
@@ -194,6 +245,8 @@ class CoopRulesFileTest {
                 row.add(field.toString());
                 field.setLength(0);
             } else if (c == '\n') {
+                // RC8's CSV input ignores physically blank lines between rule groups.
+                if (row.isEmpty() && field.length() == 0) continue;
                 row.add(field.toString());
                 field.setLength(0);
                 rows.add(row);

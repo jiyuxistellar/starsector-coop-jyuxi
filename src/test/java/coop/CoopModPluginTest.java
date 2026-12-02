@@ -226,6 +226,26 @@ class CoopModPluginTest {
     }
 
     @Test
+    void replacingPumpPermanentlyClosesItsBattleRuntime() {
+        var settings = Global.getSettings();
+        try {
+            Global.setSettings(coop.testing.ApiProxies.whiteSettings());
+            var previous = new coop.net.CoopNetPump(
+                    new coop.testing.RecordingNetService(coop.net.CoopConnectionRole.HOST), () -> 1000L);
+            assertFalse(previous.isDone());
+            assertNotNull(coop.combat.CoopBattleBridge.active());
+
+            CoopModPlugin.tearDownPreviousPump(previous);
+            CoopModPlugin.tearDownPreviousPump(previous);
+
+            assertTrue(previous.isDone());
+            assertNull(coop.combat.CoopBattleBridge.active());
+        } finally {
+            Global.setSettings(settings);
+        }
+    }
+
+    @Test
     void theSessionStatsClassesAreAliasedSoARenameCannotBreakExistingSaves() {
         RecordingXStream x = new RecordingXStream();
 

@@ -1,5 +1,6 @@
 package coop.net;
 
+import coop.fleet.CoopPlayerFleetRelayCodec;
 import org.junit.jupiter.api.Test;
 
 import java.util.EnumSet;
@@ -37,21 +38,29 @@ class CoopMessageTypePolicyTest {
             CoopMessages.Type.SEED_LOCK_REQUEST, CoopMessages.Type.SEED_LOCK_ACK,
             CoopMessages.Type.SEED_LOCK_REJECT, CoopMessages.Type.TIME_SNAPSHOT,
             CoopMessages.Type.PAUSE_INTENT, CoopMessages.Type.FLEET_SNAPSHOT,
-            CoopMessages.Type.FLEET_ROSTER, CoopMessages.Type.INTERACTION_CLAIM,
+            CoopMessages.Type.PLAYER_FLEET_RELAY, CoopMessages.Type.FLEET_ROSTER, CoopMessages.Type.INTERACTION_CLAIM,
             CoopMessages.Type.INTERACTION_ACCEPT, CoopMessages.Type.INTERACTION_REJECT,
             CoopMessages.Type.INTERACTION_RELEASE, CoopMessages.Type.REP_DELTA,
             CoopMessages.Type.GUEST_REP_DELTA, CoopMessages.Type.PLAYER_REP_SNAPSHOT,
+            CoopMessages.Type.NEX_DIPLOMACY_SNAPSHOT, CoopMessages.Type.NEX_OPERATION_INTEL_SNAPSHOT,
+            CoopMessages.Type.NEX_GROUND_BATTLE_SNAPSHOT, CoopMessages.Type.NEX_COVERT_ACTION_SNAPSHOT,
+            CoopMessages.Type.NEX_COMMAND, CoopMessages.Type.CAREER,
             CoopMessages.Type.FACTION_REL_DELTA, CoopMessages.Type.MISSION_POOL_SNAPSHOT,
             CoopMessages.Type.MISSION_CLAIM_REQUEST, CoopMessages.Type.MISSION_CLAIM_ACCEPT,
             CoopMessages.Type.MISSION_CLAIM_REJECT, CoopMessages.Type.MARKET_OPEN,
             CoopMessages.Type.MARKET_SNAPSHOT, CoopMessages.Type.MARKET_TXN,
             CoopMessages.Type.WORLD_DELTA, CoopMessages.Type.RAID_RESULT,
             CoopMessages.Type.COLONY_FOUNDED, CoopMessages.Type.COLONY_ABANDONED,
-            CoopMessages.Type.COLONY_MGMT, CoopMessages.Type.COLONY_INCOME,
+            CoopMessages.Type.COLONY_MGMT, CoopMessages.Type.COLONY_GOVERNANCE, CoopMessages.Type.COLONY_INCOME,
             CoopMessages.Type.EXPEDITION_WARNING, CoopMessages.Type.ABILITY_ACTIVATE,
             CoopMessages.Type.ORBIT_SNAPSHOT, CoopMessages.Type.NPC_FLEET_SET,
             CoopMessages.Type.NPC_FLEET_MOTION, CoopMessages.Type.BASE_SET,
-            CoopMessages.Type.BATTLE_BEGIN, CoopMessages.Type.BATTLE_STATUS,
+            CoopMessages.Type.STATION_STATE, CoopMessages.Type.BATTLE_BEGIN, CoopMessages.Type.ENCOUNTER_CONTINUATION, CoopMessages.Type.DEPLOYMENT_POOL, CoopMessages.Type.DELEGATED_BATTLE, CoopMessages.Type.BATTLE_TRANSITION, CoopMessages.Type.BATTLE_ENTRY, CoopMessages.Type.REWARD_POOL,
+            CoopMessages.Type.BATTLE_STATUS, CoopMessages.Type.COMBAT_INPUT,
+            CoopMessages.Type.COMBAT_AUTHORITY_FRAME, CoopMessages.Type.FLEET_COMMAND_REQUEST,
+            CoopMessages.Type.FLEET_COMMAND_RESULT, CoopMessages.Type.COMBAT_ENTITY_ACK, CoopMessages.Type.COMBAT_ENTITY_REQUEST, CoopMessages.Type.COMBAT_SYNC, CoopMessages.Type.COMBAT_PAUSE,
+            CoopMessages.Type.BATTLE_INVITE_REQUEST, CoopMessages.Type.BATTLE_INVITE_DECLINE, CoopMessages.Type.COMBAT_VIDEO_CONTROL,
+            CoopMessages.Type.COMBAT_VIDEO_FRAME,
             CoopMessages.Type.BATTLE_END, CoopMessages.Type.BATTLE_RESULT,
             CoopMessages.Type.ENGAGE_GUEST, CoopMessages.Type.DIALOG_BEGIN,
             CoopMessages.Type.GUEST_SNAPSHOT, CoopMessages.Type.SAVE_CHECKPOINT,
@@ -66,7 +75,8 @@ class CoopMessageTypePolicyTest {
             CoopMessages.Type.OPTIONS_APPLIED, CoopMessages.Type.CREDITS_GRANT,
             CoopMessages.Type.RELIABLE_ACK, CoopMessages.Type.SAVE_CHECKPOINT_RESULT,
             CoopMessages.Type.SESSION_LEAVE, CoopMessages.Type.MARK,
-            CoopMessages.Type.ALLY_BATTLE_JOIN, CoopMessages.Type.ALLY_BATTLE_RESULT);
+            CoopMessages.Type.ALLY_BATTLE_JOIN, CoopMessages.Type.ALLY_BATTLE_RESULT,
+            CoopMessages.Type.HYPERSPACE_WEATHER);
 
     // ---- table: CoopNetService.coalesceKey(Message) ------------------------------------------
     // Whitelist of whole-state snapshots that may supersede a queued copy of themselves; every
@@ -74,9 +84,12 @@ class CoopMessageTypePolicyTest {
     // datagram's contents rather than its own type; a message built with an empty payload is an
     // unparseable wrapper and, per its javadoc, must key as null too.
     private static final EnumSet<CoopMessages.Type> COALESCED = EnumSet.of(
-            CoopMessages.Type.TIME_SNAPSHOT, CoopMessages.Type.NPC_FLEET_SET,
-            CoopMessages.Type.PLAYER_REP_SNAPSHOT, CoopMessages.Type.MISSION_POOL_SNAPSHOT,
-            CoopMessages.Type.LINK_STATUS);
+            CoopMessages.Type.HYPERSPACE_WEATHER, CoopMessages.Type.TIME_SNAPSHOT, CoopMessages.Type.NPC_FLEET_SET,
+            CoopMessages.Type.PLAYER_REP_SNAPSHOT, CoopMessages.Type.NEX_DIPLOMACY_SNAPSHOT,
+            CoopMessages.Type.NEX_OPERATION_INTEL_SNAPSHOT, CoopMessages.Type.NEX_GROUND_BATTLE_SNAPSHOT,
+            CoopMessages.Type.NEX_COVERT_ACTION_SNAPSHOT,
+            CoopMessages.Type.MISSION_POOL_SNAPSHOT,
+            CoopMessages.Type.LINK_STATUS, CoopMessages.Type.COMBAT_VIDEO_FRAME);
 
     // ---- table: CoopNetService.isConnectionScopedControl(Type) -------------------------------
     // The lobby round and the verdicts that end it: meaning is scoped to the TCP connection that
@@ -92,7 +105,12 @@ class CoopMessageTypePolicyTest {
             CoopMessages.Type.RELIABLE_ACK,
             // 0.1.1: same again. A leave queued onto a link that then died would, on the socket that
             // replaces it, end the very session the partner just came back to.
-            CoopMessages.Type.SESSION_LEAVE);
+            CoopMessages.Type.SESSION_LEAVE, CoopMessages.Type.STATION_STATE, CoopMessages.Type.ENCOUNTER_CONTINUATION, CoopMessages.Type.DEPLOYMENT_POOL, CoopMessages.Type.DELEGATED_BATTLE, CoopMessages.Type.BATTLE_TRANSITION,
+            CoopMessages.Type.BATTLE_ENTRY,
+            CoopMessages.Type.COMBAT_INPUT, CoopMessages.Type.COMBAT_AUTHORITY_FRAME,
+            CoopMessages.Type.FLEET_COMMAND_REQUEST, CoopMessages.Type.FLEET_COMMAND_RESULT,
+            CoopMessages.Type.COMBAT_ENTITY_ACK, CoopMessages.Type.COMBAT_ENTITY_REQUEST, CoopMessages.Type.COMBAT_SYNC, CoopMessages.Type.COMBAT_PAUSE, CoopMessages.Type.BATTLE_INVITE_REQUEST,
+            CoopMessages.Type.BATTLE_INVITE_DECLINE, CoopMessages.Type.COMBAT_VIDEO_CONTROL, CoopMessages.Type.COMBAT_VIDEO_FRAME);
 
     // ---- table: CoopNetService.isResumeVerdict(Type) ----------------------------------------
     // S4-I (2026-09-14). These three are queued ahead of held session traffic instead of at the tail,
@@ -109,7 +127,7 @@ class CoopMessageTypePolicyTest {
      * one, and they are rules about the <em>lobby vocabulary</em> - "a leftover copy answers a
      * question the new peer never asked, and it is pre-session control-plane chatter". Neither claim
      * is true of an acknowledgement or of a departure notice, which is why they are subtracted here
-     * rather than the rules being weakened for everybody.
+     * rather than the rules being weakened for everybody. BATTLE_TRANSITION is also connection-scoped, but it is a battle transition rather than lobby vocabulary.
      */
     private static final EnumSet<CoopMessages.Type> CONNECTION_SCOPED_LOBBY_VOCABULARY =
             lobbyVocabulary();
@@ -118,6 +136,24 @@ class CoopMessageTypePolicyTest {
         EnumSet<CoopMessages.Type> vocabulary = EnumSet.copyOf(CONNECTION_SCOPED_CONTROL);
         vocabulary.remove(CoopMessages.Type.RELIABLE_ACK);
         vocabulary.remove(CoopMessages.Type.SESSION_LEAVE);
+        vocabulary.remove(CoopMessages.Type.BATTLE_TRANSITION);
+        vocabulary.remove(CoopMessages.Type.BATTLE_ENTRY);
+        vocabulary.remove(CoopMessages.Type.STATION_STATE);
+        vocabulary.remove(CoopMessages.Type.ENCOUNTER_CONTINUATION);
+        vocabulary.remove(CoopMessages.Type.DEPLOYMENT_POOL);
+        vocabulary.remove(CoopMessages.Type.DELEGATED_BATTLE);
+        vocabulary.remove(CoopMessages.Type.COMBAT_INPUT);
+        vocabulary.remove(CoopMessages.Type.COMBAT_AUTHORITY_FRAME);
+        vocabulary.remove(CoopMessages.Type.FLEET_COMMAND_REQUEST);
+        vocabulary.remove(CoopMessages.Type.FLEET_COMMAND_RESULT);
+        vocabulary.remove(CoopMessages.Type.BATTLE_INVITE_REQUEST);
+        vocabulary.remove(CoopMessages.Type.BATTLE_INVITE_DECLINE);
+        vocabulary.remove(CoopMessages.Type.COMBAT_ENTITY_ACK);
+        vocabulary.remove(CoopMessages.Type.COMBAT_ENTITY_REQUEST);
+        vocabulary.remove(CoopMessages.Type.COMBAT_PAUSE);
+        vocabulary.remove(CoopMessages.Type.COMBAT_SYNC);
+        vocabulary.remove(CoopMessages.Type.COMBAT_VIDEO_CONTROL);
+        vocabulary.remove(CoopMessages.Type.COMBAT_VIDEO_FRAME);
         return vocabulary;
     }
 
@@ -130,7 +166,7 @@ class CoopMessageTypePolicyTest {
             CoopMessages.Type.WORLD_DELTA, CoopMessages.Type.RAID_RESULT,
             CoopMessages.Type.SHIP_LOST, CoopMessages.Type.COLONY_FOUNDED,
             CoopMessages.Type.COLONY_ABANDONED, CoopMessages.Type.COLONY_MGMT,
-            CoopMessages.Type.REP_DELTA, CoopMessages.Type.GUEST_REP_DELTA,
+            CoopMessages.Type.COLONY_GOVERNANCE, CoopMessages.Type.REP_DELTA, CoopMessages.Type.GUEST_REP_DELTA,
             CoopMessages.Type.FACTION_REL_DELTA,
             // A log marker: pressed once, sent once, and worthless if it reaches only one of
             // the two logs it exists to be greppable in.
@@ -158,11 +194,13 @@ class CoopMessageTypePolicyTest {
             CoopMessages.Type.MARKET_SNAPSHOT, CoopMessages.Type.MARKET_TXN,
             CoopMessages.Type.RAID_RESULT, CoopMessages.Type.SHIP_LOST,
             CoopMessages.Type.COLONY_FOUNDED, CoopMessages.Type.COLONY_ABANDONED,
-            CoopMessages.Type.COLONY_MGMT, CoopMessages.Type.COLONY_INCOME,
+            CoopMessages.Type.COLONY_MGMT, CoopMessages.Type.COLONY_GOVERNANCE, CoopMessages.Type.COLONY_INCOME,
             CoopMessages.Type.EXPEDITION_WARNING, CoopMessages.Type.MISSION_POOL_SNAPSHOT,
             CoopMessages.Type.MISSION_CLAIM_REQUEST, CoopMessages.Type.MISSION_CLAIM_ACCEPT,
             CoopMessages.Type.MISSION_CLAIM_REJECT, CoopMessages.Type.REP_DELTA,
             CoopMessages.Type.GUEST_REP_DELTA, CoopMessages.Type.PLAYER_REP_SNAPSHOT,
+            CoopMessages.Type.NEX_DIPLOMACY_SNAPSHOT, CoopMessages.Type.NEX_OPERATION_INTEL_SNAPSHOT,
+            CoopMessages.Type.NEX_GROUND_BATTLE_SNAPSHOT, CoopMessages.Type.NEX_COVERT_ACTION_SNAPSHOT,
             CoopMessages.Type.FACTION_REL_DELTA, CoopMessages.Type.ABILITY_ACTIVATE,
             CoopMessages.Type.BATTLE_BEGIN, CoopMessages.Type.BATTLE_STATUS,
             CoopMessages.Type.BATTLE_END, CoopMessages.Type.BATTLE_RESULT,
@@ -170,8 +208,8 @@ class CoopMessageTypePolicyTest {
             CoopMessages.Type.RESPAWN_PLAYER, CoopMessages.Type.STALL_NOTICE,
             CoopMessages.Type.ORBIT_SNAPSHOT, CoopMessages.Type.NPC_FLEET_SET,
             CoopMessages.Type.NPC_FLEET_MOTION, CoopMessages.Type.BASE_SET,
-            CoopMessages.Type.FLEET_SNAPSHOT, CoopMessages.Type.FLEET_ROSTER,
-            CoopMessages.Type.GUEST_SNAPSHOT, CoopMessages.Type.SESSION_STATS,
+            CoopMessages.Type.FLEET_SNAPSHOT, CoopMessages.Type.PLAYER_FLEET_RELAY,
+            CoopMessages.Type.FLEET_ROSTER, CoopMessages.Type.GUEST_SNAPSHOT, CoopMessages.Type.SESSION_STATS,
             CoopMessages.Type.STATE_DATAGRAM, CoopMessages.Type.TIME_SNAPSHOT,
             CoopMessages.Type.PAUSE_INTENT, CoopMessages.Type.OPTIONS_SNAPSHOT,
             CoopMessages.Type.OPTIONS_APPLIED,
@@ -217,8 +255,10 @@ class CoopMessageTypePolicyTest {
     private static final EnumSet<CoopMessages.Type> HIGH_FREQUENCY = EnumSet.of(
             CoopMessages.Type.PING, CoopMessages.Type.PONG, CoopMessages.Type.LINK_STATUS,
             CoopMessages.Type.STATE_DATAGRAM, CoopMessages.Type.TIME_SNAPSHOT,
-            CoopMessages.Type.FLEET_SNAPSHOT, CoopMessages.Type.NPC_FLEET_MOTION,
-            CoopMessages.Type.BATTLE_STATUS);
+            CoopMessages.Type.FLEET_SNAPSHOT, CoopMessages.Type.PLAYER_FLEET_RELAY,
+            CoopMessages.Type.NPC_FLEET_MOTION, CoopMessages.Type.BATTLE_STATUS,
+            CoopMessages.Type.COMBAT_INPUT, CoopMessages.Type.COMBAT_AUTHORITY_FRAME, CoopMessages.Type.COMBAT_ENTITY_ACK, CoopMessages.Type.COMBAT_ENTITY_REQUEST,
+            CoopMessages.Type.COMBAT_SYNC, CoopMessages.Type.COMBAT_VIDEO_CONTROL, CoopMessages.Type.COMBAT_VIDEO_FRAME);
 
     private static CoopMessages.Message message(CoopMessages.Type type) {
         return new CoopMessages.Message(type, "session-a", 1L, 0L, "{}");
@@ -250,6 +290,27 @@ class CoopMessageTypePolicyTest {
                 assertNull(key, type + " is not on the coalesce whitelist and should key null");
             }
         }
+    }
+
+    @Test
+    void relayedFleetFallbackStreamsCoalescePerOriginPlayer() {
+        String one = CoopMessages.datagram("session-token", "host-token",
+                CoopMessages.Type.PLAYER_FLEET_RELAY, 101L, 10_000L, 0,
+                CoopPlayerFleetRelayCodec.encode("guest-one", "opaque-tick-one"));
+        String two = CoopMessages.datagram("session-token", "host-token",
+                CoopMessages.Type.PLAYER_FLEET_RELAY, 102L, 10_100L, 0,
+                CoopPlayerFleetRelayCodec.encode("guest-two", "opaque-tick-two"));
+
+        String oneKey = CoopNetService.coalesceKey(
+                CoopMessages.stateDatagram("session-a", 1L, 10_000L, one));
+        String twoKey = CoopNetService.coalesceKey(
+                CoopMessages.stateDatagram("session-a", 2L, 10_100L, two));
+
+        assertNotNull(oneKey);
+        assertNotNull(twoKey);
+        assertFalse(oneKey.equals(twoKey), "one player's backlog must never supersede another player's relay");
+        assertTrue(oneKey.contains("guest-one"));
+        assertTrue(twoKey.contains("guest-two"));
     }
 
     @Test

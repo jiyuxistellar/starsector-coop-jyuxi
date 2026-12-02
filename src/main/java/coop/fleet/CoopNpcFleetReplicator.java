@@ -8,6 +8,7 @@ import com.fs.starfarer.api.campaign.rules.MemoryAPI;
 import org.lwjgl.util.vector.Vector2f;
 import coop.net.CoopMessages;
 import coop.net.CoopNetService;
+import coop.net.CoopMessageTransport;
 import coop.session.CoopSessionState;
 import coop.util.CoopDebug;
 import coop.util.CoopFrameProfiler;
@@ -50,6 +51,27 @@ import java.util.function.LongSupplier;
  * identically on the guest (the guest suppressor likewise preserves them).
  */
 public final class CoopNpcFleetReplicator {
+    private final CoopPlayerObserverCapture observerCapture = new CoopPlayerObserverCapture(
+            CoopGuestMirrorHandle::allCurrent, CoopGuestMirrorHandle::current,
+            coop.seed.CoopWorldIdentityRegistry::locationKey);
+    private final CoopNpcFleetSource fleetSource = createFleetSource();
+
+    /** Assembly boundary: the enumeration adapter depends on the discovery capability only. */
+    static CoopNpcFleetSource createFleetSource() {
+        return new CoopNpcFleetSource(new CoopNpcFleetSource.Discovery() {
+            @Override public List<LocationAPI> allLocations(SectorAPI sector) {
+                return CoopLocations.all(sector);
+            }
+            @Override public void forEachSpecial(SectorAPI sector, Consumer<CampaignFleetAPI> output) {
+                for (var fleet : coop.campaign.CoopExplorationDefenders.targets(sector))
+                    if (coop.campaign.CoopExplorationDefenders.active(fleet)) output.accept(fleet);
+                for (var fleet : coop.campaign.CoopHostBountySync.targets(sector)) output.accept(fleet);
+            }
+            @Override public boolean isMirror(CampaignFleetAPI fleet) {
+                return isCoopMirror(fleet) || coop.career.CoopGuestMilitaryBounty.previewFleet(fleet);
+            }
+        });
+    }
     // Public since Phase 30: the dormant agent bridge (coop.debug) is the second reader of these
     // memory tags — its fleets dump has to report a guest mirror's coopFleetId next to its engine id.
     public static final String PLAYER_MIRROR_TAG = CoopMirrorTags.PLAYER_MIRROR_TAG;
@@ -119,7 +141,7 @@ public final class CoopNpcFleetReplicator {
     private static final String SECTION_SEND_SET = "npc.sendSet";
     private static final String SECTION_SEND_MOTION = "npc.sendMotion";
 
-    private final CoopNetService service;
+    private final CoopMessageTransport service;
     private final CoopSessionState sessionState;
     private final LongSupplier clockMillis;
     /** Pump-owned (Phase 29 M1): outbound epoch + stream-time stamps for motion datagrams and sets. */
@@ -184,6 +206,12 @@ public final class CoopNpcFleetReplicator {
      *                        pump owns it, so it is now passed rather than defaulted.
      */
     public CoopNpcFleetReplicator(CoopNetService service, CoopSessionState sessionState,
+                                  LongSupplier clockMillis, coop.net.CoopStreamClock streamClock,
+                                  coop.net.CoopStateStreamSink stateStreamSink) {
+        this((CoopMessageTransport) service, sessionState, clockMillis, streamClock, stateStreamSink);
+    }
+
+    public CoopNpcFleetReplicator(CoopMessageTransport service, CoopSessionState sessionState,
                                   LongSupplier clockMillis, coop.net.CoopStreamClock streamClock,
                                   coop.net.CoopStateStreamSink stateStreamSink) {
         this.service = Objects.requireNonNull(service, "service");
@@ -359,8 +387,8 @@ public final class CoopNpcFleetReplicator {
         CampaignFleetAPI guestMirror = CoopGuestMirrorHandle.current();
         String hostPlayerLabel = CoopPresenceIndicator.presenceLabel(sessionState.localName());
         // 2026-09-13: inflate before capture, not after. See inflateForGuestIfNeeded.
-        List<CampaignFleetAPI> guestObservers =
-                guestMirror == null ? List.of() : List.of(guestMirror);
+        CoopPlayerObserverSnapshot observers = observerCapture.capture(sector);
+        List<CampaignFleetAPI> guestObservers = observers.remoteFleets();
         int[] inflationBudget = {MAX_GUEST_INFLATIONS_PER_SET};
         expireRadiusCache(now);
         forEachReplicatedFleet(sector, fleet -> {
@@ -370,8 +398,7 @@ public final class CoopNpcFleetReplicator {
         CoopNpcFleetSetSnapshot set = CoopNpcFleetSetSnapshot.create(fleets);
         // 2026-09-14 (S4-C remainder): the send decision is scoped to where the players are, not to
         // the whole sector. Same observer resolution the motion filter uses.
-        SetTriggers triggers = computeTriggers(fleets,
-                observerLocationIds(playerObservers(sector, guestMirror)));
+        SetTriggers triggers = computeTriggers(fleets, observers.locationIds());
         boolean structuralChanged = !triggers.nearHash().equals(lastNearHash);
         boolean softChanged = !triggers.softHash().equals(lastSoftHash);
         if (!shouldSendSet(structuralChanged, softChanged, now, nextSoftResendAtMillis)) {
@@ -470,14 +497,13 @@ public final class CoopNpcFleetReplicator {
     }
 
     private void sendMotion(SectorAPI sector, long now) {
-        // O(1) handle, not a sector scan: this runs at 10 Hz and wants the same fleet the presence
-        // pass already resolved (see CoopGuestMirrorHandle).
-        CampaignFleetAPI guestMirror = CoopGuestMirrorHandle.current();
-        List<CampaignFleetAPI> observers = playerObservers(sector, guestMirror);
+        // Capture the already-resolved live mirrors once; every remote seat defines an active area.
+        CoopPlayerObserverSnapshot observation = observerCapture.capture(sector);
+        List<CampaignFleetAPI> observers = observation.fleets();
         if (observers.isEmpty()) {
             return;
         }
-        Set<String> playerLocations = observerLocationIds(observers);
+        Set<String> playerLocations = observation.locationIds();
         if (playerLocations.isEmpty()) {
             return;
         }
@@ -485,9 +511,9 @@ public final class CoopNpcFleetReplicator {
         List<CoopNpcFleetMotion> motions = new ArrayList<>();
         LocationAPI hostLocation = hostCurrentLocation(sector);
         int[] filtered = new int[1];
-        forEachReplicatedFleet(sector, fleet -> {
-            LocationAPI loc = fleet.getContainingLocation();
-            if (loc == null || !playerLocations.contains(loc.getId())) {
+        fleetSource.forEachActive(sector, observation.locations(), fleet -> {
+            LocationAPI loc = safeContainingLocation(fleet);
+            if (loc == null || !playerLocations.contains(coop.seed.CoopWorldIdentityRegistry.locationKey(loc))) {
                 return;
             }
             if (!withinStreamRange(observers, fleet, loc)) {
@@ -495,7 +521,7 @@ public final class CoopNpcFleetReplicator {
                 return;
             }
             CoopNpcFleetMotionSmoother.Motion motion = replicatedMotion(fleet, loc, hostLocation);
-            motions.add(new CoopNpcFleetMotion(fleet.getId(), loc.getId(),
+            motions.add(new CoopNpcFleetMotion(safeId(fleet), coop.seed.CoopWorldIdentityRegistry.locationKey(loc),
                     motion.x(), motion.y(), motion.velocityX(), motion.velocityY(),
                     CoopSensorSync.capture(fleet)));
         });
@@ -525,7 +551,7 @@ public final class CoopNpcFleetReplicator {
     /**
      * Packs the tick's motion records into as many chunk datagrams as it takes for every
      * <em>composed</em> datagram — envelope, the redundant full section, and the delta section
-     * together — to stay within {@link CoopNetService#MAX_DATAGRAM_BYTES}.
+     * together — to stay within {@link CoopMessageTransport#MAX_DATAGRAM_BYTES}.
      *
      * <p>Fit is measured, not estimated ({@link CoopMessages#datagramBytes}): the budget exists to
      * keep a datagram inside one IP packet, and an estimate that is one byte optimistic fragments the
@@ -580,9 +606,9 @@ public final class CoopNpcFleetReplicator {
                 String fullRecord = CoopNpcFleetMotion.encodeRecord(motion, null);
                 int cost = 1 + CoopMessages.utf8Length(record);
                 int fullCost = 1 + CoopMessages.utf8Length(fullRecord);
-                boolean overNow = used + cost > CoopNetService.MAX_DATAGRAM_BYTES;
+                boolean overNow = used + cost > CoopMessageTransport.MAX_DATAGRAM_BYTES;
                 boolean overNextTick = overhead + (redundancyDepth + 1) * (fullForm + fullCost)
-                        > CoopNetService.MAX_DATAGRAM_BYTES;
+                        > CoopMessageTransport.MAX_DATAGRAM_BYTES;
                 if (!taken.isEmpty() && (overNow || overNextTick)) {
                     break;
                 }
@@ -592,7 +618,7 @@ public final class CoopNpcFleetReplicator {
                 fullForm += fullCost;
                 taken.add(motion);
                 index++;
-                if (used > CoopNetService.MAX_DATAGRAM_BYTES) {
+                if (used > CoopMessageTransport.MAX_DATAGRAM_BYTES) {
                     // A single record that does not fit on its own. Impossible with today's field
                     // set (a record is ~70 B), so this is a format change nobody sized — ship it and
                     // let the transport's own cap and the escalation path decide, but say so once.
@@ -648,7 +674,7 @@ public final class CoopNpcFleetReplicator {
         }
         oversizedRecordWarned = true;
         CoopLog.warn(CoopNpcFleetReplicator.class, "Coop a single NPC_FLEET_MOTION record composes to "
-                + bytes + " B, above the " + CoopNetService.MAX_DATAGRAM_BYTES
+                + bytes + " B, above the " + CoopMessageTransport.MAX_DATAGRAM_BYTES
                 + " B budget; it cannot be chunked further");
     }
 
@@ -672,7 +698,7 @@ public final class CoopNpcFleetReplicator {
         }
         for (CampaignFleetAPI observer : observers) {
             LocationAPI observerLoc = safeContainingLocation(observer);
-            if (observerLoc == null || !loc.getId().equals(observerLoc.getId())) {
+            if (observerLoc == null || loc != observerLoc) {
                 continue;
             }
             Vector2f eye = safeLocation(observer);
@@ -833,16 +859,27 @@ public final class CoopNpcFleetReplicator {
         return hasInflater && !alreadyInflated && remainingBudget > 0;
     }
 
+    /** Capture the exact native target even if the next background roster broadcast is not due. */
+    public CoopNpcFleetSnapshot captureBattleTarget(CampaignFleetAPI fleet) {
+        SectorAPI sector = com.fs.starfarer.api.Global.getSector();
+        return toSnapshot(fleet, hostCurrentLocation(sector), sector.getPlayerFleet(),
+                CoopGuestMirrorHandle.current(), CoopPresenceIndicator.presenceLabel(sessionState.localName()));
+    }
+
     private CoopNpcFleetSnapshot toSnapshot(CampaignFleetAPI fleet, LocationAPI hostLocation,
                                             CampaignFleetAPI hostPlayerFleet,
                                             CampaignFleetAPI guestMirror, String hostPlayerLabel) {
-        LocationAPI loc = fleet.getContainingLocation();
+        LocationAPI loc = safeContainingLocation(fleet);
         CoopNpcFleetMotionSmoother.Motion motion = replicatedMotion(fleet, loc, hostLocation);
+        String faction = factionId(fleet);
+        var members = CoopFleetSnapshotFactory.captureMembersWithoutOfficers(fleet);
+        boolean ziggurat = coop.career.CoopZigguratEncounter.isNativeBoss(fleet);
+        var loot = ziggurat ? null : CoopNativeFleetLoot.capture(fleet, faction, members);
         return CoopNpcFleetSnapshot.create(
-                fleet.getId(),
-                factionId(fleet),
+                safeId(fleet),
+                faction,
                 fleet.getName() == null ? "" : fleet.getName(),
-                loc == null ? "" : loc.getId(),
+                coop.seed.CoopWorldIdentityRegistry.locationKey(loc),
                 motion.x(), motion.y(),
                 motion.velocityX(), motion.velocityY(),
                 transponderOn(fleet),
@@ -851,7 +888,8 @@ public final class CoopNpcFleetReplicator {
                 // fleet"). Stubbed "" from Phase 9 until 2026-08-20 — the guest mirror has no AI
                 // state to derive it from, so it has to ride the wire.
                 CoopNpcActionTextCapture.capture(fleet, hostPlayerFleet, guestMirror, hostPlayerLabel),
-                CoopFleetSnapshotFactory.captureMembersWithoutOfficers(fleet));
+                members, ziggurat,
+                loot == null ? CoopSeededMobileRemnant.capture(fleet, faction) : loot.remnantSeed(), loot);
     }
 
     /**
@@ -892,7 +930,7 @@ public final class CoopNpcFleetReplicator {
      */
     private CoopNpcFleetMotionSmoother.Motion replicatedMotion(CampaignFleetAPI fleet, LocationAPI loc,
                                                                LocationAPI hostLocation) {
-        Vector2f pos = fleet.getLocation();
+        Vector2f pos = safeLocation(fleet);
         Vector2f vel = fleet.getVelocity();
         float x = pos == null ? 0f : pos.x;
         float y = pos == null ? 0f : pos.y;
@@ -902,7 +940,7 @@ public final class CoopNpcFleetReplicator {
             return new CoopNpcFleetMotionSmoother.Motion(x, y, vx, vy);
         }
         try {
-            return motionSmoother.smooth(fleet.getId(), loc.getId(), x, y, vx, vy,
+            return motionSmoother.smooth(fleet.getId(), coop.seed.CoopWorldIdentityRegistry.locationKey(loc), x, y, vx, vy,
                     motionSampleClockMillis());
         } catch (RuntimeException | LinkageError ex) {
             return new CoopNpcFleetMotionSmoother.Motion(x, y, vx, vy);
@@ -912,7 +950,7 @@ public final class CoopNpcFleetReplicator {
     /** True while {@link CoopFullFidelitySystemDriver} is advancing this location at the real rate. */
     private static boolean isFullFidelityDriven(LocationAPI loc) {
         String driven = CoopFullFidelitySystemDriver.drivenLocationId();
-        return !driven.isEmpty() && driven.equals(loc.getId());
+        return !driven.isEmpty() && driven.equals(coop.seed.CoopWorldIdentityRegistry.locationKey(loc));
     }
 
     private static LocationAPI hostCurrentLocation(SectorAPI sector) {
@@ -923,43 +961,10 @@ public final class CoopNpcFleetReplicator {
         }
     }
 
-    /**
-     * The two fleets that define "where a player is": the host's own fleet and the Phase 8 guest
-     * mirror. Since Phase 20 M4 the motion filter needs the fleets themselves, not just their
-     * location ids — the streaming radius is derived per (observer, target) pair from the engine's
-     * detection math.
-     */
-    private static List<CampaignFleetAPI> playerObservers(SectorAPI sector,
-                                                          CampaignFleetAPI guestMirror) {
-        List<CampaignFleetAPI> observers = new ArrayList<>(2);
-        try {
-            CampaignFleetAPI player = sector.getPlayerFleet();
-            if (player != null) {
-                observers.add(player);
-            }
-        } catch (RuntimeException | LinkageError ignored) {
-            // best-effort
-        }
-        if (guestMirror != null) {
-            observers.add(guestMirror);
-        }
-        return observers;
-    }
-
-    private static Set<String> observerLocationIds(List<CampaignFleetAPI> observers) {
-        Set<String> ids = new HashSet<>();
-        for (CampaignFleetAPI observer : observers) {
-            LocationAPI loc = safeContainingLocation(observer);
-            if (loc != null) {
-                ids.add(loc.getId());
-            }
-        }
-        return ids;
-    }
-
     private static LocationAPI safeContainingLocation(CampaignFleetAPI fleet) {
         try {
-            return fleet.getContainingLocation();
+            var origin=coop.campaign.CoopExplorationDefenders.origin(fleet);
+            return fleet.getContainingLocation()!=null?fleet.getContainingLocation():origin==null?null:origin.getContainingLocation();
         } catch (RuntimeException | LinkageError ex) {
             return null;
         }
@@ -967,7 +972,8 @@ public final class CoopNpcFleetReplicator {
 
     private static Vector2f safeLocation(CampaignFleetAPI fleet) {
         try {
-            return fleet.getLocation();
+            var origin=coop.campaign.CoopExplorationDefenders.origin(fleet);
+            return fleet.getContainingLocation()!=null||origin==null?fleet.getLocation():origin.getLocation();
         } catch (RuntimeException | LinkageError ex) {
             return null;
         }
@@ -975,6 +981,8 @@ public final class CoopNpcFleetReplicator {
 
     private static String safeId(CampaignFleetAPI fleet) {
         try {
+            String defender=coop.campaign.CoopExplorationDefenders.id(fleet);
+            if(!defender.isBlank())return defender;
             String id = fleet.getId();
             return id == null ? "" : id;
         } catch (RuntimeException | LinkageError ex) {
@@ -984,18 +992,7 @@ public final class CoopNpcFleetReplicator {
 
     /** Iterates every real NPC fleet: not the local player, not a coop mirror, not a station. */
     private void forEachReplicatedFleet(SectorAPI sector, Consumer<CampaignFleetAPI> consumer) {
-        CampaignFleetAPI player = sector.getPlayerFleet();
-        CoopLocations.forEach(sector, loc -> {
-            for (CampaignFleetAPI fleet : loc.getFleets()) {
-                if (fleet == null || fleet == player) {
-                    continue;
-                }
-                if (isCoopMirror(fleet) || fleet.isStationMode()) {
-                    continue;
-                }
-                consumer.accept(fleet);
-            }
-        });
+        fleetSource.forEachAll(sector, consumer);
     }
 
     private static boolean isCoopMirror(CampaignFleetAPI fleet) {

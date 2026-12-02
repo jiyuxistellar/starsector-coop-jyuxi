@@ -41,6 +41,34 @@ class CoopBattleResultReconcilerEngineFleetsTest {
         assertEquals(List.of("fleet-a"), world.despawned);
     }
 
+    @Test
+    void delegatedSurvivorIdentityKeepsTheEscortInsteadOfTheIdenticalVariantFlagship() {
+        var world = new World("bounty-fleet");
+        var flagship = member("wanted", "wolf_Assault", "wolf_Assault", "wolf_Hull");
+        var escort = member("escort", "wolf_Assault", "wolf_Assault", "wolf_Hull");
+        world.members = new ArrayList<>(List.of(flagship, escort));
+        var reconcile = new CoopBattleResultReconciler(world.engineFleets());
+        var wrong = new CoopFleetSnapshot.Member("foreign", "wolf", "wolf_Assault", "Ship", "", .25f, .2f);
+        var survived = new CoopFleetSnapshot.Member("escort", "wolf", "wolf_Assault", "Ship", "", .5f, .4f);
+
+        assertFalse(reconcile.apply(exactResult(wrong)));
+        assertEquals(List.of(flagship, escort), world.members);
+
+        var outcome = exactResult(survived);
+        var decoded = CoopBattleResult.decode(outcome.battleId(), outcome.engagingPlayerId(), outcome.outcome(),
+                outcome.engagingFleetSize(), outcome.encodeBody());
+        assertTrue(decoded.survivingFleets().get(0).hostMemberIds());
+        assertTrue(reconcile.apply(decoded));
+        assertEquals(List.of(escort), world.members);
+        assertFalse(reconcile.apply(decoded));
+        assertEquals(List.of(escort), world.members);
+    }
+
+    private static CoopBattleResult exactResult(CoopFleetSnapshot.Member member) {
+        return new CoopBattleResult("round", "authority", "WIN", 2, List.of(), List.of(
+                new CoopBattleResult.SurvivingFleet("bounty-fleet", List.of(member), true)));
+    }
+
     // ---- S5-B: a battle result may never reach the local player's own fleet -----------------------
 
     /**
@@ -250,6 +278,10 @@ class CoopBattleResultReconcilerEngineFleetsTest {
     }
 
     private static FleetMemberAPI member(String hullVariantId, String originalVariant, String specId) {
+        return member("", hullVariantId, originalVariant, specId);
+    }
+
+    private static FleetMemberAPI member(String memberId, String hullVariantId, String originalVariant, String specId) {
         Object variant = Proxy.newProxyInstance(
                 ShipVariantAPI.class.getClassLoader(),
                 new Class<?>[]{ShipVariantAPI.class},
@@ -266,6 +298,7 @@ class CoopBattleResultReconcilerEngineFleetsTest {
                 new Class<?>[]{FleetMemberAPI.class},
                 (proxy, method, args) -> switch (method.getName()) {
                     case "getVariant" -> variant;
+                    case "getId" -> memberId;
                     case "getSpecId" -> specId;
                     case "hashCode" -> System.identityHashCode(proxy);
                     case "equals" -> proxy == args[0];
@@ -298,6 +331,7 @@ class CoopBattleResultReconcilerEngineFleetsTest {
         private final List<CampaignFleetAPI> fleets = new ArrayList<>();
         private final List<String> alive = new ArrayList<>();
         private final LocationAPI location;
+        private List<FleetMemberAPI> members;
         /** When set, {@code despawn()} throws the way a hostile engine state would. */
         private boolean failDespawn;
         /** When set, the sector reports the fleet with this id as the local player's own fleet. */
@@ -340,7 +374,12 @@ class CoopBattleResultReconcilerEngineFleetsTest {
                         }
                         case "getFleetData" -> {
                             fleetDataReads.incrementAndGet();
-                            yield null;
+                            yield members==null?null:CoopCombatEngineReplicaTest.api(
+                                    com.fs.starfarer.api.campaign.FleetDataAPI.class, (methodName, values) -> {
+                                        if (methodName.equals("getMembersListCopy")) return new ArrayList<>(members);
+                                        if (methodName.equals("removeFleetMember")) members.remove(values[0]);
+                                        return null;
+                                    });
                         }
                         case "toString" -> "Fleet[" + id + "]";
                         case "hashCode" -> System.identityHashCode(proxy);

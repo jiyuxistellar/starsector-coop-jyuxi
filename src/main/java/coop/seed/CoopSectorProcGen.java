@@ -5,15 +5,33 @@ import com.fs.starfarer.api.campaign.SectorAPI;
 import com.fs.starfarer.api.campaign.SectorGenProgress;
 import com.fs.starfarer.api.characters.CharacterCreationData;
 import com.fs.starfarer.api.impl.campaign.procgen.SectorProcGen;
+import com.fs.starfarer.api.impl.campaign.procgen.StarSystemGenerator;
+import com.fs.starfarer.api.util.Misc;
+import coop.rng.CoopRandom;
 import coop.net.CoopNetStartupConfig;
 import coop.util.CoopLog;
 
+import java.util.Random;
+import java.util.function.Consumer;
+
 public class CoopSectorProcGen extends SectorProcGen {
+
+    /**
+     * The shared engine RNG is normally rebound at application load, but other scripts may consume
+     * it before the player starts a new game. Reinstall the seed-derived stream at the procgen
+     * boundary so that unrelated menu/startup RNG consumption cannot shift generated system IDs.
+     * Package-private sink allows the boundary behaviour to be tested without initializing the
+     * engine's Global/Misc singletons in a unit test.
+     */
+    static Consumer<Random> miscRandomSink = random -> Misc.random = random;
+    /** The vanilla sector generator uses this RNG for star-system placement and generation. */
+    static Consumer<Random> starSystemRandomSink = random -> StarSystemGenerator.random = random;
 
     @Override
     public void prepare(CharacterCreationData data) {
         logInvocation("prepare", data);
         applyCoopSeedIfPresent(data);
+        reseedProcgenRandom("prepare");
         super.prepare(data);
     }
 
@@ -21,8 +39,70 @@ public class CoopSectorProcGen extends SectorProcGen {
     public void generate(CharacterCreationData data, SectorGenProgress progress) {
         logInvocation("generate", data);
         applyCoopSeedIfPresent(data);
+        // Do this immediately before the engine generates the actual sector. The earlier
+        // application-load rebind is not sufficient: startup scripts and menu activity share
+        // Misc.random and can advance it by a different number of draws on the two clients.
+        reseedProcgenRandom("generate");
         super.generate(data, progress);
         forceCoopSeedOntoSector();
+    }
+
+    static void reseedProcgenRandom(String stage) {
+        if (!CoopRandom.isCoopSession()) {
+            return;
+        }
+        String seedString = CoopRandom.sessionSeedString();
+        // Reset each stream independently. A failure to replace Misc.random must not prevent the
+        // vanilla SectorProcGen stream, StarSystemGenerator.random, from being reseeded (or vice
+        // versa). The seed-lock fingerprint remains the final guard if either reset still fails.
+        Throwable miscFailure = null;
+        Throwable starSystemFailure = null;
+        try {
+            miscRandomSink.accept(CoopRandom.ofOrDefault("Misc.random"));
+        } catch (RuntimeException | LinkageError ex) {
+            miscFailure = ex;
+        }
+        try {
+            starSystemRandomSink.accept(CoopRandom.ofOrDefault("StarSystemGenerator.random"));
+        } catch (RuntimeException | LinkageError ex) {
+            starSystemFailure = ex;
+        }
+
+        String miscStatus = miscFailure == null ? "seeded" : "failed";
+        String starSystemStatus = starSystemFailure == null ? "seeded" : "failed";
+        // These probes are generated from fresh topic streams and do not consume either installed
+        // engine RNG. They let two real-client logs prove that both clients derived the same RNG
+        // inputs at both procgen boundaries, which the old generic "seeded" status could not show.
+        String miscProbe = randomProbe("Misc.random");
+        String starSystemProbe = randomProbe("StarSystemGenerator.random");
+        if (miscFailure == null && starSystemFailure == null) {
+            CoopLog.info(CoopSectorProcGen.class,
+                    "Coop reset shared RNGs at sector procgen boundary"
+                            + " stage=" + stage + " seedString=" + seedString
+                            + " miscRandom=seeded miscRngProbe=" + miscProbe
+                            + " starSystemRandom=seeded starSystemRngProbe=" + starSystemProbe);
+            return;
+        }
+
+        Throwable cause = miscFailure != null ? miscFailure : starSystemFailure;
+        if (miscFailure != null && starSystemFailure != null && starSystemFailure != miscFailure) {
+            cause.addSuppressed(starSystemFailure);
+        }
+        CoopLog.warn(CoopSectorProcGen.class,
+                "Could not reset shared RNGs at sector procgen boundary"
+                        + " stage=" + stage
+                        + " miscRandom=" + miscStatus + " miscRngProbe=" + miscProbe
+                        + " starSystemRandom=" + starSystemStatus + " starSystemRngProbe=" + starSystemProbe
+                        + "; sector generation may still diverge", cause);
+    }
+
+    private static String randomProbe(String topic) {
+        try {
+            Random probe = CoopRandom.ofOrDefault(topic);
+            return String.format("%016x-%016x", probe.nextLong(), probe.nextLong());
+        } catch (RuntimeException | LinkageError ex) {
+            return "unavailable";
+        }
     }
 
     private static void forceCoopSeedOntoSector() {

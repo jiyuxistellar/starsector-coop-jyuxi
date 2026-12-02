@@ -1,0 +1,138 @@
+{
+  "native_base": {
+    "cargo": 4970.0,
+    "fuel": 6010.0,
+    "crew": 7190.0
+  },
+  "native_logistics_additions": {
+    "cargo": 900,
+    "fuel": 900
+  },
+  "requested": {
+    "cargo_supplies": 5870,
+    "fuel": 6910,
+    "crew": 7190
+  },
+  "ships": [
+    {
+      "variant": "coop_perf_ziggurat_ready",
+      "hull": "ziggurat",
+      "base": "ziggurat",
+      "cargo": 200.0,
+      "fuel": 500.0,
+      "maxCrew": 400.0
+    },
+    {
+      "variant": "coop_perf_falcon_ready",
+      "hull": "falcon",
+      "base": "falcon",
+      "cargo": 120.0,
+      "fuel": 100.0,
+      "maxCrew": 180.0
+    },
+    {
+      "variant": "coop_perf_colossus3_ready",
+      "hull": "colossus3",
+      "base": "colossus3",
+      "cargo": 300.0,
+      "fuel": 60.0,
+      "maxCrew": 160.0
+    },
+    {
+      "variant": "coop_perf_prometheus_ready",
+      "hull": "prometheus",
+      "base": "prometheus",
+      "cargo": 200.0,
+      "fuel": 3000.0,
+      "maxCrew": 100.0
+    },
+    {
+      "variant": "coop_perf_eagle_ready",
+      "hull": "eagle",
+      "base": "eagle",
+      "cargo": 150.0,
+      "fuel": 100.0,
+      "maxCrew": 250.0
+    },
+    {
+      "variant": "coop_perf_dominator_assault_ready",
+      "hull": "dominator",
+      "base": "dominator",
+      "cargo": 150.0,
+      "fuel": 150.0,
+      "maxCrew": 300.0
+    },
+    {
+      "variant": "coop_perf_atlas_ready",
+      "hull": "atlas",
+      "base": "atlas",
+      "cargo": 2000.0,
+      "fuel": 400.0,
+      "maxCrew": 100.0
+    },
+    {
+      "variant": "coop_perf_dominator_support_ready",
+      "hull": "dominator",
+      "base": "dominator",
+      "cargo": 150.0,
+      "fuel": 150.0,
+      "maxCrew": 300.0
+    },
+    {
+      "variant": "coop_perf_executor_ready",
+      "hull": "executor",
+      "base": "pegasus",
+      "cargo": 400.0,
+      "fuel": 300.0,
+      "maxCrew": 600.0
+    },
+    {
+      "variant": "coop_perf_eagle_ready",
+      "hull": "eagle",
+      "base": "eagle",
+      "cargo": 150.0,
+      "fuel": 100.0,
+      "maxCrew": 250.0
+    },
+    {
+      "variant": "coop_perf_eagle_ready",
+      "hull": "eagle",
+      "base": "eagle",
+      "cargo": 150.0,
+      "fuel": 100.0,
+      "maxCrew": 250.0
+    },
+    {
+      "variant": "coop_perf_dominator_xiv_ready",
+      "hull": "dominator_xiv",
+      "base": "dominator",
+      "cargo": 150.0,
+      "fuel": 150.0,
+      "maxCrew": 300.0
+    },
+    {
+      "variant": "coop_perf_onslaught_ready",
+      "hull": "onslaught",
+      "base": "onslaught",
+      "cargo": 300.0,
+      "fuel": 400.0,
+      "maxCrew": 1500.0
+    },
+    {
+      "variant": "coop_perf_legion_ready",
+      "hull": "legion",
+      "base": "legion",
+      "cargo": 300.0,
+      "fuel": 300.0,
+      "maxCrew": 1500.0
+    },
+    {
+      "variant": "coop_perf_astral_ready",
+      "hull": "astral",
+      "base": "astral",
+      "cargo": 250.0,
+      "fuel": 200.0,
+      "maxCrew": 1000.0
+    }
+  ]
+}

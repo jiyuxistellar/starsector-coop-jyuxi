@@ -82,7 +82,7 @@ class CoopBugReportTest {
         CoopBugReport.Result result = write(true);
 
         assertTrue(result.zip().isFile(), "the zip was not written");
-        assertEquals("coop-report-host-" + stamp() + ".zip", result.zip().getName());
+        assertTrue(result.zip().getName().matches("H-host_" + stamp() + "_vunknown_[a-f0-9]{12}\\.zip"), result.zip().getName());
         List<String> entries = entries(result.zip());
         assertTrue(entries.contains("report.txt"), entries.toString());
         assertTrue(entries.contains("starsector-core/starsector.log"), entries.toString());
@@ -119,8 +119,66 @@ class CoopBugReportTest {
     void theGuestRoleGoesInTheFileNameAndTheReport() throws IOException {
         CoopBugReport.Result result = CoopBugReport.write(layout, "Guest", false, out, () -> NOW);
 
-        assertEquals("coop-report-guest-" + stamp() + ".zip", result.zip().getName());
+        assertTrue(result.zip().getName().matches("G-guest_" + stamp() + "_vunknown_[a-f0-9]{12}\\.zip"), result.zip().getName());
         assertTrue(roleLine(entryText(result.zip(), "report.txt")).endsWith("guest"));
+    }
+
+    @Test
+    void reportFilenameUsesTheInstalledJarVersionAndPreservesCopiesAtTheSameInstant() throws Exception {
+        java.util.jar.Manifest manifest = new java.util.jar.Manifest();
+        manifest.getMainAttributes().putValue("Manifest-Version", "1.0");
+        manifest.getMainAttributes().putValue("Implementation-Version", "0.2.70");
+        Files.createDirectories(layout.coopJar().toPath().getParent());
+        try (var jar = new java.util.jar.JarOutputStream(Files.newOutputStream(layout.coopJar().toPath()), manifest)) { }
+        CoopBugReport.Result first = write(false);
+        byte[] original = Files.readAllBytes(first.zip().toPath());
+        CoopBugReport.Result second = write(false);
+        assertTrue(first.zip().getName().matches("H-host_" + stamp() + "_v0\\.2\\.70_[a-f0-9]{12}\\.zip"));
+        org.junit.jupiter.api.Assertions.assertNotEquals(first.zip(), second.zip());
+        org.junit.jupiter.api.Assertions.assertArrayEquals(original, Files.readAllBytes(first.zip().toPath()));
+        assertTrue(entryText(second.zip(), "report.txt").contains("0.2.70"));
+        assertEquals("0.1.0", new org.json.JSONObject(Files.readString(layout.modInfo().toPath())).getString("version"));
+    }
+
+    @Test
+    void malformedRoleIsExplicitlyUnknownInsteadOfBecomingAHostOrPath() throws IOException {
+        CoopBugReport.Result result = CoopBugReport.write(layout, "host/../../guest", false, out, () -> NOW);
+        assertTrue(result.zip().getName().startsWith("U-unknown_"));
+        assertEquals(out.getCanonicalFile(), result.zip().getParentFile().getCanonicalFile());
+        String report = entryText(result.zip(), "report.txt");
+        assertTrue(roleLine(report).endsWith("unknown"));
+        assertTrue(report.contains("launcher selection (not a verified live game session)"));
+        assertFalse(report.contains("host/../../guest"));
+    }
+
+    @Test void dedicatedPerformanceCurrentPreviousAreIncludedAndSymlinksAreOmitted() throws Exception {
+        Path current=layout.starsectorCore().toPath().resolve("coop-performance.log"),prior=current.resolveSibling("coop-performance.log.1");
+        Files.writeString(current,"UTC SESSION=one\nSTAGE kept\n");Files.writeString(prior,"UTC SESSION=previous\nSTAGE from rotation\n");
+        var result=write(false);assertTrue(entryText(result.zip(),"starsector-core/coop-performance.log").contains("STAGE kept"));assertTrue(entryText(result.zip(),"starsector-core/coop-performance.log.1").contains("STAGE from rotation"));
+        var ranges=new org.json.JSONObject(entryText(result.zip(),"logs/export-ranges.json")).getJSONArray("files");assertEquals(5,ranges.length());assertEquals(Files.size(current),ranges.getJSONObject(3).getLong("endByte"));
+        Files.delete(prior);Files.createSymbolicLink(prior,current);result=write(false);assertFalse(entries(result.zip()).contains("starsector-core/coop-performance.log.1"));
+    }
+
+    @Test void fullGameLogRetainsStartupAndRedactsKnownSecrets() throws Exception {
+        Path source = layout.starsectorLog().toPath();
+        Files.writeString(source, "OpenAL initialization error\nsecret hunter2\ncoop://test.invalid?pw=old-invite\n"
+                + "x".repeat(3 * 1024 * 1024) + "\nfinal stack\n");
+        Path console = layout.installRoot().toPath().resolve("browser-game-output.log");
+        Files.writeString(console, "native startup stderr\nAuthorization: Bearer old-token\n");
+        var result = write(false);
+        String log = entryText(result.zip(), "starsector-core/starsector.log");
+        assertTrue(log.contains("OpenAL initialization error"));
+        assertTrue(log.contains("final stack"));
+        assertFalse(log.contains("hunter2"));
+        assertFalse(log.contains("old-invite"));
+        String output = entryText(result.zip(), "browser-game-output.log");
+        assertTrue(output.contains("native startup stderr"));
+        assertFalse(output.contains("old-token"));
+        var range = new org.json.JSONObject(entryText(result.zip(), "logs/export-ranges.json"))
+                .getJSONArray("files").getJSONObject(0);
+        assertEquals(0, range.getLong("startByte"));
+        assertEquals(Files.size(source), range.getLong("endByte"));
+        assertFalse(range.getBoolean("truncated"));
     }
 
     // ---- scrubbing ----------------------------------------------------------------------------
@@ -499,7 +557,7 @@ class CoopBugReportTest {
     private static String stamp() {
         return java.time.LocalDateTime
                 .ofInstant(java.time.Instant.ofEpochMilli(NOW), java.time.ZoneId.systemDefault())
-                .format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"));
+                .format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss-SSS"));
     }
 
     private static List<String> entries(File zip) throws IOException {

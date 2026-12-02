@@ -240,7 +240,7 @@ final class CoopLauncherUi {
         root.setBackground(CoopTheme.BG);
         root.setBorder(BorderFactory.createEmptyBorder(16, 18, 16, 18));
         root.add(content, BorderLayout.CENTER);
-        javax.swing.JButton done = CoopTheme.secondary("Done");
+        javax.swing.JButton done = CoopTheme.secondary("完成");
         done.addActionListener(event -> dialog.setVisible(false));
         root.add(beside(CoopTheme.small(hint), done), BorderLayout.SOUTH);
         dialog.setContentPane(root);

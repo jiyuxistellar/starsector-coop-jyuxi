@@ -11,7 +11,7 @@ import java.util.Objects;
  * The one line a host hands a guest.
  *
  * <pre>
- *   coop://&lt;host&gt;:&lt;port&gt;/?seed=&lt;seed&gt;&amp;pw=&lt;url-encoded password&gt;&amp;cid=&lt;campaign id&gt;
+ *   coop://&lt;host&gt;:&lt;port&gt;/?seed=&lt;seed&gt;&amp;pw=&lt;url-encoded password&gt;&amp;size=&lt;size&gt;&amp;age=&lt;age&gt;&amp;world=&lt;setup checksum&gt;&amp;cid=&lt;campaign id&gt;
  * </pre>
  *
  * <p>IPv6 hosts are bracketed, the password is URL-encoded UTF-8 and left out entirely when there is
@@ -26,7 +26,7 @@ import java.util.Objects;
  * predates it and one that carries it then differ only by a suffix.
  */
 public record CoopInvite(String host, int port, String seed, String password, String sectorSize,
-                         String sectorAge, String campaignId) {
+                         String sectorAge, String campaignId, String nexWorldgen, String worldTicket) {
 
     /** Scheme, lower case, including the separator. */
     public static final String SCHEME = "coop://";
@@ -38,6 +38,17 @@ public record CoopInvite(String host, int port, String seed, String password, St
         sectorSize = trim(sectorSize).toLowerCase(Locale.ROOT);
         sectorAge = trim(sectorAge).toLowerCase(Locale.ROOT);
         campaignId = trim(campaignId);
+        nexWorldgen = trim(nexWorldgen);
+        worldTicket=trim(worldTicket);
+        if(!worldTicket.isEmpty()&&!coop.newgame.CoopWorldSetupExchange.validTicket(worldTicket))throw new IllegalArgumentException("Invalid world preparation ticket");
+        if(!nexWorldgen.isEmpty())coop.config.CoopNexWorldgenData.decode(nexWorldgen);
+    }
+
+    public CoopInvite(String host,int port,String seed,String password,String sectorSize,String sectorAge,String campaignId,String nexWorldgen){
+        this(host,port,seed,password,sectorSize,sectorAge,campaignId,nexWorldgen,"");
+    }
+    public CoopInvite(String host,int port,String seed,String password,String sectorSize,String sectorAge,String campaignId){
+        this(host,port,seed,password,sectorSize,sectorAge,campaignId,"");
     }
 
     /** An invite without world settings: the guest falls back to the launcher defaults. */
@@ -80,6 +91,11 @@ public record CoopInvite(String host, int port, String seed, String password, St
      */
     public static String format(String host, int port, String seed, String password,
                                 String sectorSize, String sectorAge, String campaignId) {
+        return format(host,port,seed,password,sectorSize,sectorAge,campaignId,"");
+    }
+
+    public static String format(String host,int port,String seed,String password,
+                                String sectorSize,String sectorAge,String campaignId,String nexWorldgen){
         String cleanHost = trim(host);
         if (cleanHost.isEmpty()) {
             throw new IllegalArgumentException("an invite needs a host address");
@@ -123,6 +139,17 @@ public record CoopInvite(String host, int port, String seed, String password, St
             text.append("age=").append(encode(cleanAge));
             first = false;
         }
+        // A versioned checksum lets the guest's launcher reject a partly edited or corrupted invite
+        // before either client starts generating the world. It does not claim to prove that every
+        // third-party mod is deterministic; the in-game sector fingerprint remains authoritative.
+        String worldCode = CoopWorldSetupCode.create(cleanSeed, cleanSize, cleanAge);
+        if (!worldCode.isEmpty()) {
+            if (!first) {
+                text.append('&');
+            }
+            text.append("world=").append(encode(worldCode));
+            first = false;
+        }
         String cleanCampaign = trim(campaignId);
         if (!cleanCampaign.isEmpty()) {
             String campaignProblem = CoopCampaignPicker.campaignIdProblem(cleanCampaign);
@@ -134,18 +161,27 @@ public record CoopInvite(String host, int port, String seed, String password, St
                 text.append('&');
             }
             text.append("cid=").append(encode(cleanCampaign));
+            first=false;
+        }
+        String nex=trim(nexWorldgen);
+        if(!nex.isEmpty()){
+            coop.config.CoopNexWorldgenData.decode(nex);
+            if(!first)text.append('&');
+            text.append("nex=").append(nex);
         }
         // Trailing "?" with nothing after it is legal and round-trips, but it reads like a mistake
         // on a line someone pastes into a chat window.
         if (text.charAt(text.length() - 1) == '?') {
             text.setLength(text.length() - 1);
         }
+        if(text.length()>coop.config.CoopNexWorldgenData.MAX_INVITE)throw new IllegalArgumentException("invite is too long");
         return text.toString();
     }
 
     /** Convenience for a value already in hand. */
     public String format() {
-        return format(host, port, seed, password, sectorSize, sectorAge, campaignId);
+        String raw=format(host, port, seed, password, sectorSize, sectorAge, campaignId,nexWorldgen);
+        return worldTicket.isEmpty()?raw:raw+(raw.contains("?")?"&":"?")+"wait="+worldTicket;
     }
 
     /**
@@ -154,6 +190,7 @@ public record CoopInvite(String host, int port, String seed, String password, St
      */
     public static Parsed parse(String text) {
         String raw = trim(text);
+        if(raw.length()>coop.config.CoopNexWorldgenData.MAX_INVITE)return fail("invite is too long");
         if (raw.isEmpty()) {
             return fail("there is nothing to paste; the clipboard is empty");
         }
@@ -231,6 +268,9 @@ public record CoopInvite(String host, int port, String seed, String password, St
         String sectorSize = "";
         String sectorAge = "";
         String campaignId = "";
+        String worldCode = "";
+        String nexWorldgen = "";
+        String worldTicket = "";
         if (!query.isEmpty()) {
             for (String pair : query.split("&", -1)) {
                 if (pair.isEmpty()) {
@@ -251,7 +291,10 @@ public record CoopInvite(String host, int port, String seed, String password, St
                     case "pw" -> password = decoded;
                     case "size" -> sectorSize = decoded;
                     case "age" -> sectorAge = decoded;
+                    case "world" -> worldCode = decoded;
                     case "cid" -> campaignId = decoded;
+                    case "nex" -> nexWorldgen = decoded;
+                    case "wait" -> {if(!worldTicket.isEmpty())return fail("duplicate preparation ticket");worldTicket=decoded;}
                     default -> {
                         return fail("the invite carries an unknown setting \"" + name + "\"");
                     }
@@ -266,8 +309,15 @@ public record CoopInvite(String host, int port, String seed, String password, St
         if (campaignProblem != null) {
             return fail("the campaign id \"" + campaignId + "\" is not usable: " + campaignProblem);
         }
-        return new Parsed(new CoopInvite(host, port, seed, password, sectorSize, sectorAge,
-                campaignId), null);
+        if (!worldCode.isEmpty()) {
+            String worldProblem = CoopWorldSetupCode.mismatch(worldCode, seed, sectorSize, sectorAge);
+            if (worldProblem != null) {
+                return fail(worldProblem);
+            }
+        }
+        try{
+            return new Parsed(new CoopInvite(host,port,seed,password,sectorSize,sectorAge,campaignId,nexWorldgen,worldTicket),null);
+        }catch(IllegalArgumentException ex){return fail(ex.getMessage());}
     }
 
     private static Parsed fail(String reason) {

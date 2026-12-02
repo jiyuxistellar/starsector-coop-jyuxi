@@ -127,7 +127,7 @@ class CoopDesyncReasonTest {
         assertEquals("2.8", row.hostVersion());
         assertEquals("2.7", row.guestVersion());
         assertEquals(CoopDesyncReason.StaleSide.GUEST, row.staleSide());
-        assertEquals("you have 2.7 / the host has 2.8", row.verdictText(CoopConnectionRole.GUEST));
+        assertEquals("本机版本：2.7；房主版本：2.8", row.verdictText(CoopConnectionRole.GUEST));
         assertFalse(reason.hasSameVersionDifferentContents(),
                 "a version difference explains the checksum difference under it");
     }
@@ -144,9 +144,9 @@ class CoopDesyncReasonTest {
                 .modRows().get(0);
 
         assertEquals(CoopDesyncReason.StaleSide.HOST, row.staleSide());
-        assertTrue(row.remedyText(CoopConnectionRole.GUEST).startsWith("ask the host to update it to 2.8"),
+        assertTrue(row.remedyText(CoopConnectionRole.GUEST).startsWith("请让房主将此模组更新到 2.8"),
                 "actual: " + row.remedyText(CoopConnectionRole.GUEST));
-        assertTrue(row.remedyText(CoopConnectionRole.HOST).startsWith("update it to 2.8"),
+        assertTrue(row.remedyText(CoopConnectionRole.HOST).startsWith("请将此模组更新到 2.8"),
                 "actual: " + row.remedyText(CoopConnectionRole.HOST));
     }
 
@@ -162,7 +162,7 @@ class CoopDesyncReasonTest {
                 .modRows().get(0);
 
         assertEquals(CoopDesyncReason.StaleSide.UNKNOWN, row.staleSide());
-        assertEquals("match the host: switch to dev", row.remedyText(CoopConnectionRole.GUEST));
+        assertEquals("请与房主保持版本一致：切换到 dev", row.remedyText(CoopConnectionRole.GUEST));
     }
 
     @Test
@@ -177,8 +177,8 @@ class CoopDesyncReasonTest {
                 .modRows().get(0);
 
         assertEquals(CoopDesyncReason.ModVerdict.MISSING_ON_GUEST, row.verdict());
-        assertEquals("not installed", row.verdictText(CoopConnectionRole.GUEST));
-        assertEquals("install it and enable it in the launcher", row.remedyText(CoopConnectionRole.GUEST));
+        assertEquals("未安装此模组", row.verdictText(CoopConnectionRole.GUEST));
+        assertEquals("请安装此模组，并在启动器中启用它", row.remedyText(CoopConnectionRole.GUEST));
     }
 
     @Test
@@ -193,8 +193,8 @@ class CoopDesyncReasonTest {
                 .modRows().get(0);
 
         assertEquals(CoopDesyncReason.ModVerdict.MISSING_ON_HOST, row.verdict());
-        assertEquals("not on host - disable it", row.verdictText(CoopConnectionRole.GUEST));
-        assertEquals("disable it in the launcher", row.remedyText(CoopConnectionRole.GUEST));
+        assertEquals("房主未安装此模组，请禁用它", row.verdictText(CoopConnectionRole.GUEST));
+        assertEquals("请在启动器中禁用此模组", row.remedyText(CoopConnectionRole.GUEST));
     }
 
     @Test
@@ -207,7 +207,7 @@ class CoopDesyncReasonTest {
         CoopDesyncReason reason = CoopDesyncReason.classify(raw, CoopDesyncReason.Source.HANDSHAKE);
 
         assertEquals(CoopDesyncReason.ModVerdict.CONTENT_DIFFERS, reason.modRows().get(0).verdict());
-        assertEquals("same version, different contents",
+        assertEquals("版本号相同，但文件内容不同",
                 reason.modRows().get(0).verdictText(CoopConnectionRole.GUEST));
         assertTrue(reason.hasSameVersionDifferentContents(),
                 "the dialog's dedicated sentence hangs off this flag");

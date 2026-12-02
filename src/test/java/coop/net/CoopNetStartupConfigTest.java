@@ -263,8 +263,8 @@ class CoopNetStartupConfigTest {
     }
 
     @Test
-    void maxGuestsDefaultsToOne() {
-        assertEquals(1, CoopNetStartupConfig.from(new Properties()).maxGuests());
+    void maxGuestsDefaultsToThree() {
+        assertEquals(3, CoopNetStartupConfig.from(new Properties()).maxGuests());
     }
 
     @Test
@@ -281,7 +281,7 @@ class CoopNetStartupConfigTest {
     }
 
     @Test
-    void anExplicitMaxGuestsOfOneStaysTheEmptyConfig() {
+    void anExplicitMaxGuestsOfOneOverridesTheFourPlayerDefault() {
         Properties properties = new Properties();
         properties.setProperty("coop.maxGuests", "1");
 

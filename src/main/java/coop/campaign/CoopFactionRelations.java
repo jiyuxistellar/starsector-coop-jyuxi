@@ -19,6 +19,7 @@ import static coop.util.CoopText.requireText;
  */
 public final class CoopFactionRelations {
     private final Map<String, Float> relations = new HashMap<>();
+    private final Map<String, Long> revisions = new HashMap<>();
 
     /** Order-independent key for a faction pair. */
     public static String pairKey(String factionA, String factionB) {
@@ -31,6 +32,19 @@ public final class CoopFactionRelations {
     public float applyResult(String factionA, String factionB, float resultingValue) {
         relations.put(pairKey(factionA, factionB), resultingValue);
         return resultingValue;
+    }
+
+    boolean newerThan(String factionA, String factionB, long sequence) {
+        return sequence > revisions.getOrDefault(pairKey(factionA, factionB), -1L);
+    }
+
+    void recordResult(String factionA, String factionB, float resultingValue, long sequence) {
+        applyResult(factionA, factionB, resultingValue);
+        revisions.put(pairKey(factionA, factionB), sequence);
+    }
+
+    static boolean validStanding(float value) {
+        return Float.isFinite(value) && value >= -1f && value <= 1f;
     }
 
     /** Current relationship value, defaulting to {@link CoopRepDelta#BASELINE} (neutral) when unseen. */
@@ -48,6 +62,7 @@ public final class CoopFactionRelations {
 
     public void clear() {
         relations.clear();
+        revisions.clear();
     }
 
 }

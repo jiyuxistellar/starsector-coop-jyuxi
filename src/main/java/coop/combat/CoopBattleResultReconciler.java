@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
@@ -100,6 +101,10 @@ public final class CoopBattleResultReconciler {
          */
         boolean applySurvivingRoster(String coopFleetId, List<CoopFleetSnapshot.Member> survivors);
 
+        default boolean applySurvivingRoster(CoopBattleResult.SurvivingFleet fleet) {
+            return applySurvivingRoster(fleet.coopFleetId(), fleet.members());
+        }
+
         /** Forces the next Phase 9 tick to rebroadcast the full {@code NPC_FLEET_SET}. */
         void rebroadcastSet();
 
@@ -128,6 +133,18 @@ public final class CoopBattleResultReconciler {
      * is what releases the guest's frozen mirrors, so withholding it on failure would strand them.
      */
     public boolean apply(CoopBattleResult result) {
+        return apply(result, null);
+    }
+
+    /** A room-authorized station keeps its exact root and takes indexed native damage instead of scalar roster paint. */
+    public record StationReconcile(String target, BooleanSupplier applyDamage) {}
+
+    public boolean apply(CoopBattleResult result, StationReconcile station) {
+        return apply(result, station, "");
+    }
+
+    /** A bound patrol survivor has already been applied to exact native identities, including original CR overrides. */
+    public boolean apply(CoopBattleResult result, StationReconcile station, String appliedPatrol) {
         Objects.requireNonNull(result, "result");
         if (!remember(seenBattleIds, result.battleId())) {
             CoopLog.debug(CoopBattleResultReconciler.class,
@@ -137,7 +154,7 @@ public final class CoopBattleResultReconciler {
         int[] counts = new int[2];
         String failedStep;
         try {
-            failedStep = mutate(result, counts);
+            failedStep = mutate(result, counts, station, appliedPatrol);
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopBattleResultReconciler.class,
                     "Coop BATTLE_RESULT reconcile threw battleId=" + result.battleId(), ex);
@@ -174,7 +191,7 @@ public final class CoopBattleResultReconciler {
      * @param counts out-parameter, {@code [despawned, rosterUpdated]}
      * @return null when everything the result asked for happened, otherwise the step that refused
      */
-    private String mutate(CoopBattleResult result, int[] counts) {
+    private String mutate(CoopBattleResult result, int[] counts, StationReconcile station, String appliedPatrol) {
         for (String coopFleetId : result.involvedFleetIds()) {
             // Restart the cooldown even for a fleet that no longer exists: the id may still be
             // sitting in the watcher's throttle map, and a stale entry costs nothing to refresh.
@@ -191,6 +208,7 @@ public final class CoopBattleResultReconciler {
         }
         for (CoopBattleResult.SurvivingFleet survivor : result.survivingFleets()) {
             String coopFleetId = survivor.coopFleetId();
+            if (station != null && station.target().equals(coopFleetId) || coopFleetId.equals(appliedPatrol)) continue;
             if (coopFleetId.isEmpty() || !fleets.exists(coopFleetId)) {
                 continue;
             }
@@ -203,9 +221,13 @@ public final class CoopBattleResultReconciler {
                 counts[0]++;
                 continue;
             }
-            if (!fleets.applySurvivingRoster(coopFleetId, survivor.members())) {
+            if (!fleets.applySurvivingRoster(survivor)) {
                 return "surviving roster of coopFleetId=" + coopFleetId;
             }
+            counts[1]++;
+        }
+        if (station != null) {
+            if (!station.applyDamage().getAsBoolean()) return "indexed hull of station=" + station.target();
             counts[1]++;
         }
         return null;
@@ -343,6 +365,7 @@ public final class CoopBattleResultReconciler {
             memoFleet = null;
             try {
                 fleet.despawn(CampaignEventListener.FleetDespawnReason.DESTROYED_BY_BATTLE, null);
+                coop.campaign.CoopExplorationDefenders.markDefeated(sectorSupplier.get(),coopFleetId,fleet);
                 CoopLog.info(CoopBattleResultReconciler.class, "Coop despawned NPC fleet destroyed in"
                         + " the partner's battle coopFleetId=" + coopFleetId + " name=" + name);
                 return true;
@@ -358,6 +381,13 @@ public final class CoopBattleResultReconciler {
         @Override
         public boolean applySurvivingRoster(String coopFleetId,
                                            List<CoopFleetSnapshot.Member> survivors) {
+            return applySurvivingRoster(new CoopBattleResult.SurvivingFleet(coopFleetId, survivors));
+        }
+
+        @Override
+        public boolean applySurvivingRoster(CoopBattleResult.SurvivingFleet reportedFleet) {
+            String coopFleetId = reportedFleet.coopFleetId();
+            List<CoopFleetSnapshot.Member> survivors = reportedFleet.members();
             CampaignFleetAPI fleet = find(coopFleetId);
             if (fleet == null) {
                 // Gone between the exists() check and here: there is no roster left to reduce, and
@@ -366,6 +396,10 @@ public final class CoopBattleResultReconciler {
             }
             try {
                 List<FleetMemberAPI> current = fleet.getFleetData().getMembersListCopy();
+                boolean marketStation = coopFleetId.startsWith(CoopStationFleetIdentity.PREFIX);
+                if (reportedFleet.hostMemberIds()) {
+                    return applyExactRoster(fleet, current, survivors, marketStation);
+                }
                 List<String> hostKeys = new ArrayList<>(current.size());
                 for (FleetMemberAPI member : current) {
                     hostKeys.add(memberKey(hullIdOf(member), variantIdOf(member)));
@@ -378,7 +412,7 @@ public final class CoopBattleResultReconciler {
                 for (int index : remove) {
                     fleet.getFleetData().removeFleetMember(current.get(index));
                 }
-                paintDamage(current, remove, survivors);
+                paintDamage(current, remove, survivors, marketStation);
                 fleet.getFleetData().setSyncNeeded();
                 CoopLog.info(CoopBattleResultReconciler.class, "Coop applied post-battle roster to NPC"
                         + " fleet coopFleetId=" + coopFleetId + " name=" + safeName(fleet)
@@ -393,12 +427,34 @@ public final class CoopBattleResultReconciler {
             }
         }
 
+        private static boolean applyExactRoster(CampaignFleetAPI fleet, List<FleetMemberAPI> current,
+                                                List<CoopFleetSnapshot.Member> survivors, boolean marketStation) {
+            var reported = new HashMap<String, CoopFleetSnapshot.Member>();
+            for (var member : survivors) {
+                String id = member.fleetMemberId();
+                if (id == null || id.isBlank() || reported.putIfAbsent(id, member) != null) return false;
+            }
+            var originals = new HashSet<String>();
+            for (var member : current) {
+                String id = member.getId();
+                if (id == null || id.isBlank() || !originals.add(id)) return false;
+            }
+            if (!originals.containsAll(reported.keySet())) return false;
+            for (var member : current) {
+                var survivor = reported.get(member.getId());
+                if (survivor == null) fleet.getFleetData().removeFleetMember(member);
+                else paintDamage(member, survivor, marketStation);
+            }
+            fleet.getFleetData().setSyncNeeded();
+            return true;
+        }
+
         /**
          * Paints the survivors' CR and hull onto the members that were kept, pairing them by key in
          * roster order. Display/pacing state only, so a mismatch is swallowed per ship.
          */
         private static void paintDamage(List<FleetMemberAPI> current, List<Integer> removed,
-                                        List<CoopFleetSnapshot.Member> survivors) {
+                                        List<CoopFleetSnapshot.Member> survivors, boolean marketStation) {
             Map<String, Deque<CoopFleetSnapshot.Member>> byKey = new HashMap<>();
             for (CoopFleetSnapshot.Member member : survivors) {
                 byKey.computeIfAbsent(memberKey(member.hullId(), member.variantId()),
@@ -416,15 +472,19 @@ public final class CoopBattleResultReconciler {
                 if (reported == null) {
                     continue;
                 }
-                try {
-                    // S5-B guard: find() already refuses the local player fleet, so this can only
-                    // reach an NPC's roster. The hook is the proof, not the protection.
-                    CoopOwnFleetProbe.noteWrite(member, "battleResult.paintDamage");
-                    member.getRepairTracker().setCR(reported.cr());
-                    member.getStatus().setHullFraction(reported.hullFraction());
-                } catch (RuntimeException | LinkageError ignored) {
-                    // battle damage on a survivor is cosmetic; never abort the reconcile over it
-                }
+                paintDamage(member, reported, marketStation);
+            }
+        }
+
+        private static void paintDamage(FleetMemberAPI member, CoopFleetSnapshot.Member reported, boolean marketStation) {
+            try {
+                CoopOwnFleetProbe.noteWrite(member, "battleResult.paintDamage");
+                member.getRepairTracker().setCR(reported.cr());
+                var status = member.getStatus();
+                // The legacy report averages the root and modules. The scalar setter writes only the root.
+                if (!marketStation || status.getNumStatuses() <= 1) status.setHullFraction(reported.hullFraction());
+            } catch (RuntimeException | LinkageError ignored) {
+                // Cosmetic survivor damage should not abort roster reconciliation.
             }
         }
 
@@ -511,6 +571,13 @@ public final class CoopBattleResultReconciler {
                 return null;
             }
             try {
+                if(coopFleetId.startsWith(coop.campaign.CoopExplorationDefenders.PREFIX)){
+                    var defender=coop.campaign.CoopExplorationDefenders.resolve(sector,coopFleetId);
+                    return defender==playerFleet?null:defender;
+                }
+                if(coopFleetId.startsWith(CoopStationFleetIdentity.PREFIX)){
+                    var station=CoopStationFleetIdentity.resolve(sector,coopFleetId);return station==playerFleet?null:station;
+                }
                 for (LocationAPI location : sector.getAllLocations()) {
                     if (location == null) {
                         continue;

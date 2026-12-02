@@ -1,0 +1,2 @@
+name,id,tier,rarity,tech/manufacturer,tags,uiTags,base value,unlocked,hidden,hiddenEverywhere,cost_frigate,cost_dest,cost_cruiser,cost_capital,script,desc,short,sModDesc,sprite
+测试开局低维护,coop_test_supplies_01,0,0,,hide,,,,TRUE,TRUE,0,0,0,0,coop.campaign.CoopPerformanceSuppliesHullMod,仅战斗性能测试开局舰船：常规维护补给消耗为每月 0.1。部署和维修消耗维持原生逻辑。,,,graphics/hullmods/expanded_cargo.png

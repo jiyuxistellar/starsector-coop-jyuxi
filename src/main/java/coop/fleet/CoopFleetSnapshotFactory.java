@@ -378,7 +378,7 @@ public final class CoopFleetSnapshotFactory {
                 // late-game fleet's strength and the losses were real either way.
                 withOfficers ? captureCaptainLevel(captain) : 0,
                 withOfficers ? capturePersonality(captain) : "",
-                withOfficers ? captureSkills(captain) : "");
+                withOfficers ? captureSkills(captain) : "", withOfficers ? CoopShipLoadout.capture(variant) : "");
     }
 
     /** The captain's character level, or 0 when there is no captain or it cannot be read. */
@@ -626,8 +626,7 @@ public final class CoopFleetSnapshotFactory {
         if (location == null) {
             return "";
         }
-        String id = location.getId();
-        return id == null ? "" : id;
+        return coop.seed.CoopWorldIdentityRegistry.locationKey(location);
     }
 
     private static String factionId(CampaignFleetAPI fleet) {

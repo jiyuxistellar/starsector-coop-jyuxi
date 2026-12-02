@@ -1,0 +1,368 @@
+{
+  "version": "0.2.52",
+  "source_person_missions_sha256": "285fc11ceef1e010eaa9d0044b40113f7f4d9d0d19d4f33a87763d3c949e492a",
+  "native_contact_spec_rows": 51,
+  "all_audit_rows": 59,
+  "policy_classes": 39,
+  "shared_reward_classes": 30,
+  "personal_transaction_classes": 7,
+  "information_classes": 2,
+  "narrative_classification_count": 20,
+  "narrative_financial_enabled": 2,
+  "rows": [
+    {
+      "spec": "gaData",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.academy.GADataFromRuins",
+      "status": "共享：探查研究",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "gaDA",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.academy.GADerelictArtifact",
+      "status": "共享：探查研究",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "gaCO",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.academy.GACelestialObject",
+      "status": "共享：探查研究",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "gaProbe",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.academy.GAProbePackage",
+      "status": "共享：探查研究",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "gaVIP",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.academy.GADeliverVIP",
+      "status": "共享：运输接应",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "gaOp",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.academy.GAOutpost",
+      "status": "共享：运输接应",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "gaBA",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.academy.GABuyArtifact",
+      "status": "共享：探查研究",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "gaRR",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.academy.GARansomResearcher",
+      "status": "共享：运输接应",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "gaTJ",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.academy.GATransverseJump",
+      "status": "剧情任务：普通星币/经验共享；推进道具/能力不复制",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "gaTTS",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.academy.GATalkToSebestyen",
+      "status": "剧情普通奖励待逐项接入；推进组件不复制",
+      "evidence": "剧情是上下文分类，不再作为整任务禁用条件；其他付款分支待适配"
+    },
+    {
+      "spec": "gaIntro",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.academy.GAIntro",
+      "status": "剧情普通奖励待逐项接入；推进组件不复制",
+      "evidence": "剧情是上下文分类，不再作为整任务禁用条件；其他付款分支待适配"
+    },
+    {
+      "spec": "gaIntro2",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.academy.GAIntro2",
+      "status": "剧情普通奖励待逐项接入；推进组件不复制",
+      "evidence": "剧情是上下文分类，不再作为整任务禁用条件；其他付款分支待适配"
+    },
+    {
+      "spec": "gaTTB",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.academy.GATalkToBaird",
+      "status": "剧情普通奖励待逐项接入；推进组件不复制",
+      "evidence": "剧情是上下文分类，不再作为整任务禁用条件；其他付款分支待适配"
+    },
+    {
+      "spec": "gaKA",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.academy.GAKallichore",
+      "status": "剧情普通奖励待逐项接入；推进组件不复制",
+      "evidence": "剧情是上下文分类，不再作为整任务禁用条件；其他付款分支待适配"
+    },
+    {
+      "spec": "gaFC",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.academy.GAFindingCoureuse",
+      "status": "剧情普通奖励待逐项接入；推进组件不复制",
+      "evidence": "剧情是上下文分类，不再作为整任务禁用条件；其他付款分支待适配"
+    },
+    {
+      "spec": "gaPZ",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.academy.GAProjectZiggurat",
+      "status": "剧情普通奖励待逐项接入；推进组件不复制",
+      "evidence": "剧情是上下文分类，不再作为整任务禁用条件；其他付款分支待适配"
+    },
+    {
+      "spec": "gaRH",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.academy.GAReturnHamatsu",
+      "status": "剧情任务：普通星币/经验共享；推进道具/能力不复制",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "gaATG",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.academy.GAAtTheGates",
+      "status": "剧情普通奖励待逐项接入；推进组件不复制",
+      "evidence": "剧情是上下文分类，不再作为整任务禁用条件；其他付款分支待适配"
+    },
+    {
+      "spec": "cheapCom",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.CheapCommodityMission",
+      "status": "保持原生个人交易",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "proCom",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.ProcurementMission",
+      "status": "共享：货运采购",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "hmdf",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.HandMeDownFreighter",
+      "status": "保持原生个人交易",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "dcom",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.DisruptCompetitorMission",
+      "status": "共享：军事行动",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "cpm",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.CommodityProductionMission",
+      "status": "保持原生个人交易",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "cpc",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.CustomProductionContract",
+      "status": "保持原生个人交易",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "psb",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.PirateSystemBounty",
+      "status": "区域悬赏逐笔共享待处理",
+      "evidence": "非单次任务成功入口"
+    },
+    {
+      "spec": "sShip",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.SurplusShipHull",
+      "status": "保持原生个人交易",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "ssat",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.SpySatDeployment",
+      "status": "共享：军事行动",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "extr",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.ExtractionMission",
+      "status": "共享：运输接应",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "mcb",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.cb.MilitaryCustomBounty",
+      "status": "共享：定制悬赏",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "ucb",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.cb.UnderworldCustomBounty",
+      "status": "共享：定制悬赏",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "smug",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.SmugglingMission",
+      "status": "共享：货运采购",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "dhi",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.DisruptHeavyIndustry",
+      "status": "共享：军事行动",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "dsp",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.DisruptSpaceport",
+      "status": "共享：军事行动",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "tabo",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.TacticallyBombardColony",
+      "status": "共享：军事行动",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "seco",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.SecurityCodes",
+      "status": "保持原生个人交易",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "hijack",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.HijackingMission",
+      "status": "保持原生个人交易",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "jabr",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.JailbreakMission",
+      "status": "共享：运输接应",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "ddro",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.DeadDropMission",
+      "status": "共享：货运采购",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "sitm",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.BlueprintIntel",
+      "status": "只读信息镜像",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "rdsm",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.RuinsDataSwapMission",
+      "status": "只读信息镜像",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "rsom",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.RaidSecretOutpostMission",
+      "status": "共享：军事行动",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "locrlf",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.luddic.LostOutpostCrewReturnLuddicFind",
+      "status": "剧情普通奖励待逐项接入；推进组件不复制",
+      "evidence": "剧情是上下文分类，不再作为整任务禁用条件；其他付款分支待适配"
+    },
+    {
+      "spec": "soe",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.SwordOfEventide",
+      "status": "剧情普通奖励待逐项接入；推进组件不复制",
+      "evidence": "剧情是上下文分类，不再作为整任务禁用条件；其他付款分支待适配"
+    },
+    {
+      "spec": "anh",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.ANewHope",
+      "status": "剧情普通奖励待逐项接入；推进组件不复制",
+      "evidence": "剧情是上下文分类，不再作为整任务禁用条件；其他付款分支待适配"
+    },
+    {
+      "spec": "affk",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.AFavorForKanta",
+      "status": "剧情普通奖励待逐项接入；推进组件不复制",
+      "evidence": "剧情是上下文分类，不再作为整任务禁用条件；其他付款分支待适配"
+    },
+    {
+      "spec": "pk",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.RecoverAPlanetkiller",
+      "status": "剧情普通奖励待逐项接入；推进组件不复制",
+      "evidence": "剧情是上下文分类，不再作为整任务禁用条件；其他付款分支待适配"
+    },
+    {
+      "spec": "sdtu",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.askonia.TheUsurpers",
+      "status": "剧情普通奖励待逐项接入；推进组件不复制",
+      "evidence": "剧情是上下文分类，不再作为整任务禁用条件；其他付款分支待适配"
+    },
+    {
+      "spec": "lpp",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.luddic.LuddicPilgrimsPath",
+      "status": "剧情普通奖励待逐项接入；推进组件不复制",
+      "evidence": "剧情是上下文分类，不再作为整任务禁用条件；其他付款分支待适配"
+    },
+    {
+      "spec": "lke",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.luddic.LuddicKnightErrant",
+      "status": "剧情普通奖励待逐项接入；推进组件不复制",
+      "evidence": "剧情是上下文分类，不再作为整任务禁用条件；其他付款分支待适配"
+    },
+    {
+      "spec": "bffi",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.luddic.BornanewFilesFalseIdols",
+      "status": "剧情普通奖励待逐项接入；推进组件不复制",
+      "evidence": "剧情是上下文分类，不再作为整任务禁用条件；其他付款分支待适配"
+    },
+    {
+      "spec": "gaDHO",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.academy.GADetectHyperspaceOddity",
+      "status": "剧情普通奖励待逐项接入；推进组件不复制",
+      "evidence": "剧情是上下文分类，不再作为整任务禁用条件；其他付款分支待适配"
+    },
+    {
+      "spec": "非联系人任务规格入口",
+      "class": "com.fs.starfarer.api.impl.campaign.intel.AnalyzeEntityMissionIntel",
+      "status": "共享：探查研究",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "非联系人任务规格入口",
+      "class": "com.fs.starfarer.api.impl.campaign.intel.ProcurementMissionIntel",
+      "status": "共享：货运采购",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "非联系人任务规格入口",
+      "class": "com.fs.starfarer.api.impl.campaign.intel.SurveyPlanetMissionIntel",
+      "status": "共享：探查研究",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "非联系人任务规格入口",
+      "class": "com.fs.starfarer.api.impl.campaign.intel.bar.events.DeliveryMissionIntel",
+      "status": "共享：货运采购",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "非联系人任务规格入口",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.AngryVIPTransport",
+      "status": "共享：运输接应",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "非联系人任务规格入口",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.LuddicPilgrimTransport",
+      "status": "共享：运输接应",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "非联系人任务规格入口",
+      "class": "com.fs.starfarer.api.impl.campaign.missions.MercsOnTheRun",
+      "status": "共享：运输接应",
+      "evidence": "原生成功结果 + 已有回执；模拟通过后仍待实机验收"
+    },
+    {
+      "spec": "原生联系人上交命令",
+      "class": "com.fs.starfarer.api.impl.campaign.rulecmd.salvage.AICores",
+      "status": "AI核心：星币仅本人、声望统一",
+      "evidence": "原生个人命令及既有统一声望"
+    }
+  ]
+}

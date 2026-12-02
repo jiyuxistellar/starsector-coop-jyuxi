@@ -9,14 +9,21 @@ import com.fs.starfarer.api.campaign.SectorAPI;
 import com.fs.starfarer.api.campaign.SectorEntityToken;
 import com.fs.starfarer.api.campaign.rules.MemoryAPI;
 import com.fs.starfarer.api.characters.PersonAPI;
+import com.fs.starfarer.api.combat.ShipAPI;
+import com.fs.starfarer.api.fleet.FleetMemberAPI;
+import coop.rewards.CoopSharedRewardService;
 import coop.campaign.CoopBarGenerationSuppressor;
 import coop.campaign.CoopBaseAuthority;
 import coop.campaign.CoopCampaignReplicator;
+import coop.campaign.CoopLocalInteraction;
 import coop.combat.CoopBattleBridge;
+import coop.combat.CoopBattleEntityId;
+import coop.combat.CoopCombatInputCommand;
 import coop.combat.CoopBattleResult;
 import coop.combat.CoopBattleResultReconciler;
 import coop.combat.CoopNpcThreatWatcher;
 import coop.config.CoopOptionsRegistry;
+import coop.fleet.CoopDiktatHullPresence;
 import coop.fleet.CoopFleetMirror;
 import coop.fleet.CoopFleetMirrorRegistry;
 import coop.fleet.CoopFleetSnapshot;
@@ -26,20 +33,23 @@ import coop.fleet.CoopNpcFleetMotion;
 import coop.fleet.CoopNpcFleetReplicator;
 import coop.fleet.CoopNpcFleetSetSnapshot;
 import coop.fleet.CoopNpcFleetSuppressor;
+import coop.fleet.CoopPlayerFleetRelayCodec;
 import coop.fleet.CoopRespawnNotifier;
-import coop.handshake.CoopHandshakeDiff;
 import coop.handshake.CoopHandshakeManifest;
 import coop.interaction.CoopInteractionClaim;
 import coop.interaction.CoopInteractionGate;
+import coop.interaction.CoopInteractionTargetCache;
 import coop.interaction.CoopRejectTracker;
 import coop.save.CoopGuestSnapshot;
 import coop.save.CoopGuestSnapshotFactory;
 import coop.save.CoopGuestSnapshotStore;
 import coop.save.CoopSaveCheckpoint;
 import coop.seed.CoopSeedSync;
+import coop.seed.CoopSectorFingerprint;
 import coop.session.CoopIronModeGuard;
 import coop.session.CoopLobbyState;
 import coop.session.CoopPlayerInfo;
+import coop.session.CoopPeerReconnectGraceRegistry;
 import coop.session.CoopSessionState;
 import coop.time.CoopClockReconciler;
 import coop.time.CoopFastForwardLock;
@@ -53,13 +63,14 @@ import coop.util.CoopLog;
 import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Objects;
-import java.util.UUID;
+import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
-public class CoopNetPump implements EveryFrameScript {
+public class CoopNetPump implements EveryFrameScript, AutoCloseable {
+    private volatile boolean closed;
     private static final long PING_INTERVAL_MILLIS = 3000L;
     // Campaign fleet snapshots stream at 10 Hz over UDP (COOP_MP_DESIGN.md section 8.4). Since
     // Phase 29 M2 the rate is one of CoopCadenceTier's certified tiers rather than a fixed constant;
@@ -103,12 +114,8 @@ public class CoopNetPump implements EveryFrameScript {
     private static final String FEED_DEGRADED = "degraded";
     private static final String FEED_DEGRADED_RECOVERED = "degradedRecovered";
     private static final String FEED_RECONNECT_WAIT = "reconnectWait";
-    private static final String FEED_RECONNECT_RESUMED = "reconnectResumed";
     private static final String FEED_RECONNECT_ENDED = "reconnectEnded";
-    private static final String FEED_RECONNECT_EXTENDED = "reconnectExtended";
-    private static final String FEED_RECONNECT_RELAUNCHED = "reconnectRelaunched";
     /** 0.1.1: reliable one-shots that reached a socket but were never acknowledged; see endSessionAfterDrop. */
-    private static final String FEED_RELIABLE_LOST = "reliableLost";
     /**
      * 0.1.1: the {@code netfault} debug outage going live, and ending.
      *
@@ -126,15 +133,14 @@ public class CoopNetPump implements EveryFrameScript {
      * staring at the failure dialog never notices it; the ordinary case exits in the same frame.
      */
     private static final long TERMINAL_STOP_LINGER_MILLIS = 2_000L;
-    private static final String FEED_LOBBY_JOINED = "lobbyJoined";
-    private static final String FEED_LOBBY_LEFT = "lobbyLeft";
-    private static final String FEED_LOBBY_READY = "lobbyReady";
-    private static final String FEED_LOBBY_UNREADY = "lobbyUnready";
-    private static final String FEED_LOBBY_RESET = "lobbyReset";
-    private static final String FEED_LOBBY_COUNTDOWN = "lobbyCountdown";
-    private static final String FEED_LOBBY_CANCELLED = "lobbyCancelled";
-    private static final String FEED_LOBBY_STARTED = "lobbyStarted";
-    private static final String FEED_LOBBY_CANCELLED_JOIN = "lobbyCancelledJoin";
+
+
+
+
+
+
+
+
     private static final String FEED_SAVE_DEFERRED = "saveDeferred";
     private static final String FEED_SAVE_CAUGHT_UP = "saveCaughtUp";
     private static final String FEED_SAVE_ABANDONED = "saveAbandoned";
@@ -161,9 +167,9 @@ public class CoopNetPump implements EveryFrameScript {
      * an entity id: it is prefixed so it can never collide with one, and both players claim the same
      * one so the second player into the colony editor is refused the way a dialog race is.
      */
-    static final String COLONY_MANAGEMENT_ENTITY_ID = "coop:colony-management";
+    static final String COLONY_MANAGEMENT_ENTITY_ID = CoopLocalInteraction.COLONY_MANAGEMENT_ID;
     /** What the banners call {@link #COLONY_MANAGEMENT_ENTITY_ID}. */
-    static final String COLONY_MANAGEMENT_ENTITY_NAME = "colony management";
+    static final String COLONY_MANAGEMENT_ENTITY_NAME = CoopLocalInteraction.COLONY_MANAGEMENT_NAME;
     private static final String HOST_PORT_FLAG = CoopOptionsRegistry.HOST_PORT;
     private static final String CONNECT_HOST_FLAG = CoopOptionsRegistry.CONNECT_HOST;
     private static final String CONNECT_PORT_FLAG = CoopOptionsRegistry.CONNECT_PORT;
@@ -241,6 +247,9 @@ public class CoopNetPump implements EveryFrameScript {
     }
 
     private final CoopNetService service;
+    private final CoopPrimaryRecoveryFlow primaryRecovery;
+    private final coop.career.CareerChannel careerChannel;
+    private final coop.compat.CoopNexCommandChannel nexCommandChannel;
     private final CoopSessionState sessionState;
     private final LongSupplier clockMillis;
     private long nextPingAtMillis;
@@ -248,23 +257,9 @@ public class CoopNetPump implements EveryFrameScript {
     /** Phase 31: whether the game-version refusal has already produced its marker and dialog. */
     private boolean gameVersionRefusalRaised;
     private boolean memoryConfigWarningLogged;
-    private boolean lobbyHelloSent;
-    private boolean handshakeManifestSent;
-    private boolean seedLockRequestSent;
-    private boolean channelWasConnected;
-    /**
-     * Phase 20.6 HUD only. True when the last transport drop happened while a gameplay session was
-     * live, i.e. we are in a 12b reconnect hold rather than a first connect. Set on the disconnect
-     * edge and read nowhere else; no replication decision depends on it.
-     */
-    private boolean peerDroppedAfterLiveSession;
-    /**
-     * Host: the guest accepted this session's seed lock, i.e. it reached
-     * {@link coop.session.CoopJoinPhase#SEED_LOCKED}. The host's own
-     * {@link #isGameplaySessionActive()} cannot answer that question - it goes true when the host
-     * records its own seed at {@code SEED_LOCK_REQUEST} time, several round trips earlier.
-     */
-    private boolean guestSeedLockAcked;
+
+
+
     /** Guest: the reject reason a terminal stop is waiting to send; null when none. See tickTerminalStop. */
     private String pendingTerminalStopReason;
     /** When that wait gives up and closes the loop regardless. */
@@ -275,12 +270,6 @@ public class CoopNetPump implements EveryFrameScript {
     /** A. A14: frames that threw out of the body, and the next frame one may be logged. */
     private long frameFailureCount;
     private long nextFrameFailureLogAtMillis;
-    /** A11: state datagrams that failed to parse/apply, and the next frame one may be logged. */
-    private long datagramDecodeFailureCount;
-    private long nextDatagramDecodeLogAtMillis;
-    /** A6/A9: datagrams whose senderId was not the remote coop player's token. */
-    private long datagramSenderMismatchCount;
-    private long nextSenderMismatchLogAtMillis;
     /**
      * A8: the newest accepted sender stream-time stamp, in the sender's own milliseconds.
      * {@link Long#MIN_VALUE} means "nothing accepted yet", which is the one sample that cannot be
@@ -293,24 +282,10 @@ public class CoopNetPump implements EveryFrameScript {
     /** A4: messages refused because the sender had neither a session nor a grace window. */
     private long unprovenPeerAnswersRefused;
     private boolean unprovenPeerRefusalLogged;
-    /** B2/C1: the transport's attach counter as of the last frame. */
-    private long lastConnectionGeneration;
-    private boolean connectionGenerationInitialized;
-    /**
-     * The generation {@link #consumeConnectionReplaced()} saw replaced this frame, or
-     * {@link #NO_CONNECTION_GENERATION} when nothing was. Set only for the frame it happens on.
-     */
-    private long replacedConnectionGeneration = NO_CONNECTION_GENERATION;
-    /**
-     * The connection that carried the live session up to the most recent drop edge (net-fix-5), or
-     * {@link #NO_CONNECTION_GENERATION}. A message stamped with this generation is the departing
-     * partner's last word; a message stamped with anything else came from whoever holds the slot now,
-     * which during a reconnect grace window is a socket that has proved nothing.
-     *
-     * <p>Never cleared once set, and it does not need to be: generations are monotonic, so a value
-     * belonging to a dead socket can never match a live one again.
-     */
-    private long preDropConnectionGeneration = NO_CONNECTION_GENERATION;
+
+
+
+
     /** B5: the port mapper result version last published to the log and the intel page. */
     private long lastPublishedPortMapperVersion = -1L;
     /** C6: next frame a FLEET_ROSTER_REQUEST may go out. */
@@ -343,7 +318,7 @@ public class CoopNetPump implements EveryFrameScript {
      */
     private final CoopStreamClock streamClock = new CoopStreamClock();
     private final CoopDatagramRedundancy datagramRedundancy = new CoopDatagramRedundancy();
-    private final CoopDatagramWatermark datagramWatermark = new CoopDatagramWatermark();
+    private final CoopDatagramInbox datagramInbox;
     /**
      * Phase 29 M1: the remote peer's render cursor, shared by the player mirror and every NPC mirror.
      * Fed by every accepted datagram section and set stamp; advanced by campaign dt each frame in
@@ -352,12 +327,22 @@ public class CoopNetPump implements EveryFrameScript {
     private final coop.fleet.CoopMotionTimeline motionTimeline = new coop.fleet.CoopMotionTimeline();
     private CoopFleetMirror fleetMirror = new CoopFleetMirror();
     /**
+     * Phase 27 M3: remote player state is keyed by authenticated player id. The existing V1 mirror,
+     * roster cache and timeline are borrowed by the current compatibility peer; additional registered
+     * peers get independent mirrors and stream state until the remaining gameplay arbitration moves
+     * off the V1 singleton fields.
+     */
+    private final coop.fleet.CoopPlayerFleetMirrorRegistry playerFleetMirrorRegistry =
+            new coop.fleet.CoopPlayerFleetMirrorRegistry(id -> new CoopFleetMirror());
+    /**
      * Phase 20 M4 roster split: the remote player's last {@code FLEET_ROSTER}, recombined with each
      * UDP tick into the full snapshot the mirror consumes. See {@link coop.fleet.CoopRosterCache}.
      */
     private final coop.fleet.CoopRosterCache rosterCache = new coop.fleet.CoopRosterCache();
     /** The 16-hex fleet hash of the last roster this side put on the wire; "" means "send one". */
     private String lastSentRosterHash = "";
+    /** Accepted peers awaiting the host's own roster; never forces a broadcast to other peers. */
+    private final java.util.Set<String> pendingHostRosterRecipients = new java.util.LinkedHashSet<>();
     /** Types already warned about for exceeding the UDP budget; a 10 Hz stream may log once. */
     private final java.util.EnumSet<CoopMessages.Type> escalationLoggedTypes =
             java.util.EnumSet.noneOf(CoopMessages.Type.class);
@@ -396,94 +381,45 @@ public class CoopNetPump implements EveryFrameScript {
     private long peerLinkStatusAtMillis;
     private boolean guestDoctorLogged;
     /** Per-kind next-allowed stamp for the campaign feed notices (see {@link #postFeed}). */
-    private final java.util.Map<String, Long> feedNextAtMillis = new java.util.HashMap<>();
+    private final CoopNoticeDelivery<java.awt.Color> noticeDelivery =
+            new CoopNoticeDelivery<>(FEED_MIN_INTERVAL_MILLIS, this::deliverNotice);
+    private final CoopInboundRouter<CoopMessages.Type, CoopNetService.Inbound> inboundRouter;
 
     // ---- Phase 20.2 reconnect grace / 20.3 port mapper ------------------------------------------
-    private final CoopReconnectCoordinator reconnect;
-    private final coop.ui.CoopDialogController reconnectDialogs =
-            new coop.ui.CoopDialogController("reconnect", this::nowMillis);
+
+    /** Secondary guests have independent grace windows; the legacy coordinator still owns the primary peer. */
+    private final CoopPeerConnectionLifecycle peerLifecycle;
+
 
     // ---- Phase 21 lobby --------------------------------------------------------------------------
-    /** How often the host re-sends {@code LOBBY_STATUS} even when nothing changed. */
-    private static final long LOBBY_STATUS_INTERVAL_MILLIS = 1_000L;
-    /**
-     * Consecutive frames with no campaign UI before the lobby gate gives up and releases itself.
-     * Sixty frames is about a second at the engine's frame rate, which is long enough that a load
-     * frame or a between-screens null read cannot trip it.
-     */
-    private static final int LOBBY_NO_UI_RELEASE_FRAMES = 60;
-    /** Host-authoritative roster; on the guest, the mirror of the host's. */
-    private final coop.session.CoopLobbyRoster lobbyRoster = new coop.session.CoopLobbyRoster();
-    /** Inbound messages the pre-drain pulled off the transport but left for {@link #drainInbound()}. */
-    private final java.util.ArrayDeque<DeferredInbound> deferredInbound = new java.util.ArrayDeque<>();
+
+
+
+    private final CoopLobbyFlow lobbyFlow=new CoopLobbyFlow(CoopNetPump.class,new LobbyFlowPort(),
+            this::nowMillis,FEED_GOOD_COLOR,FEED_WARN_COLOR);
+    private final CoopInboundSchedule inboundSchedule;
     /**
      * "No connection generation". Deliberately not 0: the transport's counter starts there, and a
      * sentinel a real value can equal is a comparison that silently passes.
      */
     private static final long NO_CONNECTION_GENERATION = Long.MIN_VALUE;
-    /** net-fix-2 counters: pre-drop messages the grace window let through, and ones it discarded. */
-    private long preDropMessagesApplied;
-    private long preDropMessagesDiscarded;
+
+
+
     /**
-     * S4-I (2026-09-14): reliable one-shots that reached the grace gate from the connection that has
-     * not proved itself yet, held rather than dropped until that same connection completes a resume.
-     *
-     * <p>The live failure: the host queues {@code SESSION_RESUME_ACCEPT}, resumes, and replays what
-     * the guest never acknowledged — and the replay reached the guest one millisecond <em>before</em>
-     * the accept, so the gate below dropped a {@code CREDITS_GRANT} as unproven-peer traffic. Nothing
-     * retried it while the link was up and the host's unacked entry never cleared. The sender-side
-     * ordering fix ({@code CoopPeerLink#enqueueAheadOfSessionTraffic}) is what stops that particular
-     * ordering; this buffer is what makes the gate stop <em>losing facts</em> for every other
-     * ordering, including held session traffic the write gate flushes behind the accept.
-     *
-     * <p>Not a security hole: an entry is dispatched only if the exact connection generation it
-     * arrived on goes on to complete the resume exchange — which runs the host's password gate and
-     * the guest's session-id check. Anything else is discarded, loudly. Bounded by
-     * {@link #MAX_GRACE_BUFFERED_INBOUND} so a stranger hammering the socket cannot grow the heap.
-     */
-    private final java.util.ArrayDeque<DeferredInbound> graceBufferedInbound =
-            new java.util.ArrayDeque<>();
-    /**
-     * Cap on {@link #graceBufferedInbound}. Newest-refused rather than oldest-evicted: the entries
+     * Cap on {@link CoopPrimaryRecoveryFlow#graceBufferedInbound}. Newest-refused rather than oldest-evicted: the entries
      * already held came in first and are the likelier partner traffic, so a flood must not be able to
      * push them out.
      */
-    static final int MAX_GRACE_BUFFERED_INBOUND = 256;
-    /** How many buffered-at-the-gate messages were released by a resume this session (S4-I). */
-    private long graceBufferedReleased;
-    /** How many were thrown away instead: cap, foreign generation, or a window that never resumed. */
-    private long graceBufferedDiscarded;
+    static final int MAX_GRACE_BUFFERED_INBOUND = CoopPrimaryRecoveryFlow.MAX_GRACE_BUFFERED_INBOUND;
+
+
     /**
-     * The connection generation of the message {@link #dispatchOneInbound} is currently running, so a
-     * handler can ask "which socket am I answering" without every handler signature growing a
-     * parameter it does not use. Valid only inside a dispatch; {@link #NO_CONNECTION_GENERATION}
-     * outside one.
+     * Generation for the remaining synchronous lobby, admission and resume ports. Routed battle,
+     * career and reliable receipt handlers receive their own immutable inbound entry.
      */
     private long dispatchingConnectionGeneration = NO_CONNECTION_GENERATION;
-    /**
-     * 0.1.1 reliable delivery, receiver half: the envelope seqs of reliable one-shots this side has
-     * applied, per sender. The sender replays anything it has not heard about after a resume, so a
-     * message that <em>did</em> land before the socket died arrives a second time; without this set
-     * that replay pays a gift twice or books a purchase twice.
-     *
-     * <p>Session-scoped: cleared by {@link #endSessionAfterDrop()} and nowhere else, so a resume —
-     * which is the same session, and whose whole point is that these ids still mean something —
-     * keeps them.
-     */
-    private final java.util.Map<String, java.util.LinkedHashSet<Long>> appliedReliableSeqs =
-            new java.util.LinkedHashMap<>();
-    /**
-     * Per-sender cap on {@link #appliedReliableSeqs}, oldest evicted first. Generous: the window a
-     * duplicate can arrive in is one resume replay, which is bounded by
-     * {@code CoopPeerLink.MAX_UNACKED_MESSAGES}, so this is twice the worst case the sender can
-     * produce.
-     */
-    private static final int MAX_APPLIED_RELIABLE_SEQS = 2048;
-    /** Seqs acknowledged at the end of this frame's drain, per sender; see {@link #flushReliableAcks}. */
-    private final java.util.Map<String, java.util.List<Long>> pendingReliableAcks =
-            new java.util.LinkedHashMap<>();
-    /** How many replayed reliable messages the dedup above has swallowed this session. */
-    private long reliableDuplicatesDropped;
+    private final CoopReliableReceiveFlow reliableReceive;
     /**
      * net-fix-7: every snapshot type this pump has forced a producer to re-send after the transport's
      * queue cap discarded one. Bounded by the number of message types, and read by tests — the forced
@@ -491,41 +427,21 @@ public class CoopNetPump implements EveryFrameScript {
      */
     private final java.util.EnumSet<CoopMessages.Type> overflowSnapshotResendsForced =
             java.util.EnumSet.noneOf(CoopMessages.Type.class);
-    private final coop.ui.CoopDialogController lobbyDialogs =
-            new coop.ui.CoopDialogController("lobby", this::nowMillis);
-    private final coop.ui.CoopDialogController connectingDialogs =
-            new coop.ui.CoopDialogController("connecting", this::nowMillis);
-    private coop.ui.CoopLobbyDialog lobbyDialog;
-    private coop.ui.CoopConnectingDialog connectingDialog;
-    /** Wall clock of the frame this client's lobby opened; the "released after n s" log reads it. */
-    private long lobbyOpenedAtMillis;
-    private boolean lobbyOpenLogged;
-    /** True when the release that is running came from the host's confirm-guarded override. */
-    private boolean lobbyStartAnyway;
-    /** Host: coalescing key for {@code LOBBY_STATUS}; a frame that changes nothing sends nothing. */
-    private String lastLobbyStatusKey;
-    private long nextLobbyStatusAtMillis;
-    /** Host: the phase the guest last reported over {@code READY_STATE}. */
-    private coop.session.CoopJoinPhase guestReportedPhase;
-    /** Host: the ready value that came with it, and whether it still has to be applied. */
-    private boolean guestReportedReady;
-    private boolean guestReadyStatePending;
-    /** Guest: the local Ready toggle. Revocable at any time before release. */
-    private boolean guestReadyRequested;
-    /** Guest: change detection for {@code READY_STATE}; cleared on every disconnect edge. */
-    private coop.session.CoopJoinPhase lastSentJoinPhase;
-    private Boolean lastSentReady;
-    /** Guest: when the current connect attempt started, for the elapsed counter and the timeout. */
-    private long guestConnectStartedAtMillis;
-    /** Guest: the player pressed Cancel on the connecting dialog; no more join UI this connection. */
-    private boolean guestJoinCancelled;
-    /**
-     * Seam for the Phase 21 desync dialogs: when one of them owns the failure — seed lock, mod
-     * mismatch, resume reject — the connecting dialog steps aside instead of showing a second,
-     * weaker version of the same message. Always the pump's own live predicate
-     * ({@link #desyncOwnsReason}); the field exists so the check reads as one seam.
-     */
-    private java.util.function.Predicate<String> desyncOwnsFailure = this::desyncOwnsReason;
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
     // ---- Phase 21 desync dialogs ------------------------------------------------------------------
     /**
@@ -566,36 +482,8 @@ public class CoopNetPump implements EveryFrameScript {
     private String markSessionKey = "";
 
     // ---- Phase 21 session stats -------------------------------------------------------------------
-    /** Host broadcast cadence; the same 30 s the guest snapshot uses, for the same reason. */
-    private static final long STATS_BROADCAST_INTERVAL_MILLIS = 30_000L;
-    /** How often the host samples positions, systems and the day count. Once a second is free. */
-    private static final long STATS_SAMPLE_INTERVAL_MILLIS = 1_000L;
-    private static final long STATS_NET_WORTH_INTERVAL_MILLIS = 30_000L;
-    /** The live tally; loaded from the save on first use. See {@link #sessionStats()}. */
-    private coop.stats.CoopSessionStats sessionStats;
-    private long nextStatsSampleAtMillis;
-    private long nextStatsBroadcastAtMillis;
-    private long nextStatsNetWorthAtMillis;
-    /** Day count carried out of the save, so a reload does not freeze the monotonic gauge. */
-    private float statsDayOffset;
-    /** {@code getTimestamp()} at the first sample after a load; 0 means "not taken yet". */
-    private long statsBaseTimestamp;
-    /** Distance anchors: {x, y, valid}. Primitive arrays because there are exactly two of them. */
-    private final float[] hostTrack = new float[3];
-    private final float[] guestTrack = new float[3];
-    /** Last containing-location id per player, so a jump resets the anchor instead of counting. */
-    private final java.util.Map<String, String> lastLocationIds = new java.util.HashMap<>();
-    /** Campaign day the colonies-held gauge was last taken on; negative means never. */
-    private float lastColonyCountDay = -1f;
-    /** The peer's id, remembered across the disconnect that clears it; drives the "away" column. */
-    private String lastRemotePlayerId = "";
-    /** Fleet-member id to {@code name|hullClass}, captured when a coop battle starts. */
-    private final java.util.Map<String, Hull> preBattleRoster = new java.util.LinkedHashMap<>();
-    /** True between a battle concluding and the first frame with no screen open to diff on. */
-    private boolean shipLossDiffPending;
-    private boolean lobbyNoUiReleaseLogged;
+    private final CoopCampaignStatistics statistics;
     /** Consecutive lobby frames with no campaign UI to show the gate on; see {@link #tickLobby()}. */
-    private int lobbyNoUiFrames;
     /** Wall clock of the last SAVE_CHECKPOINT sent or received; exemption (b) of the death rule. */
     private long lastSaveCheckpointAtMillis;
     /**
@@ -608,16 +496,10 @@ public class CoopNetPump implements EveryFrameScript {
     private CoopSessionLeaveWatchdog leaveWatchdog;
     /** Mirrors the watchdog's lifetime so the edge is one boolean rather than a null check. */
     private boolean leaveWatchdogArmed;
-    /**
-     * 0.1.1: the partner said {@code SESSION_LEAVE}, so the next drop edge owes no grace window.
-     * Consumed at that edge — it describes one departure and must never survive into a later
-     * session's link blip, where refusing the grace would end a session the players could have kept.
-     */
-    private boolean partnerLeftDeliberately;
+
     /** 0.1.1: one leave per process; the watchdog latches too, this covers the onGameLoad path. */
     private boolean sessionLeaveSent;
-    /** Log-once flag for traffic dropped while an unproven peer is on the line during a grace window. */
-    private boolean graceTrafficDropWarned;
+
     /** Host: the router mapping negotiated for this session's port, or null when not hosting. */
     private CoopPortMapper portMapper;
     private boolean portMapperReportLogged;
@@ -631,26 +513,24 @@ public class CoopNetPump implements EveryFrameScript {
      * Reject text for a failed password. Deliberately says nothing about which half was wrong and
      * never quotes the attempt: the log line and the wire both carry the same three words.
      */
-    static final String LOBBY_REJECT_PASSWORD = "password rejected";
+    static final String LOBBY_REJECT_PASSWORD = CoopLobbyAdmission.LOBBY_REJECT_PASSWORD;
     /**
      * What the guest's HUD says after that reject (F4). The wire reason plus the only thing the
      * player can actually do about it, because the password is fixed at launch.
      */
     static final String LOBBY_REJECT_PASSWORD_HELP =
-            LOBBY_REJECT_PASSWORD + ", relaunch with the host's password";
-    /**
-     * The configured lobby password, "" for none. Read once per pump: it is a launch-time setting,
-     * and re-reading it mid-session would let a property change split the two ends of a live lobby.
-     */
-    private String lobbyPassword = readLobbyPassword();
-    /** Host: the nonce of the challenge currently outstanding, or null. No session slot is held. */
-    private String pendingLobbyNonce;
-    /** Guest: whether this connection was ever challenged, so a password with no gate is reported. */
-    private boolean lobbyChallengeSeen;
-    /** Guest: one warning per pump for "you set a password and the host does not want one". */
-    private boolean lobbyPasswordUnusedWarned;
-    /** Source of the challenge nonces; the same 64-bit width the UDP path challenge uses. */
-    private final java.security.SecureRandom lobbyNonceSource = new java.security.SecureRandom();
+            CoopLobbyAdmission.LOBBY_REJECT_PASSWORD_HELP;
+
+
+    // Nonces belong to sockets, not to the room. A second guest must not consume the first proof.
+
+
+    private final CoopLobbyAdmission lobbyAdmission=new CoopLobbyAdmission(CoopNetPump.class,
+            new LobbyAdmissionPort(),this::nowMillis,FEED_WARN_COLOR);
+
+
+
+
 
     /** This save's stable player id; see {@link #adoptStableLocalPlayerId()}. */
     private Supplier<String> storedLocalPlayerIdSupplier = CoopSeedSync::currentLocalPlayerId;
@@ -710,8 +590,12 @@ public class CoopNetPump implements EveryFrameScript {
     private int lastNpcMirrorIdsHash;
     private long nextNpcProbeAtMillis;
     private final CoopInteractionGate interactionGate = new CoopInteractionGate();
+    private final CoopInteractionTargetCache interactionTargets = new CoopInteractionTargetCache();
+    private coop.campaign.CoopHyperspaceWeatherSync weatherSync;
     private final CoopBattleBridge battleBridge;
+    private final BooleanSupplier battleProbeSource;
     private final CoopNpcThreatWatcher npcThreatWatcher;
+    private final java.util.Map<String,CoopNpcThreatWatcher> peerThreatWatchers=new java.util.LinkedHashMap<>();
     private final CoopBattleResultReconciler battleResultReconciler;
     /**
      * Phase 33: {@code ALLY_BATTLE_RESULT} ledger ids already applied to the local fleet, oldest
@@ -723,6 +607,7 @@ public class CoopNetPump implements EveryFrameScript {
      * <p>A duplicate can only arrive inside one session, so this is not saved, and the ring is the
      * same shape and size as the credit ledger's for the same reason.
      */
+    private boolean hasAppliedSharedLoss(String id){var sector=Global.getSector();return pendingSharedLossReceipts.get(id)==sector&&sector!=null||appliedAllyLedgerIds.contains(id)||sector!=null&&sector.getPersistentData()!=null&&Boolean.TRUE.equals(sector.getPersistentData().get("coop.appliedSharedLoss:"+id));}
     private final java.util.Set<String> appliedAllyLedgerIds = new java.util.LinkedHashSet<>();
     /** How many applied ally ledger ids to remember; see {@link #appliedAllyLedgerIds}. */
     static final int ALLY_LEDGER_CAPACITY = 512;
@@ -737,7 +622,9 @@ public class CoopNetPump implements EveryFrameScript {
     /** Phase 17: watches the local player fleet for the vanilla wipe respawn's object swap. */
     private final CoopRespawnNotifier respawnNotifier = new CoopRespawnNotifier();
     private String localInteractionEntityId;
-    private String lastBlockedEntityName;
+    private String guestScreenBattleTarget = "";
+    private String lastBlockedInteractionKey;
+    private final java.util.Map<String,String> interactionPlayerNames = new java.util.LinkedHashMap<>();
     /** Phase 30 bridge lever: a guest-side screen-level pause intent asserted by the agent bridge. */
     private boolean bridgePauseIntent;
     /** Phase 18: the local claim the host rejected, until its dialog is actually closed. */
@@ -750,23 +637,9 @@ public class CoopNetPump implements EveryFrameScript {
      * the host until their release stamp. Empty and untouched unless the property is set.
      */
     private final ArrayDeque<DelayedInteractionClaim> delayedInteractionClaims = new ArrayDeque<>();
-    private final Supplier<CoopHandshakeManifest> manifestSupplier;
-    private final BooleanSupplier ironModeSupplier;
-    private final Supplier<CoopSeedSync.SeedData> hostSeedSupplier;
-    private final Supplier<String> sectorFingerprintSupplier;
-    private final Supplier<String> sectorSeedStringSupplier;
+    private final CoopHandshakeFlow handshakeFlow;
+    /** Shared read-only campaign identity dependency used by outbound fleet snapshots too. */
     private final Supplier<String> storedCampaignIdSupplier;
-    private final Consumer<String> campaignIdStore;
-    private final BooleanSupplier adoptCampaignIdSupplier;
-    /**
-     * Burns the adopt-campaign consent at the moment it is acted on (net-fix-10). The gesture is a
-     * system property, and a new pump is built on every game load, so without this one
-     * {@code -Dcoop.adoptCampaignId=true} silently re-adopted the host's campaign id onto every
-     * further save loaded from the main menu in the same process.
-     */
-    private final Runnable adoptCampaignIdConsumer;
-    private final Supplier<String> canonicalFingerprintSupplier;
-    private final BooleanSupplier priorCoopSessionSupplier;
     private final CoopTimeLock timeLock;
     private final CoopSharedPauseCoordinator pauseCoordinator = new CoopSharedPauseCoordinator();
     /**
@@ -782,6 +655,14 @@ public class CoopNetPump implements EveryFrameScript {
      * the Phase 29 M1 motion pipeline. Constructing it touches no engine state; the timestamp handle
      * resolves lazily on the first guest snapshot. No-op for the host role (never ticked below).
      */
+    private final coop.time.CoopDockedFleetLogistics dockedFleetLogistics = new coop.time.CoopDockedFleetLogistics(this::isSessionPlayable);
+    private final coop.time.CoopMarketDialogMemory marketDialogMemory = new coop.time.CoopMarketDialogMemory();
+    private final coop.time.CoopHostMarketUiClock hostMarketUiClock =
+            new coop.time.CoopHostMarketUiClock(this::isSessionPlayable, () -> pauseCoordinator.effectivePaused(),
+                    () -> marketDialogMemory.tick(isSessionPlayable()?sectorOrNull():null));
+    private final coop.input.CoopCoreUiHotkeys coreUiHotkeys = new coop.input.CoopCoreUiHotkeys(this::coreUiSessionActive);
+    private final coop.interaction.CoopJumpInteractionHold jumpInteractionHold =
+            new coop.interaction.CoopJumpInteractionHold(this::coreUiSessionActive, this::occupiedJumpNotice);
     private final CoopClockReconciler clockReconciler = new CoopClockReconciler();
     /** Session edge for the reconciler's sample ring: pre-session samples are meaningless. */
     private boolean clockReconcilerArmed;
@@ -792,6 +673,7 @@ public class CoopNetPump implements EveryFrameScript {
     // Host: the effective pause we applied last frame, used to detect vanilla auto-pause edges (the
     // host pause key itself is captured by CoopHostPauseInputListener, not here).
     private boolean hostEffectivePauseApplied;
+    private boolean hostHadBlockingUi;
     private boolean hostSharedPauseInitialized;
     /**
      * Phase 20 live QA (F2/F3): true while the pause currently on this client's clock is one the pump
@@ -832,10 +714,8 @@ public class CoopNetPump implements EveryFrameScript {
 
     public CoopNetPump(CoopNetService service, CoopSessionState sessionState, LongSupplier clockMillis,
                        Supplier<CoopHandshakeManifest> manifestSupplier, BooleanSupplier ironModeSupplier) {
-        this(service, sessionState, clockMillis, manifestSupplier, ironModeSupplier,
-                CoopSeedSync::seedForLoadedSector,
-                CoopSeedSync::currentSectorFingerprint,
-                CoopSeedSync::currentSectorSeedString);
+        this(service, sessionState, clockMillis, new CoopTimeLock(),
+                CoopHandshakeFlow.Inputs.forLoadedCampaign(manifestSupplier, ironModeSupplier));
     }
 
     public CoopNetPump(CoopNetService service, CoopSessionState sessionState, LongSupplier clockMillis,
@@ -899,26 +779,63 @@ public class CoopNetPump implements EveryFrameScript {
                        Supplier<String> canonicalFingerprintSupplier,
                        BooleanSupplier priorCoopSessionSupplier,
                        Runnable adoptCampaignIdConsumer) {
+        this(service, sessionState, clockMillis, manifestSupplier, ironModeSupplier,
+                hostSeedSupplier, sectorFingerprintSupplier, sectorSeedStringSupplier, timeLock,
+                storedCampaignIdSupplier, campaignIdStore, adoptCampaignIdSupplier,
+                canonicalFingerprintSupplier, priorCoopSessionSupplier, adoptCampaignIdConsumer, null);
+    }
+
+    /** Production-default fingerprint path with an atomic digest/canonical snapshot supplier. */
+    public CoopNetPump(CoopNetService service, CoopSessionState sessionState, LongSupplier clockMillis,
+                       Supplier<CoopHandshakeManifest> manifestSupplier, BooleanSupplier ironModeSupplier,
+                       Supplier<CoopSeedSync.SeedData> hostSeedSupplier,
+                       Supplier<String> sectorFingerprintSupplier,
+                       Supplier<String> sectorSeedStringSupplier,
+                       CoopTimeLock timeLock,
+                       Supplier<String> storedCampaignIdSupplier,
+                       Consumer<String> campaignIdStore,
+                       BooleanSupplier adoptCampaignIdSupplier,
+                       Supplier<String> canonicalFingerprintSupplier,
+                       BooleanSupplier priorCoopSessionSupplier,
+                       Runnable adoptCampaignIdConsumer,
+                       Supplier<CoopSectorFingerprint.Snapshot> sectorFingerprintSnapshotSupplier) {
+        this(service, sessionState, clockMillis, timeLock, new CoopHandshakeFlow.Inputs(
+                manifestSupplier, ironModeSupplier, hostSeedSupplier, sectorFingerprintSupplier,
+                sectorFingerprintSnapshotSupplier, sectorSeedStringSupplier, storedCampaignIdSupplier,
+                campaignIdStore, adoptCampaignIdSupplier, adoptCampaignIdConsumer,
+                canonicalFingerprintSupplier, priorCoopSessionSupplier));
+    }
+
+    private CoopNetPump(CoopNetService service, CoopSessionState sessionState, LongSupplier clockMillis,
+                        CoopTimeLock timeLock, CoopHandshakeFlow.Inputs handshakeInputs) {
         this.service = Objects.requireNonNull(service, "service");
         this.sessionState = Objects.requireNonNull(sessionState, "sessionState");
         this.clockMillis = Objects.requireNonNull(clockMillis, "clockMillis");
-        this.manifestSupplier = Objects.requireNonNull(manifestSupplier, "manifestSupplier");
-        this.ironModeSupplier = Objects.requireNonNull(ironModeSupplier, "ironModeSupplier");
-        this.hostSeedSupplier = Objects.requireNonNull(hostSeedSupplier, "hostSeedSupplier");
-        this.sectorFingerprintSupplier = Objects.requireNonNull(sectorFingerprintSupplier, "sectorFingerprintSupplier");
-        this.sectorSeedStringSupplier = Objects.requireNonNull(sectorSeedStringSupplier, "sectorSeedStringSupplier");
-        this.storedCampaignIdSupplier = Objects.requireNonNull(storedCampaignIdSupplier, "storedCampaignIdSupplier");
-        this.campaignIdStore = Objects.requireNonNull(campaignIdStore, "campaignIdStore");
-        this.adoptCampaignIdSupplier = Objects.requireNonNull(adoptCampaignIdSupplier, "adoptCampaignIdSupplier");
-        this.adoptCampaignIdConsumer = Objects.requireNonNull(adoptCampaignIdConsumer, "adoptCampaignIdConsumer");
-        this.canonicalFingerprintSupplier = Objects.requireNonNull(canonicalFingerprintSupplier, "canonicalFingerprintSupplier");
-        this.priorCoopSessionSupplier = Objects.requireNonNull(priorCoopSessionSupplier, "priorCoopSessionSupplier");
+        this.inboundSchedule = new CoopInboundSchedule(this.service, this::dispatchOneInbound,
+                this::freezeMissionClaimReceipt);
+        this.reliableReceive = new CoopReliableReceiveFlow(this.service, this.sessionState,
+                this::isGameplaySessionActive, this::authenticatedGameplayPeerId, this.clockMillis);
+        this.peerLifecycle = new CoopPeerConnectionLifecycle(this.service, this.sessionState,
+                this::isGameplaySessionActive, configuredReconnectGraceMillis());
+        this.storedCampaignIdSupplier = handshakeInputs.storedCampaignIdSupplier();
+        this.handshakeFlow = new CoopHandshakeFlow(this.service, this.sessionState, this.clockMillis,
+                handshakeInputs, CoopNetPump.class, new HandshakePort());
         this.timeLock = Objects.requireNonNull(timeLock, "timeLock");
         this.timeLock.setPauseCoordinator(pauseCoordinator);
         this.timeLock.setFastForwardLock(fastForwardLock);
+        this.timeLock.setHostPauseInputAllowed(this::isSessionPlayable);
         this.npcFleetRegistry = new CoopFleetMirrorRegistry(CoopFleetMirror::new, clockMillis);
         this.campaignReplicator = new CoopCampaignReplicator(service, sessionState, clockMillis);
+        this.weatherSync = new coop.campaign.CoopHyperspaceWeatherSync(service, sessionState);
+        this.careerChannel = new coop.career.CareerChannel(service, sessionState, clockMillis, this::isGameplaySessionActive);
+        this.careerChannel.setCommissionDock((owner, market) -> owner.equals(interactionGate.holderOf(
+                coop.time.CoopMarketTradePolicy.marketInteractionId(market))));
+        this.nexCommandChannel = new coop.compat.CoopNexCommandChannel(service, sessionState, clockMillis, this::isGameplaySessionActive);
+        coop.ui.CoopNexerelinCommandIntel.setSource(nexCommandChannel);
         this.battleBridge = new CoopBattleBridge(service, sessionState, clockMillis, pauseCoordinator);
+        connectCareerEncounters();
+        connectRewardRecovery();
+
         // S5-A: a PING answered across a battle times a stopped pump, not the link. The bridge is the
         // only thing that knows a battle is open on either side, so it supplies that state here rather
         // than the measurement reaching into it.
@@ -926,33 +843,22 @@ public class CoopNetPump implements EveryFrameScript {
                 this::eitherSideInCombat, battleBridge::lastCombatEndedAtMillis));
         // The own-fleet probe's battle flag reads the same truth source, not "a combat engine exists"
         // (which stays true after a load).
-        coop.debug.CoopOwnFleetProbe.setBattleSource(battleBridge::isAnyCoopBattleActive);
+        this.battleProbeSource = battleBridge::isAnyCoopBattleActive;
+        coop.debug.CoopOwnFleetProbe.setBattleSource(battleProbeSource);
         // Phase 20 M6: the pre-contact handoff band is derived against the measured link, so the
         // watcher reads p95 RTT from the same place the HUD does. Null (no PONG yet) maps to 0, which
         // the watcher treats as "unmeasured" and answers with Phase 14's flat loopback geometry.
         this.npcThreatWatcher = new CoopNpcThreatWatcher(service, sessionState,
-                this::p95RttMillisOrZero);
-        // Phase 14: vanilla's battle-result callbacks only enrich the outcome string; the coop battle
-        // window itself is opened/closed by the bridge's combat-frame and campaign-resume seams.
-        this.campaignReplicator.setBattleObserver(new CoopCampaignReplicator.BattleObserver() {
-            @Override
-            public void onBattleOccurred(boolean playerWon) {
-                battleBridge.onBattleOccurred(playerWon);
-            }
-
-            @Override
-            public void onPlayerEngagement(String outcome) {
-                battleBridge.onPlayerEngagement(outcome);
-            }
-        });
-        // Phase 18: vanilla's market-close callback, forwarded so a rejected claim stops being
-        // tracked once the screen it referred to is confirmed gone.
-        this.campaignReplicator.setMarketCloseObserver(this::onLocalMarketClosed);
+                this::p95RttMillisOrZero, this::beginEncounterHandoffHold);
+        observeCampaignBattlesAndMarkets();
         // Phase 21: the trade / mission / salvage / colony tallies. The replicator owns those
         // handlers and their de-duplication ledgers; the pump owns the counters they feed.
-        this.campaignReplicator.setStatsSink(new StatsSink());
+        this.statistics = new CoopCampaignStatistics(service, sessionState, clockMillis, new StatisticsPort());
+        this.campaignReplicator.setStatsSink(statistics);
         this.npcFleetReplicator = new CoopNpcFleetReplicator(service, sessionState, clockMillis,
                 streamClock, this::sendStateDatagram);
+        this.battleBridge.setBattleEntryFleetSync(npcFleetReplicator::captureBattleTarget,
+                this::applyBattleEntryFleets, streamClock::gameTimeMillis);
         // Phase 32 addition A: the base authority is the only writer of the hidden-base market-id
         // table and the replicator the only reader, so they share the replicator's instance.
         this.baseAuthority = new CoopBaseAuthority(service, sessionState, clockMillis,
@@ -963,59 +869,139 @@ public class CoopNetPump implements EveryFrameScript {
                 new CoopBattleResultReconciler.EngineFleets(
                         CoopNetPump::sectorOrNull,
                         npcFleetReplicator::forceResendSet,
-                        coopFleetId -> npcThreatWatcher.noteBattleConcluded(
+                        coopFleetId -> notePeerThreatBattleConcluded(
                                 coopFleetId, clockMillis.getAsLong())));
-        this.battleBridge.setBattleResultSink(this::onLocalBattleResult);
-        this.battleBridge.setBattleFleetSink(new CoopBattleBridge.BattleFleetListener() {
-            @Override
-            public void onLocalBattleBegun(List<String> coopFleetIds) {
-                CoopNetPump.this.onLocalBattleBegun(coopFleetIds);
-            }
-
-            @Override
-            public void onBattleConcluded(List<String> coopFleetIds, boolean localBattle) {
-                CoopNetPump.this.onBattleConcluded(coopFleetIds, localBattle);
-            }
-        });
-        // Phase 16: the host's save callbacks arrive through the ModPlugin, which has no handle on
-        // this pump; the static registration is how they reach it. The newest pump wins, so a game
-        // load replaces the previous session's instance.
-        this.saveCheckpoint.setSender(this::sendSaveCheckpoint);
-        // 0.1.1: and the answer, so a host that ordered a save learns whether it happened.
-        this.saveCheckpoint.setResultReporter(this::sendSaveCheckpointResult);
-        CoopSaveCheckpoint.setActive(this.saveCheckpoint);
-        // Red-team B4: the other half of the save exemption, which both roles send.
-        CoopStallNotice.setActive(this::sendStallNotice);
+        connectBattleFleets();
+        registerSaveNotifications();
         // Same static-seam deal as the profiler: the transport's send hook has no handle on the pump.
         this.wiretap = CoopWiretap.installFresh(clockMillis);
+        this.datagramInbox = new CoopDatagramInbox(service, clockMillis, linkQuality, wiretap, new DatagramPort());
         // Phase 20.2. Built here (not lazily on the first drop) so the configured window is parsed and
         // logged while a bad property is still a startup problem rather than a mid-session surprise.
-        this.reconnect = new CoopReconnectCoordinator(configuredReconnectGraceMillis(),
-                new ReconnectListener());
-        // Phase 20.6: the intel page is constructed by XStream on load and holds no state, so the
-        // static handle is how it reaches this pump's feed. Newest pump wins, exactly like the save
-        // checkpoint above — a game load replaces the previous session's feed.
-        coop.ui.CoopSessionIntelFeed.install(this.intelFeed);
-        // Phase 28: same static-handle argument. The options page is constructed by the intel screen
-        // and has no way to be handed this pump's policy, so the newest pump publishes it.
-        coop.config.CoopOptionsPolicy.install(this.optionsPolicy);
-        long now = clockMillis.getAsLong();
-        this.nextPingAtMillis = now + PING_INTERVAL_MILLIS;
-        this.nextLinkStatusAtMillis = now + LINK_STATUS_INTERVAL_MILLIS;
-        this.nextLinkEvalAtMillis = now + LINK_EVAL_INTERVAL_MILLIS;
-        this.linkQuality.reset(now);
-        this.nextTimeSnapshotAtMillis = now + CoopTimeLock.SNAPSHOT_INTERVAL_MILLIS;
-        this.nextGuestSnapshotAtMillis = now;
-        // A full interval out, not zero: the one send that belongs at the start of a session is the
-        // forced one behind the lobby release (releaseLobbyNow), and letting the periodic timer also
-        // fire on the first frame would put two identical payloads on the wire back to back.
-        this.nextStatsBroadcastAtMillis = now + STATS_BROADCAST_INTERVAL_MILLIS;
+        this.primaryRecovery = new CoopPrimaryRecoveryFlow(configuredReconnectGraceMillis(),
+                new CoopPrimaryRecoveryFlow.Services(service,sessionState,clockMillis,peerLifecycle.registry(),reliableReceive::clear,
+                        pauseCoordinator,linkQuality,clockReconciler,battleBridge,intelFeed,desyncDialogs),
+                new RecoveryPort(),CoopNetPump.class,
+                new CoopPrimaryRecoveryFlow.Colors(FEED_WARN_COLOR,FEED_BAD_COLOR,FEED_GOOD_COLOR));
+        this.inboundRouter = createInboundRouter();
+        publishCampaignViews();
+        scheduleFirstFrame(clockMillis.getAsLong());
         // net-fix-1: the outbound twin of dispatchInbound's grace whitelist, installed on the
         // transport itself. Last, so every field the two predicates read is assigned. Semantic
         // traffic written onto an unproven socket during a grace window is not delivered - the
         // receiver's own whitelist drops it - so it has to stay queued rather than be written.
         service.setOutboundWriteGate(
                 type -> peerProvenForOutbound() || allowedDuringReconnectGrace(type));
+    }
+
+    private void connectCareerEncounters() {
+        careerChannel.setNativeZigguratOwnership(this::ownerRosterHasZiggurat, battleBridge::holdsCampaignTargetId);
+        careerChannel.setNativeDiktatCustody(this::ownerRosterZigguratPresence, battleBridge::holdsBattleEncounterTargetId);
+        careerChannel.setDiktatRecipient(new CoopDiktatRecipientFleets(npcFleetRegistry), battleBridge::canPrepareDiktatPatrol);
+        battleBridge.setDiktatEncounterChannel(careerChannel);
+        battleBridge.setDiktatHandoverHold(careerChannel::holdsDiktatSurrenderTarget);
+        campaignReplicator.setAcceptedMissionObserver(mission -> {
+            battleBridge.observeAcceptedMission(mission);
+            careerChannel.accepted(mission);
+        });
+    }
+
+    private void connectRewardRecovery() {
+        battleBridge.setRewardLossReady(this::hasPersistedSharedLoss);
+        battleBridge.setRewardLossHandler(this::handleAllyBattleResult);
+        battleBridge.setRewardRecoveryOwner(member -> {
+            var owner = playerFleetMirrorRegistry.identityForEngineMemberId(member.getId());
+            return owner == null ? null : new CoopSharedRewardService.RecoveryOwner(
+                    owner.playerId(), owner.ownerFleetMemberId());
+        });
+        battleBridge.setRewardAssetSync(() -> {
+            nextGuestSnapshotAtMillis = 0L;
+            lastSentRosterHash = "";
+        });
+    }
+
+    private void observeCampaignBattlesAndMarkets() {
+        // Stock callbacks describe the result. Actual scene entry/return belongs to the battle bridge.
+        campaignReplicator.setBattleObserver(new CoopCampaignReplicator.BattleObserver() {
+            @Override public void onBattleOccurred(boolean playerWon) { battleBridge.onBattleOccurred(playerWon); }
+            @Override public void onPlayerEngagement(String outcome) { battleBridge.onPlayerEngagement(outcome); }
+        });
+        campaignReplicator.setMarketCloseObserver(this::onLocalMarketClosed);
+        campaignReplicator.setMarketAccessCheck(market -> {
+            String key = coop.time.CoopMarketTradePolicy.marketInteractionId(market);
+            return Objects.equals(sessionState.localPlayerId(), interactionGate.holderOf(key));
+        });
+    }
+
+    private void connectBattleFleets() {
+        battleBridge.setNpcMemberResolver(npcFleetRegistry::hostMemberId);
+        battleBridge.setCommissionRoster(this::commissionRoster);
+        battleBridge.setBattleResultSink(this::onLocalBattleResult);
+        battleBridge.setCombatInboundDrainer(this::drainCombatInbound);
+        battleBridge.setCombatEntityMapper(this::remoteBattleEntityKey);
+        battleBridge.setRemoteCombatMemberResolver(this::remoteCombatMember);
+        battleBridge.setBattleFleetSink(new CoopBattleBridge.BattleFleetListener() {
+            @Override public void onLocalBattleBegun(List<String> npcFleetIds) {
+                CoopNetPump.this.onLocalBattleBegun(npcFleetIds);
+            }
+            @Override public void onBattleConcluded(List<String> npcFleetIds, boolean localBattle) {
+                CoopNetPump.this.onBattleConcluded(npcFleetIds, localBattle);
+            }
+        });
+    }
+
+    private String remoteBattleEntityKey(ShipAPI ship) {
+        if (ship == null) return null;
+        String engineMember;
+        try {
+            engineMember = ship.getFleetMemberId();
+        } catch (RuntimeException | LinkageError ex) {
+            return null;
+        }
+        var owner = playerFleetMirrorRegistry.identityForEngineMemberId(engineMember);
+        if (owner == null || owner.playerId() == null || owner.playerId().isBlank()
+                || owner.playerId().equals(sessionState.localPlayerId())
+                || owner.ownerFleetMemberId() == null || owner.ownerFleetMemberId().isBlank()) return null;
+        return new CoopBattleEntityId(owner.playerId(), owner.ownerFleetMemberId()).wireKey();
+    }
+
+    private FleetMemberAPI remoteCombatMember(String entityKey) {
+        if (!battleBridge.isBattleAuthority() || !isGameplaySessionActive()) return null;
+        CoopBattleEntityId id;
+        try {
+            id = CoopBattleEntityId.fromWireKey(entityKey);
+        } catch (IllegalArgumentException ex) {
+            return null;
+        }
+        // The authority checks the connection lease before asking for the native member.
+        var mirror = playerFleetMirrorRegistry.mirrorFor(id.playerId());
+        return mirror == null ? null : mirror.combatMemberForOwner(id.localEntityId());
+    }
+
+    private void registerSaveNotifications() {
+        saveCheckpoint.setSender(this::sendSaveCheckpoint);
+        saveCheckpoint.setResultReporter(this::sendSaveCheckpointResult);
+        CoopSaveCheckpoint.setActive(saveCheckpoint);
+        CoopStallNotice.setActive(this::sendStallNotice);
+    }
+
+    private void publishCampaignViews() {
+        coop.ui.CoopSessionIntelFeed.install(intelFeed);
+        coop.ui.CoopNexerelinOperationsIntel.setSource(campaignReplicator::nexerelinOperationIntelView);
+        coop.ui.CoopNexerelinOperationsIntel.setGroundBattleSource(campaignReplicator::nexerelinGroundBattleView);
+        coop.ui.CoopNexerelinOperationsIntel.setCovertActionSource(campaignReplicator::nexerelinCovertActionView);
+        coop.config.CoopOptionsPolicy.install(optionsPolicy);
+    }
+
+    private void scheduleFirstFrame(long now) {
+        nextPingAtMillis = now + PING_INTERVAL_MILLIS;
+        nextLinkStatusAtMillis = now + LINK_STATUS_INTERVAL_MILLIS;
+        nextLinkEvalAtMillis = now + LINK_EVAL_INTERVAL_MILLIS;
+        linkQuality.reset(now);
+        nextTimeSnapshotAtMillis = now + CoopTimeLock.SNAPSHOT_INTERVAL_MILLIS;
+        nextGuestSnapshotAtMillis = now;
+        // Lobby release sends the first stats snapshot. The periodic clock starts one interval later.
+        statistics.startBroadcastClock(now);
     }
 
     /**
@@ -1036,7 +1022,11 @@ public class CoopNetPump implements EveryFrameScript {
 
     /** Test-only read of the grace state machine. */
     CoopReconnectCoordinator reconnectCoordinatorForTest() {
-        return reconnect;
+        return primaryRecovery.coordinator();
+    }
+
+    CoopPeerReconnectGraceRegistry peerReconnectGraceForTest() {
+        return peerLifecycle.registry();
     }
 
     /** Test-only read of the NPC fleet replicator, e.g. to observe the guest presence pass. */
@@ -1046,40 +1036,33 @@ public class CoopNetPump implements EveryFrameScript {
 
     /** Test read: pre-drop messages applied after a grace window opened; see {@link #survivesTheDropEdge}. */
     long preDropMessagesAppliedForTest() {
-        return preDropMessagesApplied;
+        return primaryRecovery.preDropMessagesApplied();
     }
 
     /** Test read: pre-drop messages the drop edge had already invalidated. */
     long preDropMessagesDiscardedForTest() {
-        return preDropMessagesDiscarded;
+        return primaryRecovery.preDropMessagesDiscarded();
     }
 
     /**
-     * Replayed reliable messages this side had already applied; see {@link #appliedReliableSeqs}.
+     * Replayed reliable messages this side had already applied; see {@link CoopReliableReceiveFlow}.
      *
      * <p>Not a test-only read: the bridge's {@code status} verb reports it, because the number that
      * tells a link-drop smoke run the replay worked is "the peer re-sent and we recognised it", and
      * that fact exists nowhere else. Named plainly rather than {@code …ForTest} for the same reason.
      */
     public long reliableDuplicatesDropped() {
-        return reliableDuplicatesDropped;
+        return reliableReceive.duplicates();
     }
 
     /** How many applied reliable seqs are remembered for {@code senderId}. */
     public int appliedReliableSeqCount(String senderId) {
-        java.util.LinkedHashSet<Long> applied = appliedReliableSeqs.get(reliableSenderKey(senderId));
-        return applied == null ? 0 : applied.size();
+        return reliableReceive.count(senderId);
     }
 
     /** The same count across every sender, which is what {@code status} reports. */
     public int appliedReliableSeqTotal() {
-        int total = 0;
-        for (java.util.LinkedHashSet<Long> applied : appliedReliableSeqs.values()) {
-            if (applied != null) {
-                total += applied.size();
-            }
-        }
-        return total;
+        return reliableReceive.total();
     }
 
     /** Test read: snapshot types re-sent after a queue-cap drop; see {@link #resendSnapshotsDroppedByQueueOverflow}. */
@@ -1132,7 +1115,7 @@ public class CoopNetPump implements EveryFrameScript {
      * gives them, so the {@code screen} verb can report the one that would actually be on screen.
      */
     public java.util.List<coop.ui.CoopDialogController> coopDialogsForBridge() {
-        return java.util.List.of(reconnectDialogs, desyncDialogs, lobbyDialogs, connectingDialogs,
+        return java.util.List.of(primaryRecovery.dialogs(), desyncDialogs, lobbyFlow.lobbyDialogController(), lobbyFlow.connectingDialogController(),
                 markDialogs);
     }
 
@@ -1200,7 +1183,7 @@ public class CoopNetPump implements EveryFrameScript {
      * this client until the window closes on an accepted resume.
      */
     private boolean peerProvenForOutbound() {
-        return !reconnect.active();
+        return !primaryRecovery.coordinator().active();
     }
 
     /**
@@ -1213,17 +1196,17 @@ public class CoopNetPump implements EveryFrameScript {
 
     /** Test/bridge read: the lobby roster this client is rendering. */
     coop.session.CoopLobbyRoster lobbyRosterForTest() {
-        return lobbyRoster;
+        return lobbyFlow.rosterForTest();
     }
 
     /** Test read: whether the lobby dialog is being asked for. */
     boolean lobbyDialogRequestedForTest() {
-        return lobbyDialogs.isRequested();
+        return lobbyFlow.lobbyDialogController().isRequested();
     }
 
     /** Test read: whether the connecting dialog is being asked for. */
     coop.ui.CoopConnectingDialog.View connectingViewForTest() {
-        return connectingView();
+        return lobbyFlow.connectingView();
     }
 
     /** Test read: the guest's coordinated-save checkpoint state. */
@@ -1232,7 +1215,7 @@ public class CoopNetPump implements EveryFrameScript {
     }
 
     boolean connectingDialogRequestedForTest() {
-        return connectingDialogs.isRequested();
+        return lobbyFlow.connectingDialogController().isRequested();
     }
 
     /** Test read: whether a desync dialog is being asked for. */
@@ -1252,12 +1235,12 @@ public class CoopNetPump implements EveryFrameScript {
 
     /** Test seam: the player pressed the reconnect dialog's give-up option. */
     void endReconnectWaitForTest() {
-        reconnect.end(CoopReconnectCoordinator.REASON_ENDED_BY_PLAYER);
+        primaryRecovery.endWaitFromUi();
     }
 
     /** Test seam: the player pressed the reconnect dialog's "wait longer" option. */
     void extendReconnectWaitForTest() {
-        extendReconnectWait();
+        primaryRecovery.extendReconnectWait();
     }
 
     // ---- Phase 21 desync dialogs -------------------------------------------------------------------
@@ -1357,10 +1340,10 @@ public class CoopNetPump implements EveryFrameScript {
      * reports the configured length, which is all there is to say about a window that has not run.
      */
     private coop.ui.CoopDesyncReason withWindowSeconds(coop.ui.CoopDesyncReason reason) {
-        long millis = reconnect.graceMillis();
+        long millis = primaryRecovery.coordinator().graceMillis();
         if (reason.sessionCause() == coop.ui.CoopDesyncReason.SessionCause.GRACE_EXPIRED
-                && reconnect.expiredWindowMillis() >= 0L) {
-            millis = reconnect.expiredWindowMillis();
+                && primaryRecovery.coordinator().expiredWindowMillis() >= 0L) {
+            millis = primaryRecovery.coordinator().expiredWindowMillis();
         }
         return reason.withGraceSeconds((int) (millis / 1000L));
     }
@@ -1459,16 +1442,13 @@ public class CoopNetPump implements EveryFrameScript {
 
     private void requestDesyncDialog(coop.ui.CoopDesyncReason reason) {
         if (!coop.ui.CoopDialogArbiter.mayRequest(coop.ui.CoopDialogArbiter.DESYNC,
-                reconnectDialogs.isRequested() ? coop.ui.CoopDialogArbiter.RECONNECT : null)) {
+                primaryRecovery.dialogs().isRequested() ? coop.ui.CoopDialogArbiter.RECONNECT : null)) {
             // Only reconnect outranks this, and it is on screen exactly while the link might still
             // come back. The reason is kept, so the next tick re-offers the dialog once it is gone.
             return;
         }
         // The two lower-ranked screens are asking about a join that has already failed.
-        lobbyDialogs.close();
-        lobbyDialog = null;
-        connectingDialogs.close();
-        connectingDialog = null;
+        lobbyFlow.yieldToDesync();
         desyncDialogs.request(coop.ui.CoopDesyncDialog.forReason(reason, service.role(),
                 this::onDesyncDialogClosed, desyncRetryAction(reason)));
     }
@@ -1570,610 +1550,72 @@ public class CoopNetPump implements EveryFrameScript {
     // ---- Phase 21 session stats --------------------------------------------------------------------
 
     /**
-     * The live tally, loaded from the save on first use.
-     *
-     * <p>Lazily rather than in the constructor: the pump is built during {@code onGameLoad}, and
-     * reading {@code getPersistentData()} there would race the engine's own restore on some paths.
-     * The first frame that asks is always after the sector is fully up.
-     *
-     * <p>Installing the intel page's source here rather than at construction is the same idea — the
-     * page renders from whatever this returns, and a page pointed at a tally that was about to be
-     * replaced by the saved one would show zeroes for a frame.
+     * Resolves a guest allowed to submit gameplay events. The no-envelope-sender fallback is retained
+     * only for the original one-peer compatibility protocol; an explicit unknown sender never inherits
+     * the primary guest's identity. The envelope session, handshake and seed lock must all match.
      */
-    private coop.stats.CoopSessionStats sessionStats() {
-        if (sessionStats == null) {
-            coop.stats.CoopSessionStats loaded = coop.stats.CoopSessionStatsStore.readFromCurrentSector();
-            sessionStats = loaded == null ? new coop.stats.CoopSessionStats() : loaded;
-            // Carry the saved day count forward: noteDaysElapsed is a monotonic gauge, so a reload
-            // that restarted the base timestamp would otherwise freeze the counter at its old value
-            // for however long the session had already run.
-            statsDayOffset = sessionStats.daysElapsed();
-            statsBaseTimestamp = 0L;
-            coop.stats.CoopSessionStatsStore.publish(sessionStats);
-            coop.ui.CoopSessionStatsIntel.setSource(() -> sessionStats, this::awayPlayerIds);
-        }
-        return sessionStats;
-    }
-
-    /**
-     * Whose column renders as "away": the peer, while it is disconnected or inside a reconnect grace
-     * window. Read from a remembered id because {@code sessionState.remotePlayerId()} is cleared by
-     * the very disconnect that makes the peer away, so reading it live would always answer "nobody".
-     */
-    private java.util.Set<String> awayPlayerIds() {
-        String remote = lastRemotePlayerId;
-        if (remote == null || remote.isEmpty()) {
-            return java.util.Set.of();
-        }
-        boolean present = service.isConnected() && !reconnect.active();
-        return present ? java.util.Set.of() : java.util.Set.of(remote);
-    }
-
-    /**
-     * Campaign days since this tally started, on the one scale everything in {@link
-     * coop.stats.CoopSessionStats} shares (the days-elapsed gauge and every ship-loss entry's day).
-     *
-     * <p>Built from a base {@code getTimestamp()} plus the offset carried out of the save rather than
-     * from an absolute campaign day, because there is no absolute-day API that survives a cycle
-     * rollover without hand-rolling the calendar arithmetic.
-     */
-    private float statsDay() {
-        try {
-            SectorAPI sector = sectorOrNull();
-            if (sector == null || sector.getClock() == null) {
-                return statsDayOffset;
-            }
-            if (statsBaseTimestamp == 0L) {
-                statsBaseTimestamp = sector.getClock().getTimestamp();
-                return statsDayOffset;
-            }
-            return statsDayOffset + Math.max(0f, sector.getClock().getElapsedDaysSince(statsBaseTimestamp));
-        } catch (RuntimeException | LinkageError ex) {
-            return statsDayOffset;
-        }
-    }
-
-    /**
-     * Frame entry for the tally. Both roles run it — the guest needs the intel page's source
-     * installed and its own received copy stored — but only the host samples and broadcasts.
-     */
-    private void tickSessionStats(long now) {
-        if (service.role() == CoopConnectionRole.NONE && sessionStats == null) {
-            // Solo, or a campaign that has not started coop yet. The stats page hides itself while no
-            // source is installed, and that is the whole solo-load answer -- creating the tally here
-            // would put an empty "Coop Stats" entry in the intel screen of a campaign that has never
-            // had a session. Once a role exists the tally stays for the life of the pump, so an ended
-            // session keeps its counters and its page.
-            return;
-        }
-        coop.stats.CoopSessionStats stats = sessionStats();
-        String remote = sessionState.remotePlayerId();
-        if (remote != null && !remote.isEmpty()) {
-            lastRemotePlayerId = remote;
-        }
-        if (now >= nextStatsSampleAtMillis) {
-            nextStatsSampleAtMillis = now + STATS_SAMPLE_INTERVAL_MILLIS;
-            // Ahead of the playable gate, because the failure this covers is a save, not a session:
-            // both intel entries are removed by beforeGameSave and re-added by afterGameSave, so a
-            // throw in between leaves the player with no coop pages at all until the next load. Two
-            // map lookups a second, and the registration itself only runs when one is missing.
-            reRegisterMissingIntelPages();
-            if (isSessionPlayable()) {
-                if (service.role() == CoopConnectionRole.HOST) {
-                    sampleHostStats(stats, now);
-                } else {
-                    // Phase 21 red-team item 10. The guest tallies nothing -- the host owns the
-                    // numbers -- but its own hulls still have to be *reported*, and sendShipLost is
-                    // only reachable from the settle. Behind the HOST gate it was unreachable, so a
-                    // guest could lose a fleet and the losses page would never hear about it.
-                    settleGuestShipLosses(stats);
-                }
-            }
-        }
-        if (isSessionPlayable()) {
-            maybeSendSessionStats(now, false);
-        }
-    }
-
-    /** Guest half of the ship-loss diff; the host does this inside {@link #sampleHostStats}. */
-    private void settleGuestShipLosses(coop.stats.CoopSessionStats stats) {
-        try {
-            SectorAPI sector = sectorOrNull();
-            if (sector == null) {
-                return;
-            }
-            maybeSettleShipLosses(stats, sector, statsDay());
-        } catch (RuntimeException | LinkageError ex) {
-            CoopLog.warn(CoopNetPump.class, "Coop could not settle the guest's hull losses", ex);
-        }
-    }
-
-    /**
-     * Re-adds either coop intel entry if it is not on the intel manager. A map lookup per entry per
-     * second; the registration itself only runs when something is actually missing.
-     */
-    private void reRegisterMissingIntelPages() {
-        try {
-            SectorAPI sector = sectorOrNull();
-            if (sector == null) {
-                return;
-            }
-            com.fs.starfarer.api.campaign.comm.IntelManagerAPI manager = sector.getIntelManager();
-            if (manager == null) {
-                return;
-            }
-            if (isIntelMissing(manager, coop.ui.CoopSessionIntel.class)) {
-                coop.ui.CoopSessionIntel.ensureRegistered(sector);
-            }
-            if (isIntelMissing(manager, coop.ui.CoopSessionStatsIntel.class)) {
-                coop.ui.CoopSessionStatsIntel.ensureRegistered(sector);
-            }
-        } catch (RuntimeException | LinkageError ex) {
-            // An intel manager that will not answer is not a reason to lose the frame.
-        }
-    }
-
-    private static boolean isIntelMissing(com.fs.starfarer.api.campaign.comm.IntelManagerAPI manager,
-                                          Class<?> type) {
-        java.util.List<com.fs.starfarer.api.campaign.comm.IntelInfoPlugin> found = manager.getIntel(type);
-        return found == null || found.isEmpty();
-    }
-
-    /**
-     * The once-per-second host sample: the gauges and the two per-frame-shaped counters (distance,
-     * systems, time flown together) that would cost a frame's work to measure at 60 Hz and cost
-     * nothing at 1 Hz. Every engine call is wrapped; a sample that fails is skipped, not retried.
-     */
-    private void sampleHostStats(coop.stats.CoopSessionStats stats, long now) {
-        try {
-            // The roster. notePlayer is add-or-rename, so calling it every second is idempotent by
-            // construction, and doing it here rather than at session start is what makes the columns
-            // survive a reload with no separate restore step.
-            String hostId = sessionState.localPlayerId();
-            if (hostId != null && !hostId.isEmpty()) {
-                stats.notePlayer(hostId, sessionState.localName());
-            }
-            String guestId = sessionState.remotePlayerId();
-            if (guestId != null && !guestId.isEmpty()) {
-                stats.notePlayer(guestId, sessionState.remoteName());
-            }
-
-            stats.noteDaysElapsed(statsDay());
-
-            SectorAPI sector = sectorOrNull();
-            if (sector == null) {
-                return;
-            }
-            com.fs.starfarer.api.campaign.CampaignFleetAPI hostFleet = sector.getPlayerFleet();
-            com.fs.starfarer.api.campaign.CampaignFleetAPI guestMirror =
-                    coop.fleet.CoopGuestMirrorHandle.current();
-
-            String hostLocation = sampleFleet(stats, hostId, hostFleet, hostTrack);
-            String guestLocation = sampleFleet(stats, guestId, guestMirror, guestTrack);
-
-            // "Together" = the same containing location, for v1. The spec allows "or within mutual
-            // sensor range"; same-location is the half that needs no per-frame range maths and no
-            // agreement about whose sensor strength counts, and in a game where a system is the unit
-            // of shared activity it is also the half a player would recognise. Mutual-sensor-range is
-            // recorded as the refinement, not built.
-            //
-            // The credit is a wall second of *flying*, so a stopped clock earns nothing: the sample
-            // is on a wall-clock cadence, and without this gate twenty minutes parked in a market
-            // screen (shared pause, both fleets frozen in the same system) added twenty minutes of
-            // "flown together" to a stat whose own card reads as time in flight.
-            if (hostLocation != null && hostLocation.equals(guestLocation) && !sector.isPaused()) {
-                stats.noteTogether(STATS_SAMPLE_INTERVAL_MILLIS / 1000f);
-            }
-
-            if (now >= nextStatsNetWorthAtMillis) {
-                nextStatsNetWorthAtMillis = now + STATS_NET_WORTH_INTERVAL_MILLIS;
-                sampleHostNetWorth(stats, hostId, sector);
-            }
-
-            float day = statsDay();
-            if (lastColonyCountDay < 0f || day - lastColonyCountDay >= 1f) {
-                lastColonyCountDay = day;
-                stats.noteColoniesHeld(countPlayerFactionMarkets(sector));
-            }
-
-            maybeSettleShipLosses(stats, sector, day);
-        } catch (RuntimeException | LinkageError ex) {
-            CoopLog.warn(CoopNetPump.class, "Coop session stats sample failed", ex);
-        }
-    }
-
-    /**
-     * Distance and systems-visited for one fleet. Returns the fleet's containing-location id, or null
-     * when there is no fleet to sample.
-     *
-     * <p>The distance anchor is reset (not differenced) whenever the containing location changes: a
-     * jump into hyperspace moves a fleet thousands of units in one frame in a different coordinate
-     * space, and counting that as travel would make the number meaningless.
-     */
-    private String sampleFleet(coop.stats.CoopSessionStats stats, String playerId,
-                               com.fs.starfarer.api.campaign.CampaignFleetAPI fleet,
-                               float[] anchor) {
-        if (fleet == null || playerId == null || playerId.isEmpty()) {
+    private String authenticatedGameplayPeerId(CoopMessages.Message message) {
+        if (message == null || service.role() != CoopConnectionRole.HOST
+                || sessionState.sessionId() == null
+                || !sessionState.sessionId().equals(message.sessionId())) {
             return null;
         }
-        com.fs.starfarer.api.campaign.LocationAPI location = fleet.getContainingLocation();
-        String locationId = location == null ? null : location.getId();
-        if (locationId != null && !locationId.isEmpty()) {
-            stats.noteSystemVisited(playerId, locationId);
+        // A sender-less envelope is unambiguous only while exactly one peer is registered.
+        if ((message.senderId() == null || message.senderId().isBlank())
+                && sessionState.peerRegistry().snapshot().size() != 1) {
+            return null;
         }
-        org.lwjgl.util.vector.Vector2f position = fleet.getLocation();
-        if (position == null) {
-            return locationId;
+        String playerId = lobbyAdmission.registeredHostPeerId(message);
+        if (playerId == null) {
+            return null;
         }
-        boolean sameLocation = locationId != null && locationId.equals(lastLocationIds.get(playerId));
-        if (sameLocation && anchor[2] != 0f) {
-            float dx = position.x - anchor[0];
-            float dy = position.y - anchor[1];
-            stats.noteDistance(playerId, (float) Math.sqrt(dx * dx + dy * dy));
+        coop.session.CoopPeerSessionRegistry.PeerSnapshot peer =
+                sessionState.peerRegistry().find(playerId).orElse(null);
+        if (peer == null || peer.status() != coop.session.CoopPeerSessionRegistry.Status.CONNECTED
+                || !peer.handshakeValidated() || !sessionState.sessionId().equals(peer.sessionId())
+                || !peer.seedLocked()) {
+            return null;
         }
-        anchor[0] = position.x;
-        anchor[1] = position.y;
-        anchor[2] = 1f;
-        lastLocationIds.put(playerId, locationId == null ? "" : locationId);
-        return locationId;
+        return playerId;
     }
 
-    /**
-     * Net worth, as liquid credits, for both players.
-     *
-     * <p>There is no net-worth API in 0.98a, and the two obvious extensions — summing
-     * {@code FleetMemberAPI.getBaseValue()} and cargo base values — are only available for the host's
-     * own fleet: the guest half arrives as {@code GUEST_SNAPSHOT}, which carries credits and hull ids
-     * but no valuations. Measuring the two columns differently would be worse than measuring both
-     * narrowly, so both are credits and the page's footer says so.
-     */
-    private void sampleHostNetWorth(coop.stats.CoopSessionStats stats, String hostId, SectorAPI sector) {
-        if (hostId == null || hostId.isEmpty()) {
-            return;
-        }
-        try {
-            if (sector.getPlayerFleet() != null && sector.getPlayerFleet().getCargo() != null
-                    && sector.getPlayerFleet().getCargo().getCredits() != null) {
-                stats.noteNetWorth(hostId,
-                        (long) sector.getPlayerFleet().getCargo().getCredits().get());
-            }
-        } catch (RuntimeException | LinkageError ex) {
-            CoopLog.warn(CoopNetPump.class, "Coop could not read the host's credits for the stats page", ex);
-        }
-    }
-
-    /** How many markets the shared player faction holds right now; the colonies-held gauge. */
-    private int countPlayerFactionMarkets(SectorAPI sector) {
-        try {
-            if (sector.getEconomy() == null) {
-                return 0;
-            }
-            int held = 0;
-            for (com.fs.starfarer.api.campaign.econ.MarketAPI market : sector.getEconomy().getMarketsCopy()) {
-                if (market != null && market.isPlayerOwned()) {
-                    held++;
-                }
-            }
-            return held;
-        } catch (RuntimeException | LinkageError ex) {
-            return (int) sessionStats().coloniesHeldTeam();
-        }
-    }
-
-    /**
-     * Host broadcast of the whole tally on the {@code GUEST_SNAPSHOT} cadence, plus one immediately
-     * after the lobby releases so the page is populated from the first minute of play rather than
-     * from the first 30-second boundary.
-     *
-     * @param force true for the post-release send, which ignores the interval
-     */
-    private void maybeSendSessionStats(long now, boolean force) {
-        if (service.role() != CoopConnectionRole.HOST || !service.isConnected()
-                || !peerProvenForOutbound()
-                || !isGameplaySessionActive() || sessionState.sessionId() == null) {
-            return;
-        }
-        if (!force && now < nextStatsBroadcastAtMillis) {
-            return;
-        }
-        nextStatsBroadcastAtMillis = now + STATS_BROADCAST_INTERVAL_MILLIS;
-        try {
-            CoopMessages.Message message = CoopMessages.sessionStats(sessionState.sessionId(),
-                    service.nextSeq(), now,
-                    coop.stats.CoopSessionStatsCodec.encodePayload(sessionStats()));
-            service.send(message);
-            log("outbound", message);
-        } catch (RuntimeException | LinkageError ex) {
-            CoopLog.warn(CoopNetPump.class, "Coop could not send SESSION_STATS", ex);
-        }
-    }
-
-    /**
-     * Guest: replace the local copy with the host's. Wholesale, not merged — the host is the only
-     * tallier, so anything the guest holds is a strictly older copy of the same thing.
-     */
-    private void handleSessionStats(CoopMessages.Message message) {
-        // net-fix-4: the session gate the default dispatch arm applies to every other campaign
-        // message. SESSION_STATS and SHIP_LOST are routed around it by their own switch arms, so
-        // they have to carry it themselves.
-        if (service.role() != CoopConnectionRole.GUEST || !isGameplaySessionActive()) {
-            return;
-        }
-        try {
-            coop.stats.CoopSessionStats received =
-                    coop.stats.CoopSessionStatsCodec.decodePayload(message.payloadJson());
-            sessionStats = received;
-            statsDayOffset = received.daysElapsed();
-            statsBaseTimestamp = 0L;
-            coop.stats.CoopSessionStatsStore.publish(received);
-            coop.ui.CoopSessionStatsIntel.setSource(() -> sessionStats, this::awayPlayerIds);
-        } catch (RuntimeException | LinkageError ex) {
-            CoopLog.warn(CoopNetPump.class, "Failed to apply SESSION_STATS", ex);
-        }
-    }
-
-    /**
-     * Host: one hull the guest reported losing.
-     *
-     * <p>net-fix-4: gated three ways, because this arm of the dispatch switch bypasses the default
-     * arm's {@code isGameplaySessionActive()} check and the host's listener is open to the Internet.
-     * Any client that completes a TCP connect could otherwise send a well-formed SHIP_LOST and have
-     * {@code CoopSessionStats.player(id)} mint a column for a name it chose, indefinitely.
-     */
-    private void handleShipLost(CoopMessages.Message message) {
-        if (service.role() != CoopConnectionRole.HOST || !isGameplaySessionActive()) {
-            return;
-        }
-        try {
-            CoopMessages.ShipLost loss = CoopMessages.parseShipLost(message);
-            if (!isKnownSessionPlayerId(loss.playerId())) {
-                CoopLog.warn(CoopNetPump.class, "Coop ignoring SHIP_LOST for playerId="
-                        + loss.playerId() + ": not a player in this session");
-                return;
-            }
-            // Dedup guarantee: the guest sends exactly one SHIP_LOST per hull it detected missing,
-            // from a roster diff it then clears (see settleShipLosses). There is no rebroadcast and
-            // no echo path, so the host counts what arrives.
-            sessionStats().noteShipLost(loss.playerId(), loss.hullName(), loss.hullClass(),
-                    loss.systemName(), loss.day(), loss.cause());
-        } catch (RuntimeException | LinkageError ex) {
-            CoopLog.warn(CoopNetPump.class, "Failed to apply SHIP_LOST", ex);
-        }
-    }
-
-    /** The two ids this session knows about; anything else is a stranger naming itself. */
-    private boolean isKnownSessionPlayerId(String playerId) {
-        if (playerId == null || playerId.trim().isEmpty()) {
-            return false;
-        }
-        String id = playerId.trim();
-        return id.equals(sessionState.localPlayerId()) || id.equals(sessionState.remotePlayerId());
-    }
-
-    // ---- Phase 21 ship-loss detection --------------------------------------------------------------
-
-    /**
-     * Roster snapshot taken when a coop battle starts, so the hulls that are gone when it settles can
-     * be named.
-     *
-     * <p><b>Why a battle-scoped diff and not a continuous one.</b> A fleet loses members for half a
-     * dozen reasons that are not losses — sold, stored, mothballed, scuttled, transferred — and a
-     * continuous watcher would have to tell them apart. Between "a battle began" and "the battle
-     * settled" there is only one reason a hull can vanish, and the bridge already tells both roles
-     * when those two moments are ({@code CoopBattleBridge.BattleFleetListener}).
-     */
-    private void captureRosterBeforeBattle() {
-        try {
-            SectorAPI sector = sectorOrNull();
-            if (sector == null || sector.getPlayerFleet() == null
-                    || sector.getPlayerFleet().getFleetData() == null) {
-                return;
-            }
-            if (shipLossDiffPending) {
-                // A second battle beginning before the first one settled (a chained engagement, or a
-                // recovery screen that outlived the arming frame). Settling first is what keeps the
-                // first battle's losses; the old unconditional clear threw them away.
-                shipLossDiffPending = false;
-                settleShipLosses(sessionStats(), sector, statsDay());
-            }
-            preBattleRoster.clear();
-            for (com.fs.starfarer.api.fleet.FleetMemberAPI member
-                    : sector.getPlayerFleet().getFleetData().getMembersListCopy()) {
-                if (member == null || member.getId() == null) {
-                    continue;
-                }
-                preBattleRoster.put(member.getId(), describeHull(member));
-            }
-            shipLossDiffPending = false;
-        } catch (RuntimeException | LinkageError ex) {
-            preBattleRoster.clear();
-        }
-    }
-
-    /** Arms the diff; the settle itself waits for a frame with no screen open (see below). */
-    private void armShipLossDiff() {
-        shipLossDiffPending = !preBattleRoster.isEmpty();
-    }
-
-    /**
-     * Takes the diff, but only on a frame where no blocking screen is open.
-     *
-     * <p>Post-battle salvage <em>recovers</em> hulls, and the recovery screen is the player deciding
-     * which ones. Diffing while it is up would report every recoverable hull as lost and then never
-     * take it back. Waiting for the screen to close costs a second of latency on a cosmetic counter
-     * and removes the whole class of false positives.
-     */
-    private void maybeSettleShipLosses(coop.stats.CoopSessionStats stats, SectorAPI sector, float day) {
-        if (!shipLossDiffPending || isVanillaBlockingScreenOpen(sector)) {
-            return;
-        }
-        shipLossDiffPending = false;
-        settleShipLosses(stats, sector, day);
-    }
-
-    private void settleShipLosses(coop.stats.CoopSessionStats stats, SectorAPI sector, float day) {
-        try {
-            if (preBattleRoster.isEmpty() || sector.getPlayerFleet() == null
-                    || sector.getPlayerFleet().getFleetData() == null) {
-                return;
-            }
-            java.util.Set<String> survivors = new java.util.HashSet<>();
-            for (com.fs.starfarer.api.fleet.FleetMemberAPI member
-                    : sector.getPlayerFleet().getFleetData().getMembersListCopy()) {
-                if (member != null && member.getId() != null) {
-                    survivors.add(member.getId());
-                }
-            }
-            String playerId = sessionState.localPlayerId();
-            com.fs.starfarer.api.campaign.LocationAPI location =
-                    sector.getPlayerFleet().getContainingLocation();
-            String systemName = location == null ? "" : location.getName();
-            for (java.util.Map.Entry<String, Hull> entry : preBattleRoster.entrySet()) {
-                if (survivors.contains(entry.getKey())) {
-                    continue;
-                }
-                String hullName = entry.getValue().name();
-                String hullClass = entry.getValue().hullClass();
-                if (service.role() == CoopConnectionRole.HOST) {
-                    // Dedup guarantee: the roster map is cleared below, so each captured member can
-                    // be reported at most once per battle.
-                    stats.noteShipLost(playerId, hullName, hullClass, systemName, day, "battle");
-                } else {
-                    sendShipLost(playerId, hullName, hullClass, systemName, day);
-                }
-            }
-        } catch (RuntimeException | LinkageError ex) {
-            CoopLog.warn(CoopNetPump.class, "Coop could not settle the post-battle hull losses", ex);
-        } finally {
-            preBattleRoster.clear();
-        }
-    }
-
-    private void sendShipLost(String playerId, String hullName, String hullClass, String systemName,
-                              float day) {
-        if (!service.isConnected() || sessionState.sessionId() == null) {
-            return;
-        }
-        try {
-            CoopMessages.Message message = CoopMessages.shipLost(sessionState.sessionId(),
-                    service.nextSeq(), clockMillis.getAsLong(), playerId, hullName, hullClass,
-                    systemName, day, "battle");
-            service.send(message);
-            log("outbound", message);
-        } catch (RuntimeException | LinkageError ex) {
-            CoopLog.warn(CoopNetPump.class, "Coop could not send SHIP_LOST", ex);
-        }
-    }
-
-    /**
-     * One captured hull, as two fields.
-     *
-     * <p>Two fields and not one {@code "name|class"} string: a player is perfectly entitled to name a
-     * ship {@code ISS Bar|Baz}, and the old join-then-split reported that as the hull class "Baz".
-     */
-    private record Hull(String name, String hullClass) {
-        private Hull {
-            name = name == null ? "" : name;
-            hullClass = hullClass == null ? "" : hullClass;
-        }
-    }
-
-    private static Hull describeHull(com.fs.starfarer.api.fleet.FleetMemberAPI member) {
-        String name = "";
-        String hullClass = "";
-        try {
-            name = member.getShipName() == null ? "" : member.getShipName();
-            if (member.getHullSpec() != null) {
-                hullClass = member.getHullSpec().getHullName() == null
-                        ? "" : member.getHullSpec().getHullName();
-            }
-        } catch (RuntimeException | LinkageError ignored) {
-            // A member the engine will not describe still counts as a hull; it just goes unnamed.
-        }
-        return new Hull(name, hullClass);
-    }
-
-    /**
-     * Host: one finished battle, from either engine.
-     *
-     * <p>Dedup guarantee: called only when {@code battleResultReconciler.apply} returned true, and
-     * that method is the mod's battle-id ledger — a repeat of the same {@code battleId} (a resend, a
-     * host applying its own result twice) returns false and never reaches here.
-     */
-    private void noteBattleForStats(CoopBattleResult result) {
-        try {
-            String outcome = result.outcome() == null
-                    ? "" : result.outcome().toUpperCase(java.util.Locale.ROOT);
-            boolean won = outcome.contains("WIN") || outcome.contains("VICTOR");
-            sessionStats().noteBattle(result.engagingPlayerId(), won);
-            sessionStats().noteFleetsDestroyed(result.destroyedFleetIds().size());
-        } catch (RuntimeException | LinkageError ex) {
-            CoopLog.warn(CoopNetPump.class, "Coop could not tally a battle result", ex);
-        }
-    }
-
-    /** The replicator's tally hooks; see {@link coop.campaign.CoopCampaignReplicator.StatsSink}. */
-    private final class StatsSink implements coop.campaign.CoopCampaignReplicator.StatsSink {
-
-        @Override
-        public void onTrade(String playerId, String marketId, long netCredits) {
-            hostTally(stats -> stats.noteTrade(playerId, marketId, netCredits));
-        }
-
-        @Override
-        public void onMissionClaimed(String playerId) {
-            hostTally(stats -> stats.noteMissionClaimed(playerId));
-        }
-
-        @Override
-        public void onSalvageConsumed() {
-            hostTally(coop.stats.CoopSessionStats::noteSalvage);
-        }
-
-        @Override
-        public void onColonyFounded(String playerId) {
-            hostTally(stats -> stats.noteColonyFounded(playerId));
-        }
-    }
-
-    /** Runs a tally on the host only, wrapped: a cosmetic counter must never fail a frame. */
-    private void hostTally(java.util.function.Consumer<coop.stats.CoopSessionStats> tally) {
-        if (service.role() != CoopConnectionRole.HOST) {
-            return;
-        }
-        try {
-            tally.accept(sessionStats());
-        } catch (RuntimeException | LinkageError ex) {
-            CoopLog.warn(CoopNetPump.class, "Coop session stats tally failed", ex);
-        }
+    private final class StatisticsPort implements CoopCampaignStatistics.SessionAccess {
+        public boolean playable() { return isSessionPlayable(); }
+        public boolean active() { return isGameplaySessionActive(); }
+        public boolean peerProven() { return peerProvenForOutbound(); }
+        public boolean reconnecting() { return primaryRecovery.coordinator().active(); }
+        public String authenticatedPlayer(CoopMessages.Message message) { return authenticatedGameplayPeerId(message); }
+        public void logSent(CoopMessages.Message message) { log("outbound", message); }
+        public SectorAPI sector() { return sectorOrNull(); }
+        public boolean blockingScreen(SectorAPI sector) { return isVanillaBlockingScreenOpen(sector); }
     }
 
     /** Test read: the live tally. */
     coop.stats.CoopSessionStats sessionStatsForTest() {
-        return sessionStats();
+        return statistics.sessionStats();
     }
 
     // Test seams for the lobby's option callbacks. In play these are Runnables the dialog holds;
     // a unit test has no engine to press an option on, so it presses them here instead.
 
     void lobbyStartForTest() {
-        onLobbyStartPressed();
+        lobbyFlow.onLobbyStartPressed();
     }
 
     void lobbyStartAnywayForTest() {
-        onLobbyStartAnyway();
+        lobbyFlow.onLobbyStartAnyway();
     }
 
     void lobbyCancelCountdownForTest() {
-        onLobbyCancelCountdown();
+        lobbyFlow.onLobbyCancelCountdown();
     }
 
     void lobbyReadyToggleForTest(boolean ready) {
-        onLobbyReadyToggled(ready);
+        lobbyFlow.onLobbyReadyToggled(ready);
     }
 
     void connectingCancelForTest() {
-        onConnectingCancelled();
+        lobbyFlow.onConnectingCancelled();
     }
 
     // Test seams for the battle bridge's two edges. In play these arrive from
@@ -2187,337 +1629,7 @@ public class CoopNetPump implements EveryFrameScript {
         onBattleConcluded(java.util.List.of(), true);
     }
 
-    /**
-     * Frame entry for the lobby. Runs after the inbound drain and before the pause hold, so a release
-     * decided on this frame is applied by this frame's {@code syncHostSharedPause}.
-     */
-    private void tickLobby() {
-        CoopConnectionRole role = service.role();
-        long now = clockMillis.getAsLong();
-        if (role == CoopConnectionRole.NONE) {
-            closeLobbyUi();
-            resetLobbyState();
-            return;
-        }
-        if (sessionState.lobbyReleased()) {
-            // Playing. Nothing to render, and the roster is dropped so a later handshake starts clean.
-            if (lobbyOpenLogged || lobbyRoster.size() > 0) {
-                closeLobbyUi();
-                resetLobbyState();
-            }
-            return;
-        }
-        if (!lobbyOpenLogged) {
-            lobbyOpenLogged = true;
-            lobbyOpenedAtMillis = now;
-            lobbyRoster.open(now);
-            CoopLog.info(CoopNetPump.class, "Coop lobby opened as " + role);
-        }
-
-        // Safety valve, evaluated before anything else can hold the clock for a lobby that has no
-        // surface: without a campaign UI there is nothing to show, and holding a world paused with no
-        // way to release it is strictly worse than falling back to the pre-lobby behaviour. In a
-        // loaded campaign the UI is always there, so this never fires in play.
-        //
-        // Phase 21 red-team: a *single* null-UI frame used to be enough, and a null read is exactly
-        // what the engine hands back on a load frame, between screens, or on any frame the getter
-        // throws. Releasing the gate on one of those would start the session behind the players'
-        // backs. A whole second of them is a UI that is genuinely not coming.
-        if (isGameplaySessionActive() && !campaignUiAvailable()) {
-            lobbyNoUiFrames++;
-            if (lobbyNoUiFrames >= LOBBY_NO_UI_RELEASE_FRAMES && sessionState.releaseLobby()
-                    && !lobbyNoUiReleaseLogged) {
-                lobbyNoUiReleaseLogged = true;
-                CoopLog.warn(CoopNetPump.class, "Coop lobby released without opening: no campaign UI"
-                        + " to show it on for " + lobbyNoUiFrames + " consecutive frames");
-            }
-            closeLobbyUi();
-            return;
-        }
-        lobbyNoUiFrames = 0;
-
-        if (role == CoopConnectionRole.HOST) {
-            tickHostLobby(now);
-        } else {
-            tickGuestLobby(now);
-        }
-
-        // Precedence: reconnect > desync (future) > lobby > connecting. A controller never requests
-        // while a higher-ranked one is on screen, so two coop dialogs can never fight for the slot.
-        lobbyDialogs.tick();
-        connectingDialogs.tick();
-    }
-
-    /** True when there is a campaign UI to put a dialog on. */
-    private static boolean campaignUiAvailable() {
-        try {
-            SectorAPI sector = Global.getSector();
-            return sector != null && sector.getCampaignUI() != null;
-        } catch (RuntimeException | LinkageError ex) {
-            return false;
-        }
-    }
-
-    private void resetLobbyState() {
-        lobbyRoster.clear();
-        lobbyOpenLogged = false;
-        lobbyStartAnyway = false;
-        lastLobbyStatusKey = null;
-        nextLobbyStatusAtMillis = 0L;
-        lobbyNoUiFrames = 0;
-        guestReportedPhase = null;
-        guestReportedReady = false;
-        guestReadyStatePending = false;
-        guestReadyRequested = false;
-        lastSentJoinPhase = null;
-        lastSentReady = null;
-        guestConnectStartedAtMillis = 0L;
-        guestJoinCancelled = false;
-    }
-
-    private void closeLobbyUi() {
-        lobbyDialogs.close();
-        connectingDialogs.close();
-        lobbyDialog = null;
-        connectingDialog = null;
-    }
-
     // ---- host side ---------------------------------------------------------------------------------
-
-    private void tickHostLobby(long now) {
-        String hostId = sessionState.localPlayerId();
-        if (hostId == null) {
-            return;
-        }
-        lobbyRoster.setHost(hostId, sessionState.localName(), now);
-
-        String guestId = sessionState.remotePlayerId();
-        if (guestId != null) {
-            boolean fresh = lobbyRoster.row(guestId) == null;
-            if (lobbyRoster.admit(guestId, sessionState.remoteName(), now) && fresh) {
-                postFeed(FEED_LOBBY_JOINED, now,
-                        "Co-op: " + remoteDisplayName() + " joined the lobby.", FEED_GOOD_COLOR);
-            }
-            applyDerivedGuestPhase(guestId, now);
-            applyReportedGuestReady(guestId, now);
-            if (reconnect.hostWaiting()) {
-                // Phase 21 red-team blocker 1. The countdown used to run straight through a drop, so
-                // a link that died two seconds into it released the host alone -- into a session with
-                // no guest, with the LOBBY_STATUS(released) dropped on the floor by the dead socket
-                // and no later one to replace it, and with the pause hold promoted to a host pause
-                // intent nobody could explain. The drop is the countdown's answer: cancel it.
-                if (lobbyRoster.cancelCountdown()) {
-                    CoopLog.info(CoopNetPump.class, "Coop lobby countdown cancelled: "
-                            + remoteDisplayName() + " dropped mid-countdown");
-                    postFeed(FEED_LOBBY_CANCELLED, now, "Co-op: countdown cancelled - "
-                            + remoteDisplayName() + " dropped.", FEED_WARN_COLOR);
-                }
-                lobbyStartAnyway = false;
-                // The number on the row is the window's remaining, read from the coordinator every
-                // frame: the roster has no window of its own and must not invent one.
-                lobbyRoster.markReconnecting(guestId, now, reconnect.remainingMillis(now));
-            } else {
-                lobbyRoster.markReconnected(guestId, now);
-            }
-        } else {
-            dropDepartedGuestRows(now);
-        }
-
-        // Never while a grace window is open: the guest cannot be told about a release it is not
-        // connected to hear, and the whole point of the window is that it is coming back.
-        if (!reconnect.active() && lobbyRoster.countdownElapsed(now)) {
-            releaseLobbyNow(now, lobbyStartAnyway);
-            return;
-        }
-
-        maybeSendLobbyStatus(now, false);
-        requestLobbyDialog();
-    }
-
-    /**
-     * The phase the host can work out on its own (link, handshake, seed lock), merged with whatever
-     * the guest reported. A guest on an older build that never sends {@code READY_STATE} still shows
-     * real progress up to {@link coop.session.CoopJoinPhase#SEED_LOCKED} this way.
-     *
-     * <p>Only ever moves forward: a derived floor must never demote a row that has already readied.
-     */
-    private void applyDerivedGuestPhase(String guestId, long now) {
-        coop.session.CoopJoinPhase derived = coop.session.CoopJoinPhase.LINK_ESTABLISHED;
-        if (sessionState.handshakeValidated()) {
-            derived = coop.session.CoopJoinPhase.VERSIONS_MATCHED;
-        }
-        if (sessionState.seedLong() != null) {
-            derived = coop.session.CoopJoinPhase.SEED_LOCKED;
-        }
-        coop.session.CoopJoinPhase target = coop.session.CoopJoinPhase.max(derived, guestReportedPhase);
-        if (target == coop.session.CoopJoinPhase.READY) {
-            // The roster refuses READY as a phase on purpose - readying is a player action carried by
-            // the row's ready flag, not by the protocol. Clamped rather than dropped: a guest whose
-            // SNAPSHOT_APPLIED and READY reports arrive in the same drain leaves only the READY one
-            // behind, and dropping it stranded the row at SEED_LOCKED with the ready report then
-            // refused for being too early (Phase 21 red-team, item 4).
-            target = coop.session.CoopJoinPhase.SNAPSHOT_APPLIED;
-        }
-        coop.session.CoopLobbyRoster.Row row = lobbyRoster.row(guestId);
-        if (row == null || row.phase().atLeast(target)) {
-            return;
-        }
-        lobbyRoster.setPhase(guestId, target, now);
-    }
-
-    /**
-     * Applies the ready value the guest last reported, once there is a row to apply it to.
-     *
-     * <p>Deferred rather than applied on arrival because the inbound drain runs before the roster is
-     * built: a {@code READY_STATE} that lands on the same frame the guest is admitted would otherwise
-     * be written into a row that does not exist yet and silently lost. Applied exactly once per
-     * report, so a stale "not ready" cannot cancel a countdown the host armed afterwards.
-     */
-    private void applyReportedGuestReady(String guestId, long now) {
-        if (!guestReadyStatePending) {
-            return;
-        }
-        coop.session.CoopLobbyRoster.Row row = lobbyRoster.row(guestId);
-        if (row == null) {
-            return;
-        }
-        if (!row.phase().atLeast(coop.session.CoopJoinPhase.SNAPSHOT_APPLIED)) {
-            // Nothing to be ready for yet. The flag stays pending: clearing it here consumed the only
-            // Ready the guest ever sends whenever the phase floor had not caught up on that frame.
-            return;
-        }
-        guestReadyStatePending = false;
-        boolean changed = lobbyRoster.setReady(guestId, guestReportedReady, now);
-        String name = remoteDisplayName();
-        if (!guestReportedReady && lobbyRoster.cancelCountdown()) {
-            lobbyStartAnyway = false;
-            CoopLog.info(CoopNetPump.class, "Coop lobby countdown cancelled by " + name);
-            postFeed(FEED_LOBBY_CANCELLED, now, "Co-op: countdown cancelled by " + name + ".",
-                    FEED_WARN_COLOR);
-        }
-        if (!changed) {
-            return;
-        }
-        if (guestReportedReady) {
-            postFeed(FEED_LOBBY_READY, now, "Co-op: " + name + " is ready.", FEED_GOOD_COLOR);
-        } else {
-            postFeed(FEED_LOBBY_UNREADY, now, "Co-op: " + name + " is no longer ready.",
-                    FEED_WARN_COLOR);
-        }
-    }
-
-    /**
-     * The guest is gone from the session record. A join that never reached
-     * {@link coop.session.CoopJoinPhase#SNAPSHOT_APPLIED} leaves no partial state and no stuck row;
-     * anything later has already had its chance at the reconnect grace by the time we get here.
-     */
-    private void dropDepartedGuestRows(long now) {
-        for (coop.session.CoopLobbyRoster.Row row : lobbyRoster.rows()) {
-            if (row.host()) {
-                continue;
-            }
-            boolean partial = !row.phase().atLeast(coop.session.CoopJoinPhase.SNAPSHOT_APPLIED);
-            String name = row.name();
-            if (lobbyRoster.dropPartial(row.playerId()) || lobbyRoster.remove(row.playerId())) {
-                lobbyRoster.cancelCountdown();
-                postFeed(FEED_LOBBY_LEFT, now, "Co-op: " + name
-                        + (partial ? " dropped during the handshake." : " left the lobby."),
-                        FEED_WARN_COLOR);
-            }
-        }
-    }
-
-    /**
-     * Clears out what a departed partner left in the lobby (Phase 21 live smoke, second finding).
-     *
-     * <p><b>The bug.</b> The countdown-cancel path keeps the lobby open with the dropped player's row
-     * in its reconnecting state, which is right while the wait is running and wrong the moment it
-     * stops. Nothing removed that row when the wait ended, and {@link #dropDepartedGuestRows} could
-     * not: it only runs while the session record has no guest at all, and a relaunch rejoin fills
-     * that slot on the same frame the wait ends. The host lobby then showed three rows - the host,
-     * the ghost of the old connection still counting, and the real returning guest - so
-     * {@code allReady()} was false and the host was offered "Start anyway" for a partner who was
-     * ready.
-     *
-     * <p>Also drops the phase and ready the departed guest last reported. Those describe a player who
-     * is gone; carried into the next round they show the newcomer further along than it is, and a
-     * still-pending ready would apply to it the moment its row reached SNAPSHOT_APPLIED.
-     *
-     * @param keepPlayerId the one guest allowed to stay (the peer being admitted), or null to drop
-     *                     every guest row; v1 has exactly one guest slot, so two guest rows is always
-     *                     wrong and the survivor is whoever this side is actually talking to
-     * @return true when anything was dropped
-     */
-    private boolean forgetDepartedGuestLobbyRows(String keepPlayerId, String why) {
-        boolean dropped = false;
-        for (coop.session.CoopLobbyRoster.Row row : lobbyRoster.rows()) {
-            if (row.host() || (keepPlayerId != null && keepPlayerId.equals(row.playerId()))) {
-                continue;
-            }
-            String name = row.name();
-            String id = row.playerId();
-            if (lobbyRoster.remove(id)) {
-                dropped = true;
-                CoopLog.info(CoopNetPump.class, "Coop lobby row dropped for " + name
-                        + " (playerId=" + id + "): " + why);
-            }
-        }
-        if (!dropped) {
-            return false;
-        }
-        // The countdown belonged to a roster that no longer exists, and so did the override the host
-        // may have armed against it.
-        lobbyRoster.cancelCountdown();
-        lobbyStartAnyway = false;
-        guestReportedPhase = null;
-        guestReportedReady = false;
-        guestReadyStatePending = false;
-        return true;
-    }
-
-    /** Host: the roster on the wire, in the fixed order the lobby renders it. */
-    private java.util.List<CoopMessages.LobbyPlayer> lobbyWirePlayers(long now) {
-        java.util.List<CoopMessages.LobbyPlayer> players = new java.util.ArrayList<>();
-        for (coop.session.CoopLobbyRoster.Row row : lobbyRoster.rows()) {
-            // Remaining grace, not elapsed-since-drop: the guest renders the same countdown the
-            // host does, off the same coordinator, without either side trusting the other's clock.
-            long reconnecting = row.reconnectingUntilMillis() == null
-                    ? -1L
-                    : Math.max(0L, row.reconnectingUntilMillis() - now);
-            players.add(new CoopMessages.LobbyPlayer(row.playerId(), row.name(), row.phase().name(),
-                    row.ready(), reconnecting, row.reason()));
-        }
-        return players;
-    }
-
-    /**
-     * Host: broadcasts the roster on every change and at least once a second while the lobby is open.
-     * The countdown's remaining milliseconds are deliberately left out of the coalescing key - they
-     * change every frame, and including them would turn a three-second countdown into a per-frame
-     * broadcast for no extra information.
-     */
-    private void maybeSendLobbyStatus(long now, boolean released) {
-        if (!isGameplaySessionActive() || !service.isConnected() || !peerProvenForOutbound()
-                || sessionState.remotePlayerId() == null || sessionState.sessionId() == null) {
-            return;
-        }
-        java.util.List<CoopMessages.LobbyPlayer> players = lobbyWirePlayers(now);
-        String resetReason = lobbyRoster.lastResetReason();
-        String key = CoopMessages.encodeLobbyPlayers(players) + "|" + lobbyRoster.countdownActive()
-                + "|" + released + "|" + resetReason;
-        if (!released && key.equals(lastLobbyStatusKey) && now < nextLobbyStatusAtMillis) {
-            return;
-        }
-        lastLobbyStatusKey = key;
-        nextLobbyStatusAtMillis = now + LOBBY_STATUS_INTERVAL_MILLIS;
-        CoopMessages.Message message = CoopMessages.lobbyStatus(
-                sessionState.sessionId(), service.nextSeq(), now, players,
-                lobbyRoster.countdownRemainingMillis(now), released, resetReason,
-                lobbyRoster.elapsedMillis(now));
-        service.send(message);
-        log("outbound", message);
-        lobbyRoster.clearResetReason();
-    }
 
     // ---- Phase 28 milestone 2: host policy options -------------------------------------------------
 
@@ -2747,352 +1859,13 @@ public class CoopNetPump implements EveryFrameScript {
                 coop.ui.CoopOptionsView.RESET_LINE, FEED_WARN_COLOR);
     }
 
-    /** Host: the countdown ran out, so the session starts. */
-    private void releaseLobbyNow(long now, boolean startAnyway) {
-        long seconds = Math.max(0L, now - lobbyOpenedAtMillis) / 1000L;
-        lobbyRoster.cancelCountdown();
-        sessionState.releaseLobby();
-        CoopLog.info(CoopNetPump.class, "Coop lobby released (start anyway=" + startAnyway
-                + ") after " + seconds + " s");
-        postFeed(FEED_LOBBY_STARTED, now, startAnyway
-                        ? "Co-op: session started without every player ready."
-                        : "Co-op: session started.",
-                FEED_GOOD_COLOR);
-        // Told to the guest before the roster is dropped; the release flag is what closes its lobby.
-        maybeSendLobbyStatus(now, true);
-        // Phase 21: one stats broadcast right behind the release, so the page is populated from the
-        // first minute rather than from the first 30-second boundary after it.
-        maybeSendSessionStats(now, true);
-        closeLobbyUi();
-        resetLobbyState();
-    }
-
-    private void requestLobbyDialog() {
-        if (!coop.ui.CoopDialogArbiter.mayRequest(coop.ui.CoopDialogArbiter.LOBBY,
-                reconnectDialogs.isRequested() ? coop.ui.CoopDialogArbiter.RECONNECT : null,
-                desyncDialogs.isRequested() ? coop.ui.CoopDialogArbiter.DESYNC : null)) {
-            // Precedence lives in CoopDialogArbiter: reconnect and desync both outrank the lobby. The
-            // host case is the one this exists for — a rejected guest leaves the host in its lobby, so
-            // without this the lobby would immediately take the slot back off the desync dialog that
-            // is the only thing telling the host why the guest never arrived.
-            lobbyDialogs.close();
-            lobbyDialog = null;
-            return;
-        }
-        connectingDialogs.close();
-        connectingDialog = null;
-        if (lobbyDialog == null || !lobbyDialogs.isRequested()) {
-            lobbyDialog = new coop.ui.CoopLobbyDialog(this::lobbyView, clockMillis::getAsLong,
-                    this::onLobbyStartPressed, this::onLobbyCancelCountdown,
-                    this::onLobbyStartAnyway, this::onLobbyReadyToggled);
-            lobbyDialogs.request(lobbyDialog);
-        }
-    }
-
     // ---- lobby option callbacks ---------------------------------------------------------------------
-
-    private void onLobbyStartPressed() {
-        long now = clockMillis.getAsLong();
-        if (!lobbyRoster.allReady() || !lobbyRoster.startCountdown(now)) {
-            return;
-        }
-        lobbyStartAnyway = false;
-        CoopLog.info(CoopNetPump.class, "Coop lobby countdown started by " + sessionState.localName());
-        postFeed(FEED_LOBBY_COUNTDOWN, now, "Co-op: starting in "
-                + (coop.session.CoopLobbyRoster.COUNTDOWN_MILLIS / 1000L) + "s.", FEED_GOOD_COLOR);
-    }
-
-    private void onLobbyStartAnyway() {
-        long now = clockMillis.getAsLong();
-        if (!lobbyRoster.startCountdown(now)) {
-            return;
-        }
-        lobbyStartAnyway = true;
-        CoopLog.info(CoopNetPump.class, "Coop lobby countdown started by " + sessionState.localName()
-                + " (start anyway)");
-        postFeed(FEED_LOBBY_COUNTDOWN, now, "Co-op: starting without every player ready.",
-                FEED_WARN_COLOR);
-    }
-
-    private void onLobbyCancelCountdown() {
-        long now = clockMillis.getAsLong();
-        if (service.role() == CoopConnectionRole.GUEST) {
-            // The guest cancels by taking its ready back; the host treats that as both.
-            guestReadyRequested = false;
-            lobbyRoster.cancelCountdown();
-            // A "start anyway" countdown runs over a guest that is already not ready, so taking a
-            // ready back changes nothing maybeSendReadyState would notice and the press reached the
-            // host as silence: the local mirror flipped for one status interval and the next
-            // LOBBY_STATUS put the countdown straight back. Clearing the change-detection state is
-            // what turns the press into a READY_STATE the host's cancel path actually runs on.
-            lastSentJoinPhase = null;
-            lastSentReady = null;
-            return;
-        }
-        if (!lobbyRoster.cancelCountdown()) {
-            return;
-        }
-        lobbyStartAnyway = false;
-        CoopLog.info(CoopNetPump.class, "Coop lobby countdown cancelled by " + sessionState.localName());
-        postFeed(FEED_LOBBY_CANCELLED, now, "Co-op: countdown cancelled.", FEED_WARN_COLOR);
-    }
-
-    private void onLobbyReadyToggled(Boolean ready) {
-        guestReadyRequested = Boolean.TRUE.equals(ready);
-        if (!guestReadyRequested) {
-            lobbyRoster.cancelCountdown();
-        }
-    }
 
     // ---- guest side --------------------------------------------------------------------------------
 
-    private void tickGuestLobby(long now) {
-        if (!service.isConnected()) {
-            guestConnectStartedAtMillis = 0L;
-            lastSentJoinPhase = null;
-            lastSentReady = null;
-            closeLobbyUi();
-            return;
-        }
-        if (guestConnectStartedAtMillis == 0L) {
-            guestConnectStartedAtMillis = now;
-        }
-        coop.session.CoopJoinPhase phase = guestJoinPhase();
-        maybeSendReadyState(now, phase);
-
-        if (guestJoinCancelled) {
-            closeLobbyUi();
-            return;
-        }
-        coop.ui.CoopConnectingDialog.Failure failure = guestJoinFailure(now);
-        if (failure == null && phase != null
-                && phase.atLeast(coop.session.CoopJoinPhase.SNAPSHOT_APPLIED)) {
-            requestLobbyDialog();
-            return;
-        }
-        requestConnectingDialog(failure);
-    }
-
-    /**
-     * How far this guest has got. {@code SNAPSHOT_APPLIED} is "the host's world clock has arrived":
-     * see {@link coop.session.CoopJoinPhase} for why that message and not {@code BASE_SET}.
-     */
-    private coop.session.CoopJoinPhase guestJoinPhase() {
-        if (sessionState.connectionState() != CoopLobbyState.GUEST_CONNECTED) {
-            return null;
-        }
-        coop.session.CoopJoinPhase phase = coop.session.CoopJoinPhase.LINK_ESTABLISHED;
-        if (sessionState.handshakeValidated()) {
-            phase = coop.session.CoopJoinPhase.VERSIONS_MATCHED;
-        }
-        if (sessionState.seedLong() != null) {
-            phase = coop.session.CoopJoinPhase.SEED_LOCKED;
-        }
-        if (latestTimeSnapshot != null) {
-            phase = coop.session.CoopJoinPhase.SNAPSHOT_APPLIED;
-        }
-        if (guestReadyRequested && phase == coop.session.CoopJoinPhase.SNAPSHOT_APPLIED) {
-            phase = coop.session.CoopJoinPhase.READY;
-        }
-        return phase;
-    }
-
-    /** Guest: one {@code READY_STATE} per phase/ready change, and one on every reconnect. */
-    private void maybeSendReadyState(long now, coop.session.CoopJoinPhase phase) {
-        if (phase == null || sessionState.sessionId() == null) {
-            return;
-        }
-        boolean ready = phase == coop.session.CoopJoinPhase.READY;
-        if (phase == lastSentJoinPhase && lastSentReady != null && lastSentReady == ready) {
-            return;
-        }
-        lastSentJoinPhase = phase;
-        lastSentReady = ready;
-        CoopMessages.Message message = CoopMessages.readyState(
-                sessionState.sessionId(), service.nextSeq(), now, phase.name(), ready);
-        service.send(message);
-        log("outbound", message);
-    }
-
-    /** The named cause of a failed join, or null while it is still running. */
-    private coop.ui.CoopConnectingDialog.Failure guestJoinFailure(long now) {
-        String handshakeReason = sessionState.handshakeRejectReason();
-        if (handshakeReason != null) {
-            return desyncOwnsFailure.test(handshakeReason)
-                    ? null
-                    : coop.ui.CoopConnectingDialog.Failure.VERSION_MISMATCH;
-        }
-        String rejectReason = sessionState.rejectReason();
-        if (rejectReason != null) {
-            return desyncOwnsFailure.test(rejectReason)
-                    ? null
-                    : coop.ui.CoopConnectingDialog.Failure.HOST_REFUSED;
-        }
-        if (sessionState.connectionState() != CoopLobbyState.GUEST_CONNECTED
-                && guestConnectStartedAtMillis > 0L
-                && now - guestConnectStartedAtMillis >= coop.ui.CoopConnectingDialog.CONNECT_TIMEOUT_MILLIS) {
-            return coop.ui.CoopConnectingDialog.Failure.TIMED_OUT;
-        }
-        return null;
-    }
-
-    private void requestConnectingDialog(coop.ui.CoopConnectingDialog.Failure failure) {
-        // The lobby is not consulted here: the caller has already decided which of the two belongs on
-        // screen (they are mutually exclusive join states), so this side of the precedence is only
-        // about the reconnect dialog, which outranks both.
-        boolean blocked = reconnect.active() || !coop.ui.CoopDialogArbiter.mayRequest(
-                coop.ui.CoopDialogArbiter.CONNECTING,
-                reconnectDialogs.isRequested() ? coop.ui.CoopDialogArbiter.RECONNECT : null,
-                desyncDialogs.isRequested() ? coop.ui.CoopDialogArbiter.DESYNC : null);
-        if (blocked) {
-            connectingDialogs.close();
-            connectingDialog = null;
-            return;
-        }
-        lobbyDialogs.close();
-        lobbyDialog = null;
-        if (connectingDialog == null || !connectingDialogs.isRequested()) {
-            connectingDialog = new coop.ui.CoopConnectingDialog(
-                    this::connectingView, clockMillis::getAsLong, this::onConnectingCancelled);
-            connectingDialogs.request(connectingDialog);
-        }
-    }
-
-    private coop.ui.CoopConnectingDialog.View connectingView() {
-        long now = clockMillis.getAsLong();
-        coop.ui.CoopConnectingDialog.Failure failure = guestJoinFailure(now);
-        String detail = "";
-        if (failure == coop.ui.CoopConnectingDialog.Failure.VERSION_MISMATCH) {
-            detail = String.valueOf(sessionState.handshakeRejectReason());
-        } else if (failure == coop.ui.CoopConnectingDialog.Failure.HOST_REFUSED) {
-            detail = String.valueOf(sessionState.rejectReason());
-        }
-        long elapsed = guestConnectStartedAtMillis == 0L ? 0L : Math.max(0L, now - guestConnectStartedAtMillis);
-        // Only a terminal reject (the wrong lobby password) stops the connect loop; everything else
-        // is back off five seconds and dial again, and the remedy line has to say so.
-        boolean retrying = !sessionState.rejectTerminal();
-        return new coop.ui.CoopConnectingDialog.View(guestJoinPhase(), elapsed, failure, detail, retrying);
-    }
-
-    /**
-     * Guest: Cancel on the connecting dialog. Stops the retry loop and leaves the guest sitting on a
-     * paused campaign; the host sees the ordinary disconnect it would have seen anyway, and nothing
-     * about the cancel reaches further than that.
-     */
-    private void onConnectingCancelled() {
-        guestJoinCancelled = true;
-        long now = clockMillis.getAsLong();
-        try {
-            service.stopReconnecting("join cancelled by the player");
-        } catch (RuntimeException | LinkageError ex) {
-            CoopLog.warn(CoopNetPump.class, "Coop could not stop the connect loop after a cancel", ex);
-        }
-        CoopLog.info(CoopNetPump.class, "Coop join cancelled by the player");
-        postFeed(FEED_LOBBY_CANCELLED_JOIN, now,
-                "Co-op: joining cancelled. Your campaign stays paused.", FEED_WARN_COLOR);
-    }
-
     // ---- shared view --------------------------------------------------------------------------------
 
-    private coop.ui.CoopLobbyView lobbyView() {
-        long now = clockMillis.getAsLong();
-        String localId = sessionState.localPlayerId();
-        java.util.List<coop.ui.CoopLobbyView.Row> rows = new java.util.ArrayList<>();
-        for (coop.session.CoopLobbyRoster.Row row : lobbyRoster.rows()) {
-            rows.add(new coop.ui.CoopLobbyView.Row(row.name(), lobbyRoster.stateWord(row, now),
-                    row.playerId().equals(localId)));
-        }
-        coop.session.CoopJoinPhase phase = guestJoinPhase();
-        boolean canReady = service.role() == CoopConnectionRole.GUEST
-                && phase != null && phase.atLeast(coop.session.CoopJoinPhase.SNAPSHOT_APPLIED);
-        // Quantised to whole seconds because the dialog's "did anything change?" guard is
-        // record equality: a raw millisecond counter differs on every frame, which turned the guard
-        // off entirely and rebuilt the option panel underneath the host's own confirm press.
-        long elapsedSeconds = (lobbyRoster.elapsedMillis(now) / 1000L) * 1000L;
-        return new coop.ui.CoopLobbyView(service.role(), rows, lobbyVerdictLines(),
-                lobbyRoster.countdownRemainingMillis(now), elapsedSeconds,
-                lobbyRoster.afkHint(now), lobbyRoster.allReady(), lobbyRoster.startLabel(),
-                guestReadyRequested, canReady, sessionState.lobbyReleased());
-    }
-
-    /** The Phase 20 connection-doctor verdict as dialog text rather than log lines. */
-    private java.util.List<String> lobbyVerdictLines() {
-        java.util.List<String> lines = new java.util.ArrayList<>();
-        coop.ui.CoopSessionIntelModel model = coop.ui.CoopSessionIntelFeed.currentModel();
-        coop.ui.CoopSessionIntelModel.Reachability reach = model.reachability();
-        if (reach != null && !reach.tierText().isEmpty()) {
-            lines.add("Connection: " + reach.tierText());
-        }
-        if (reach != null && !reach.externalEndpoint().isEmpty()) {
-            lines.add("Endpoint: " + reach.externalEndpoint());
-        }
-        coop.ui.CoopSessionIntelModel.LinkSample link = model.localLink();
-        if (link != null) {
-            lines.add("Link: " + coop.ui.CoopSessionIntelModel.formatRtt(link.rttMillis())
-                    + " over " + coop.ui.CoopSessionIntelModel.describeTransport(link.transport()));
-        }
-        return lines;
-    }
-
     // ---- inbound ------------------------------------------------------------------------------------
-
-    /** Host: the guest's own view of its progress and its ready toggle. */
-    private void handleReadyState(CoopMessages.Message message) {
-        if (service.role() != CoopConnectionRole.HOST || !isGameplaySessionActive()) {
-            return;
-        }
-        String guestId = sessionState.remotePlayerId();
-        if (guestId == null) {
-            return;
-        }
-        CoopMessages.ReadyState state = CoopMessages.parseReadyState(message);
-        coop.session.CoopJoinPhase phase = coop.session.CoopJoinPhase.parse(
-                state.phase(), coop.session.CoopJoinPhase.LINK_ESTABLISHED);
-        guestReportedPhase = phase;
-        guestReportedReady = state.ready();
-        guestReadyStatePending = true;
-        CoopLog.info(CoopNetPump.class, "Coop lobby ready-state " + remoteDisplayName()
-                + " ready=" + state.ready() + " phase=" + phase);
-    }
-
-    /** Guest: the host's authoritative roster. Full replacement; the host owns this list. */
-    private void handleLobbyStatus(CoopMessages.Message message) {
-        if (service.role() != CoopConnectionRole.GUEST || !isGameplaySessionActive()) {
-            return;
-        }
-        CoopMessages.LobbyStatus status = CoopMessages.parseLobbyStatus(message);
-        long now = clockMillis.getAsLong();
-        java.util.List<coop.session.CoopLobbyRoster.Row> rows = new java.util.ArrayList<>();
-        boolean first = true;
-        for (CoopMessages.LobbyPlayer player : status.players()) {
-            rows.add(coop.session.CoopLobbyRoster.mirroredRow(player.playerId(), player.name(), first,
-                    coop.session.CoopJoinPhase.parse(player.phase(),
-                            coop.session.CoopJoinPhase.LINK_ESTABLISHED),
-                    player.ready(),
-                    player.reconnectingMillis() < 0L ? null : now + player.reconnectingMillis(),
-                    player.reason(), now));
-            first = false;
-        }
-        lobbyRoster.replaceAll(rows, now);
-        lobbyRoster.applyElapsed(status.elapsedMillis(), now);
-        lobbyRoster.applyCountdownRemaining(status.countdownRemainingMillis(), now);
-        if (!status.resetReason().isEmpty()) {
-            guestReadyRequested = false;
-            postFeed(FEED_LOBBY_RESET, now, "Co-op: ready reset - " + status.resetReason() + ".",
-                    FEED_WARN_COLOR);
-        }
-        if (status.released()) {
-            if (sessionState.releaseLobby()) {
-                long seconds = Math.max(0L, now - lobbyOpenedAtMillis) / 1000L;
-                // No start-anyway flag: LOBBY_STATUS does not carry one, and printing a constant
-                // false was a wrong answer dressed as a real reading. Only the host knows.
-                CoopLog.info(CoopNetPump.class, "Coop lobby released after " + seconds + " s");
-                postFeed(FEED_LOBBY_STARTED, now, "Co-op: session started.", FEED_GOOD_COLOR);
-            }
-            closeLobbyUi();
-            resetLobbyState();
-        }
-    }
 
     // ---- 0.1.1 netfault: schedule step, HUD feed and campaign feed --------------------------------
 
@@ -3117,6 +1890,51 @@ public class CoopNetPump implements EveryFrameScript {
      * line on the intel page's event log, which is what the bridge's {@code feed} verb reads, so a
      * smoke run can prove afterwards that the outage it saw was the one it asked for.
      */
+
+    private final class LobbyFlowPort implements CoopLobbyFlow.Port {
+        public boolean retryGuestCopy() { return retryWithGuestCopyIdentity(); }
+        public long inboundGeneration(){return dispatchingConnectionGeneration;}
+        public CoopNetService network(){return service;}
+        public CoopSessionState session(){return sessionState;}
+        public boolean gameplayActive(){return isGameplaySessionActive();}
+        public boolean peerProvenForOutbound(){return CoopNetPump.this.peerProvenForOutbound();}
+        public String registeredHostPeerId(CoopMessages.Message message){return lobbyAdmission.registeredHostPeerId(message);}
+        public boolean hostWaiting(){return primaryRecovery.coordinator().hostWaiting();}
+        public boolean reconnectActive(){return primaryRecovery.coordinator().active();}
+        public long remainingMillis(long now){return primaryRecovery.coordinator().remainingMillis(now);}
+        public long peerRemainingMillis(String id,long now){return peerLifecycle.registry().remainingMillis(id,now);}
+        public boolean reconnectDialogRequested(){return primaryRecovery.dialogs().isRequested();}
+        public boolean desyncDialogRequested(){return desyncDialogs.isRequested();}
+        public boolean snapshotReceived(){return latestTimeSnapshot!=null;}
+        public boolean desyncOwnsReason(String reason){return CoopNetPump.this.desyncOwnsReason(reason);}
+        public void postFeed(String kind,long now,String text,java.awt.Color color){CoopNetPump.this.postFeed(kind,now,text,color);}
+        public void outbound(CoopMessages.Message message){log("outbound",message);}
+        public void updateCreditRoster(List<CoopMessages.LobbyPlayer> players){campaignReplicator.updateCreditRoster(players);}
+        public void updateInteractionNames(List<CoopMessages.LobbyPlayer> players){
+            interactionPlayerNames.clear();
+            for(var player:players){
+                if(interactionPlayerNames.size()>=coop.session.CoopPeerSessionRegistry.MAX_GUESTS_TARGET+1)break;
+                if(player.name()!=null&&!player.name().isBlank())interactionPlayerNames.put(player.playerId(),player.name());
+            }
+        }
+        public void statsAfterRelease(long now){statistics.maybeSendSessionStats(now,true);}
+        public void endSessionAdmission(){lobbyAdmission.endSessionAdmission();}
+    }
+    private final class LobbyAdmissionPort implements CoopLobbyAdmission.Port {
+        public CoopNetService network(){return service;}
+        public CoopSessionState session(){return sessionState;}
+        public long dispatchGeneration(){return dispatchingConnectionGeneration;}
+        public boolean guestReconnecting(){return primaryRecovery.coordinator().guestReconnecting();}
+        public boolean hostWaiting(){return primaryRecovery.coordinator().hostWaiting();}
+        public void endHostWaitForReturningPartner(){primaryRecovery.endHostWaitForReturningPartner();}
+        public void answerResumeChallenge(String nonce){primaryRecovery.answerResumeChallenge(nonce);}
+        public boolean forgetDepartedGuestLobbyRows(String keep,String why){return lobbyFlow.forgetDepartedGuestLobbyRows(keep,why);}
+        public void replyToInboundConnection(CoopMessages.Message inbound,CoopMessages.Message reply){CoopNetPump.this.replyToInboundConnection(inbound,reply);}
+        public void outbound(CoopMessages.Message message){log("outbound",message);}
+        public void noteResumePasswordFailure(){noteDesyncMarkerOnly(LOBBY_REJECT_PASSWORD,coop.ui.CoopDesyncReason.Source.SESSION_RESUME,desyncCorrelationId());}
+        public void noteEvent(String event){intelFeed.noteEvent(event);}
+    }
+
     private void tickNetFault() {
         CoopNetService.NetFaultStatus previous = netFaultStatus;
         // Reading the status is also what steps the schedule (it expires a due fault and latches the
@@ -3153,116 +1971,83 @@ public class CoopNetPump implements EveryFrameScript {
     // ---- Phase 20.6 link HUD accessor ------------------------------------------------------------
 
     /**
-     * Read-only snapshot of the link for {@link coop.ui.CoopLinkHud}. Pure: it reads the session
-     * record, the pause coordinator and the clock reconciler, and mutates nothing.
-     *
-     * <p>Deliberately engine-free — the caller passes its own {@code sector.isPaused()} read in
-     * rather than this method taking one — so the whole role/status/holder/drift mapping can be
-     * tested against a fake transport with no {@code Global.getSector()} in sight.
-     *
-     * @param paused the caller's live {@code sector.isPaused()}; drives the HUD's colour only
+     * Builds the link HUD without engine access. Connection probing may poll the transport;
+     * status, presence, pause, drift and link reads therefore retain their original order.
+     * The caller supplies its own live sector pause flag for presentation only.
      */
     public CoopHudState hudState(boolean paused) {
         CoopConnectionRole role = service.role();
         CoopLobbyState lobby = sessionState.connectionState();
         boolean active = isGameplaySessionActive();
-
-        String badge;
-        String status;
-        if (role == CoopConnectionRole.HOST) {
-            badge = CoopHudState.BADGE_HOST;
-            // Phase 20.2 outranks the lobby state: during a grace window the session record is
-            // deliberately still HOST_CONNECTED, which would otherwise read as "session active".
-            status = reconnect.hostWaiting() ? CoopHudState.STATUS_GUEST_DISCONNECTED_HOLDING
-                    : switch (lobby) {
-                case HOST_CONNECTED -> active
-                        ? (sessionState.lobbyReleased()
-                                ? CoopHudState.STATUS_SESSION_ACTIVE
-                                : CoopHudState.STATUS_IN_LOBBY)
-                        : CoopHudState.STATUS_HANDSHAKING;
-                case REJECTED -> rejectedHudStatus();
-                case NONE -> CoopHudState.STATUS_NO_SESSION;
-                // HOST_WAITING covers both "never had a guest" and the 12b post-drop rewind; the
-                // pump's disconnect edge is the only thing that can tell them apart.
-                default -> peerDroppedAfterLiveSession
-                        ? CoopHudState.STATUS_GUEST_DISCONNECTED_HOLDING
-                        : CoopHudState.STATUS_WAITING_FOR_GUEST;
-            };
-        } else if (role == CoopConnectionRole.GUEST) {
-            badge = CoopHudState.BADGE_GUEST;
-            status = reconnect.guestReconnecting() ? CoopHudState.STATUS_RECONNECTING
-                    : switch (lobby) {
-                case GUEST_CONNECTED -> active
-                        ? (sessionState.lobbyReleased()
-                                ? CoopHudState.STATUS_SESSION_ACTIVE
-                                : CoopHudState.STATUS_IN_LOBBY)
-                        : CoopHudState.STATUS_HANDSHAKING;
-                case REJECTED -> rejectedHudStatus();
-                case NONE -> CoopHudState.STATUS_NO_SESSION;
-                default -> peerDroppedAfterLiveSession
-                        ? CoopHudState.STATUS_RECONNECTING
-                        : CoopHudState.STATUS_CONNECTING;
-            };
-        } else {
-            badge = CoopHudState.BADGE_COOP;
-            status = CoopHudState.STATUS_NO_SESSION;
-        }
-
-        String rawHolder = "";
-        if (active && pauseCoordinator.reconnectHold()) {
-            // Both roles, ahead of the host/guest split: during a grace window the holder is the
-            // session itself, and the guest has no host snapshot arriving to tell it so.
-            rawHolder = CoopHudState.HOLDER_RECONNECT;
-        } else if (active) {
-            if (role == CoopConnectionRole.HOST) {
-                rawHolder = hostPauseHolder();
-            } else if (role == CoopConnectionRole.GUEST) {
-                // Only the host can name the holder: the guest deliberately does not store its own
-                // pause-key intent locally (see CoopSharedPauseCoordinator#recordGuestPauseKeyPress),
-                // so it would otherwise attribute its own press to the host. The host ships the
-                // holder in the 5 Hz TIME_SNAPSHOT; the pre-field fallback is "it came from the host".
-                String fromHost = latestTimeSnapshot == null ? "" : latestTimeSnapshot.pausedBy();
-                if (fromHost != null && !fromHost.isEmpty()) {
-                    rawHolder = fromHost;
-                } else if (pauseCoordinator.observedPaused()) {
-                    rawHolder = CoopHudState.HOLDER_HOST;
-                }
-            }
-        }
-        String display = CoopHudState.displayHolder(rawHolder, role);
+        String badge = hudRoleBadge(role);
+        String status = hudConnectionStatus(role, lobby, active);
+        status = CoopHudState.battlePresenceStatus(status, active && service.isConnected(),
+                battleBridge.isRemoteBattleActive(), remoteDisplayName());
+        String display = CoopHudState.displayHolder(hudRawPauseHolder(role, active), role);
         String pauseHolder = display.isEmpty() ? null : display;
-
-        Integer driftGameHours = null;
-        if (role == CoopConnectionRole.GUEST && active) {
-            long driftMillis = clockReconciler.driftEstimateMillisForHud();
-            long hours = Math.round(driftMillis / 3_600_000.0);
-            if (hours != 0L) {
-                driftGameHours = (int) hours;
-            }
-        }
-
-        // Phase 20.6: link numbers only while a session is live — outside one they would be stale
-        // readings of a link that no longer exists.
-        Integer rttMillis = null;
-        Integer lossPercent = null;
-        String transport = null;
-        Integer cadenceHz = null;
-        if (active) {
-            long now = clockMillis.getAsLong();
-            rttMillis = linkQuality.rttMillis();
-            lossPercent = linkQuality.lossPercent(now);
-            transport = stateStreamFallbackActive
-                    ? CoopHudState.TRANSPORT_TCP_FALLBACK
-                    : CoopHudState.TRANSPORT_UDP;
-            // Phase 29 M2: the line only grows a cadence segment when the tier has left default;
-            // formatLine owns that rule, so what goes in here is simply the current tier.
-            cadenceHz = stateStreamTier.hz();
-        }
-
-        // 0.1.1: outside the session gate above on purpose. A netfault is what makes the link look
-        // dead, so the warning about it has to survive the session going away.
+        Integer driftGameHours = hudDriftGameHours(role, active);
+        HudLinkData link = hudLinkData(active);
+        // A debug outage remains visible after the session itself has gone away.
         return new CoopHudState(badge, status, paused, pauseHolder, driftGameHours,
-                rttMillis, lossPercent, transport, cadenceHz, hudNetFault());
+                link.rttMillis(), link.lossPercent(), link.transport(), link.cadenceHz(), hudNetFault());
+    }
+
+    private static String hudRoleBadge(CoopConnectionRole role) {
+        return role == CoopConnectionRole.HOST ? CoopHudState.BADGE_HOST
+                : role == CoopConnectionRole.GUEST ? CoopHudState.BADGE_GUEST : CoopHudState.BADGE_COOP;
+    }
+
+    /** Shared connected/rejected/absent rules, with role-specific grace and waiting wording. */
+    private String hudConnectionStatus(CoopConnectionRole role, CoopLobbyState lobby, boolean active) {
+        if (role != CoopConnectionRole.HOST && role != CoopConnectionRole.GUEST)
+            return CoopHudState.STATUS_NO_SESSION;
+        boolean host = role == CoopConnectionRole.HOST;
+        if (host ? primaryRecovery.coordinator().hostWaiting() : primaryRecovery.coordinator().guestReconnecting())
+            return host ? CoopHudState.STATUS_GUEST_DISCONNECTED_HOLDING : CoopHudState.STATUS_RECONNECTING;
+        CoopLobbyState connected = host ? CoopLobbyState.HOST_CONNECTED : CoopLobbyState.GUEST_CONNECTED;
+        if (lobby == connected) {
+            if (!active) return CoopHudState.STATUS_HANDSHAKING;
+            return sessionState.lobbyReleased() ? CoopHudState.STATUS_SESSION_ACTIVE : CoopHudState.STATUS_IN_LOBBY;
+        }
+        return switch (lobby) {
+            case REJECTED -> rejectedHudStatus();
+            case NONE -> CoopHudState.STATUS_NO_SESSION;
+            default -> primaryRecovery.peerDroppedAfterLiveSession()
+                    ? (host ? CoopHudState.STATUS_GUEST_DISCONNECTED_HOLDING : CoopHudState.STATUS_RECONNECTING)
+                    : (host ? CoopHudState.STATUS_WAITING_FOR_GUEST : CoopHudState.STATUS_CONNECTING);
+        };
+    }
+
+    private String hudRawPauseHolder(CoopConnectionRole role, boolean active) {
+        if (!active) return "";
+        if (pauseCoordinator.reconnectHold()) return CoopHudState.HOLDER_RECONNECT;
+        if (role == CoopConnectionRole.HOST) return hostPauseHolder();
+        if (role != CoopConnectionRole.GUEST) return "";
+        // The host names the holder; the guest does not retain its own pause-key intent.
+        String fromHost = latestTimeSnapshot == null ? "" : latestTimeSnapshot.pausedBy();
+        if (fromHost != null && !fromHost.isEmpty()) return fromHost;
+        return pauseCoordinator.observedPaused() ? CoopHudState.HOLDER_HOST : "";
+    }
+
+    private Integer hudDriftGameHours(CoopConnectionRole role, boolean active) {
+        if (role != CoopConnectionRole.GUEST || !active) return null;
+        long driftMillis = clockReconciler.driftEstimateMillisForHud();
+        long hours = Math.round(driftMillis / 3_600_000.0);
+        return hours == 0L ? null : (int) hours;
+    }
+
+    private record HudLinkData(Integer rttMillis, Integer lossPercent, String transport, Integer cadenceHz) {
+        private static final HudLinkData NONE = new HudLinkData(null, null, null, null);
+    }
+
+    /** Session-only readings; a dead session must not display stale link measurements. */
+    private HudLinkData hudLinkData(boolean active) {
+        if (!active) return HudLinkData.NONE;
+        long now = clockMillis.getAsLong();
+        Integer rttMillis = linkQuality.rttMillis();
+        Integer lossPercent = linkQuality.lossPercent(now);
+        String transport = stateStreamFallbackActive ? CoopHudState.TRANSPORT_TCP_FALLBACK : CoopHudState.TRANSPORT_UDP;
+        return new HudLinkData(rttMillis, lossPercent, transport, stateStreamTier.hz());
     }
 
     /**
@@ -3276,7 +2061,7 @@ public class CoopNetPump implements EveryFrameScript {
         if (pauseCoordinator.reconnectHold()) {
             return CoopHudState.HOLDER_RECONNECT;
         }
-        if (pauseCoordinator.hostPauseIntent()) {
+        if (pauseCoordinator.hostPauseIntent() || pauseCoordinator.hostScreenPauseIntent()) {
             return CoopHudState.HOLDER_HOST;
         }
         if (pauseCoordinator.guestKeyPauseIntent()) {
@@ -3293,7 +2078,7 @@ public class CoopNetPump implements EveryFrameScript {
 
     @Override
     public boolean isDone() {
-        return false;
+        return closed;
     }
 
     @Override
@@ -3301,8 +2086,62 @@ public class CoopNetPump implements EveryFrameScript {
         return true;
     }
 
+    private long nextBrowserStatusAtNanos;
+
+
+
+
+    /** Optional browser diagnostic IPC: bounded immutable capture only, never file I/O. */
+    private void publishBrowserStatus() {
+        try {
+            if (!coop.presence.CoopBrowserStatusFile.enabled()) return;
+            long now = System.nanoTime();
+            if (nextBrowserStatusAtNanos != 0 && now - nextBrowserStatusAtNanos < 0) return;
+            nextBrowserStatusAtNanos = now + 1_000_000_000L;
+            BrowserStatusSnapshot snapshot = captureBrowserStatus(now);
+            coop.presence.CoopBrowserStatusFile.publish(snapshot.connectionStatus(),snapshot.role(),snapshot.players());
+        } catch (RuntimeException | LinkageError ignored) {
+            // Optional diagnostics cannot change the session's behavior.
+        }
+    }
+
+    record BrowserStatusSnapshot(String connectionStatus,String role,int players) {}
+
+    /** Immutable snapshot, read only; separated so current session/peer decisions can be verified. */
+    BrowserStatusSnapshot captureBrowserStatus(long now) {
+        CoopConnectionRole role = service.role();
+        CoopLobbyState state = sessionState.connectionState();
+        return new BrowserStatusSnapshot(browserConnection(role, state), role.name(), browserPlayerCount(role, now));
+    }
+
+    private String browserConnection(CoopConnectionRole role, CoopLobbyState state) {
+        if (state == CoopLobbyState.REJECTED) return "REJECTED";
+        if (role == CoopConnectionRole.NONE) return "NONE";
+        if (primaryRecovery.coordinator().active()) return "RECONNECTING";
+        if (state != CoopLobbyState.HOST_CONNECTED && state != CoopLobbyState.GUEST_CONNECTED)
+            return role == CoopConnectionRole.HOST ? "WAITING" : "CONNECTING";
+        if (!isGameplaySessionActive()) return "HANDSHAKING";
+        return sessionState.lobbyReleased() ? "ACTIVE" : "LOBBY";
+    }
+
+    private int browserPlayerCount(CoopConnectionRole role, long now) {
+        if (role == CoopConnectionRole.HOST) {
+            int count = 1;
+            for (var peer : sessionState.peerRegistry().snapshot()) {
+                if (peer.status() == coop.session.CoopPeerSessionRegistry.Status.CONNECTED && peer.handshakeValidated()
+                        && peer.seedLocked() && service.isPeerConnected(peer.playerId())) count++;
+            }
+            return count <= 4 ? count : -1;
+        }
+        // The guest has authoritative attendance only while the lobby roster exists.
+        if (role == CoopConnectionRole.GUEST && !sessionState.lobbyReleased() && isGameplaySessionActive())
+            return lobbyFlow.observedGuestPlayers(now);
+        return -1;
+    }
+
     @Override
     public void advance(float amount) {
+        if (closed) return;
         // Red-team A14: nothing below may take the pump down. An EveryFrameScript that throws is
         // removed by the engine, so one unhandled RuntimeException anywhere in the frame body -- or
         // one LinkageError from a mod-load skew that only shows up on a rarely-taken branch -- ends
@@ -3313,6 +2152,8 @@ public class CoopNetPump implements EveryFrameScript {
             advanceFrame(amount);
         } catch (RuntimeException | LinkageError ex) {
             noteFrameFailure(ex);
+        } finally {
+            publishBrowserStatus();
         }
     }
 
@@ -3337,187 +2178,190 @@ public class CoopNetPump implements EveryFrameScript {
         return frameFailureCount;
     }
 
+    /**
+     * One campaign frame, in wire order. Each stage returns the start time of the next
+     * profiler section. No stage holds timestamps or deferred work across frames here.
+     */
     private void advanceFrame(float amount) {
-        // net-fix-3: the transport's inbound frame and byte budgets are per campaign frame, and this
-        // is the one call per frame that opens them. First, before any flushOutbound() below.
+        long sectionStart = beginCampaignFrame(amount);
+        sectionStart = updateConnectionsBeforeReceive(sectionStart);
+        sectionStart = receiveMessagesAndUpdateLobby(sectionStart);
+        sectionStart = advanceBattleAndCampaignTime(amount, sectionStart);
+        sectionStart = synchronizeFleetsAndCheckpoints(amount, sectionStart);
+        sectionStart = synchronizeCampaignWorld(sectionStart);
+        finishCampaignFrame(sectionStart);
+    }
+
+    private long beginCampaignFrame(float amount) {
+        // Open the transport budgets before the first flush, and isolate guest saves by session.
         service.beginFrame();
-        // Instrumentation only (CoopFrameProfiler): dormant unless -Dcoop.debug.frameProfile=true or
-        // the $coopFrameProfile memory flag is set, in which case each split() below is one clock read.
-        // Disabled, every call here is a static boolean read and a return.
+        if (service.role() == CoopConnectionRole.HOST) {
+            CoopGuestSnapshotStore.bindSession(sessionState.sessionId());
+        }
         profiler.beginFrame();
-        // Same shape: CoopDebug.diagnosticsEnabled() is read 3-4x a frame from the hot paths, so the
-        // property + sector-memory lookup behind it runs here on a 300-frame poll instead.
         CoopDebug.pollFrame();
-        // S5-B (2026-09-15): per-frame watch on the LOCAL player's own fleet, dormant unless
-        // diagnostics are on. Immediately after the poll that decides whether it runs at all, and
-        // before anything below can write to the world, so the "previous frame" it diffs against is
-        // the state this frame started in.
         coop.debug.CoopOwnFleetProbe.INSTANCE.tickFromGlobal(clockMillis.getAsLong());
-        // Same again for the datagram wiretap, which also emits its size summary from this poll.
         CoopWiretap.pollFrame();
-        // Phase 29 M1: stream time advances by campaign dt, frozen while paused, before anything
-        // this frame stamps an outbound datagram with it.
         streamClock.advance(amount, isSectorPausedForStream());
-        // Phase 20.2 exemption (c): the gap since the previous frame is how the link-death rule knows
-        // whether it was the peer that went quiet or this process that stopped running.
         linkQuality.noteFrame(clockMillis.getAsLong());
-        long t = profiler.start();
-        // Phase 31: before either start path, because this is the frame that would otherwise open a
-        // port or dial the host.
+        return profiler.start();
+    }
+
+    private long updateConnectionsBeforeReceive(long sectionStart) {
         maybeRefuseForGameVersion();
         maybeStartFromSystemProperties();
-        t = profiler.split(SECTION_CFG_PROPERTIES, t);
+        sectionStart = profiler.split(SECTION_CFG_PROPERTIES, sectionStart);
         maybeStartFromMemoryFlags();
-        t = profiler.split(SECTION_CFG_MEMORY_FLAGS, t);
+        sectionStart = profiler.split(SECTION_CFG_MEMORY_FLAGS, sectionStart);
         service.flushOutbound();
-        // net-fix-7: before the producers below tick, so a snapshot the queue cap threw away is
-        // re-sent on this frame rather than the next one.
         resendSnapshotsDroppedByQueueOverflow();
-        t = profiler.split(SECTION_FLUSH_OUTBOUND_PRE, t);
-        detectPeerDisconnect();
-        // Before the inbound drain: the session edge resets the link measurements, and a LINK_STATUS
-        // that lands on the same frame the session goes live must survive that reset.
+        sectionStart = profiler.split(SECTION_FLUSH_OUTBOUND_PRE, sectionStart);
+
+        // Arm supervision before receiving LINK_STATUS, so a new session keeps its first reading.
+        primaryRecovery.detectPeerDisconnect();
+        processPeerDisconnectEvents(clockMillis.getAsLong());
+        tickPeerReconnectGrace(clockMillis.getAsLong());
         syncLinkSupervisionArming();
-        t = profiler.split(SECTION_DETECT_DISCONNECT, t);
-        // Phase 20.2: the grace timer and the dialog's retry-to-open loop, right after the edge that
-        // opens the window and before anything downstream reads the session as live or dead.
-        tickReconnect();
-        t = profiler.split(SECTION_RECONNECT, t);
-        // Phase 20.3: the router mapping, cheap once it has finished.
+        sectionStart = profiler.split(SECTION_DETECT_DISCONNECT, sectionStart);
+        primaryRecovery.tickReconnect();
+        sectionStart = profiler.split(SECTION_RECONNECT, sectionStart);
         tickPortMapper();
-        t = profiler.split(SECTION_PORT_MAPPER, t);
+        sectionStart = profiler.split(SECTION_PORT_MAPPER, sectionStart);
         syncGuestInputBlocker();
-        t = profiler.split(SECTION_GUEST_INPUT_BLOCKER, t);
-        maybeSendSessionResumeRequest();
-        maybeSendLobbyHello();
-        t = profiler.split(SECTION_LOBBY_HELLO, t);
+        sectionStart = profiler.split(SECTION_GUEST_INPUT_BLOCKER, sectionStart);
+        primaryRecovery.maybeSendSessionResumeRequest();
+        lobbyAdmission.maybeSendLobbyHello();
+        return profiler.split(SECTION_LOBBY_HELLO, sectionStart);
+    }
+
+    private long receiveMessagesAndUpdateLobby(long sectionStart) {
         drainInbound();
-        // 0.1.1: one acknowledgement per peer for everything reliable this frame applied, before the
-        // frame's closing flush writes it. Until the peer sees this it keeps owing us those messages.
-        flushReliableAcks();
-        // Immediately after the real drain, so a message released from the debug latency queue takes
-        // the exact frame path a just-arrived one would: claims before the interaction gate runs,
-        // pause intents before syncSharedPause computes the effective pause.
+        reliableReceive.flushReliableAcks();
         drainDelayedGuestMessages();
-        t = profiler.split(SECTION_DRAIN_INBOUND, t);
+        sectionStart = profiler.split(SECTION_DRAIN_INBOUND, sectionStart);
         assertMirrorEngagementShields();
-        t = profiler.split(SECTION_MIRROR_SHIELDS, t);
+        sectionStart = profiler.split(SECTION_MIRROR_SHIELDS, sectionStart);
         maybeSendHandshakeManifest();
-        t = profiler.split(SECTION_HANDSHAKE_MANIFEST, t);
+        sectionStart = profiler.split(SECTION_HANDSHAKE_MANIFEST, sectionStart);
         maybeSendSeedLockRequest();
-        t = profiler.split(SECTION_SEED_LOCK_REQUEST, t);
-        // Phase 21: before tickLobby so the lower-ranked lobby and connecting controllers see this
-        // one's request on the same frame rather than one frame late.
+        sectionStart = profiler.split(SECTION_SEED_LOCK_REQUEST, sectionStart);
+
+        // Dialog priority and the release of the lobby both use the roster just received.
         tickDesyncDialog();
-        // Phase 21: after the inbound drain (so a LOBBY_STATUS or READY_STATE that landed this
-        // frame is already in the roster) and before the hold, so the frame that releases the lobby
-        // is the frame that unpauses.
-        tickLobby();
-        // Last of the dialog controllers: it yields to every other coop dialog, and it has
-        // anything to do only on the handful of frames after the marker key was pressed.
+        lobbyFlow.tickLobby();
         tickMarkDialog();
-        t = profiler.split(SECTION_LOBBY, t);
-        // Phase 21: after the lobby, so the release that starts the session is already visible and
-        // isSessionPlayable() is true on the very frame the first sample is taken.
-        tickSessionStats(clockMillis.getAsLong());
-        // Phase 28 M2: after the drain (a snapshot that landed this frame is already applied) and
-        // before syncSharedPause, which is the one consumer that reads the policy this frame.
+        sectionStart = profiler.split(SECTION_LOBBY, sectionStart);
+        statistics.tickSessionStats(clockMillis.getAsLong());
         tickOptionsPolicy();
-        t = profiler.split(SECTION_OPTIONS_POLICY, t);
+        return profiler.split(SECTION_OPTIONS_POLICY, sectionStart);
+    }
+
+    private long advanceBattleAndCampaignTime(float amount, long sectionStart) {
         maybeHoldPausedUntilSessionReady();
-        t = profiler.split(SECTION_HOLD_PAUSED, t);
-        // Phase 14 runs before syncSharedPause so a battle that began (or ended) this frame is already
-        // reflected in the combat intent when the host computes its effective pause.
+        sectionStart = profiler.split(SECTION_HOLD_PAUSED, sectionStart);
+        // Battle entry/return changes the effective pause and releases fleet mirror freezes.
         tickBattleBridge();
-        // Phase 33, in the battle-bridge slot and ahead of syncFleetMirror: taking the mirror's
-        // outcome is what releases its member-state freeze, so reading it here means the owner's
-        // snapshot resumes applying this frame rather than the next one.
         tickAllyBattle();
-        t = profiler.split(SECTION_BATTLE_BRIDGE, t);
+        sectionStart = profiler.split(SECTION_BATTLE_BRIDGE, sectionStart);
         syncSharedPause();
-        // Phase 28 M2: immediately behind it, because syncGuestSharedPauseIntent is where the
-        // guest's apply boundary is crossed and the host is waiting to be told that it was.
         maybeSendOptionsApplied();
-        t = profiler.split(SECTION_SHARED_PAUSE, t);
+        sectionStart = profiler.split(SECTION_SHARED_PAUSE, sectionStart);
         syncFastForwardLock();
-        t = profiler.split(SECTION_TIME_FAST_FORWARD, t);
+        sectionStart = profiler.split(SECTION_TIME_FAST_FORWARD, sectionStart);
         maybeApplyTimeSnapshot();
-        t = profiler.split(SECTION_TIME_APPLY, t);
+        sectionStart = profiler.split(SECTION_TIME_APPLY, sectionStart);
         tickClockReconciler(amount);
-        t = profiler.split(SECTION_TIME_CLOCK_RECONCILE, t);
+        sectionStart = profiler.split(SECTION_TIME_CLOCK_RECONCILE, sectionStart);
         maybeSendTimeSnapshot();
-        t = profiler.split(SECTION_TIME_SEND, t);
+        return profiler.split(SECTION_TIME_SEND, sectionStart);
+    }
+
+    private long synchronizeFleetsAndCheckpoints(float amount, long sectionStart) {
         syncFleetMirror();
-        t = profiler.split(SECTION_FLEET_MIRROR, t);
+        sectionStart = profiler.split(SECTION_FLEET_MIRROR, sectionStart);
         drainFleetDatagrams();
-        t = profiler.split(SECTION_FLEET_DATAGRAMS, t);
-        // Immediately after the drain so this frame renders this frame's samples: advance the shared
-        // render cursor by campaign dt and place every mirror on its buffered trajectory (Phase 29 M1).
+        sectionStart = profiler.split(SECTION_FLEET_DATAGRAMS, sectionStart);
+        // Apply this frame's samples before publishing the next local fleet snapshot.
         advanceMirrorMotion(amount);
         maybeSendFleetSnapshot();
-        t = profiler.split(SECTION_FLEET_SNAPSHOT_SEND, t);
+        sectionStart = profiler.split(SECTION_FLEET_SNAPSHOT_SEND, sectionStart);
         tickRespawnNotifier();
-        t = profiler.split(SECTION_RESPAWN_NOTIFIER, t);
+        sectionStart = profiler.split(SECTION_RESPAWN_NOTIFIER, sectionStart);
         maybeSendGuestSnapshot();
-        t = profiler.split(SECTION_GUEST_SNAPSHOT_SEND, t);
+        sectionStart = profiler.split(SECTION_GUEST_SNAPSHOT_SEND, sectionStart);
         tickSaveCheckpoint();
-        t = profiler.split(SECTION_SAVE_CHECKPOINT, t);
-        // 0.1.1: right behind the save checkpoint, because both are "what happens when this process
-        // stops being the one driving the campaign". Two field reads on the frames that are not an
-        // edge, so it is deliberately not given its own profiler section.
+        sectionStart = profiler.split(SECTION_SAVE_CHECKPOINT, sectionStart);
         tickSessionLeaveWatchdog();
-        // 0.1.1: steps the netfault schedule on the campaign thread and caches the reading the HUD
-        // draws, so the render pass never takes the transport's lifecycle lock. Two field reads on
-        // the frames that are not an edge, so it gets no profiler section of its own either.
         tickNetFault();
         syncNpcReplication();
-        t = profiler.split(SECTION_NPC_REPLICATION, t);
+        sectionStart = profiler.split(SECTION_NPC_REPLICATION, sectionStart);
         tickNpcThreatWatcher();
-        t = profiler.split(SECTION_NPC_THREAT_WATCHER, t);
+        return profiler.split(SECTION_NPC_THREAT_WATCHER, sectionStart);
+    }
+
+    private long synchronizeCampaignWorld(long sectionStart) {
         syncBaseReplication();
-        t = profiler.split(SECTION_BASE_REPLICATION, t);
+        sectionStart = profiler.split(SECTION_BASE_REPLICATION, sectionStart);
         syncBarGeneration();
-        t = profiler.split(SECTION_BAR_SUPPRESSOR, t);
+        sectionStart = profiler.split(SECTION_BAR_SUPPRESSOR, sectionStart);
         syncInteractionGate();
-        t = profiler.split(SECTION_INTERACTION_GATE, t);
+        sectionStart = profiler.split(SECTION_INTERACTION_GATE, sectionStart);
         debugDialogState();
-        t = profiler.split(SECTION_DEBUG_DIALOG_STATE, t);
+        sectionStart = profiler.split(SECTION_DEBUG_DIALOG_STATE, sectionStart);
         syncCampaignReplicator();
-        t = profiler.split(SECTION_REPLICATOR_SYNC, t);
+        sectionStart = profiler.split(SECTION_REPLICATOR_SYNC, sectionStart);
         campaignReplicator.tickWorldDeltas();
-        t = profiler.split(SECTION_REPLICATOR_WORLD_DELTAS, t);
+        sectionStart = profiler.split(SECTION_REPLICATOR_WORLD_DELTAS, sectionStart);
         campaignReplicator.tickOrbitSync();
-        t = profiler.split(SECTION_REPLICATOR_ORBIT_SYNC, t);
+        sectionStart = profiler.split(SECTION_REPLICATOR_ORBIT_SYNC, sectionStart);
         campaignReplicator.tickPlayerRepSync();
-        t = profiler.split(SECTION_REPLICATOR_REP_SYNC, t);
-        // Before tickBarPool on purpose: the acceptance watcher names the offer that vanished
-        // from the local pool, and on the host the claim it raises has to land while that
-        // offer is still in the mission board's pool — the very next capture drops it.
+        sectionStart = profiler.split(SECTION_REPLICATOR_REP_SYNC, sectionStart);
+        campaignReplicator.tickNexerelinDiplomacySync();
+        campaignReplicator.tickNexerelinOperationIntelSync();
+        campaignReplicator.tickNexerelinGroundBattleSync();
+        campaignReplicator.tickNexerelinCovertActionSync();
+        careerChannel.tick();
+        nexCommandChannel.tick();
+        // Detect acceptance while the vanished offer is still present in the host's board.
         campaignReplicator.tickBarAcceptance();
-        t = profiler.split(SECTION_REPLICATOR_BAR_ACCEPT, t);
+        sectionStart = profiler.split(SECTION_REPLICATOR_BAR_ACCEPT, sectionStart);
         campaignReplicator.tickBarPool();
-        t = profiler.split(SECTION_REPLICATOR_BAR_POOL, t);
+        campaignReplicator.tickHostBountySync();
+        sectionStart = profiler.split(SECTION_REPLICATOR_BAR_POOL, sectionStart);
         campaignReplicator.tickColonyLifecycle();
-        t = profiler.split(SECTION_REPLICATOR_COLONY, t);
+        sectionStart = profiler.split(SECTION_REPLICATOR_COLONY, sectionStart);
         campaignReplicator.tickColonyManagement();
-        t = profiler.split(SECTION_REPLICATOR_COLONY_MGMT, t);
+        sectionStart = profiler.split(SECTION_REPLICATOR_COLONY_MGMT, sectionStart);
         campaignReplicator.tickColonyIncome();
-        t = profiler.split(SECTION_REPLICATOR_COLONY_INCOME, t);
+        sectionStart = profiler.split(SECTION_REPLICATOR_COLONY_INCOME, sectionStart);
         campaignReplicator.tickExpeditionWarnings();
-        t = profiler.split(SECTION_REPLICATOR_EXPEDITIONS, t);
-        // Phase 20 M6: runs after the inbound drain that would have applied the snapshot, so a
-        // snapshot that arrived this frame releases the gate before the options are re-asserted.
+        sectionStart = profiler.split(SECTION_REPLICATOR_EXPEDITIONS, sectionStart);
         campaignReplicator.tickMarketSyncGate();
-        t = profiler.split(SECTION_REPLICATOR_MARKET_GATE, t);
+        synchronizeWeather();
+        return profiler.split(SECTION_REPLICATOR_MARKET_GATE, sectionStart);
+    }
+
+    private void synchronizeWeather() {
+        if (!isGameplaySessionActive()) {
+            weatherSync.reset();
+            return;
+        }
+        try {
+            weatherSync.tick(sectorOrNull(), clockMillis.getAsLong());
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop weather patch send skipped", ex);
+        }
+    }
+
+    private void finishCampaignFrame(long sectionStart) {
         maybeSendPing();
-        t = profiler.split(SECTION_PING, t);
+        sectionStart = profiler.split(SECTION_PING, sectionStart);
         tickLinkSupervision();
-        t = profiler.split(SECTION_LINK_SUPERVISION, t);
+        sectionStart = profiler.split(SECTION_LINK_SUPERVISION, sectionStart);
         service.flushOutbound();
-        // Immediately behind the flush that carries a deterministic reject onto the wire: the guest's
-        // connect loop may only close once its reason has left the socket.
+        // A guest must flush the rejection before it can close the transport.
         tickTerminalStop();
-        profiler.record(SECTION_FLUSH_OUTBOUND_POST, t);
+        profiler.record(SECTION_FLUSH_OUTBOUND_POST, sectionStart);
         profiler.endFrame();
     }
 
@@ -3577,9 +2421,9 @@ public class CoopNetPump implements EveryFrameScript {
                     && (!portMapperReportLogged || version != lastPublishedPortMapperVersion)) {
                 portMapperReportLogged = true;
                 lastPublishedPortMapperVersion = version;
-                CoopLog.info(CoopNetPump.class,
+                CoopLog.infoNetworkReport(CoopNetPump.class,
                         CoopConnectionDoctor.hostReport(mapper.port(), mapper.result(),
-                                !lobbyPassword.isEmpty(), service.peerCapacity()));
+                                lobbyAdmission.hasPassword(), service.peerCapacity()));
                 // Phase 20.6: the same verdict, on the intel page, where a host can read it without
                 // opening starsector.log.
                 intelFeed.noteReachability(mapper.result());
@@ -3593,10 +2437,48 @@ public class CoopNetPump implements EveryFrameScript {
     }
 
     /**
-     * Stops the outgoing pump's session-leave watchdog (0.1.1). Called from the same teardown as
-     * {@link #shutdownPortMapper()}: without it every game load would leave another daemon thread
-     * polling the campaign state on behalf of a pump whose transport is already shut down.
+     * Permanently releases this game's composed runtime. The transport is borrowed: its owner sends
+     * the final leave and calls {@code CoopNetService.shutdown()} separately before this operation.
+     * A recoverable peer disconnect must not call close, because the same pump resumes that session.
      */
+    @Override
+    public synchronized void close() {
+        if (closed) return;
+        closed = true;
+        primaryRecovery.close();
+        inboundRouter.close();
+        noticeDelivery.close();
+        inboundSchedule.clear();
+        reliableReceive.clear();
+        peerLifecycle.clear();
+        try { lobbyFlow.close(); }
+        catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop could not close the outgoing lobby UI", ex);
+        }
+        // Release only this pump's callbacks. An old close must not clear a newer static owner.
+        saveCheckpoint.setSender(null);
+        saveCheckpoint.setResultReporter(null);
+        saveCheckpoint.reset();
+        coreUiHotkeys.close();
+        lobbyAdmission.endSessionAdmission();
+        interactionTargets.clear();
+        // The mod plugin sends its final leave and closes the transport separately. A pump owns
+        // these composed game resources, not the socket's shutdown policy.
+        try { battleBridge.close(); }
+        catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop could not close the outgoing battle runtime", ex);
+        }
+        try { releaseMarketUiState(); }
+        catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop could not release outgoing market UI state", ex);
+        }
+        wiretap.close();
+        shutdownPortMapper();
+        shutdownSessionLeaveWatchdog();
+        coop.debug.CoopOwnFleetProbe.clearBattleSource(battleProbeSource);
+    }
+
+    /** Stops the outgoing pump's daemon watchdog after the final leave has been sent. */
     public void shutdownSessionLeaveWatchdog() {
         CoopSessionLeaveWatchdog watchdog = leaveWatchdog;
         leaveWatchdog = null;
@@ -3760,9 +2642,8 @@ public class CoopNetPump implements EveryFrameScript {
         }
         adoptStableLocalPlayerId();
         service.setLocalSenderId(sessionState.localPlayerId());
-        lobbyHelloSent = false;
-        handshakeManifestSent = false;
-        seedLockRequestSent = false;
+        lobbyAdmission.resetHello();
+        handshakeFlow.resetOutgoingRound();
     }
 
     /**
@@ -3779,13 +2660,46 @@ public class CoopNetPump implements EveryFrameScript {
         try {
             String stored = storedLocalPlayerIdSupplier.get();
             if (stored != null && !stored.trim().isEmpty()) {
-                sessionState.adoptLocalPlayerId(stored.trim());
+                String id = stored.trim();
+                if (sessionState.role() == CoopConnectionRole.GUEST) {
+                    try {
+                        id = coop.seed.CoopGuestCopyIdentity.resolve(id);
+                    } catch (java.io.IOException | RuntimeException ex) {
+                        CoopLog.warn(CoopNetPump.class, "Could not read the local guest profile", ex);
+                    }
+                }
+                sessionState.adoptLocalPlayerId(id);
                 return;
             }
             localPlayerIdStore.accept(sessionState.localPlayerId());
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopNetPump.class, "Coop could not settle a stable local player id;"
                     + " this launch uses a fresh one", ex);
+        }
+    }
+
+    /** The connecting dialog calls this only after the player chooses a separate guest seat. */
+    boolean retryWithGuestCopyIdentity() {
+        var target = service.guestTarget();
+        if (target == null || sessionState.role() != CoopConnectionRole.GUEST
+                || !sessionState.rejectTerminal() || sessionState.sessionId() != null
+                || sessionState.remotePlayerId() != null
+                || !CoopSessionState.HOST_ID_CONFLICT.equals(sessionState.rejectReason())) return false;
+        try {
+            String saved = storedLocalPlayerIdSupplier.get();
+            if (saved == null || !sessionState.localPlayerId().equals(saved.trim())) return false;
+            String guestId = coop.seed.CoopGuestCopyIdentity.create(saved.trim());
+            sessionState.startGuest(sessionState.localName());
+            sessionState.adoptLocalPlayerId(guestId);
+            lobbyFlow.resetLobbyState();
+            lobbyAdmission.dropResetRound();
+            handshakeFlow.resetOutgoingRound();
+            service.setLocalSenderId(guestId);
+            service.connect(target.host(), target.port());
+            return true;
+        } catch (java.io.IOException | RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Could not reopen the copied save as a separate guest", ex);
+            return false;
         }
     }
 
@@ -3934,217 +2848,50 @@ public class CoopNetPump implements EveryFrameScript {
     }
 
     /**
-     * Connected&rarr;disconnected edge (12b reconnect hygiene). Rewinds the lobby/session so a
-     * reconnecting peer can rerun the full lobby/handshake/seed-lock on the new connection. Without
-     * this the host kept the dead guest's slot and answered every rejoin with "Lobby already has a
-     * guest" — while resuming its snapshot streams down the new, never-handshaken socket the moment
-     * it attached, because the stale session state still read as active. All session-scoped
-     * machinery (fleet mirror, NPC replication, campaign replicator, interaction gate, shared
-     * pause) tears itself down on the same frame because {@link #isGameplaySessionActive()} goes
-     * false; the host's connect-time pause hold also re-engages, so the world stops advancing while
-     * the partner is gone.
+     * Consumes peer-local transport drop edges. The primary peer remains on the proven V1 reconnect
+     * state machine; secondary peers must never pause or clear the shared campaign when they blip.
      */
-    private void detectPeerDisconnect() {
-        boolean connected = service.isConnected();
-        // Unconditionally, every frame: the generation has to be tracked even across frames where
-        // there is no link, or the first attach after a quiet stretch reads as a replacement.
-        boolean replaced = consumeConnectionReplaced();
-        if (channelWasConnected && (!connected || replaced)
-                && service.role() != CoopConnectionRole.NONE) {
-            if (replaced && connected) {
-                CoopLog.warn(CoopNetPump.class, "Coop TCP link was replaced without a visible"
-                        + " disconnect (connection generation " + lastConnectionGeneration
-                        + "); treating it as a drop edge");
-            }
-            // net-fix-5: name the connection that just died, BEFORE anything drains the queue. That
-            // generation is the only thing that distinguishes the departing partner's last campaign
-            // deltas from the opening frames of whatever socket took the slot - which on the
-            // half-open replacement path is a peer that has authenticated nothing, and whose frames
-            // land in the same drain as the dead connection's tail.
-            //
-            // A drop that happens while a grace window is ALREADY open names nothing: the socket that
-            // just died never resumed the session (a resume closes the window), so it was never the
-            // proven one and its tail earns no exemption. Red-team B1 already treats that case as
-            // hygiene only.
-            preDropConnectionGeneration = reconnect.active()
-                    ? NO_CONNECTION_GENERATION
-                    : (replaced ? replacedConnectionGeneration : lastConnectionGeneration);
-            // The peer's reason before the drop's consequences; see drainTerminalRejectsBeforeDrop.
-            // A reject dispatched here has already ended the session by the time the flags below are
-            // read, which is exactly what makes them read it as a refused join rather than a blip.
-            drainTerminalRejectsBeforeDrop();
-            // Read BEFORE anything rewinds: once the lobby is back at HOST_WAITING/GUEST_CONNECTING
-            // nothing distinguishes "never had a partner" from "lost the one we had". The HUD
-            // needs that distinction to say "guest disconnected, holding" rather than "waiting for
-            // guest". Assignment, not OR: a drop during handshake really is not a lost session.
-            //
-            // Phase 21 live smoke: "mid-session" has to mean the GUEST reached a session, not that
-            // this host recorded its own seed when it sent the request. isGameplaySessionActive()
-            // goes true on the host at SEED_LOCK_REQUEST time, several round trips before the guest
-            // has accepted anything - so a guest that rejected the seed, or vanished during the
-            // handshake, used to buy a 60 s grace, a reconnect dialog and then a COOP-SESSION expiry
-            // dialog for a session that never existed. SEED_LOCKED is the threshold: below it there
-            // is nothing a resume could restore.
-            boolean guestReachedSeedLock = service.role() != CoopConnectionRole.HOST
-                    || guestPassedSeedLock();
-            peerDroppedAfterLiveSession = isGameplaySessionActive() && guestReachedSeedLock;
-            boolean droppedDuringJoin = isGameplaySessionActive() && !guestReachedSeedLock;
-            // Read before the teardown takes the name away.
-            String departingName = remoteDisplayName();
-            // The session id died with the connection: keep accepting datagrams stamped with its token
-            // and a reconnecting peer's stale in-flight traffic would apply to the next session. It
-            // stays cleared for the whole grace window and is re-set only on an accepted resume.
-            service.setExpectedSessionToken(null);
-            lobbyHelloSent = false;
-            handshakeManifestSent = false;
-            seedLockRequestSent = false;
-            preSessionCampaignDropWarned = false;
-            // Red-team A4: one refusal line per connection, so the next stranger gets its own.
-            unprovenPeerRefusalLogged = false;
-            unprovenPeerAnswersRefused = 0L;
-            // Phase 20.4: the next connection runs its own password round from scratch. An
-            // outstanding nonce belonged to the socket that just died and must not be reusable.
-            pendingLobbyNonce = null;
-            lobbyChallengeSeen = false;
-            // The link measurements belonged to the dead connection; carrying them into the next one
-            // would let a pre-drop RTT sample or UDP silence decide the new link's transport.
-            linkSupervisionArmed = false;
-            applyStateStreamFallback(false, "peer disconnected", false, clockMillis.getAsLong());
-            resetLinkSupervision(clockMillis.getAsLong());
-            // The claims the dead connection was holding go with it. syncInteractionGate() resets on
-            // a frame that reads !isConnected(), and on the half-open replacement path there is no
-            // such frame: the stale socket is closed and the returning peer accepted inside one
-            // pollNetworkLocked, so connected reads true before and after and the peer's claim from
-            // drop time survived into the resumed session - a permanent "Remote player is
-            // interacting: X" that disallowed every local interaction until the peer happened to
-            // re-open and close X. The drop edge is the one place that sees every case.
-            resetInteractionState();
-            // Phase 20.2: a live session gets a grace window instead of a teardown. Everything above
-            // is transport hygiene that applies either way; the session record itself survives only
-            // on the grace path.
-            //
-            // Red-team B1: a SECOND drop while a window is already open is hygiene and nothing else.
-            // beginReconnectGrace() answers false for an already-active window, which the old code
-            // read as "declined, tear down" - so a guest that reconnected and dropped again inside
-            // the same window had its session ended underneath a coordinator that kept holding the
-            // ids. The next resume request then matched the coordinator's cached ids and was
-            // ACCEPTED while sessionState.sessionId() was null: two machines, one believing it had
-            // resumed, the other with no session at all.
-            if (reconnect.active()) {
-                CoopLog.info(CoopNetPump.class, "Coop link dropped again inside the reconnect grace"
-                        + " window; the held session stands and the window keeps running");
-            } else if (!beginReconnectGrace()) {
-                // Red-team B7: nothing else clears this, and the HUD reads it forever after.
-                peerDroppedAfterLiveSession = false;
-                if (droppedDuringJoin) {
-                    CoopLog.warn(CoopNetPump.class, "Coop guest left during the join handshake before"
-                            + " it accepted the seed lock; no reconnect grace is owed and the lobby"
-                            + " goes back to waiting for a guest");
-                    // Same feed key as the roster's own departure line, so the two collapse into one
-                    // notice rather than telling the player the same thing twice.
-                    postFeed(FEED_LOBBY_LEFT, clockMillis.getAsLong(), "Co-op: " + departingName
-                            + " left during the join handshake.", FEED_WARN_COLOR);
-                }
-                endSessionAfterDrop();
-            }
-            // 0.1.1: consumed here whichever branch ran. It describes the departure that produced
-            // THIS edge; leaving it set would let a later session's ordinary link blip inherit
-            // "no grace is owed" and end a session the players could still have saved.
-            partnerLeftDeliberately = false;
-        }
-        if (connected && !channelWasConnected) {
-            noteChannelConnected();
-        }
-        channelWasConnected = connected;
-        if (!connected) {
-            // Each new socket owes a fresh resume request; while there is no socket, none is pending.
-            reconnect.noteChannelDown();
-        }
+    private void processPeerDisconnectEvents(long now) {
+        peerLifecycle.observeDisconnects(window -> {
+            String playerId = window.playerId();
+            lobbyFlow.markReconnecting(playerId, now, window.remainingMillis(now));
+            pauseCoordinator.removeGuestIntent(playerId);
+            CoopLog.warn(CoopNetPump.class, "Coop guest " + playerId
+                    + " disconnected; its independent reconnect grace has "
+                    + window.remainingMillis(now) + " ms remaining (attach generation "
+                    + window.attachGeneration() + ")");
+            postFeed(FEED_RECONNECT_WAIT, now, "联机：访客 " + playerId
+                    + " 断线，正在等待其单独重连；其他玩家的会话继续。", FEED_WARN_COLOR);
+        });
     }
 
-    /**
-     * Disconnected&rarr;connected edge (F5). Guarantees the guest never sits silent on the host's one
-     * lobby slot: a new connection either opens a lobby round or is terminal.
-     *
-     * <p>The hole it closes: the host writes {@code LOBBY_REJECT} and closes the socket immediately
-     * behind it, so the guest's transport reports the close on the same frame the message lands in
-     * the inbound queue. {@link #detectPeerDisconnect} runs before {@link #drainInbound}, so the drop
-     * edge rewinds the lobby and <em>then</em> the reject sets {@link CoopLobbyState#REJECTED} — a
-     * state nothing else clears while disconnected. The guest reconnected 500 ms later,
-     * {@link #maybeSendLobbyHello} refused to send in REJECTED, and the connection sat mute until the
-     * host's 15 s handshake deadline killed it. Twice per reject cycle, for as long as the player
-     * left the game running.
-     *
-     * <p>A terminal reject (wrong password) does not rearm — there is no reconnect to rearm for, and
-     * the state is the HUD's only explanation.
-     */
-    private void noteChannelConnected() {
-        if (service.role() != CoopConnectionRole.GUEST || reconnect.guestReconnecting()) {
-            return;
-        }
-        if (!sessionState.guestRearmLobby()) {
-            return;
-        }
-        lobbyHelloSent = false;
-        handshakeManifestSent = false;
-        seedLockRequestSent = false;
-        CoopLog.info(CoopNetPump.class, "Coop guest reconnected after a lobby reject; starting a fresh"
-                + " lobby round on the new connection");
+    /** Expires only secondary peers whose saved lease and reconnecting status still match the window. */
+    private void tickPeerReconnectGrace(long now) {
+        peerLifecycle.expire(now, expired -> {
+            String playerId = expired.playerId();
+            long expiredAt = now;
+            boolean rosterChanged = lobbyFlow.expirePeer(playerId, expiredAt);
+            pauseCoordinator.removeGuestIntent(playerId);
+            lobbyFlow.removeReportedProgress(playerId);
+            playerFleetMirrorRegistry.removePeer(playerId);
+            releasePeerInteractions(playerId);
+            boolean stateRemoved = sessionState.removePeer(playerId);
+            boolean linkRemoved = service.removePeerConnection(playerId, "per-peer reconnect grace expired");
+            CoopLog.warn(CoopNetPump.class, "Coop expired only peer " + playerId
+                    + " after its reconnect grace; session=" + stateRemoved + ", roster="
+                    + rosterChanged + ", link=" + linkRemoved);
+            postFeed(FEED_RECONNECT_ENDED, expiredAt, "联机：访客 " + playerId
+                    + " 的重连期限已结束；其他玩家的共享会话未被结束。", FEED_WARN_COLOR);
+        });
     }
 
-    /**
-     * Whether the transport attached a <em>different</em> socket since the last frame (red-team
-     * B2/C1).
-     *
-     * <p>{@link CoopNetService#isConnected()} cannot express this. When a half-open link is replaced
-     * inside one poll - the stale slot is closed and the returning peer's connection accepted in the
-     * same {@code pollNetworkLocked} - the flag reads true before and after, so the pump sees no
-     * edge: no token clear, no grace window, and the host stays {@code HOST_CONNECTED}. The guest's
-     * resume request, dispatched later in this very frame, is then answered {@code REJECT_NOT_WAITING}
-     * ("the host is not in a grace window"), the guest tears down, and the host goes on believing it
-     * has a partner. That is a permanent lockout on the exact failure - an RST-style drop - the
-     * reconnect grace exists for.
-     *
-     * <p>Reading it here, before {@link #drainInbound()}, is what makes the ordering work: the drop
-     * edge opens the window, and the resume request already sitting in the inbound queue resolves it
-     * on the same frame.
-     *
-     * <p>It also records which generation went away ({@link #replacedConnectionGeneration}), because
-     * "the socket changed" and "which socket the messages in the queue came from" are different
-     * questions and the drop edge below has to answer the second one (net-fix-5).
-     */
-    private boolean consumeConnectionReplaced() {
-        long generation = service.connectionGeneration();
-        replacedConnectionGeneration = NO_CONNECTION_GENERATION;
-        if (!connectionGenerationInitialized) {
-            connectionGenerationInitialized = true;
-            lastConnectionGeneration = generation;
-            return false;
-        }
-        if (generation == lastConnectionGeneration) {
-            return false;
-        }
-        replacedConnectionGeneration = lastConnectionGeneration;
-        lastConnectionGeneration = generation;
-        return true;
-    }
 
-    /**
-     * Whether an inbound message stamped {@code generation} came over the connection that carried the
-     * live session up to the most recent drop edge; see {@link #preDropConnectionGeneration}.
-     *
-     * <p>This replaced a positional rule — "everything drained before the edge is the partner's,
-     * everything after it is a stranger's" — which is not something the drain can observe. One
-     * {@code pollNetworkLocked} closes a stale link and accepts its replacement, so the pre-drain
-     * loop routinely pulls the dead socket's tail and the replacement's opening frames out of the
-     * same queue, and it used to tag both as proven. That let a {@code WORLD_DELTA} or a
-     * {@code MARKET_TXN} from an unauthenticated socket bypass the grace whitelist and mutate the
-     * host's campaign before any password or resume proof.
-     */
-    private boolean isPreDropProven(long generation) {
-        return preDropConnectionGeneration != NO_CONNECTION_GENERATION
-                && generation == preDropConnectionGeneration;
-    }
+
+
+
+
+
+
 
     /**
      * Re-sends the snapshots the transport's outbound queue cap discarded (net-fix-7).
@@ -4181,6 +2928,22 @@ public class CoopNetPump implements EveryFrameScript {
                     campaignReplicator.forceResendPlayerRepSnapshot();
                     overflowSnapshotResendsForced.add(type);
                 }
+                case NEX_DIPLOMACY_SNAPSHOT -> {
+                    campaignReplicator.forceResendNexerelinDiplomacySnapshot();
+                    overflowSnapshotResendsForced.add(type);
+                }
+                case NEX_OPERATION_INTEL_SNAPSHOT -> {
+                    campaignReplicator.forceResendNexerelinOperationIntelSnapshot();
+                    overflowSnapshotResendsForced.add(type);
+                }
+                case NEX_GROUND_BATTLE_SNAPSHOT -> {
+                    campaignReplicator.forceResendNexerelinGroundBattleSnapshot();
+                    overflowSnapshotResendsForced.add(type);
+                }
+                case NEX_COVERT_ACTION_SNAPSHOT -> {
+                    campaignReplicator.forceResendNexerelinCovertActionSnapshot();
+                    overflowSnapshotResendsForced.add(type);
+                }
                 default -> {
                     // TIME_SNAPSHOT, LINK_STATUS, STATE_DATAGRAM: the next tick sends another.
                 }
@@ -4193,258 +2956,24 @@ public class CoopNetPump implements EveryFrameScript {
 
     // ---- Phase 20.2: in-session reconnect grace ---------------------------------------------------
 
-    /**
-     * Today's full session teardown, unchanged: the lobby rewinds so a reconnecting peer runs the
-     * whole lobby/handshake/seed-lock sequence on the new connection, and every session-scoped
-     * subsystem tears itself down on the same frame because {@link #isGameplaySessionActive()} goes
-     * false. Reached on a pre-session drop, on grace expiry, and whenever the grace is declined.
-     */
-    private void endSessionAfterDrop() {
-        boolean changed = sessionState.onChannelDisconnected();
-        latestTimeSnapshot = null;
-        // Credit red-team P1-1: past this edge peerProvenForOutbound() goes true again and
-        // expectedSessionToken is already null, so both gates that were holding a queued CREDITS_GRANT
-        // for the reconnect are down. The next socket to attach would be written a grant belonging to
-        // a session that no longer exists. Drop them here instead; each one is refunded to the sender.
-        int refundedGrants = service.discardOutboundCreditsGrants();
-        // 0.1.1: and the same edge for reliable messages that DID reach a socket but were never
-        // acknowledged. There is no session left to replay them into, so the grants among them are
-        // refunded through the same listener (which writes its own line and feed entry per refund)
-        // and the rest - returned here - is written off loudly, because a MARKET_TXN that never
-        // landed is a divergence the two saves now carry.
-        java.util.Map<CoopMessages.Type, Integer> lost =
-                service.drainUnackedReliable("session-end");
-        if (refundedGrants > 0) {
-            CoopLog.warn(CoopNetPump.class, "Coop dropped " + refundedGrants
-                    + " undelivered credit grant(s) with the session; they were returned to the sender");
-        }
-        int lostActions = CoopNetService.totalOf(lost);
-        if (lostActions > 0) {
-            String types = CoopNetService.describeTypeCounts(lost);
-            CoopLog.warn(CoopNetPump.class, "Coop lost " + lostActions + " reliable message(s) that"
-                    + " reached the socket but were never acknowledged before the session ended ("
-                    + types + "); the two campaigns have diverged by exactly those actions");
-            postFeed(FEED_RELIABLE_LOST, clockMillis.getAsLong(), "Co-op: " + lostActions
-                    + " action(s) never reached " + remoteDisplayName() + " before the session"
-                    + " ended (" + types + ").", FEED_WARN_COLOR);
-        }
-        // The slot is free, so the next guest owes its own seed-lock ack before it counts as one.
-        guestSeedLockAcked = false;
-        // 0.1.1: and the receiver's dedup ids go with the session that minted them. They are seqs
-        // from ONE session's envelope counter, which the next session starts over, so carrying them
-        // across would let a new session's first MARKET_TXN read as a duplicate of the old one's.
-        //
-        // This edge rather than the link-supervision edge, which looks like a session edge and is
-        // not: detectPeerDisconnect disarms supervision on every drop, so re-arming happens on the
-        // frame a link dies - in the middle of the window the dedup ids exist to survive. Session
-        // end is the only edge a resume does not cross.
-        appliedReliableSeqs.clear();
-        pendingReliableAcks.clear();
-        reliableDuplicatesDropped = 0L;
-        // S4-I: the session the held messages belonged to is over, so no resume can release them.
-        // The discard logs what is being lost first; the counters are session-scoped like the dedup
-        // ids above and start over with the next session.
-        discardGraceBufferedInbound("the session ended before the connection proved itself");
-        graceBufferedReleased = 0L;
-        graceBufferedDiscarded = 0L;
-        // Phase 20.6: drop every live reading but keep the event log, so the page still explains what
-        // happened after the session it described is gone.
-        intelFeed.endSession();
-        if (changed) {
-            CoopLog.warn(CoopNetPump.class, "Coop peer disconnected; session reset, awaiting reconnect as "
-                    + service.role());
-        }
-    }
 
-    /**
-     * Opens the grace window if this drop deserves one, i.e. the session was live and the identity a
-     * resume has to be matched against still exists. A drop before the session went live keeps the
-     * pre-20.2 behaviour exactly: there is nothing to hold.
-     *
-     * <p>0.1.1 adds one more refusal: a partner that said {@code SESSION_LEAVE} is not coming back,
-     * and a window held for it is sixty seconds of a stopped world followed by a dialog explaining
-     * something the players already know.
-     *
-     * @return true when a window opened and the session record must be kept
-     */
-    private boolean beginReconnectGrace() {
-        if (partnerLeftDeliberately) {
-            CoopLog.info(CoopNetPump.class, "Coop opening no reconnect grace window as "
-                    + service.role() + ": the partner said it was leaving the game");
-            return false;
-        }
-        if (!peerDroppedAfterLiveSession || reconnect.graceMillis() <= 0L || reconnect.active()) {
-            return false;
-        }
-        String sessionId = sessionState.sessionId();
-        long now = clockMillis.getAsLong();
-        if (service.role() == CoopConnectionRole.HOST) {
-            reconnect.beginHostWait(sessionId, sessionState.remotePlayerId(), now);
-        } else if (service.role() == CoopConnectionRole.GUEST) {
-            // The guest matches on its OWN id: that is what the host remembers about the peer it lost.
-            reconnect.beginGuestReconnect(sessionId, sessionState.localPlayerId(), now);
-        }
-        return reconnect.active();
-    }
 
-    /**
-     * Host: has the guest reached {@link coop.session.CoopJoinPhase#SEED_LOCKED}? Three sources, any
-     * of which is proof: the {@code SEED_LOCK_ACK} this host accepted, the phase the guest reports in
-     * {@code READY_STATE} (which covers a guest whose ack this host somehow missed), and a released
-     * lobby. The host's own seed state is deliberately not one of them - that is the value that made
-     * a never-joined guest look mid-session.
-     */
-    private boolean guestPassedSeedLock() {
-        return guestSeedLockAcked
-                || (guestReportedPhase != null
-                        && guestReportedPhase.atLeast(coop.session.CoopJoinPhase.SEED_LOCKED))
-                // A released lobby is proof by construction: the gate cannot open without a guest
-                // that reached SNAPSHOT_APPLIED and pressed Ready, which is two phases past the seed
-                // lock. It is listed because the ack flag is per-connection state and this one is
-                // per-session - a session in play must never lose its grace to a bookkeeping gap.
-                || sessionState.lobbyReleased();
-    }
 
-    /** Frame tick for the grace window and the dialog's retry-until-it-opens loop. */
-    private void tickReconnect() {
-        if (reconnect.active() && service.role() == CoopConnectionRole.NONE) {
-            // The transport was torn down under us (game unload, explicit shutdown): there is no
-            // session left to hold and no teardown left to run.
-            reconnect.abandon();
-            releaseReconnectHold();
-            return;
-        }
-        reconnect.tick(clockMillis.getAsLong());
-        reconnectDialogs.tick();
-    }
 
-    /** Guest: one {@code SESSION_RESUME_REQUEST} per reconnected socket, in place of the lobby hello. */
-    private void maybeSendSessionResumeRequest() {
-        if (!reconnect.resumeRequestDue()
-                || service.role() != CoopConnectionRole.GUEST
-                || !service.isConnected()) {
-            return;
-        }
-        String sessionId = sessionState.sessionId();
-        String playerId = sessionState.localPlayerId();
-        if (sessionId == null || playerId == null) {
-            // Nothing to ask for: fall back to the ordinary lobby round.
-            reconnect.end("local session identity was lost");
-            return;
-        }
-        CoopMessages.Message request = CoopMessages.sessionResumeRequest(
-                sessionId, service.nextSeq(), clockMillis.getAsLong(), playerId);
-        service.send(request);
-        reconnect.markResumeRequestSent();
-        log("outbound", request);
-    }
 
-    /**
-     * Host: a returning guest is asking for its session back. A mismatch is rejected and the window
-     * keeps running — a stranger connecting mid-grace must not be able to end the wait early, which
-     * is exactly what would happen if a bad request were treated as "the peer is not coming back".
-     */
-    private void handleSessionResumeRequest(CoopMessages.Message message) {
-        if (service.role() != CoopConnectionRole.HOST) {
-            return;
-        }
-        // Red-team B1: with no session id there is nothing a resume could restore. The coordinator
-        // may still be holding cached ids from a window that was torn down underneath it, and
-        // matching a request against those alone would hand the session back to a peer while this
-        // side has none - the exact divergence the second-drop bug produced.
-        if (sessionState.sessionId() == null) {
-            CoopMessages.Message reject = CoopMessages.sessionResumeReject(
-                    null, service.nextSeq(), clockMillis.getAsLong(), "no session to resume");
-            service.sendTo(message.senderId(), reject);
-            log("outbound", reject);
-            CoopLog.warn(CoopNetPump.class, "Coop rejected SESSION_RESUME_REQUEST: this side holds"
-                    + " no session id, so there is nothing to give back");
-            noteDesyncMarkerOnly("no session to resume",
-                    coop.ui.CoopDesyncReason.Source.SESSION_RESUME, desyncCorrelationId());
-            return;
-        }
-        if (!checkResumePassword(message)) {
-            return;
-        }
-        String requestSession = CoopMessages.parseResumeSessionId(message);
-        String requestPlayer = CoopMessages.parseResumePlayerId(message);
-        CoopReconnectCoordinator.ResumeDecision decision =
-                reconnect.evaluateResumeRequest(requestSession, requestPlayer);
-        if (!decision.accepted()) {
-            String reason = CoopReconnectCoordinator.rejectReason(decision);
-            CoopMessages.Message reject = CoopMessages.sessionResumeReject(
-                    sessionState.sessionId(), service.nextSeq(), clockMillis.getAsLong(), reason);
-            service.sendTo(message.senderId(), reject);
-            log("outbound", reject);
-            CoopLog.warn(CoopNetPump.class, "Coop rejected SESSION_RESUME_REQUEST (" + reason
-                    + "); the grace window keeps running");
-            // Marker only: the guest that just got this will raise the dialog on its own side, and
-            // this host's window is still open for the peer it is actually waiting for.
-            noteDesyncMarkerOnly(reason, coop.ui.CoopDesyncReason.Source.SESSION_RESUME,
-                    desyncCorrelationId());
-            return;
-        }
-        CoopMessages.Message accept = CoopMessages.sessionResumeAccept(
-                sessionState.sessionId(), service.nextSeq(), clockMillis.getAsLong());
-        service.sendTo(message.senderId(), accept);
-        log("outbound", accept);
-        // Only after the accept is queued: the resume re-sets the datagram token and forces the
-        // rebroadcast, and both belong strictly after the guest has been told it may keep the session.
-        reconnect.resume();
-        // S4-I: this socket has now cleared the password gate and named the session it is resuming,
-        // so whatever it said while the gate was shut may be applied. Before the replay below, so the
-        // guest's own pre-resume events are dispatched in arrival order ahead of our echo of them.
-        releaseGraceBufferedInbound(dispatchingConnectionGeneration);
-        // 0.1.1: and only after the resume, which is what marks this connection proven — the flush
-        // holds session traffic until then, so a replay queued before it would sit in a pre-proof
-        // hold rather than go out. It lands behind the accept above — which, since S4-I, is at the
-        // head of the queue rather than at its tail; see CoopPeerLink#enqueueAheadOfSessionTraffic.
-        resendUnackedReliable(message.senderId());
-    }
 
-    /** Guest: the host gave the session back. */
-    private void handleSessionResumeAccept(CoopMessages.Message message) {
-        if (service.role() != CoopConnectionRole.GUEST || !reconnect.guestReconnecting()) {
-            return;
-        }
-        // net-fix-2: an accept can reach this handler with no socket under it - it arrived on the
-        // pre-drop connection, was parked by drainTerminalRejectsBeforeDrop, and is dispatched after
-        // the drop edge that killed the link. Resuming on it unpauses the guest against a host that
-        // cannot hear it, for as long as it takes the host's handshake deadline to force a fresh
-        // drop edge. The window stays open instead, and resumeRequestDue() re-asks on the next
-        // socket - which is the one exchange that can prove the link is really back.
-        if (!service.isConnected()) {
-            CoopLog.info(CoopNetPump.class, "Coop ignoring SESSION_RESUME_ACCEPT for session "
-                    + sessionState.sessionId() + ": there is no live connection to resume on;"
-                    + " the reconnect window keeps running and the request goes out again");
-            return;
-        }
-        String accepted = CoopMessages.parseResumeSessionId(message);
-        if (!accepted.equals(sessionState.sessionId())) {
-            CoopLog.warn(CoopNetPump.class, "Coop SESSION_RESUME_ACCEPT named session " + accepted
-                    + " but this guest holds " + sessionState.sessionId() + "; ending the session");
-            reconnect.end("resume accept named a different session");
-            return;
-        }
-        reconnect.resume();
-        // S4-I: the accept named the session this guest holds, so the connection that carried it is
-        // the partner's. Anything it said ahead of the accept — a replay that overtook it, or session
-        // traffic the host's write gate released behind it — is dispatched now rather than lost.
-        releaseGraceBufferedInbound(dispatchingConnectionGeneration);
-        // 0.1.1, guest half: everything this guest wrote into the socket that died and never heard
-        // back about goes out again on the connection that just proved itself.
-        resendUnackedReliable(message.senderId());
-    }
 
-    /** Guest: the host will not take us back, so the session is over now rather than at expiry. */
-    private void handleSessionResumeReject(CoopMessages.Message message) {
-        if (service.role() != CoopConnectionRole.GUEST || !reconnect.guestReconnecting()) {
-            return;
-        }
-        String reason = CoopMessages.parseResumeRejectReason(message);
-        reconnect.end(CoopReconnectCoordinator.REASON_HOST_REJECTED
-                + (reason.isEmpty() ? "" : ": " + reason));
-    }
+
+
+
+
+
+
+
+
+
+
+
 
     /**
      * The only vocabulary an unproven peer may speak while a grace window is open: the resume
@@ -4455,20 +2984,11 @@ public class CoopNetPump implements EveryFrameScript {
      * <p>The hello is on this list because it is the <em>only</em> thing a relaunched partner can
      * say, and since the Phase 21 live smoke it is served rather than refused: it runs the host's
      * password gate and, if it clears, ends the wait and opens a fresh lobby round
-     * ({@link #endHostWaitForReturningPartner}). {@code LOBBY_CHALLENGE} below is what makes the
+     * ({@link CoopPrimaryRecoveryFlow#endHostWaitForReturningPartner}). {@code LOBBY_CHALLENGE} below is what makes the
      * proof round possible in both directions.
      */
     static boolean allowedDuringReconnectGrace(CoopMessages.Type type) {
-        return type == CoopMessages.Type.SESSION_RESUME_REQUEST
-                || type == CoopMessages.Type.SESSION_RESUME_ACCEPT
-                || type == CoopMessages.Type.SESSION_RESUME_REJECT
-                || type == CoopMessages.Type.LOBBY_HELLO
-                // The answer to the hello above, when the host runs a password gate. Without it a
-                // guest that reconnects on a password-protected host would be told to prove itself
-                // and then have its own proof round silently dropped.
-                || type == CoopMessages.Type.LOBBY_CHALLENGE
-                || type == CoopMessages.Type.PING
-                || type == CoopMessages.Type.PONG;
+        return CoopPrimaryRecoveryFlow.allowedDuringReconnectGrace(type);
     }
 
     /**
@@ -4478,7 +2998,7 @@ public class CoopNetPump implements EveryFrameScript {
      *
      * <p>The rule is not "is it safe from a stranger" - these did not come from a stranger, they came
      * from the partner, before the link died. The rule is "did the drop edge already destroy what
-     * this would have been applied to". {@link #detectPeerDisconnect()} clears the session token,
+     * this would have been applied to". {@code primaryRecovery.detectPeerDisconnect()} clears the session token,
      * rewinds the lobby round (hello/manifest/seed-lock flags, the outstanding password nonce), and
      * runs {@link #resetInteractionState()}. So:
      *
@@ -4500,90 +3020,12 @@ public class CoopNetPump implements EveryFrameScript {
      * argued onto this list rather than inherit a pass.
      */
     static boolean survivesTheDropEdge(CoopMessages.Type type) {
-        return switch (type) {
-            // Campaign deltas and events: the world moved, and it stays moved.
-            case WORLD_DELTA, MARKET_OPEN, MARKET_SNAPSHOT, MARKET_TXN,
-                 RAID_RESULT, SHIP_LOST,
-                 COLONY_FOUNDED, COLONY_ABANDONED, COLONY_MGMT, COLONY_INCOME, EXPEDITION_WARNING,
-                 MISSION_POOL_SNAPSHOT, MISSION_CLAIM_REQUEST, MISSION_CLAIM_ACCEPT,
-                 MISSION_CLAIM_REJECT,
-                 REP_DELTA, GUEST_REP_DELTA, PLAYER_REP_SNAPSHOT, FACTION_REL_DELTA,
-                 ABILITY_ACTIVATE,
-                 BATTLE_BEGIN, BATTLE_STATUS, BATTLE_END, BATTLE_RESULT, ENGAGE_GUEST,
-                 SAVE_CHECKPOINT, SAVE_CHECKPOINT_RESULT, RESPAWN_PLAYER, STALL_NOTICE,
-                 // 0.1.1, and the second member of isConnectionScopedControl that survives. The two
-                 // questions are opposites: "may a leftover copy be written to the NEXT socket" is
-                 // no, and "does a copy the partner wrote to the LAST one still mean something" is
-                 // emphatically yes. A leave written a frame before the socket died, read after the
-                 // grace window opened, is precisely the case this feature exists for - it turns a
-                 // sixty second hold into an immediate, explained ending.
-                 SESSION_LEAVE,
-                 // The sender already debited itself; dropping this on the drop edge would burn the
-                 // money. The receiver's grant ledger absorbs the duplicate if it also arrives again.
-                 CREDITS_GRANT,
-                 // Snapshots. Superseded by the resume's forced rebroadcast when one comes, and the
-                 // best available picture of the world when it does not.
-                 ORBIT_SNAPSHOT, NPC_FLEET_SET, NPC_FLEET_MOTION, BASE_SET, FLEET_SNAPSHOT,
-                 FLEET_ROSTER, GUEST_SNAPSHOT, SESSION_STATS, STATE_DATAGRAM,
-                 TIME_SNAPSHOT, PAUSE_INTENT,
-                 OPTIONS_SNAPSHOT, OPTIONS_APPLIED,
-                 // A marker records a moment that has already happened; the drop edge does not
-                 // undo it, and a marker the partner pressed a frame before its router died is
-                 // exactly the one a tester will go looking for afterwards.
-                 MARK,
-                 // Phase 33. Both halves describe a battle on the other engine that the drop edge
-                 // does not un-fight. The result is reliable, so it has to survive by the
-                 // cross-table rule anyway; the join is here for the same reason a battle banner is,
-                 // and the owner would rather learn a frame late why its campaign stopped.
-                 ALLY_BATTLE_JOIN, ALLY_BATTLE_RESULT,
-                 // 0.1.1, and the one member of isConnectionScopedControl that survives: a pre-drop
-                 // ack is the partner saying it applied those seqs, which stays true after the drop.
-                 // Honouring it is what stops the resume replaying messages that already landed.
-                 RELIABLE_ACK -> true;
-            // Scoped to the connection the drop edge just tore down, or to state it just reset.
-            case INTERACTION_CLAIM, INTERACTION_ACCEPT, INTERACTION_REJECT, INTERACTION_RELEASE,
-                 DIALOG_BEGIN,
-                 LOBBY_HELLO, LOBBY_CHALLENGE, LOBBY_ACCEPT, LOBBY_REJECT, LOBBY_STATUS,
-                 HANDSHAKE_MANIFEST, HANDSHAKE_RESULT,
-                 SEED_LOCK_REQUEST, SEED_LOCK_ACK, SEED_LOCK_REJECT,
-                 SESSION_RESUME_REQUEST, SESSION_RESUME_ACCEPT, SESSION_RESUME_REJECT,
-                 READY_STATE, FLEET_ROSTER_REQUEST, LINK_STATUS,
-                 PING, PONG, UDP_PROBE, PATH_PROBE -> false;
-        };
+        return CoopPrimaryRecoveryFlow.survivesTheDropEdge(type);
     }
 
-    /**
-     * The dialogs' "wait more" option (Phase 20 live QA, finding F1). Pushes the deadline back by
-     * {@link CoopReconnectCoordinator#WAIT_MORE_MILLIS} and leaves everything else exactly as it was:
-     * the hold stands, the dialog stays up, and its countdown picks the new number up on its own.
-     *
-     * <p>Called from the engine's option handler rather than from {@code advance()}, so like every
-     * other UI callback it swallows what it might throw — a dialog press must never be able to take
-     * the pump down.
-     */
-    private void extendReconnectWait() {
-        try {
-            long now = clockMillis.getAsLong();
-            if (!reconnect.extend(CoopReconnectCoordinator.WAIT_MORE_MILLIS, now)) {
-                return;
-            }
-            CoopLog.info(CoopNetPump.class, "Coop reconnect wait extended by "
-                    + (CoopReconnectCoordinator.WAIT_MORE_MILLIS / 1000L) + " s as " + service.role()
-                    + "; " + reconnect.remainingSeconds(now) + " s left on session "
-                    + sessionState.sessionId());
-            postFeed(FEED_RECONNECT_EXTENDED, now, "Co-op: still waiting - "
-                    + (CoopReconnectCoordinator.WAIT_MORE_MILLIS / 60_000L)
-                    + " more minutes on the clock.", FEED_WARN_COLOR);
-        } catch (RuntimeException | LinkageError ex) {
-            CoopLog.warn(CoopNetPump.class, "Coop could not extend the reconnect wait", ex);
-        }
-    }
 
-    /** Clears the shared hold and takes the dialog down; safe to call when neither is engaged. */
-    private void releaseReconnectHold() {
-        pauseCoordinator.setReconnectHold(false);
-        reconnectDialogs.close();
-    }
+
+
 
     /**
      * Guest-side hold. The guest's clock follows the host's {@code TIME_SNAPSHOT}, and there will be
@@ -4633,12 +3075,14 @@ public class CoopNetPump implements EveryFrameScript {
         barSuppressionArmed = false;
         npcFleetReplicator.rearmFullBroadcast();
         baseAuthority.reset();
-        datagramWatermark.reset();
+        datagramInbox.resetStreams();
         datagramRedundancy.reset();
         // Phase 20 M4: the returning peer holds no roster, so this side owes it one before its next
         // tick can be applied to anything.
         lastSentRosterHash = "";
+        pendingHostRosterRecipients.clear();
         rosterCache.reset();
+        playerFleetMirrorRegistry.resetRosters();
         // Phase 28 M2: the returning peer may have missed a policy change while it was gone, and
         // the resume broadcast the plan asks for is exactly this one line - the periodic comparison
         // in maybeSendOptionsSnapshot does the rest.
@@ -4659,145 +3103,19 @@ public class CoopNetPump implements EveryFrameScript {
         campaignReplicator.rearmSessionBaselines();
     }
 
-    /** The grace window's side effects; see {@link CoopReconnectCoordinator}. */
-    private final class ReconnectListener implements CoopReconnectCoordinator.Listener {
 
-        @Override
-        public void onGraceStarted(CoopReconnectCoordinator.State state, long graceMillis) {
-            long now = clockMillis.getAsLong();
-            long seconds = graceMillis / 1000L;
-            // RECONNECT is the top of the precedence order and the arbiter is only consulted by the
-            // lower-ranked requesters, so the lower-ranked dialogs are closed here rather than left
-            // to lose a race for the exclusive slot on some later frame.
-            closeLobbyUi();
-            desyncDialogs.close();
-            pauseCoordinator.setReconnectHold(true);
-            // Before the hold reaches the clock: from here the pause on screen is coop's, and it has
-            // to still be coop's after an expiry hands the clock to the no-session hold (F2).
-            claimCoopPauseHoldForReconnect();
-            // One warning per window, not one per session: a second blip deserves its own line.
-            graceTrafficDropWarned = false;
-            if (state == CoopReconnectCoordinator.State.HOST_WAIT) {
-                CoopLog.warn(CoopNetPump.class, "Coop guest link died mid-session; holding the world"
-                        + " for " + seconds + " s awaiting a resume of session " + sessionState.sessionId());
-                postFeed(FEED_RECONNECT_WAIT, now, "Co-op: " + remoteDisplayName()
-                        + " disconnected - holding the game for " + seconds + "s.", FEED_WARN_COLOR);
-                reconnectDialogs.request(new coop.ui.CoopReconnectHostDialog(
-                        sessionState.remoteName(),
-                        () -> reconnect.remainingSeconds(clockMillis.getAsLong()),
-                        CoopNetPump.this::extendReconnectWait,
-                        () -> reconnect.end(CoopReconnectCoordinator.REASON_ENDED_BY_PLAYER)));
-            } else {
-                holdGuestClockForReconnect();
-                CoopLog.warn(CoopNetPump.class, "Coop host link died mid-session; reconnecting for "
-                        + seconds + " s to resume session " + sessionState.sessionId());
-                postFeed(FEED_RECONNECT_WAIT, now, "Co-op: connection to the host lost -"
-                        + " reconnecting for " + seconds + "s.", FEED_WARN_COLOR);
-                reconnectDialogs.request(new coop.ui.CoopReconnectGuestDialog(
-                        sessionState.remoteName(),
-                        () -> reconnect.remainingSeconds(clockMillis.getAsLong()),
-                        CoopNetPump.this::extendReconnectWait,
-                        () -> reconnect.end(CoopReconnectCoordinator.REASON_ENDED_BY_PLAYER)));
-            }
-        }
-
-        @Override
-        public void onResumed(CoopReconnectCoordinator.State previous) {
-            long now = clockMillis.getAsLong();
-            releaseReconnectHold();
-            // Same session, same token: the datagram watermark is session-scoped by that token, so
-            // epochs continue where they left off and M1's re-attach has already invalidated the
-            // validated UDP address for the challenge to re-earn.
-            String sessionId = sessionState.sessionId();
-            if (sessionId != null) {
-                service.setExpectedSessionToken(CoopMessages.wireToken(sessionId));
-            }
-            // Silence timers only: the RTT history is the same two machines on the same path.
-            linkQuality.resetSilence(now);
-            // Phase 20 M6: the guest may be a fresh process counting PAUSE_INTENT seqs from zero
-            // again, and a stale high-water mark would eat its first several pause presses. Nothing
-            // older can still be in flight -- the connection that carried them is gone.
-            pauseCoordinator.resetGuestIntentWatermark();
-            // Every clock sample spans a stalled link, so none of them says anything about drift.
-            clockReconciler.clearSamples();
-            // Phase 20 M4: both roles owe the peer a roster on a resume, and neither may trust the
-            // one it cached across the outage. The host's forceFullRebroadcast below repeats this;
-            // it is here so the guest branch gets it too.
-            lastSentRosterHash = "";
-            rosterCache.reset();
-            if (previous == CoopReconnectCoordinator.State.HOST_WAIT) {
-                forceFullRebroadcast();
-            } else {
-                // Drop the synthesized hold snapshot; the host's next real one is the truth.
-                latestTimeSnapshot = null;
-                lastReconciledTimeSnapshot = null;
-            }
-            CoopLog.info(CoopNetPump.class, "Coop session " + sessionId + " resumed after a link drop as "
-                    + service.role() + "; forcing a full rebroadcast");
-            postFeed(FEED_RECONNECT_RESUMED, now, "Co-op: connection restored - session resumed.",
-                    FEED_GOOD_COLOR);
-        }
-
-        @Override
-        public void onEnded(CoopReconnectCoordinator.State previous, String reason) {
-            long now = clockMillis.getAsLong();
-            // Before endSessionAfterDrop, which runs onChannelDisconnected and with it the clear that
-            // takes the session id away.
-            String correlationId = desyncCorrelationId();
-            releaseReconnectHold();
-            service.setExpectedSessionToken(null);
-            // Red-team B7: the flag that told the HUD "we lost a partner, we are holding" is only
-            // ever set. Once the window has closed there is nothing left to hold, and leaving it set
-            // makes every later pre-session state render as a reconnect hold for the rest of the
-            // process - including the fresh lobby the player opens next.
-            peerDroppedAfterLiveSession = false;
-            endSessionAfterDrop();
-            if (previous == CoopReconnectCoordinator.State.HOST_WAIT) {
-                // In onEnded rather than at any one of the three exits (relaunch, expiry, the
-                // player's give-up), so they cannot diverge: whichever way the wait ended, the held
-                // session is gone and the row standing in for its guest goes with it.
-                forgetDepartedGuestLobbyRows(null, "the reconnect wait ended (" + reason + ")");
-            }
-            // Phase 21 live smoke: the partner knocking on the lobby takes the whole teardown above
-            // and none of the failure furniture below. endHostWaitForReturningPartner already wrote
-            // the one line this deserves, on the frame it still knew the numbers, and the lobby it
-            // is opening is the explanation - not a WARN, not a "session ended" banner, and not a
-            // [COOP-DOCTOR] marker, because nothing here is a desync.
-            if (CoopReconnectCoordinator.REASON_PARTNER_RELAUNCHED.equals(reason)) {
-                CoopLog.info(CoopNetPump.class, "Coop held session cleared as " + service.role()
-                        + "; the returning partner runs an ordinary lobby round on this connection");
-                return;
-            }
-            CoopLog.warn(CoopNetPump.class, "Coop reconnect grace closed without a resume as "
-                    + service.role() + " (" + reason + "); the session is over");
-            // 0.1.1: handleSessionLeave has already posted "<name> left the game", which is the same
-            // event said better. A second banner reading "session ended - the partner left the game"
-            // is the shape of a mod that tells you everything twice.
-            if (!CoopReconnectCoordinator.REASON_PARTNER_LEFT.equals(reason)) {
-                postFeed(FEED_RECONNECT_ENDED, now, "Co-op: session ended - " + reason + ".",
-                        FEED_BAD_COLOR);
-            }
-            // Phase 21: the two terminal ends a player did not choose get a dialog. "Ended by player"
-            // does not — that one is somebody pressing the reconnect dialog's own give-up option, and
-            // answering a button press with a second modal explaining what the button did is the
-            // shape of an inescapable dialog loop, not an explanation.
-            if (!CoopReconnectCoordinator.REASON_ENDED_BY_PLAYER.equals(reason)) {
-                noteDesync(reason, coop.ui.CoopDesyncReason.Source.SESSION_RESUME, correlationId);
-            }
-        }
-    }
 
     /**
      * The peer's last word, dispatched before this frame acts on the drop that came with it (Phase 21
      * live smoke, wrong-seed guest).
      *
      * <p>A guest that rejects deterministically sends the reject and closes, so the bytes and the FIN
-     * land in the same poll on this side. {@link #detectPeerDisconnect()} runs before
-     * {@link #drainInbound()} for a reason that must not be undone - the drop edge has to open the
+     * land in the same poll on this side. {@code primaryRecovery.detectPeerDisconnect()} runs before
+     * {@link CoopInboundSchedule#drainCampaign()} for a reason that must not be undone - the drop edge has to open the
      * reconnect window before the resume request already sitting in the queue is dispatched, or a
      * returning guest is answered "no window is open" - so this cannot be a blanket pre-drain. It is
      * a whitelist of the three "here is why this is over" messages instead: everything else is put
-     * aside in {@link #deferredInbound} and reaches {@code drainInbound} in its original order, a few
+     * aside in {@link CoopInboundSchedule} and reaches {@code drainInbound} in its original order, a few
      * lines later, exactly as before.
      *
      * <p>Dispatching them here rather than after the teardown is what makes the two logs match: the
@@ -4806,28 +3124,21 @@ public class CoopNetPump implements EveryFrameScript {
      * against a session the reject has already ended.
      */
     private void drainTerminalRejectsBeforeDrop() {
-        CoopNetService.Inbound entry;
-        while ((entry = service.pollInboundEntry()) != null) {
-            if (isTerminalRejectType(entry.message().type())) {
-                dispatchOneInbound(entry.message(), entry.connectionGeneration());
-            } else {
-                // net-fix-2/net-fix-5: parked with the generation of the socket that produced it, not
-                // with a blanket "proven". Bytes off the connection that WAS the partner have to
-                // survive the grace whitelist a few lines later - it exists to filter whoever holds
-                // the slot AFTER the edge - but this same loop also drains frames from a replacement
-                // socket that attached inside the very poll that killed the old one, and those are
-                // exactly what the whitelist is for. Only the stamp tells them apart.
-                deferredInbound.add(new DeferredInbound(entry.message(), entry.connectionGeneration()));
-            }
-        }
+        inboundSchedule.drainTerminalRejectsBeforeDrop();
     }
 
-    /**
-     * An inbound message plus the connection generation it was framed off; see
-     * {@link #drainTerminalRejectsBeforeDrop()}, {@link #isPreDropProven(long)} and
-     * {@link #survivesTheDropEdge}.
-     */
-    private record DeferredInbound(CoopMessages.Message message, long connectionGeneration) {
+    private void drainInbound() {
+        inboundSchedule.drainCampaign();
+        primaryRecovery.discardUnprovenAfterDrain();
+    }
+
+    private CoopNetService.Inbound freezeMissionClaimReceipt(CoopNetService.Inbound entry) {
+        if (entry.message().type() != CoopMessages.Type.MISSION_CLAIM_REQUEST
+                || entry.connectionProvenAtRead() != null) return entry;
+        long generation = entry.connectionGeneration();
+        boolean proof = admitsMissionClaimConnection(entry.message(), primaryRecovery.isPreDropProven(generation),
+                generation, null);
+        return new CoopNetService.Inbound(entry.message(), generation, proof);
     }
 
     /**
@@ -4846,262 +3157,113 @@ public class CoopNetPump implements EveryFrameScript {
      * doctor marker carrying the session id, and that only exists before the teardown.
      */
     static boolean isTerminalRejectType(CoopMessages.Type type) {
-        return type == CoopMessages.Type.SEED_LOCK_REJECT
-                || type == CoopMessages.Type.HANDSHAKE_RESULT;
-    }
-
-    private void drainInbound() {
-        DeferredInbound next;
-        while ((next = nextInbound()) != null) {
-            dispatchOneInbound(next.message(), next.connectionGeneration());
-        }
-        // S4-I: the window can close inside the loop above by any route that is not a resume — the
-        // host serving a relaunched partner's LOBBY_HELLO, a reject, an expiry. Whatever is still
-        // held then was never proven and never will be on this connection, so it goes, loudly: this
-        // is the one place a buffered campaign event can be lost, and it must be visible in the log.
-        if (!graceBufferedInbound.isEmpty() && !reconnect.active()) {
-            discardGraceBufferedInbound("the reconnect window closed without a resume");
-        }
-    }
-
-    // ---- 0.1.1 reliable delivery, receiver half ---------------------------------------------------
-
-    /**
-     * Remembers that this reliable message has been handled and queues its seq for this frame's ack.
-     *
-     * <p>Marked <em>before</em> the handler runs, deliberately. A handler that throws is caught and
-     * logged by {@link #dispatchOneInbound} and the message is gone either way; treating it as
-     * applied means a replay of the same broken message is dropped rather than thrown again on every
-     * resume. The ack is queued in both branches, including the duplicate one — a sender whose ack
-     * went missing must be told again or it replays forever.
-     *
-     * @return false when this seq has already been applied, i.e. the caller must not dispatch it
-     */
-    private boolean noteReliableApplied(CoopMessages.Message message) {
-        String sender = reliableSenderKey(message.senderId());
-        java.util.LinkedHashSet<Long> applied =
-                appliedReliableSeqs.computeIfAbsent(sender, key -> new java.util.LinkedHashSet<>());
-        boolean fresh = applied.add(message.seq());
-        while (applied.size() > MAX_APPLIED_RELIABLE_SEQS) {
-            java.util.Iterator<Long> oldest = applied.iterator();
-            oldest.next();
-            oldest.remove();
-        }
-        pendingReliableAcks.computeIfAbsent(sender, key -> new java.util.ArrayList<>())
-                .add(message.seq());
-        return fresh;
+        return CoopMessageRoutingPolicy.isTerminalRejectType(type);
     }
 
     /**
-     * Sends this frame's acknowledgements, one message per peer per {@link
-     * CoopMessages#MAX_RELIABLE_ACK_SEQS} seqs. Batched per frame rather than per message because a
-     * single market screen produces a burst of {@code MARKET_TXN}s and one ack frame for the burst is
-     * the same information.
-     *
-     * <p>Runs after the drain rather than inside it so an ack cannot be written for a message the
-     * rest of the drain has not been given a chance to see.
+     * Control/state messages whose handlers are safe to run on the COMBAT frame. Campaign actions
+     * (including ENGAGE_GUEST and DIALOG_BEGIN) are deliberately left queued until the engine returns
+     * to CAMPAIGN. BATTLE_TRANSITION is connection-scoped and not replayed across a replacement socket.
      */
-    private void flushReliableAcks() {
-        if (pendingReliableAcks.isEmpty()) {
-            return;
-        }
-        String sessionId = sessionState.sessionId();
-        long now = clockMillis.getAsLong();
-        for (java.util.Map.Entry<String, java.util.List<Long>> entry
-                : pendingReliableAcks.entrySet()) {
-            String sender = entry.getKey();
-            java.util.List<Long> seqs = entry.getValue();
-            for (int from = 0; from < seqs.size(); from += CoopMessages.MAX_RELIABLE_ACK_SEQS) {
-                int to = Math.min(seqs.size(), from + CoopMessages.MAX_RELIABLE_ACK_SEQS);
-                try {
-                    CoopMessages.Message ack = CoopMessages.reliableAck(sessionId,
-                            service.nextSeq(), now, seqs.subList(from, to));
-                    service.sendTo(sender.isEmpty() ? null : sender, ack);
-                } catch (RuntimeException ex) {
-                    // A session that has no id cannot stamp an ack. The sender keeps owing the
-                    // message and replays it on the resume, where the dedup above absorbs it: the
-                    // failure mode is a redundant resend, which is the one this whole layer is
-                    // built to prefer.
-                    CoopLog.warn(CoopNetPump.class, "Coop could not acknowledge "
-                            + (to - from) + " reliable message(s) from " + describeSender(sender), ex);
-                }
-            }
-        }
-        pendingReliableAcks.clear();
+    static boolean isCombatInboundType(CoopMessages.Type type) {
+        return CoopMessageRoutingPolicy.isCombatInboundType(type);
     }
 
-    /**
-     * Replays whatever this side still owes {@code senderId} after an accepted resume, and says so.
-     * Called from both halves of the resume exchange; see {@link CoopPeerLink#requeueUnackedForResend}
-     * for why the replay lands behind the accept rather than in front of it.
-     *
-     * <p><b>Why there is no periodic re-send while the link is up</b> (S4-I audit, 2026-09-14). It
-     * was considered: a timer that re-wrote anything unacknowledged every few seconds would cover any
-     * gate that ever drops a reliable message, not just the grace gate. It is not safe, because two
-     * of the eleven {@link CoopMessages#isReliableOneShot} types have no dedup of their own and are
-     * additive on receipt — {@code GUEST_REP_DELTA} (the host adds {@code delta} to the standing
-     * relationship) and {@code SHIP_LOST} (the host tallies it into the session stats). The nine
-     * others do: {@code MARKET_TXN} keys on (sender, seq), {@code CREDITS_GRANT} on its ledger id,
-     * {@code WORLD_DELTA}/{@code RAID_RESULT}/{@code COLONY_*} on their ledgers, and
-     * {@code REP_DELTA}/{@code FACTION_REL_DELTA} carry an absolute {@code resultingValue} rather
-     * than an increment. The receiver's per-session seq dedup would cover even the additive two —
-     * but it is capped at {@link #MAX_APPLIED_RELIABLE_SEQS} entries and evicts oldest-first, so a
-     * timer that can re-send an hour later is betting a doubled reputation swing on a busy session
-     * not having pushed the entry out. The grace-gate buffer is the bounded, non-guessing half of
-     * the same job; anything past that waits for the next resume.
-     *
-     * <p>The same audit is why a replay keeps its ORIGINAL seq and is never re-stamped: the seq is
-     * the dedup key both at this transport ({@link #appliedReliableSeqs}) and inside
-     * {@code CoopCampaignReplicator}'s MARKET_TXN table. A fresh seq would make every replay look
-     * like a new event to both.
-     */
-    private void resendUnackedReliable(String senderId) {
-        java.util.Map<CoopMessages.Type, Integer> replayed;
+    private void drainCombatInbound() {
+        if(sessionState.role()==CoopConnectionRole.NONE)return;
         try {
-            replayed = service.requeueUnackedReliable(senderId);
-        } catch (RuntimeException | LinkageError ex) {
-            CoopLog.warn(CoopNetPump.class, "Coop could not replay unacknowledged reliable messages"
-                    + " after the resume", ex);
-            return;
-        }
-        int total = CoopNetService.totalOf(replayed);
-        if (total <= 0) {
-            return;
-        }
-        CoopLog.info(CoopNetPump.class, "Coop resending " + total
-                + " unacknowledged reliable message(s) after the resume: "
-                + CoopNetService.describeTypeCounts(replayed));
-    }
-
-    // ---- S4-I grace buffer ------------------------------------------------------------------------
-
-    /**
-     * Holds one reliable one-shot that the grace gate would otherwise have destroyed, tagged with the
-     * connection it arrived on.
-     *
-     * <p>Refuses the <em>newest</em> at the cap rather than evicting the oldest: everything already
-     * held arrived earlier and is the likelier partner traffic, and a stranger hammering the socket
-     * must not be able to push it out.
-     */
-    private void bufferDuringGrace(CoopMessages.Message message, long connectionGeneration) {
-        if (graceBufferedInbound.size() >= MAX_GRACE_BUFFERED_INBOUND) {
-            graceBufferedDiscarded++;
-            CoopLog.warn(CoopNetPump.class, "Coop refusing to hold type=" + message.type() + " seq="
-                    + message.seq() + " during the reconnect grace window: " + MAX_GRACE_BUFFERED_INBOUND
-                    + " messages are already held from a connection that has not proved itself."
-                    + " If this peer is the partner, the sender replays what it is owed on the next"
-                    + " resume; if it is not, this is a flood.");
-            return;
-        }
-        graceBufferedInbound.add(new DeferredInbound(message, connectionGeneration));
-        CoopLog.info(CoopNetPump.class, "Coop holding type=" + message.type() + " seq="
-                + message.seq() + " until the connection that sent it completes the resume ("
-                + graceBufferedInbound.size() + " held)");
-    }
-
-    /**
-     * The connection named by {@code provenGeneration} has just completed the resume exchange, so
-     * what it said during the grace window may finally be applied. Entries go to the <em>front</em>
-     * of {@link #deferredInbound} in arrival order: the drain loop takes that queue first, so they
-     * are dispatched immediately after the accept/request that released them and ahead of anything
-     * the same batch carried behind it.
-     *
-     * <p>Anything from a different generation is discarded — that connection proved nothing and the
-     * session it was talking to is not the one that came back.
-     */
-    private void releaseGraceBufferedInbound(long provenGeneration) {
-        if (graceBufferedInbound.isEmpty()) {
-            return;
-        }
-        java.util.List<DeferredInbound> released = new java.util.ArrayList<>();
-        java.util.List<DeferredInbound> foreign = new java.util.ArrayList<>();
-        for (DeferredInbound entry : graceBufferedInbound) {
-            if (entry.connectionGeneration() == provenGeneration) {
-                released.add(entry);
-            } else {
-                foreign.add(entry);
+            service.beginFrame();
+            primaryRecovery.detectPeerDisconnect();
+            processPeerDisconnectEvents(clockMillis.getAsLong());
+            tickPeerReconnectGrace(clockMillis.getAsLong());
+            // No campaign dialog controller here. Only bounded connection control progresses.
+            primaryRecovery.coordinator().tick(clockMillis.getAsLong());
+            primaryRecovery.maybeSendSessionResumeRequest();
+            if(isGameplaySessionActive()&&service.isConnected())drainCombatDatagrams();
+            var drain = inboundSchedule.drainCombat();
+            service.diagnosticDeferred(drain.deferred());
+            maybeSendPing();
+            reliableReceive.flushReliableAcks();
+            service.flushOutbound();
+            if (drain.dispatched() > 0 && CoopDebug.diagnosticsEnabled()) {
+                CoopLog.debug(CoopNetPump.class, "Coop combat inbound drain dispatched=" + drain.dispatched()
+                        + " scannedDeferred=" + drain.scannedDeferred() + " polled=" + drain.polled()
+                        + " deferred=" + drain.deferred());
             }
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop combat inbound drain failed; queued messages remain for"
+                    + " campaign recovery", ex);
+        } finally {
+            publishBrowserStatus();
         }
-        graceBufferedInbound.clear();
-        for (int at = released.size() - 1; at >= 0; at--) {
-            deferredInbound.addFirst(released.get(at));
-        }
-        if (!released.isEmpty()) {
-            graceBufferedReleased += released.size();
-            CoopLog.info(CoopNetPump.class, "Coop releasing " + released.size()
-                    + " message(s) held at the reconnect gate now that the connection resumed: "
-                    + describeHeld(released));
-        }
-        if (!foreign.isEmpty()) {
-            graceBufferedDiscarded += foreign.size();
-            CoopLog.warn(CoopNetPump.class, "Coop discarding " + foreign.size()
-                    + " message(s) held at the reconnect gate from a connection that never proved"
-                    + " itself: " + describeHeld(foreign));
-        }
-    }
-
-    /** Drops everything held, with the reason, because no resume is going to release it. */
-    private void discardGraceBufferedInbound(String reason) {
-        java.util.List<DeferredInbound> dropped = new java.util.ArrayList<>(graceBufferedInbound);
-        graceBufferedInbound.clear();
-        if (dropped.isEmpty()) {
-            return;
-        }
-        graceBufferedDiscarded += dropped.size();
-        CoopLog.warn(CoopNetPump.class, "Coop discarding " + dropped.size()
-                + " message(s) held at the reconnect gate: " + reason + " (" + describeHeld(dropped)
-                + "). If the peer that sent them is the partner, it still owes them and replays them"
-                + " on the next resume.");
-    }
-
-    private static String describeHeld(java.util.List<DeferredInbound> entries) {
-        java.util.Map<CoopMessages.Type, Integer> counts = new java.util.LinkedHashMap<>();
-        for (DeferredInbound entry : entries) {
-            counts.merge(entry.message().type(), 1, Integer::sum);
-        }
-        return CoopNetService.describeTypeCounts(counts);
     }
 
     /** Test read: messages the grace gate held and a resume then released (S4-I). */
     long graceBufferedReleasedForTest() {
-        return graceBufferedReleased;
+        return primaryRecovery.graceBufferedReleased();
     }
 
     /** Test read: messages the grace gate held and then threw away (S4-I). */
     long graceBufferedDiscardedForTest() {
-        return graceBufferedDiscarded;
+        return primaryRecovery.graceBufferedDiscarded();
     }
 
     /** Test read: how many messages are held at the gate right now (S4-I). */
     int graceBufferedPendingForTest() {
-        return graceBufferedInbound.size();
+        return primaryRecovery.graceBufferedPending();
     }
 
-    /** The key {@link #appliedReliableSeqs} is bucketed by; "" stands in for an unstamped sender. */
-    private static String reliableSenderKey(String senderId) {
-        return senderId == null ? "" : senderId;
+    private boolean fromDifferentSession(CoopMessages.Message message) {
+        String session = message.sessionId();
+        return session != null && !session.isEmpty() && !session.equals(sessionState.sessionId());
     }
 
-    private static String describeSender(String senderId) {
-        return senderId == null || senderId.isEmpty() ? "an unnamed peer" : senderId;
-    }
-
-    /** Anything the pre-drain set aside comes first, so the peer's order is the order we apply. */
-    private DeferredInbound nextInbound() {
-        DeferredInbound deferred = deferredInbound.poll();
-        if (deferred != null) {
-            return deferred;
+    private boolean admitReconnectControl(CoopMessages.Message message, long generation) {
+        // A replacement may have been attached since this frame began. Establish its drop edge first.
+        primaryRecovery.detectPeerDisconnect();
+        processPeerDisconnectEvents(clockMillis.getAsLong());
+        if (!service.isCurrentInboundConnection(generation, message.senderId())) {
+            service.diagnosticReconnect(message.senderId(), coop.util.CoopNetworkDiagnostics.Event.STALE_CONTROL);
+            return false;
         }
-        CoopNetService.Inbound entry = service.pollInboundEntry();
-        // net-fix-5: judged by which socket produced it, not by when this loop happened to read it.
-        // "Anything read now arrived after the drop edge" was the old assumption, and it is false in
-        // both directions: the dead connection's tail can still be sitting in the queue here, and a
-        // replacement socket's frames can already have been read before the edge was even noticed.
-        return entry == null ? null : new DeferredInbound(entry.message(), entry.connectionGeneration());
+        if (service.hasPendingSessionLeave(message.senderId(), sessionState.sessionId())) return false;
+        if (matchingResumeSender(message)) return true;
+        service.diagnosticReconnect(message.senderId(), coop.util.CoopNetworkDiagnostics.Event.SENDER_MISMATCH);
+        return false;
     }
 
-    private void dispatchOneInbound(CoopMessages.Message message, long connectionGeneration) {
-        boolean preDropProven = isPreDropProven(connectionGeneration);
+    private boolean matchingResumeSender(CoopMessages.Message message) {
+        if (service.role() == CoopConnectionRole.HOST && message.type() == CoopMessages.Type.SESSION_RESUME_REQUEST) {
+            try {
+                return CoopMessages.parseResumePlayerId(message).equals(message.senderId());
+            } catch (RuntimeException malformed) {
+                return false;
+            }
+        }
+        return service.role() != CoopConnectionRole.GUEST || !primaryRecovery.coordinator().guestReconnecting()
+                || Objects.equals(sessionState.remotePlayerId(), message.senderId());
+    }
+
+    private void dispatchOneInbound(CoopNetService.Inbound entry) {
+        var message = entry.message();
+        long connectionGeneration = entry.connectionGeneration();
+        Boolean missionClaimProven = entry.connectionProvenAtRead();
+        if (CoopReconnectInbox.isControl(message.type()) && !admitReconnectControl(message, connectionGeneration))
+            return;
+        if (message.type() == CoopMessages.Type.SESSION_LEAVE
+                && (service.sessionLeaveWasUnproven(message, connectionGeneration) || fromDifferentSession(message))) {
+            service.consumedSessionLeave(message, connectionGeneration);
+            return;
+        }
+        // A terminal message's frozen proof survives later failed replacement attempts. This is
+        // deliberately only the exact leave receipt, never permission for its whole old generation.
+        boolean preDropProven = (message.type() == CoopMessages.Type.MISSION_CLAIM_REQUEST
+                    && Boolean.TRUE.equals(missionClaimProven))
+                || primaryRecovery.isPreDropProven(connectionGeneration)
+                || (CoopMessages.isReliableOneShot(message.type())
+                    && isSecondaryPreDropProven(message, connectionGeneration))
+                || (message.type() == CoopMessages.Type.SESSION_LEAVE
+                    && service.sessionLeaveWasProven(message, connectionGeneration));
         logInbound(message);
         // Any inbound TCP message proves the peer's process is alive and its pump is running.
         // That is what lets the UDP-blocked rule tell "the network eats UDP" apart from "the peer
@@ -5112,11 +3274,12 @@ public class CoopNetPump implements EveryFrameScript {
         // with it the whole pump, so a version-skewed peer or a stray connection could take the
         // session down. One bad message is a bug to log, never a peer to disconnect (Phase 12b).
         long dispatchStart = profiler.start();
-        // S4-I: published for the length of this dispatch so handleSessionResumeRequest/Accept can
-        // name the connection that just proved itself when it releases the grace buffer.
+        // The lobby and resume adapters still need their scoped legacy field. A synchronous
+        // nested drain must restore the outer receipt before it sends its own response.
+        long previousGeneration = dispatchingConnectionGeneration;
         this.dispatchingConnectionGeneration = connectionGeneration;
         try {
-            dispatchInbound(message, preDropProven, connectionGeneration);
+            dispatchInbound(entry, preDropProven);
         } catch (RuntimeException | LinkageError ex) {
             // LinkageError too (red-team C9): a handler that reaches an engine class this build
             // does not have throws Error, not Exception, and the whole point of this guard is
@@ -5124,523 +3287,214 @@ public class CoopNetPump implements EveryFrameScript {
             CoopLog.warn(CoopNetPump.class, "Coop dropped malformed/unexpected message type="
                     + message.type() + " seq=" + message.seq(), ex);
         } finally {
-            this.dispatchingConnectionGeneration = NO_CONNECTION_GENERATION;
+            this.dispatchingConnectionGeneration = previousGeneration;
+            if (message.type() == CoopMessages.Type.SESSION_LEAVE)
+                service.consumedSessionLeave(message, connectionGeneration);
         }
         // Per-type so one expensive handler stands out in the summary rather than hiding inside
         // the aggregate drain cost. Runs on the throwing path too: the catch above swallows.
         profiler.record(SECTION_BY_MESSAGE_TYPE[message.type().ordinal()], dispatchStart);
     }
 
-    private void dispatchInbound(CoopMessages.Message message, boolean preDropProven,
-            long connectionGeneration) {
-        // Phase 20.2. During a grace window the session record is deliberately still live, so
-        // isGameplaySessionActive() is true and every campaign handler below would happily run — for
-        // whoever happens to be on the far end of this socket, which has not yet proved it is the
-        // partner we are holding the session for. Until it does, only the messages that CAN prove it
-        // are dispatched. Pre-20.2 the teardown made this impossible by making the session inactive;
-        // keeping the session is what re-opens the question.
-        if (reconnect.active() && !allowedDuringReconnectGrace(message.type())) {
-            if (preDropProven && survivesTheDropEdge(message.type())) {
-                // net-fix-2: not an unproven peer at all - this one arrived over the connection that
-                // died, and is the partner's last word on the campaign. Applied, and logged so the
-                // two machines' logs can be lined up over exactly what crossed the edge.
-                preDropMessagesApplied++;
-                CoopLog.info(CoopNetPump.class, "Coop applying pre-drop type=" + message.type()
-                        + " seq=" + message.seq() + " after the reconnect window opened");
-            } else {
-                if (preDropProven) {
-                    preDropMessagesDiscarded++;
-                    CoopLog.info(CoopNetPump.class, "Coop discarding pre-drop type=" + message.type()
-                            + " seq=" + message.seq()
-                            + ": the drop edge already reset what it would have applied to");
-                    return;
-                }
-                // S4-I (2026-09-14): a reliable one-shot is the one class of message whose loss here
-                // is a lost fact — it is exactly the set the sender replays after a resume, and the
-                // replay is what arrived ahead of the accept in the live capture. Held instead of
-                // dropped, and only released if THIS connection then proves itself. Everything else
-                // (snapshots, streams, the moment-scoped types) keeps the old drop: the resume forces
-                // a full rebroadcast and a stale copy behind the fresh one is worse than nothing.
-                if (CoopMessages.isReliableOneShot(message.type())) {
-                    bufferDuringGrace(message, connectionGeneration);
-                    return;
-                }
-                if (!graceTrafficDropWarned) {
-                    graceTrafficDropWarned = true;
-                    // Kept for genuinely foreign traffic: an unproven peer speaking campaign
-                    // vocabulary at us is still worth one line.
-                    CoopLog.warn(CoopNetPump.class, "Coop ignoring type=" + message.type()
-                            + " from an unproven peer during the reconnect grace window");
-                }
-                return;
-            }
-        }
-        // 0.1.1 reliable delivery, after the grace gate on purpose: a message the gate refuses is
-        // neither remembered nor acknowledged, so the sender keeps owing it and replays it once the
-        // peer has proved itself. Note the pre-drop path a few lines up leads here too — that ack
-        // dies with the socket, the sender replays, and this dedup absorbs the copy. That sequence
-        // is the design, not a wasted round trip.
-        if (CoopMessages.isReliableOneShot(message.type())) {
-            if (!noteReliableApplied(message)) {
-                reliableDuplicatesDropped++;
-                CoopLog.info(CoopNetPump.class, "Coop dropping duplicate reliable type="
-                        + message.type() + " seq=" + message.seq() + " from "
-                        + describeSender(message.senderId()));
-                return;
-            }
-        }
-        switch (message.type()) {
-            case LOBBY_HELLO -> handleLobbyHello(message);
-            case LOBBY_CHALLENGE -> handleLobbyChallenge(message);
-            case LOBBY_ACCEPT -> handleLobbyAccept(message);
-            case LOBBY_REJECT -> handleLobbyReject(message);
-            case HANDSHAKE_MANIFEST -> handleHandshakeManifest(message);
-            case HANDSHAKE_RESULT -> handleHandshakeResult(message);
-            case SEED_LOCK_REQUEST -> handleSeedLockRequest(message);
-            case SEED_LOCK_ACK -> handleSeedLockAck(message);
-            case SEED_LOCK_REJECT -> handleSeedLockReject(message);
-            case TIME_SNAPSHOT -> handleTimeSnapshot(message);
-            case PAUSE_INTENT -> handlePauseIntent(message);
-            case INTERACTION_CLAIM -> handleInteractionClaim(message);
-            case INTERACTION_ACCEPT -> handleInteractionAccept(message);
-            case INTERACTION_REJECT -> handleInteractionReject(message);
-            case INTERACTION_RELEASE -> handleInteractionRelease(message);
-            case NPC_FLEET_SET -> handleNpcFleetSet(message);
-            case BASE_SET -> handleBaseSet(message);
-            case BATTLE_BEGIN, BATTLE_STATUS, BATTLE_END, ENGAGE_GUEST, DIALOG_BEGIN ->
-                    handleBattleMessage(message);
-            case BATTLE_RESULT -> handleBattleResult(message);
-            case ALLY_BATTLE_JOIN -> handleAllyBattleJoin(message);
-            case ALLY_BATTLE_RESULT -> handleAllyBattleResult(message);
-            case GUEST_SNAPSHOT -> handleGuestSnapshot(message);
-            case SAVE_CHECKPOINT -> handleSaveCheckpoint(message);
-            case SAVE_CHECKPOINT_RESULT -> handleSaveCheckpointResult(message);
-            case SESSION_LEAVE -> handleSessionLeave(message);
-            case MARK -> {
-                // Session-only, both directions. The gate is stated here rather than inherited
-                // from the default branch below, because that branch routes through the campaign
-                // replicator and a log marker is not campaign replication - it would be dropped.
-                if (isGameplaySessionActive()) {
-                    markService.applyInbound(message);
-                } else if (!preSessionCampaignDropWarned) {
-                    preSessionCampaignDropWarned = true;
-                    CoopLog.warn(CoopNetPump.class,
-                            "Coop ignoring pre-session campaign message type=" + message.type());
-                }
-            }
-            case RESPAWN_PLAYER -> handleRespawnPlayer(message);
-            case PING -> {
-                // Red-team A4: a connected stranger must not get a free reply channel.
-                if (mayAnswerUnprovenPeer(message.type())) {
-                    sendPong(message);
-                }
-            }
-            case PONG -> handlePong(message);
-            case STALL_NOTICE -> handleStallNotice(message);
-            case FLEET_ROSTER_REQUEST -> handleFleetRosterRequest(message);
-            case LINK_STATUS -> handleLinkStatus(message);
-            case FLEET_ROSTER -> handleFleetRoster(message);
-            case SESSION_RESUME_REQUEST -> {
-                if (mayAnswerUnprovenPeer(message.type())) {
-                    handleSessionResumeRequest(message);
-                }
-            }
-            case READY_STATE -> handleReadyState(message);
-            case SESSION_STATS -> handleSessionStats(message);
-            case SHIP_LOST -> handleShipLost(message);
-            case OPTIONS_SNAPSHOT -> handleOptionsSnapshot(message);
-            case OPTIONS_APPLIED -> handleOptionsApplied(message);
-            case LOBBY_STATUS -> handleLobbyStatus(message);
-            case SESSION_RESUME_ACCEPT -> handleSessionResumeAccept(message);
-            case SESSION_RESUME_REJECT -> handleSessionResumeReject(message);
-            case RELIABLE_ACK ->
-                    service.acknowledgeReliable(message.senderId(),
-                            CoopMessages.parseReliableAckSeqs(message));
-            case STATE_DATAGRAM -> {
-                // Same session gate the UDP path gets from its token check: pre-session state must
-                // never reach the mirrors, whichever wire carried it.
-                if (isGameplaySessionActive()) {
-                    ingestStateDatagram(CoopMessages.parseStateDatagram(message));
-                }
-            }
-            default -> {
-                // Session-scoped campaign traffic (snapshots, deltas) must not touch the engine or
-                // the world ledger unless the full lobby/handshake/seed-lock pipeline has run on
-                // THIS connection. The 12b reconnect drill caught a lobby-rejected guest still
-                // applying the host's ORBIT_SNAPSHOT stream to what was effectively a solo campaign.
-                if (!isGameplaySessionActive()) {
-                    if (!preSessionCampaignDropWarned) {
-                        preSessionCampaignDropWarned = true;
-                        CoopLog.warn(CoopNetPump.class,
-                                "Coop ignoring pre-session campaign message type=" + message.type());
-                    }
-                    return;
-                }
-                campaignReplicator.handle(message);
-            }
-        }
-    }
-
-    private void maybeSendLobbyHello() {
-        // Phase 20.2: while the grace window is open the guest asks for its session back instead of
-        // starting a fresh lobby round; see maybeSendSessionResumeRequest.
-        if (reconnect.guestReconnecting()) {
-            return;
-        }
-        if (lobbyHelloSent
-                || service.role() != CoopConnectionRole.GUEST
-                || !service.isConnected()
-                || sessionState.connectionState() != CoopLobbyState.GUEST_CONNECTING) {
-            return;
-        }
-
-        CoopMessages.Message hello = CoopMessages.lobbyHello(
-                service.nextSeq(),
-                clockMillis.getAsLong(),
-                sessionState.localPlayerInfo());
-        service.send(hello);
-        lobbyHelloSent = true;
-        log("outbound", hello);
-    }
-
-    private void maybeSendHandshakeManifest() {
-        if (handshakeManifestSent
-                || service.role() != CoopConnectionRole.GUEST
-                || !service.isConnected()
-                || sessionState.connectionState() != CoopLobbyState.GUEST_CONNECTED
-                || sessionState.handshakeValidated()) {
-            return;
-        }
-
-        try {
-            CoopMessages.Message handshake = CoopMessages.handshakeManifest(
-                    service.nextSeq(),
-                    clockMillis.getAsLong(),
-                    manifestSupplier.get(),
-                    ironModeSupplier.getAsBoolean());
-            service.send(handshake);
-            handshakeManifestSent = true;
-            log("outbound", handshake);
-        } catch (RuntimeException ex) {
-            // The id first: rejectHandshake is what moves the session record, and the marker has to
-            // carry the id the two logs are lined up on.
-            String correlationId = desyncCorrelationId();
-            String reason = "Failed to capture handshake manifest: " + ex.getMessage();
-            // Terminal: retrying cannot make an unreadable mod list readable, and a guest that keeps
-            // dialling buries its own dialog under a fresh reject every five seconds.
-            sessionState.rejectHandshake(reason, true);
-            CoopLog.warn(CoopNetPump.class, "Failed to capture coop handshake manifest", ex);
-            // Routed like every other handshake reject: marker, feed line, dialog, and terminal on
-            // the guest. Without it this was a silent 5 s retry loop against a local failure that
-            // retrying cannot fix.
-            noteDesync(reason, coop.ui.CoopDesyncReason.Source.HANDSHAKE, correlationId);
-        }
-    }
-
-    private void handleLobbyHello(CoopMessages.Message message) {
-        if (service.role() != CoopConnectionRole.HOST) {
-            return;
-        }
-
-        // Phase 20.4: the password gate runs before anything touches the session record, so a wrong
-        // guess never takes the guest slot and never has to be rolled back out of it. It also runs
-        // before the reconnect-grace branch below, which is the whole reason that branch can trust
-        // a hello at all: an unproven stranger is challenged or rejected here and never reaches it.
-        if (!checkLobbyPassword(message)) {
-            return;
-        }
-
-        // Phase 20.2 + the Phase 21 live smoke. A hello arriving mid-grace used to be answered
-        // "session in reconnect grace" on the theory that a returning guest should retry rather than
-        // be adopted. It cannot retry its way in: a relaunched guest holds neither the session id nor
-        // the player id a SESSION_RESUME_REQUEST is matched on (the id is minted per session at lobby
-        // accept, and its save predates the held one), so LOBBY_HELLO is the only thing it can say.
-        // With the dialog's "wait longer" option in the host player's hands, that was a loop with no
-        // exit: the partner knocked every 20 s and was refused every 20 s while the host extended the
-        // wait. So an authenticated hello ends the wait instead, and this frame goes on to serve it.
-        if (reconnect.hostWaiting()) {
-            endHostWaitForReturningPartner();
-        }
-
-        CoopMessages.Payload payload = CoopMessages.payload(message);
-        CoopPlayerInfo guest = new CoopPlayerInfo(
-                payload.requiredString("playerId"),
-                payload.requiredString("playerName"));
-
-        if (!sessionState.canAcceptGuest()) {
-            String reason = sessionState.rejectReasonForGuest(guest);
-            CoopMessages.Message reject = CoopMessages.lobbyReject(
-                    service.nextSeq(),
-                    clockMillis.getAsLong(),
-                    reason);
-            service.sendTo(message.senderId(), reject);
-            log("outbound", reject);
-            return;
-        }
-
-        // Defence in depth for the same finding: whatever put a second guest row in this roster,
-        // the peer being admitted is the only guest this build can have, so anybody else's row is
-        // stale by definition and must not be left to block the Start gate.
-        forgetDepartedGuestLobbyRows(guest.playerId(),
-                "a new guest was accepted into the single v1 guest slot");
-        sessionState.hostAcceptGuest(guest);
-        CoopMessages.Message accept = CoopMessages.lobbyAccept(
-                service.nextSeq(),
-                clockMillis.getAsLong(),
-                sessionState.provisionalLobbyId(),
-                sessionState.localPlayerInfo());
-        service.sendTo(message.senderId(), accept);
-        log("outbound", accept);
-        CoopLog.info(CoopNetPump.class,
-                "Coop lobby accepted provisionalLobbyId=" + sessionState.provisionalLobbyId()
-                        + " hostPlayerId=" + sessionState.localPlayerId()
-                        + " guestPlayerId=" + sessionState.remotePlayerId());
+    private void dispatchOneInbound(CoopMessages.Message message, long connectionGeneration) {
+        dispatchOneInbound(new CoopNetService.Inbound(message, connectionGeneration));
     }
 
     /**
-     * Ends a host grace window because the partner came back through a relaunch (Phase 21 live
-     * smoke). Called from {@link #handleLobbyHello} only, and only for a hello that has already
-     * cleared {@link #checkLobbyPassword}.
-     *
-     * <p><b>The teardown is the grace expiry's, deliberately.</b> This runs
-     * {@code reconnect.end(...)}, which is the same call {@link CoopReconnectCoordinator#tick} makes
-     * when the window runs out, so it reaches the same {@link ReconnectListener#onEnded}: the
-     * reconnect hold is released and the dialog closed through the arbiter, the datagram token is
-     * cleared, {@link #peerDroppedAfterLiveSession} is reset, and {@code endSessionAfterDrop()}
-     * rewinds the lobby to {@code HOST_WAITING} with the guest slot free — which is exactly what
-     * the fall-through in the caller needs before it can accept this hello. Building a second,
-     * narrower teardown here is how half-torn state gets shipped.
-     *
-     * <p><b>What it does not inherit.</b> {@code onEnded} branches on the reason so this path writes
-     * no {@code [COOP-DOCTOR]} marker and raises no desync dialog: a partner walking back in is not
-     * a desync, and a modal explaining a session failure over a lobby that is about to open is the
-     * dialog loop Phase 21 spent its red-team budget removing.
-     *
-     * <p><b>Ordering.</b> The log line and the feed line come first, while the window still knows how
-     * much time was left and the session record still knows the id and the partner's name; both are
-     * gone the instant {@code end} returns. The pause is untouched on purpose: the reconnect hold is
-     * released inside {@code onEnded} and {@link #maybeHoldPausedUntilSessionReady()} takes the same
-     * clock straight back over as the no-session hold later in this frame, with
-     * {@link #coopHoldPaused} still recording the pause as coop's own (F2).
+     * A secondary's independent grace already records its proved outgoing generation and lease.
+     * Only that tail survives: the replacement's new generation cannot inherit its membership.
      */
-    private void endHostWaitForReturningPartner() {
-        long now = clockMillis.getAsLong();
-        int secondsLeft = reconnect.remainingSeconds(now);
-        String heldSession = sessionState.sessionId();
-        CoopLog.info(CoopNetPump.class, "Coop reconnect wait ended: "
-                + CoopReconnectCoordinator.REASON_PARTNER_RELAUNCHED + "; opening the lobby ("
-                + secondsLeft + " s were left on session " + heldSession + ")");
-        postFeed(FEED_RECONNECT_RELAUNCHED, now, "Co-op: " + remoteDisplayName()
-                + " is back after a relaunch - starting a fresh lobby round.", FEED_GOOD_COLOR);
-        reconnect.end(CoopReconnectCoordinator.REASON_PARTNER_RELAUNCHED);
+    private boolean isSecondaryPreDropProven(CoopMessages.Message message, long generation) {
+        return peerLifecycle.provesTail(message, generation, clockMillis);
     }
+
+    /** Claims are non-reliable, but still need this exact socket's proof or its frozen tail. */
+    private boolean admitsMissionClaimConnection(CoopMessages.Message message, boolean preDropProven,
+            long connectionGeneration, Boolean receiptProven) {
+        if (service.role() != CoopConnectionRole.HOST) return false;
+        // A captured false cannot inherit this same socket's later resume proof.
+        if (receiptProven != null) return receiptProven;
+        return preDropProven || isSecondaryPreDropProven(message, connectionGeneration)
+                || service.isPeerConnectionProven(connectionGeneration, message.senderId());
+    }
+
+    private void dispatchInbound(CoopNetService.Inbound entry, boolean preDropProven) {
+        var message = entry.message();
+        long generation = entry.connectionGeneration();
+        if (!primaryRecovery.admitDuringGrace(message, preDropProven, generation)) return;
+        if (message.type() == CoopMessages.Type.MISSION_CLAIM_REQUEST
+                && !admitsMissionClaimConnection(message, preDropProven, generation, entry.connectionProvenAtRead())) return;
+        if (CoopMessages.isReliableOneShot(message.type())
+                && !reliableReceive.admitOneShot(message, preDropProven)) return;
+        inboundRouter.dispatch(message.type(), entry);
+    }
+
+    // Kept for the historical admission fixture that supplies a precomputed grace proof.
+    private void dispatchInbound(CoopMessages.Message message, boolean preDropProven, long generation,
+                                 Boolean receiptProven) {
+        dispatchInbound(new CoopNetService.Inbound(message, generation, receiptProven), preDropProven);
+    }
+
+    private void handleLobbyHello(CoopMessages.Message message){lobbyAdmission.handleLobbyHello(message);}
+    private void handleLobbyChallenge(CoopMessages.Message message){lobbyAdmission.handleLobbyChallenge(message);}
+    private void handleLobbyAccept(CoopMessages.Message message){lobbyAdmission.handleLobbyAccept(message);}
+    private void handleLobbyReject(CoopMessages.Message message){lobbyAdmission.handleLobbyReject(message);}
+    private void handleReadyState(CoopMessages.Message message){lobbyFlow.handleReadyState(message);}
+    private void handleLobbyStatus(CoopMessages.Message message){lobbyFlow.handleLobbyStatus(message);}
+
+    private void handleSessionResumeAccept(CoopMessages.Message message){primaryRecovery.handleSessionResumeAccept(message);}
+    private void handleSessionResumeReject(CoopMessages.Message message){primaryRecovery.handleSessionResumeReject(message);}
+
+    private CoopInboundRouter<CoopMessages.Type, CoopNetService.Inbound> createInboundRouter() {
+        var router = new CoopInboundRouter<CoopMessages.Type, CoopNetService.Inbound>(
+                CoopMessages.Type.class, entry -> {
+                    if (!isGameplaySessionActive()) warnPreSessionCampaign(entry.message());
+                });
+        registerLobbyAndSessionRoutes(router);
+        registerTransportRoutes(router);
+        registerCampaignRoutes(router);
+        registerBattleRoutes(router);
+        return router;
+    }
+
+    private void registerLobbyAndSessionRoutes(CoopInboundRouter<CoopMessages.Type, CoopNetService.Inbound> router) {
+        registerInboundMessage(router, CoopMessages.Type.LOBBY_HELLO, this::handleLobbyHello);
+        registerInboundMessage(router, CoopMessages.Type.LOBBY_CHALLENGE, this::handleLobbyChallenge);
+        registerInboundMessage(router, CoopMessages.Type.LOBBY_ACCEPT, this::handleLobbyAccept);
+        registerInboundMessage(router, CoopMessages.Type.LOBBY_REJECT, this::handleLobbyReject);
+        registerInboundMessage(router, CoopMessages.Type.HANDSHAKE_MANIFEST, this::handleHandshakeManifest);
+        registerInboundMessage(router, CoopMessages.Type.HANDSHAKE_RESULT, this::handleHandshakeResult);
+        registerInboundMessage(router, CoopMessages.Type.SEED_LOCK_REQUEST, this::handleSeedLockRequest);
+        registerInboundMessage(router, CoopMessages.Type.SEED_LOCK_ACK, this::handleSeedLockAck);
+        registerInboundMessage(router, CoopMessages.Type.SEED_LOCK_REJECT, this::handleSeedLockReject);
+        registerInboundMessage(router, CoopMessages.Type.READY_STATE, this::handleReadyState);
+        registerInboundMessage(router, CoopMessages.Type.LOBBY_STATUS, this::handleLobbyStatus);
+        registerInboundMessage(router, CoopMessages.Type.OPTIONS_SNAPSHOT, this::handleOptionsSnapshot);
+        registerInboundMessage(router, CoopMessages.Type.OPTIONS_APPLIED, this::handleOptionsApplied);
+        registerInboundMessage(router, CoopMessages.Type.SESSION_LEAVE, this::handleSessionLeave);
+        registerInboundMessage(router, CoopMessages.Type.SESSION_RESUME_REQUEST, message -> {
+            if (mayAnswerUnprovenPeer(message.type())) primaryRecovery.handleSessionResumeRequest(message);
+        });
+        registerInboundMessage(router, CoopMessages.Type.SESSION_RESUME_ACCEPT, this::handleSessionResumeAccept);
+        registerInboundMessage(router, CoopMessages.Type.SESSION_RESUME_REJECT, this::handleSessionResumeReject);
+    }
+
+    private void registerTransportRoutes(CoopInboundRouter<CoopMessages.Type, CoopNetService.Inbound> router) {
+        registerInboundMessage(router, CoopMessages.Type.PING, message -> {
+            if (mayAnswerUnprovenPeer(message.type())) sendPong(message);
+        });
+        registerInboundMessage(router, CoopMessages.Type.PONG, this::handlePong);
+        registerInboundMessage(router, CoopMessages.Type.STALL_NOTICE, this::handleStallNotice);
+        registerInboundMessage(router, CoopMessages.Type.LINK_STATUS, this::handleLinkStatus);
+        router.register(CoopMessages.Type.RELIABLE_ACK, entry ->
+                reliableReceive.receiveAck(entry.message(), entry.connectionGeneration()));
+        registerInboundMessage(router, CoopMessages.Type.STATE_DATAGRAM, message -> {
+            if (isGameplaySessionActive()) datagramInbox.receiveCampaign(CoopMessages.parseStateDatagram(message));
+        });
+    }
+
+    private void registerCampaignRoutes(CoopInboundRouter<CoopMessages.Type, CoopNetService.Inbound> router) {
+        registerInboundMessage(router, CoopMessages.Type.TIME_SNAPSHOT, this::handleTimeSnapshot);
+        registerInboundMessage(router, CoopMessages.Type.PAUSE_INTENT, this::handlePauseIntent);
+        registerInboundMessage(router, CoopMessages.Type.INTERACTION_CLAIM, this::handleInteractionClaim);
+        registerInboundMessage(router, CoopMessages.Type.INTERACTION_ACCEPT, this::handleInteractionAccept);
+        registerInboundMessage(router, CoopMessages.Type.INTERACTION_REJECT, this::handleInteractionReject);
+        registerInboundMessage(router, CoopMessages.Type.INTERACTION_RELEASE, this::handleInteractionRelease);
+        registerInboundMessage(router, CoopMessages.Type.NPC_FLEET_SET, this::handleNpcFleetSet);
+        registerInboundMessage(router, CoopMessages.Type.BASE_SET, this::handleBaseSet);
+        registerInboundMessage(router, CoopMessages.Type.GUEST_SNAPSHOT, this::handleGuestSnapshot);
+        registerInboundMessage(router, CoopMessages.Type.SAVE_CHECKPOINT, this::handleSaveCheckpoint);
+        registerInboundMessage(router, CoopMessages.Type.SAVE_CHECKPOINT_RESULT, this::handleSaveCheckpointResult);
+        registerInboundMessage(router, CoopMessages.Type.RESPAWN_PLAYER, this::handleRespawnPlayer);
+        registerInboundMessage(router, CoopMessages.Type.FLEET_ROSTER_REQUEST, this::handleFleetRosterRequest);
+        registerInboundMessage(router, CoopMessages.Type.FLEET_ROSTER, this::handleFleetRoster);
+        registerInboundMessage(router, CoopMessages.Type.SESSION_STATS, statistics::handleSessionStats);
+        registerInboundMessage(router, CoopMessages.Type.SHIP_LOST, statistics::handleShipLost);
+        registerInboundMessage(router, CoopMessages.Type.HYPERSPACE_WEATHER, message -> {
+            if (isGameplaySessionActive()) weatherSync.handle(message, sectorOrNull());
+        });
+        router.register(CoopMessages.Type.CAREER, this::handleCareerReceipt);
+        registerInboundMessage(router, CoopMessages.Type.NEX_COMMAND, message -> nexCommandChannel.handle(message));
+        registerInboundMessage(router, CoopMessages.Type.MARK, message -> {
+            if (isGameplaySessionActive()) markService.applyInbound(message);
+            else warnPreSessionCampaign(message);
+        });
+        for (var type : campaignReplicator.inboundTypes()) registerInboundMessage(router, type, this::handleCampaignInbound);
+    }
+
+    private void registerBattleRoutes(CoopInboundRouter<CoopMessages.Type, CoopNetService.Inbound> router) {
+        router.register(CoopMessages.Type.BATTLE_RESULT, this::handleBattleResult);
+        registerInboundMessage(router, CoopMessages.Type.ALLY_BATTLE_JOIN, this::handleAllyBattleJoin);
+        registerInboundMessage(router, CoopMessages.Type.ALLY_BATTLE_RESULT, this::routeAllyBattleResult);
+        for (var type : battleBridge.inboundTypes()) router.register(type, this::handleBattleMessage);
+    }
+
+    private void handleCareerReceipt(CoopNetService.Inbound receipt) {
+        var message = receipt.message();
+        careerChannel.handle(message, () -> service.isPeerConnectionProven(receipt.connectionGeneration(), message.senderId()));
+    }
+
+    private void routeAllyBattleResult(CoopMessages.Message message) {
+        if (isGameplaySessionActive() && battleBridge.relayDelegatedControl(message)) return;
+        handleAllyBattleResult(message);
+    }
+
+    private static void registerInboundMessage(CoopInboundRouter<CoopMessages.Type, CoopNetService.Inbound> router,
+                                               CoopMessages.Type type, Consumer<CoopMessages.Message> handler) {
+        router.register(type, receipt -> handler.accept(receipt.message()));
+    }
+
+    private void handleCampaignInbound(CoopMessages.Message message) {
+        if (!isGameplaySessionActive()) { warnPreSessionCampaign(message); return; }
+        campaignReplicator.handle(message);
+    }
+
+    private void warnPreSessionCampaign(CoopMessages.Message message) {
+        if (!preSessionCampaignDropWarned) {
+            preSessionCampaignDropWarned = true;
+            CoopLog.warn(CoopNetPump.class, "Coop ignoring pre-session campaign message type=" + message.type());
+        }
+    }
+
+    private final class HandshakePort implements CoopHandshakeFlow.Port {
+        public long dispatchGeneration() { return dispatchingConnectionGeneration; }
+        public String admittedPlayerId(long generation) { return lobbyAdmission.admittedPlayerId(generation); }
+        public String registeredHostPeerId(CoopMessages.Message message) {
+            return lobbyAdmission.registeredHostPeerId(message);
+        }
+        public void replyToInboundConnection(CoopMessages.Message inbound, CoopMessages.Message reply) {
+            CoopNetPump.this.replyToInboundConnection(inbound, reply);
+        }
+        public void log(String direction, CoopMessages.Message message) { CoopNetPump.this.log(direction, message); }
+        public String desyncCorrelationId() { return CoopNetPump.this.desyncCorrelationId(); }
+        public void noteDesync(String reason, coop.ui.CoopDesyncReason.Source source, String correlationId) {
+            CoopNetPump.this.noteDesync(reason, source, correlationId);
+        }
+        public void resetCheckpointHistory() { saveCheckpoint.reset(); }
+        public void removeLobbyPeer(String peerId) { lobbyFlow.removeRejectedPeer(peerId); }
+        public void postWarning(String key, long now, String message) { postFeed(key, now, message, FEED_WARN_COLOR); }
+        public java.util.Optional<coop.session.CoopPeerReconnectGraceRegistry.Window> completeResumeWithRotatedLease(
+                String peerId, String sessionId, String oldLease, String newLease, long acceptedAt) {
+            return peerLifecycle.registry().completeResumeWithRotatedLease(peerId, sessionId, oldLease, newLease, acceptedAt);
+        }
+    }
+
+    private void maybeSendHandshakeManifest() { handshakeFlow.maybeSendHandshakeManifest(); }
+
+
 
     // ---- Phase 20.4: optional lobby password -----------------------------------------------------
 
-    /**
-     * Host side of the password gate. Returns true when the hello may proceed to the accept path.
-     *
-     * <p>The flow exists in this shape because {@code LOBBY_HELLO} is the <em>first</em> message on a
-     * fresh connection: there is no host-issued id yet for a proof to be bound to, so the proof
-     * cannot ride the first hello. The host answers a challenge carrying a fresh nonce instead,
-     * without touching {@link CoopSessionState} — no slot is taken, so an attacker spraying guesses
-     * cannot occupy the session while it guesses — and the guest sends a <em>second</em> hello with
-     * {@code SHA-256(password + nonce)}. A wrong proof gets the ordinary {@code LOBBY_REJECT} and the
-     * connection is dropped, which puts the guesser back at the transport's rate limiter.
-     *
-     * <p>With no password configured this method returns true immediately and the wire is
-     * byte-identical to the pre-20.4 build: no challenge, no extra field, no extra round trip.
-     */
-    private boolean checkLobbyPassword(CoopMessages.Message message) {
-        if (lobbyPassword.isEmpty()) {
-            return true;
-        }
-        // Red-team A3: a throttled address gets no challenge and no reject. Dropping the connection
-        // on a wrong guess frees the slot, and the transport's connection throttle is only consulted
-        // when no slot is free - so without this, guessing was limited by nothing but reconnect rate.
-        java.net.InetAddress peer = service.activePeerAddress();
-        if (service.isProofThrottled(peer)) {
-            return false;
-        }
-        String proof = CoopMessages.parseLobbyProof(message);
-        // Only the FIRST hello of a connection reads as "no proof yet"; the pending nonce is what
-        // distinguishes it. Without that guard a guest launched with no password answers every
-        // challenge with an empty proof and gets challenged again, one round per frame, until the
-        // 15 s handshake deadline drops the socket and its retry loop starts the same ping-pong over
-        // - the LOBBY_REJECT_PASSWORD that names the cause never fires. Same shape as
-        // checkResumePassword. The nonce is cleared on the disconnect edge, so a fresh connection
-        // still gets its own first challenge.
-        if (proof.isEmpty() && pendingLobbyNonce == null) {
-            issueLobbyChallenge(message.senderId());
-            return false;
-        }
-        if (verifyPasswordProof(proof)) {
-            return true;
-        }
-        service.noteFailedProof(peer);
-
-        CoopMessages.Message reject = CoopMessages.lobbyReject(
-                service.nextSeq(), clockMillis.getAsLong(), LOBBY_REJECT_PASSWORD);
-        service.sendTo(message.senderId(), reject);
-        log("outbound", reject);
-        // Push the reject onto the wire before the socket goes, then close: leaving the connection
-        // open would let one guesser hold the single v1 slot open indefinitely.
-        service.flushOutbound();
-        service.dropActiveConnection(LOBBY_REJECT_PASSWORD);
-        // DEBUG, not WARN (red-team A3): this line is one per guess, i.e. written by the attacker.
-        // The once-per-cooldown WARN in CoopNetService is the one a log reader wants.
-        CoopLog.debug(CoopNetPump.class, "Coop lobby rejected a guest with the wrong password"
-                + " and closed the connection");
-        return false;
+    /** Proof responses belong to this socket, including an unproven duplicate player ID. */
+    private void replyToInboundConnection(CoopMessages.Message inbound, CoopMessages.Message reply) {
+        service.sendToConnection(dispatchingConnectionGeneration, inbound.senderId(), reply);
     }
 
-    /**
-     * Host side of the password gate on the <em>resume</em> path (red-team A2).
-     *
-     * <p>A {@code SESSION_RESUME_REQUEST} carries a session id and a player id, both of which
-     * travelled in cleartext on the connection that just died. Without this, a captured request
-     * replays: an attacker who watched the lobby can wait for a blip and take the session, and on a
-     * password-protected host the password never enters the exchange at all. It is the same
-     * challenge/nonce/proof round {@code LOBBY_HELLO} already runs, deliberately reusing
-     * {@code LOBBY_CHALLENGE} rather than inventing a second protocol.
-     *
-     * <p>A host with no password configured returns true immediately and the resume exchange is
-     * byte-identical to the pre-fix build.
-     *
-     * @return true when the request may proceed to the coordinator's identity check
-     */
-    private boolean checkResumePassword(CoopMessages.Message message) {
-        if (lobbyPassword.isEmpty()) {
-            return true;
-        }
-        java.net.InetAddress peer = service.activePeerAddress();
-        if (service.isProofThrottled(peer)) {
-            // Silently: the transport logs once per cooldown, and answering at all is the resource
-            // a guesser is after.
-            return false;
-        }
-        String proof = CoopMessages.parseResumeProof(message);
-        if (proof.isEmpty() && pendingLobbyNonce == null) {
-            issueLobbyChallenge(message.senderId());
-            return false;
-        }
-        if (verifyPasswordProof(proof)) {
-            return true;
-        }
-        service.noteFailedProof(peer);
-        CoopMessages.Message reject = CoopMessages.sessionResumeReject(
-                sessionState.sessionId(), service.nextSeq(), clockMillis.getAsLong(),
-                LOBBY_REJECT_PASSWORD);
-        service.sendTo(message.senderId(), reject);
-        log("outbound", reject);
-        service.flushOutbound();
-        service.dropActiveConnection(LOBBY_REJECT_PASSWORD);
-        // Marker only, and deliberately after the drop: whoever failed the proof is not necessarily
-        // the partner, and the host's grace window is still running for the one that is.
-        noteDesyncMarkerOnly(LOBBY_REJECT_PASSWORD, coop.ui.CoopDesyncReason.Source.SESSION_RESUME,
-                desyncCorrelationId());
-        return false;
-    }
 
-    /** Mints a nonce and sends the challenge; shared by the hello and resume gates. */
-    private void issueLobbyChallenge(String senderId) {
-        pendingLobbyNonce = newLobbyNonce();
-        CoopMessages.Message challenge = CoopMessages.lobbyChallenge(
-                service.nextSeq(), clockMillis.getAsLong(), pendingLobbyNonce);
-        service.sendTo(senderId, challenge);
-        log("outbound", challenge);
-    }
-
-    /**
-     * Constant-time proof check against the nonce this host issued, consuming it either way. A proof
-     * arriving with no outstanding challenge is a replay of somebody else's round and fails.
-     */
-    private boolean verifyPasswordProof(String proof) {
-        String expected = CoopMessages.passwordProof(lobbyPassword,
-                pendingLobbyNonce == null ? "" : pendingLobbyNonce);
-        boolean accepted = pendingLobbyNonce != null && java.security.MessageDigest.isEqual(
-                expected.getBytes(java.nio.charset.StandardCharsets.UTF_8),
-                proof.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-        pendingLobbyNonce = null;
-        return accepted;
-    }
-
-    /**
-     * Guest side: answer the challenge with a second hello — or, while reconnecting, a second resume
-     * request (red-team A2), because that is the message the host is waiting for and a hello during
-     * a grace window is answered "session in reconnect grace". A guest with no password configured
-     * answers with an empty proof rather than going silent — the reject that comes back is what tells
-     * the player why, and silence would look like a hung connection.
-     */
-    private void handleLobbyChallenge(CoopMessages.Message message) {
-        if (service.role() != CoopConnectionRole.GUEST) {
-            return;
-        }
-        lobbyChallengeSeen = true;
-        String nonce = CoopMessages.parseLobbyChallengeNonce(message);
-        if (reconnect.guestReconnecting()) {
-            answerResumeChallenge(nonce);
-            return;
-        }
-        if (lobbyPassword.isEmpty()) {
-            CoopLog.warn(CoopNetPump.class, "Coop host asked for a lobby password and none is"
-                    + " configured here; launch with -D" + CoopNetStartupConfig.PASSWORD_PROPERTY
-                    + "=<the host's password>. This connection will be rejected.");
-        }
-        CoopMessages.Message hello = CoopMessages.lobbyHello(
-                service.nextSeq(),
-                clockMillis.getAsLong(),
-                sessionState.localPlayerInfo(),
-                lobbyPassword.isEmpty() ? "" : CoopMessages.passwordProof(lobbyPassword, nonce));
-        service.send(hello);
-        log("outbound", hello);
-    }
-
-    /** The proof-carrying second {@code SESSION_RESUME_REQUEST}; see {@link #checkResumePassword}. */
-    private void answerResumeChallenge(String nonce) {
-        String sessionId = sessionState.sessionId();
-        String playerId = sessionState.localPlayerId();
-        if (sessionId == null || playerId == null) {
-            reconnect.end("local session identity was lost");
-            return;
-        }
-        if (lobbyPassword.isEmpty()) {
-            CoopLog.warn(CoopNetPump.class, "Coop host asked for a lobby password to resume and none"
-                    + " is configured here; launch with -D" + CoopNetStartupConfig.PASSWORD_PROPERTY
-                    + "=<the host's password>. This resume will be rejected.");
-        }
-        CoopMessages.Message request = CoopMessages.sessionResumeRequest(
-                sessionId, service.nextSeq(), clockMillis.getAsLong(), playerId,
-                lobbyPassword.isEmpty() ? "" : CoopMessages.passwordProof(lobbyPassword, nonce));
-        service.send(request);
-        log("outbound", request);
-    }
-
-    private String newLobbyNonce() {
-        byte[] bytes = new byte[8];
-        lobbyNonceSource.nextBytes(bytes);
-        StringBuilder nonce = new StringBuilder(16);
-        for (byte b : bytes) {
-            nonce.append(Character.forDigit((b >>> 4) & 0x0f, 16));
-            nonce.append(Character.forDigit(b & 0x0f, 16));
-        }
-        return nonce.toString();
-    }
-
-    /** Launch-time read, defaulting to "no password" if the property stack is unusable. */
-    private static String readLobbyPassword() {
-        try {
-            return CoopNetStartupConfig.passwordFromSystemProperties();
-        } catch (RuntimeException ex) {
-            CoopLog.warn(CoopNetPump.class, "Unusable "
-                    + CoopNetStartupConfig.PASSWORD_PROPERTY + "; hosting without a password", ex);
-            return "";
-        }
-    }
 
     /** Test seam: the password is a launch property everywhere else. */
     void setLobbyPasswordForTest(String password) {
-        this.lobbyPassword = password == null ? "" : password.trim();
+        lobbyAdmission.setPasswordForTest(password);
     }
 
     /** Test seam: the save's persistent data everywhere else. See {@link #adoptStableLocalPlayerId()}. */
@@ -5649,549 +3503,29 @@ public class CoopNetPump implements EveryFrameScript {
         this.localPlayerIdStore = writer == null ? id -> { } : writer;
     }
 
-    private void handleLobbyAccept(CoopMessages.Message message) {
-        if (service.role() != CoopConnectionRole.GUEST) {
-            return;
-        }
-        if (!lobbyPassword.isEmpty() && !lobbyChallengeSeen && !lobbyPasswordUnusedWarned) {
-            lobbyPasswordUnusedWarned = true;
-            CoopLog.warn(CoopNetPump.class, "Coop host did not ask for a password; the one configured"
-                    + " here was not used. The session is unprotected on the host's port.");
-        }
+    private void handleHandshakeManifest(CoopMessages.Message message) { handshakeFlow.handleHandshakeManifest(message); }
 
-        CoopMessages.Payload payload = CoopMessages.payload(message);
-        CoopPlayerInfo host = new CoopPlayerInfo(
-                payload.requiredString("hostPlayerId"),
-                payload.requiredString("hostName"));
-        sessionState.guestAcceptLobby(
-                payload.requiredString("provisionalLobbyId"),
-                host);
-        CoopLog.info(CoopNetPump.class,
-                "Coop lobby connected provisionalLobbyId=" + sessionState.provisionalLobbyId()
-                        + " hostPlayerId=" + sessionState.remotePlayerId()
-                        + " guestPlayerId=" + sessionState.localPlayerId());
-    }
 
-    /**
-     * Guest side of {@code LOBBY_REJECT}, in two flavours (F4).
-     *
-     * <p>A <b>password</b> reject is terminal for this launch: the password is a JVM property read at
-     * startup, so no amount of retrying can turn it into an accept, and every retry costs the host a
-     * connection slot and pushes its proof throttle further out (three failures buy a 30 s silent
-     * refusal, doubling to 10 minutes). The connect loop stops, one WARN says what to do about it,
-     * and the reason reaches the HUD line and the campaign feed — before this, the only symptom a
-     * player saw was a guest that never connected and never said why.
-     *
-     * <p>Every other reason — "Lobby already has a guest", a seed or handshake mismatch, the grace
-     * window's {@link CoopReconnectCoordinator#LOBBY_REJECT_IN_GRACE} — is retryable, because the
-     * host's answer can change without either side relaunching. Those keep the retry loop but back it
-     * off to 5 s; a plain TCP drop with no reject still retries at 500 ms.
-     *
-     * <p>{@code LOBBY_REJECT_IN_GRACE} is no longer sent by a host on this build — an authenticated
-     * hello ends the wait instead of being turned away — but it stays retryable here on purpose. It
-     * arrives before the handshake that would have caught a version skew, so a host on an older build
-     * is exactly the peer that still sends it, and the correct answer to it has always been "ask
-     * again in 5 s": that host's window does expire on its own. The related v1 limitation lives on
-     * the host side and cannot be fixed from here: a relaunched process mints a new player id, so the
-     * host cannot tell the returning partner from a different guest who knows the password, and on a
-     * passwordless host it cannot tell it from anyone at all.
-     */
-    private void handleLobbyReject(CoopMessages.Message message) {
-        // Parse once: the second parse used to run after guestRejectLobby had already changed state,
-        // so a malformed payload threw from the log line rather than the state transition.
-        String reason = CoopMessages.requiredPayloadString(message, "reason");
-        if (service.role() != CoopConnectionRole.GUEST) {
-            CoopLog.warn(CoopNetPump.class, "Coop lobby rejected: " + reason);
-            return;
-        }
-        if (LOBBY_REJECT_PASSWORD.equals(reason)) {
-            sessionState.guestRejectLobby(LOBBY_REJECT_PASSWORD_HELP, true);
-            service.stopReconnecting(LOBBY_REJECT_PASSWORD);
-            CoopLog.warn(CoopNetPump.class, "Coop lobby rejected: the host's lobby password did not"
-                    + " match. Not retrying; relaunch this client with -D"
-                    + CoopNetStartupConfig.PASSWORD_PROPERTY + "=<the host's password>.");
-            coop.ui.CoopFeed.post("Co-op: wrong lobby password - relaunch with the host's password.",
-                    FEED_WARN_COLOR);
-            intelFeed.noteEvent("lobby rejected: " + LOBBY_REJECT_PASSWORD_HELP);
-            return;
-        }
-        sessionState.guestRejectLobby(reason);
-        if (!reconnect.guestReconnecting()) {
-            service.noteLobbyRejected();
-        }
-        CoopLog.warn(CoopNetPump.class, "Coop lobby rejected: " + reason);
-    }
+    private void maybeSendSeedLockRequest() { handshakeFlow.maybeSendSeedLockRequest(); }
 
-    private void handleHandshakeManifest(CoopMessages.Message message) {
-        if (service.role() != CoopConnectionRole.HOST) {
-            return;
-        }
-        // Explicit out-of-order guard: a manifest arriving before the lobby completes would make
-        // hostAcceptHandshake() throw. Handle it deliberately rather than via the dispatch catch-all.
-        if (sessionState.connectionState() != CoopLobbyState.HOST_CONNECTED) {
-            CoopLog.warn(CoopNetPump.class, "Coop ignoring HANDSHAKE_MANIFEST in state "
-                    + sessionState.connectionState() + " (expected HOST_CONNECTED)");
-            return;
-        }
 
-        String diff = handshakeDiffFor(message);
-        if (!diff.isEmpty()) {
-            // Read the correlation id first: rejectHandshake clears the canonical session. There is no
-            // session id at this point anyway (hostAcceptHandshake below is what mints it), so this is
-            // the provisional lobby id, which the guest holds under the same value.
-            String correlationId = desyncCorrelationId();
-            // Not terminal on the host: the host stays in its lobby and a guest that fixes its mod
-            // list must be able to come back without the host relaunching.
-            sessionState.rejectHandshake(diff);
-            CoopMessages.Message reject = CoopMessages.handshakeResultReject(
-                    service.nextSeq(),
-                    clockMillis.getAsLong(),
-                    diff);
-            service.sendTo(message.senderId(), reject);
-            log("outbound", reject);
-            CoopLog.warn(CoopNetPump.class, "Coop handshake rejected:\n" + diff);
-            noteDesync(diff, coop.ui.CoopDesyncReason.Source.HANDSHAKE, correlationId);
-            return;
-        }
 
-        String sessionId = sessionState.hostAcceptHandshake();
-        // The transport drops every datagram until it knows what this session's token looks like, so
-        // it has to learn it at the same instant the session id exists — not a frame later.
-        service.setExpectedSessionToken(CoopMessages.wireToken(sessionId));
-        CoopMessages.Message accept = CoopMessages.handshakeResultAccept(
-                service.nextSeq(),
-                clockMillis.getAsLong(),
-                sessionId);
-        service.sendTo(message.senderId(), accept);
-        log("outbound", accept);
-        CoopLog.info(CoopNetPump.class, "Coop handshake accepted sessionId=" + sessionId);
-    }
 
-    private void maybeSendSeedLockRequest() {
-        if (seedLockRequestSent
-                || service.role() != CoopConnectionRole.HOST
-                || !service.isConnected()
-                || !sessionState.handshakeValidated()
-                || sessionState.seedLong() != null) {
-            return;
-        }
 
-        try {
-            CoopSeedSync.SeedData seed = hostSeedSupplier.get();
-            String fingerprint = seed.sectorFingerprint().isEmpty()
-                    ? sectorFingerprintSupplier.get()
-                    : seed.sectorFingerprint();
-            CoopSeedSync.SeedData lockedSeed = seed.withFingerprint(fingerprint);
-            CampaignIdResolution campaignId = resolveHostCampaignId();
-            sessionState.recordSeedLock(lockedSeed.seedLong(), lockedSeed.seedString(), lockedSeed.sectorFingerprint());
-            CoopSeedSync.storeCurrentSectorPersistentData(lockedSeed);
 
-            CoopMessages.Message request = CoopMessages.seedLockRequest(
-                    sessionState.sessionId(),
-                    service.nextSeq(),
-                    clockMillis.getAsLong(),
-                    lockedSeed.seedLong(),
-                    lockedSeed.seedString(),
-                    lockedSeed.sectorFingerprint(),
-                    campaignId.id(),
-                    campaignId.minted());
-            service.send(request);
-            seedLockRequestSent = true;
-            log("outbound", request);
-            CoopLog.info(CoopNetPump.class,
-                    "Coop seed lock requested seedLong=" + lockedSeed.seedLong()
-                            + " seedString=" + lockedSeed.seedString()
-                            + " sectorFingerprint=" + lockedSeed.sectorFingerprint()
-                            + " campaignId=" + campaignId.id()
-                            + " minted=" + campaignId.minted());
-        } catch (RuntimeException ex) {
-            String reason = "seedLock: " + ex.getMessage();
-            String correlationId = desyncCorrelationId();
-            // Read before the reject clears the canonical session out from under it.
-            String rejectedSessionId = sessionState.sessionId();
-            sessionState.rejectHandshake(reason);
-            CoopLog.warn(CoopNetPump.class, "Failed to create coop seed lock request", ex);
-            // Tell the guest and close the socket. Every other reject site does; this one used to
-            // reject locally and go quiet, and because hostAcceptHandshake had already set the
-            // expected session token the handshake deadline no longer applied - the guest sat
-            // waiting for a SEED_LOCK_REQUEST that would never come, on a connection nothing would
-            // ever drop, while the host's lobby stayed REJECTED and admitted nobody else.
-            CoopMessages.Message reject = CoopMessages.seedLockReject(
-                    rejectedSessionId,
-                    service.nextSeq(),
-                    clockMillis.getAsLong(),
-                    reason);
-            service.send(reject);
-            log("outbound", reject);
-            service.flushOutbound();
-            service.setExpectedSessionToken(null);
-            service.dropActiveConnection(reason);
-            noteDesync(reason, coop.ui.CoopDesyncReason.Source.SEED_LOCK, correlationId);
-        }
-    }
 
-    /**
-     * The campaign's identity for the seed lock (Phase 6b): the stored id when the campaign has one,
-     * otherwise minted once and stored. The same id then rides every {@code SEED_LOCK_REQUEST} for
-     * the life of the campaign, across sessions and saves — it is what distinguishes "this campaign,
-     * resumed" from "a fresh re-roll of the same seed", which the seed string and structural
-     * fingerprint cannot (both are pure functions of the seed).
-     *
-     * <p><b>Minted here, written to the save only when a guest acks it.</b> Storing at request time
-     * made a failed birth lock permanent: the guest that mistyped its seed was rejected, the id it
-     * never accepted stayed in the host's persistent data, and every later request carried
-     * {@code minted=false} — so the corrected fresh guest was turned away as joining a campaign
-     * "already in flight" that had never run one, recoverable only with {@code -AdoptCampaign}. The
-     * id is held in this field meanwhile, so retries inside the same process reuse it and still
-     * present as the birth lock.
-     */
-    private CampaignIdResolution resolveHostCampaignId() {
-        String stored = storedCampaignIdSupplier.get();
-        if (stored != null && !stored.trim().isEmpty()) {
-            return new CampaignIdResolution(stored.trim(), false);
-        }
-        if (mintedCampaignId == null) {
-            mintedCampaignId = UUID.randomUUID().toString();
-            CoopLog.info(CoopNetPump.class, "Coop campaign id minted campaignId=" + mintedCampaignId);
-        }
-        return new CampaignIdResolution(mintedCampaignId, true);
-    }
 
-    /** Persists a minted campaign id once the guest has accepted the lock it rode on. */
-    private void commitMintedCampaignId() {
-        String minted = mintedCampaignId;
-        if (minted == null) {
-            return;
-        }
-        mintedCampaignId = null;
-        campaignIdStore.accept(minted);
-        CoopLog.info(CoopNetPump.class, "Coop campaign id confirmed by the guest campaignId=" + minted);
-    }
 
-    /** {@code minted} = the id was created at this very seed lock, i.e. the campaign is being born. */
-    private record CampaignIdResolution(String id, boolean minted) {
-    }
+    private void handleHandshakeResult(CoopMessages.Message message) { handshakeFlow.handleHandshakeResult(message); }
 
-    /** Host: a campaign id minted this process and not yet accepted by any guest. */
-    private String mintedCampaignId;
+    private void handleSeedLockRequest(CoopMessages.Message message) { handshakeFlow.handleSeedLockRequest(message); }
 
-    /**
-     * Logs the full canonical fingerprint text (one line per entry, the exact SHA input) so the two
-     * sides' logs can be diffed to find which entry diverged. Deliberately unconditional — a failed
-     * session start is rare and this is the only diagnosable artifact it leaves (Phase 6b; no diff
-     * protocol on purpose: the framed transport has a fixed buffer and the canonical is ~11 KB).
-     */
-    private void dumpCanonicalFingerprint(String context) {
-        try {
-            String canonical = canonicalFingerprintSupplier.get();
-            if (canonical == null || canonical.trim().isEmpty()) {
-                CoopLog.warn(CoopNetPump.class, "Coop fingerprint canonical unavailable (" + context + ")");
-                return;
-            }
-            int entries = canonical.split("\n").length;
-            CoopLog.info(CoopNetPump.class,
-                    "Coop fingerprint canonical (" + context + ", " + entries + " entries):\n" + canonical);
-        } catch (RuntimeException ex) {
-            CoopLog.warn(CoopNetPump.class, "Failed to dump coop canonical fingerprint", ex);
-        }
-    }
 
-    private String handshakeDiffFor(CoopMessages.Message message) {
-        try {
-            boolean hostIronMode = ironModeSupplier.getAsBoolean();
-            CoopMessages.Payload payload = CoopMessages.payload(message);
-            boolean guestIronMode = Boolean.parseBoolean(payload.requiredString("ironMode"));
-            if (hostIronMode) {
-                return "ironMode: host=true";
-            }
-            if (guestIronMode) {
-                return "ironMode: guest=true";
-            }
 
-            CoopHandshakeManifest hostManifest = manifestSupplier.get();
-            CoopHandshakeManifest guestManifest = CoopHandshakeManifest.fromJson(
-                    payload.requiredString("manifestJson"));
-            return CoopHandshakeDiff.compare(hostManifest, guestManifest).toDisplayString();
-        } catch (RuntimeException ex) {
-            // toString(), not getMessage(): the latter is null for exceptions thrown without one
-            // (e.g. NullPointerException), which would render the diff as "handshakeManifest: null".
-            return "handshakeManifest: " + ex.toString();
-        }
-    }
 
-    private void handleHandshakeResult(CoopMessages.Message message) {
-        if (service.role() != CoopConnectionRole.GUEST) {
-            return;
-        }
+    private void handleSeedLockAck(CoopMessages.Message message) { handshakeFlow.handleSeedLockAck(message); }
 
-        CoopMessages.Payload payload = CoopMessages.payload(message);
-        boolean accepted = Boolean.parseBoolean(payload.requiredString("accepted"));
-        if (accepted) {
-            String sessionId = payload.requiredString("sessionId");
-            sessionState.guestAcceptHandshake(sessionId);
-            service.setExpectedSessionToken(CoopMessages.wireToken(sessionId));
-            CoopLog.info(CoopNetPump.class, "Coop handshake accepted sessionId=" + sessionId);
-            return;
-        }
-
-        String diff = payload.requiredString("diff");
-        String correlationId = desyncCorrelationId();
-        // Terminal on the guest: a mod list is fixed by relaunching, so retrying every 5 s can only
-        // earn the identical reject and bury the dialog that explains it.
-        sessionState.rejectHandshake(diff, true);
-        CoopLog.warn(CoopNetPump.class, "Coop handshake rejected:\n" + diff);
-        noteDesync(diff, coop.ui.CoopDesyncReason.Source.HANDSHAKE, correlationId);
-    }
-
-    private void handleSeedLockRequest(CoopMessages.Message message) {
-        if (service.role() != CoopConnectionRole.GUEST || !sessionState.handshakeValidated()) {
-            return;
-        }
-
-        CoopMessages.Payload payload = CoopMessages.payload(message);
-        long seedLong = payload.requiredLong("seedLong");
-        String seedString = payload.requiredString("seedString");
-        String hostFingerprint = payload.requiredString("sectorFingerprint");
-        String hostCampaignId = payload.requiredString("campaignId");
-        boolean hostCampaignIdMinted = Boolean.parseBoolean(
-                payload.requiredString("campaignIdMinted"));
-        String guestSeedString = sectorSeedStringSupplier.get();
-        String guestFingerprint = sectorFingerprintSupplier.get();
-        CoopLog.info(CoopNetPump.class,
-                "Coop seed lock comparing hostSeedString=" + seedString
-                        + " guestSeedString=" + guestSeedString
-                        + " hostFingerprint=" + hostFingerprint
-                        + " guestFingerprint=" + guestFingerprint
-                        + " hostCampaignId=" + hostCampaignId);
-
-        // Identity first (Phase 6b check order: campaignId -> seedString -> fingerprint), so a
-        // wrong save produces the clear "not this campaign" message instead of a confusing state
-        // diff. The id distinguishes this campaign from a fresh re-roll of the same seed, which
-        // passes both downstream checks identically.
-        if (!checkOrAdoptCampaignId(message, hostCampaignId, hostCampaignIdMinted)) {
-            return;
-        }
-
-        String seedMismatch = CoopSeedSync.seedStringMismatch(seedString, guestSeedString);
-        if (!seedMismatch.isEmpty()) {
-            // The correlation id first, and it is the session id here: the handshake has already
-            // validated by the time a seed lock runs, so both machines hold the same minted id.
-            String correlationId = desyncCorrelationId();
-            // Terminal: a different seed is fixed by rolling a new campaign or loading the
-            // coordinated save, never by reconnecting.
-            sessionState.rejectHandshake(seedMismatch, true);
-            CoopMessages.Message reject = CoopMessages.seedLockReject(
-                    message.sessionId(),
-                    service.nextSeq(),
-                    clockMillis.getAsLong(),
-                    seedMismatch);
-            service.sendTo(message.senderId(), reject);
-            log("outbound", reject);
-            CoopLog.warn(CoopNetPump.class, "Coop seed lock rejected: " + seedMismatch);
-            noteDesync(seedMismatch, coop.ui.CoopDesyncReason.Source.SEED_LOCK, correlationId);
-            return;
-        }
-
-        String mismatch = CoopSeedSync.fingerprintMismatch(hostFingerprint, guestFingerprint);
-        if (!mismatch.isEmpty()) {
-            String correlationId = desyncCorrelationId();
-            sessionState.rejectHandshake(mismatch, true);
-            CoopMessages.Message reject = CoopMessages.seedLockReject(
-                    message.sessionId(),
-                    service.nextSeq(),
-                    clockMillis.getAsLong(),
-                    mismatch);
-            service.sendTo(message.senderId(), reject);
-            log("outbound", reject);
-            CoopLog.warn(CoopNetPump.class, "Coop seed lock rejected: " + mismatch);
-            dumpCanonicalFingerprint("guest fingerprint comparison failed");
-            noteDesync(mismatch, coop.ui.CoopDesyncReason.Source.SEED_LOCK, correlationId);
-            return;
-        }
-
-        sessionState.recordSeedLock(seedLong, seedString, hostFingerprint);
-        // A new session on the same guest process gets a clean checkpoint history. The host's
-        // CoopSaveCheckpoint is rebuilt with every game load and numbers from 1 again, while this
-        // guest's lives for the life of the pump: if the last id it handled in the previous session
-        // was 1, the new session's first SAVE_CHECKPOINT read as "already handled" and the guest
-        // silently skipped the coordinated autosave that keeps the two saves in step.
-        saveCheckpoint.reset();
-        CoopSeedSync.storeCurrentSectorPersistentData(new CoopSeedSync.SeedData(seedLong, seedString, hostFingerprint));
-        CoopMessages.Message ack = CoopMessages.seedLockAck(
-                message.sessionId(),
-                service.nextSeq(),
-                clockMillis.getAsLong(),
-                guestFingerprint);
-        service.sendTo(message.senderId(), ack);
-        log("outbound", ack);
-        CoopLog.info(CoopNetPump.class,
-                "Coop seed lock accepted seedLong=" + seedLong
-                        + " seedString=" + seedString
-                        + " sectorFingerprint=" + hostFingerprint);
-    }
-
-    /**
-     * Guest half of the campaign-identity check. Returns true when the seed-lock flow may continue.
-     *
-     * <ul>
-     *   <li>Stored id matches the host's: continue.</li>
-     *   <li>No stored id and the host <em>minted the id at this seed lock</em>: the campaign is
-     *   being born — adopt and continue.</li>
-     *   <li>No stored id, host id pre-existing, but this save carries pre-6b coop seed markers:
-     *   a save from before campaign ids existed — adopt as migration and continue.</li>
-     *   <li>No stored id, host id pre-existing, no markers: a fresh same-seed campaign trying to
-     *   join a campaign already in flight — the replay hole this phase closes. Reject unless the
-     *   explicit-consent override is set. (This is also the deliberate save-less-guest rejoin
-     *   path: launch-guest.ps1 -AdoptCampaign sets the override.)</li>
-     *   <li>Stored id differs: the save belongs to a different campaign — reject unless the
-     *   override is set. Never adopt silently.</li>
-     * </ul>
-     */
-    private boolean checkOrAdoptCampaignId(CoopMessages.Message message, String hostCampaignId,
-                                           boolean hostCampaignIdMinted) {
-        String stored = storedCampaignIdSupplier.get();
-        stored = stored == null ? "" : stored.trim();
-        if (stored.equals(hostCampaignId)) {
-            return true;
-        }
-        if (stored.isEmpty()) {
-            if (hostCampaignIdMinted) {
-                campaignIdStore.accept(hostCampaignId);
-                CoopLog.info(CoopNetPump.class,
-                        "Coop campaign id adopted at campaign birth campaignId=" + hostCampaignId);
-                return true;
-            }
-            if (priorCoopSessionSupplier.getAsBoolean()) {
-                campaignIdStore.accept(hostCampaignId);
-                CoopLog.info(CoopNetPump.class, "Coop campaign id adopted by pre-6b save migration"
-                        + " campaignId=" + hostCampaignId);
-                return true;
-            }
-            if (adoptCampaignIdSupplier.getAsBoolean()) {
-                campaignIdStore.accept(hostCampaignId);
-                consumeAdoptCampaignIdConsent();
-                CoopLog.warn(CoopNetPump.class, "Coop campaign id adopted by explicit override ("
-                        + ADOPT_CAMPAIGN_ID_PROPERTY + "=true): fresh guest campaign joins in-flight"
-                        + " campaignId=" + hostCampaignId + "; fresh-start divergence knowingly accepted");
-                return true;
-            }
-            return rejectCampaignId(message,
-                    "campaignId: host=" + hostCampaignId + " guest=<none>"
-                            + "; this campaign is already in flight and this guest campaign is brand new"
-                            + " (a fresh same-seed roll cannot silently rejoin it). To join anyway with"
-                            + " a fresh start, tick \"" + coop.ui.CoopDesyncDialog.ADOPT_CAMPAIGN_CHECKBOX
-                            + "\" in " + coop.ui.CoopDesyncDialog.ADOPT_CAMPAIGN_LOCATION
-                            + " (-D" + ADOPT_CAMPAIGN_ID_PROPERTY + "=true for script launches)");
-        }
-        if (adoptCampaignIdSupplier.getAsBoolean()) {
-            campaignIdStore.accept(hostCampaignId);
-            consumeAdoptCampaignIdConsent();
-            CoopLog.warn(CoopNetPump.class, "Coop campaign id adopted by explicit override ("
-                    + ADOPT_CAMPAIGN_ID_PROPERTY + "=true): host=" + hostCampaignId
-                    + " replaced stored=" + stored + "; state divergence is knowingly accepted");
-            return true;
-        }
-        return rejectCampaignId(message,
-                "campaignId: host=" + hostCampaignId + " guest=" + stored
-                        + "; guest save is not from this coop campaign. To adopt the host campaign"
-                        + " anyway, tick \"" + coop.ui.CoopDesyncDialog.ADOPT_CAMPAIGN_CHECKBOX
-                        + "\" in " + coop.ui.CoopDesyncDialog.ADOPT_CAMPAIGN_LOCATION
-                        + " (-D" + ADOPT_CAMPAIGN_ID_PROPERTY + "=true for script launches)");
-    }
-
-    /**
-     * Burns the one-shot adopt consent, at the point it was actually acted on and nowhere else
-     * (net-fix-10). A lock that was rejected, or aborted before the adoption branch, must leave the
-     * gesture intact - the player asked for one adoption, not for a process-lifetime licence.
-     */
-    private void consumeAdoptCampaignIdConsent() {
-        try {
-            adoptCampaignIdConsumer.run();
-            CoopLog.info(CoopNetPump.class, "Coop consumed the -D" + ADOPT_CAMPAIGN_ID_PROPERTY
-                    + " consent; a further save loaded in this process will not adopt silently");
-        } catch (RuntimeException | LinkageError ex) {
-            CoopLog.warn(CoopNetPump.class, "Coop could not consume the -D"
-                    + ADOPT_CAMPAIGN_ID_PROPERTY + " consent", ex);
-        }
-    }
-
-    private boolean rejectCampaignId(CoopMessages.Message message, String reason) {
-        String correlationId = desyncCorrelationId();
-        // Terminal, and the reason text already names the two remedies (a fresh campaign from the
-        // host's seed, or -DcoopAdoptCampaignId); both need a relaunch, so retrying cannot help.
-        sessionState.rejectHandshake(reason, true);
-        CoopMessages.Message reject = CoopMessages.seedLockReject(
-                message.sessionId(),
-                service.nextSeq(),
-                clockMillis.getAsLong(),
-                reason);
-        service.sendTo(message.senderId(), reject);
-        log("outbound", reject);
-        CoopLog.warn(CoopNetPump.class, "Coop seed lock rejected: " + reason);
-        noteDesync(reason, coop.ui.CoopDesyncReason.Source.SEED_LOCK, correlationId);
-        return false;
-    }
-
-    private void handleSeedLockAck(CoopMessages.Message message) {
-        if (service.role() != CoopConnectionRole.HOST || !sessionState.handshakeValidated()) {
-            return;
-        }
-
-        String guestFingerprint = CoopMessages.requiredPayloadString(message, "sectorFingerprint");
-        String mismatch = CoopSeedSync.fingerprintMismatch(sessionState.sectorFingerprint(), guestFingerprint);
-        if (!mismatch.isEmpty()) {
-            String correlationId = desyncCorrelationId();
-            // Host side, so not terminal: the host rewinds to HOST_WAITING and keeps its lobby open.
-            // The dialog still shows, because otherwise the host learns nothing about why the guest
-            // it was waiting for disappeared.
-            sessionState.rejectHandshake(mismatch);
-            CoopMessages.Message reject = CoopMessages.seedLockReject(
-                    message.sessionId(),
-                    service.nextSeq(),
-                    clockMillis.getAsLong(),
-                    mismatch);
-            service.sendTo(message.senderId(), reject);
-            log("outbound", reject);
-            CoopLog.warn(CoopNetPump.class, "Coop seed lock rejected after guest ACK: " + mismatch);
-            dumpCanonicalFingerprint("host rejecting after guest ack");
-            noteDesync(mismatch, coop.ui.CoopDesyncReason.Source.SEED_LOCK, correlationId);
-            return;
-        }
-
-        // The one unambiguous record that the guest reached SEED_LOCKED; read by the grace
-        // eligibility rule in detectPeerDisconnect and cleared with the session in
-        // endSessionAfterDrop. Not cleared on a drop: a session held through a grace window is still
-        // a session whose guest passed the seed lock.
-        guestSeedLockAcked = true;
-        // The campaign's birth is only real now that somebody else has accepted the id.
-        commitMintedCampaignId();
-        CoopLog.info(CoopNetPump.class,
-                "Coop seed lock accepted by guest sectorFingerprint=" + guestFingerprint);
-    }
-
-    private void handleSeedLockReject(CoopMessages.Message message) {
-        // Same state gate the request and ack handlers carry. Without it this was the one seed-lock
-        // type any connected peer could send before saying hello: a scanner or an old build speaking
-        // the protocol flipped a waiting host to REJECTED, earned it a doctor marker and a modal
-        // dialog about a session that never existed, and held the single lobby slot until its socket
-        // closed.
-        if (!sessionState.handshakeValidated()) {
-            CoopLog.warn(CoopNetPump.class, "Coop ignoring a SEED_LOCK_REJECT that arrived before a"
-                    + " validated handshake");
-            return;
-        }
-        String reason = CoopMessages.requiredPayloadString(message, "reason");
-        String correlationId = desyncCorrelationId();
-        // Reached by both roles (the guest rejects the host's request, the host rejects the guest's
-        // ack), and terminal only on the guest — same asymmetry as every other seed site.
-        sessionState.rejectHandshake(reason, service.role() == CoopConnectionRole.GUEST);
-        CoopLog.warn(CoopNetPump.class, "Coop seed lock rejected: " + reason);
-        // Both sides dump on a fingerprint reject so the two logs can be diffed entry-for-entry.
-        if (reason.contains("sectorFingerprint")) {
-            dumpCanonicalFingerprint("received seed-lock reject");
-        }
-        noteDesync(reason, coop.ui.CoopDesyncReason.Source.SEED_LOCK, correlationId);
-    }
+    private void handleSeedLockReject(CoopMessages.Message message) { handshakeFlow.handleSeedLockReject(message); }
 
     private void handleTimeSnapshot(CoopMessages.Message message) {
         if (service.role() != CoopConnectionRole.GUEST || !isGameplaySessionActive()) {
@@ -6255,7 +3589,7 @@ public class CoopNetPump implements EveryFrameScript {
             if (sector == null) {
                 return;
             }
-            if (role == CoopConnectionRole.GUEST && isGuestInteractionDialogOpen()) {
+            if (role == CoopConnectionRole.GUEST && isGuestAnyInteractionDialogOpen()) {
                 // Vanilla owns the clock while a dialog is up and pauses it anyway; forcing pause
                 // underneath one is what froze the guest's station dialog with no options.
                 return;
@@ -6269,7 +3603,11 @@ public class CoopNetPump implements EveryFrameScript {
             if (!coopHoldPaused) {
                 coopHoldPaused = true;
                 CoopLog.info(CoopNetPump.class, "Coop " + role
-                        + " holding the campaign paused: no gameplay session is active");
+                        + " holding the campaign paused: no gameplay session is active"
+                        + " connectionState=" + sessionState.connectionState()
+                        + " handshakeValidated=" + sessionState.handshakeValidated()
+                        + " lobbyReleased=" + sessionState.lobbyReleased()
+                        + " gameplaySessionActive=" + isGameplaySessionActive());
             }
         } catch (RuntimeException | LinkageError ex) {
             // No active sector yet (e.g. still on a menu); nothing to pause.
@@ -6361,6 +3699,47 @@ public class CoopNetPump implements EveryFrameScript {
         }
     }
 
+    /**
+     * The host-side contact watcher calls this before sending ENGAGE_GUEST. Pause immediately rather
+     * than waiting for the guest's screen-pause packet to make the network round trip: otherwise the
+     * campaign can keep advancing through the exact window in which vanilla may auto-resolve contact.
+     * The hold is later transferred to the observed guest screen or battle state, and has a 30 s
+     * timeout for a missing/unopenable guest dialog.
+     */
+    private boolean beginEncounterHandoffHold(long nowMillis) {
+        try {
+            SectorAPI sector = Global.getSector();
+            if (sector == null) {
+                CoopLog.warn(CoopNetPump.class,
+                        "Coop encounter handoff hold could not find a current sector; not advertising held clock");
+                return false;
+            }
+            boolean wasPaused = sector.isPaused();
+            boolean capturedExternalPause = pauseCoordinator.beginEncounterHandoffHold(wasPaused, nowMillis);
+            if (capturedExternalPause) {
+                // The pause was already visible in the engine but absent from the coordinator. Capture
+                // it before the temporary hold can make effectivePaused() true.
+                CoopLog.info(CoopNetPump.class,
+                        "Coop preserved a pre-existing external campaign pause during encounter handoff");
+            }
+            if (!wasPaused) {
+                sector.setPaused(true);
+            }
+            // Mark the pause as already applied so the normal edge detector does not misclassify this
+            // owned safety hold as a manual host pause and leave it latched after the hold transfers.
+            hostEffectivePauseApplied = true;
+            pauseCoordinator.setObservedPaused(true);
+            CoopLog.info(CoopNetPump.class,
+                    "Coop armed encounter handoff pause hold before ENGAGE_GUEST");
+            return true;
+        } catch (RuntimeException | LinkageError ex) {
+            pauseCoordinator.setEncounterHandoffHold(false, nowMillis);
+            CoopLog.warn(CoopNetPump.class,
+                    "Coop encounter handoff hold could not pause immediately; cleared the temporary hold", ex);
+            return false;
+        }
+    }
+
     private void syncHostSharedPause() {
         SectorAPI sector;
         try {
@@ -6372,7 +3751,30 @@ public class CoopNetPump implements EveryFrameScript {
             return;
         }
         try {
+            CoopSharedPauseCoordinator.EncounterHandoffRelease handoffRelease =
+                    pauseCoordinator.advanceEncounterHandoffHold(nowMillis(),
+                            CoopSharedPauseCoordinator.ENCOUNTER_HANDOFF_HOLD_TIMEOUT_MILLIS);
+            if (handoffRelease != CoopSharedPauseCoordinator.EncounterHandoffRelease.NONE) {
+                String message = "Coop encounter handoff pause hold released reason=" + handoffRelease;
+                if (handoffRelease == CoopSharedPauseCoordinator.EncounterHandoffRelease.TIMEOUT) {
+                    CoopLog.warn(CoopNetPump.class, message
+                            + "; no guest dialog/battle acknowledgement arrived within the safety window");
+                } else {
+                    CoopLog.info(CoopNetPump.class, message);
+                }
+            }
+            hostMarketUiClock.finishInput(sector);
             boolean observed = sector.isPaused();
+            boolean trading = coop.time.CoopMarketTradePolicy.isTrading(sector.getCampaignUI())
+                    || coop.time.CoopMarketTradePolicy.continuesWorldForCommission(sector.getCampaignUI());
+            boolean jumpUi = coop.time.CoopJumpUiPolicy.continuesWorld(sector.getCampaignUI());
+            boolean barAcknowledgement = coop.time.CoopMarketTradePolicy.continuesWorldAfterBarTask(sector.getCampaignUI());
+            boolean ownsUi = isVanillaBlockingScreenOpen(sector);
+            boolean denialCloseEdge = jumpInteractionHold.consumeDenialCloseEdge(sector);
+            boolean tradePauseEdge = ownsUi || hostHadBlockingUi || denialCloseEdge;
+            hostHadBlockingUi = ownsUi;
+            pauseCoordinator.setHostScreenPauseIntent(ownsUi && !trading && !jumpUi && !barAcknowledgement
+                    && !coop.time.CoopCoreUiPolicy.continuesWorld(sector.getCampaignUI()));
             // Phase 20 live QA (F2): the clock may still be paused by the pump's own no-session hold,
             // and that pause belongs to coop, not to the host player. Consumed here, on the first
             // active frame, because this is the only place that decides what the pause means.
@@ -6396,19 +3798,20 @@ public class CoopNetPump implements EveryFrameScript {
                 // there is nothing left to seed from; the host presses it again on a live world. The
                 // alternative -- seeding true -- is the F2 latch, and a session stuck paused with no
                 // player able to say why is far worse than a lost keystroke.
-                pauseCoordinator.setHostPauseIntent(
-                        observed && !releasedCoopHold && !coopHoldPaused);
+                if (!pauseCoordinator.encounterHandoffHold() && !tradePauseEdge) {
+                    pauseCoordinator.setHostPauseIntent(observed && !releasedCoopHold && !coopHoldPaused);
+                }
+                // When first activated in the middle of a held handoff, preserve the intent captured
+                // by beginEncounterHandoffHold() instead of overwriting it from our own safety pause.
                 hostSharedPauseInitialized = true;
-            } else if (observed != hostEffectivePauseApplied) {
+            } else if (observed != hostEffectivePauseApplied && !tradePauseEdge) {
                 // The clock changed without us setting it AND not via the pause key (that is consumed
                 // by CoopHostPauseInputListener and routed to onHostPauseKey). So this is vanilla
                 // auto-pause (combat/messages); treat it as the host's own pause intent.
                 pauseCoordinator.setHostPauseIntent(observed);
             }
             boolean effective = pauseCoordinator.effectivePaused();
-            if (observed != effective) {
-                sector.setPaused(effective);
-            }
+            hostMarketUiClock.applyWorldPause(sector, effective);
             hostEffectivePauseApplied = effective;
             // Record what the host clock now shows so the host pause key resolves against it.
             pauseCoordinator.setObservedPaused(effective);
@@ -6425,31 +3828,34 @@ public class CoopNetPump implements EveryFrameScript {
         try {
             SectorAPI sector = Global.getSector();
             CampaignUIAPI ui = sector == null ? null : sector.getCampaignUI();
-            boolean dialogOrMenu = ui != null && isBlockingDialogOrMenuOpen(ui);
+            boolean trading = coop.time.CoopMarketTradePolicy.isTrading(ui)
+                    || coop.time.CoopMarketTradePolicy.continuesWorldForCommission(ui);
+            boolean jumpUi = coop.time.CoopJumpUiPolicy.continuesWorld(ui);
+            boolean barAcknowledgement = coop.time.CoopMarketTradePolicy.continuesWorldAfterBarTask(ui);
+            boolean independentEncounter = ui != null && !ui.isShowingMenu()
+                    && ui.getCurrentCoreTab() == null
+                    && battleBridge.continuesWorldForGuestEncounter(ui.getCurrentInteractionDialog());
+            boolean dialogOrMenu = ui != null && isBlockingDialogOrMenuOpen(ui)
+                    && !trading && !jumpUi && !barAcknowledgement && !independentEncounter;
             boolean coreTab = ui != null && isCoreTabOpen(ui);
             if (!coreTab) {
-                // Phase 28 M2, the NEXT_SCREEN_TOGGLE boundary. No core tab is open, so a flip that
-                // arrived while one WAS open takes effect now - before the next open, and never
-                // underneath one. This is the whole of "a flip does not yank the pause out from
-                // under a screen the guest already has open".
-                //
-                // Core tabs only, not "nothing at all is open": the core tabs are the only thing
-                // this key governs. Waiting for an interaction dialog to close as well would park
-                // the boundary behind a docked-station conversation that can run for minutes, and
-                // that dialog pauses regardless of the option - so crossing the boundary underneath
-                // it changes nothing the player can see.
+                // Retain the legacy setting's stored/synchronized boundary and acknowledgement.
+                // Page pause is fixed by CoopCoreUiPolicy; this value no longer controls it.
                 optionsPolicy.advanceBoundary(coop.config.CoopOptionsRegistry.PAUSE_ON_GUEST_SCREENS);
             }
-            // The two hardwired intents are not negotiable: an interaction dialog pauses because the
-            // Phase 12 market model trades against open-time state (correctness, not comfort), and
-            // the in-game menu pauses because the player has left the game. Only the core tabs -
-            // map/fleet/character/refit/cargo/intel, all local-only views - are behind the policy.
+            // Ordinary market trading releases only its screen intent. Military/story dialogs and
+            // the game menu still hold the world. Native restock timers are deferred separately;
+            // the input ownership predicate remains unchanged so trading controls keep working.
             // The bridge lever rides the same level as a screen (Phase 30). Without it the verb only
             // flipped the coordinator's latch and this line recomputed it from the real UI on the
             // very next frame, so a scripted "pause" on the guest was a no-op that reported success.
-            boolean screenOpen = bridgePauseIntent || dialogOrMenu || (coreTab && optionsPolicy.appliedBool(
-                    coop.config.CoopOptionsRegistry.PAUSE_ON_GUEST_SCREENS));
-            if (pauseCoordinator.updateGuestScreenLevel(screenOpen)) {
+            boolean screenOpen = bridgePauseIntent || dialogOrMenu || (coreTab && !trading
+                    && !coop.time.CoopCoreUiPolicy.continuesWorld(ui));
+            String battleTarget = screenOpen && !bridgePauseIntent && ui != null && !ui.isShowingMenu() && !coreTab
+                    ? CoopBattleBridge.guestFleetInteractionTarget(ui.getCurrentInteractionDialog()) : "";
+            boolean targetChanged = !battleTarget.equals(guestScreenBattleTarget);
+            guestScreenBattleTarget = battleTarget;
+            if (pauseCoordinator.updateGuestScreenLevel(screenOpen) || screenOpen && targetChanged) {
                 sendPauseIntent(CoopMessages.PauseSource.SCREEN, screenOpen);
             }
         } catch (RuntimeException | LinkageError ex) {
@@ -6469,7 +3875,8 @@ public class CoopNetPump implements EveryFrameScript {
                 clockMillis.getAsLong(),
                 source,
                 paused,
-                pauseCoordinator.nextLocalSeq());
+                pauseCoordinator.nextLocalSeq(),
+                source == CoopMessages.PauseSource.SCREEN && paused ? guestScreenBattleTarget : "");
         service.send(message);
         log("outbound", message);
     }
@@ -6509,8 +3916,8 @@ public class CoopNetPump implements EveryFrameScript {
     }
 
     /**
-     * The half {@code coop.pauseOnGuestScreens} governs: the vanilla core tabs
-     * (map/fleet/character/refit/cargo/intel), all of them local-only views.
+     * Native core input ownership, independent of which pages pause the shared world.
+     * The legacy option boundary remains for stored/synchronized configuration compatibility.
      */
     private static boolean isCoreTabOpen(CampaignUIAPI ui) {
         return ui.getCurrentCoreTab() != null;
@@ -6533,26 +3940,51 @@ public class CoopNetPump implements EveryFrameScript {
     }
 
     private void applyPauseIntent(CoopMessages.Message message) {
+        if (service.role() != CoopConnectionRole.HOST || message == null) {
+            return;
+        }
+        // Pause is a world-wide effect, so an unknown TCP sender must not be allowed to create an
+        // arbitrary pause-holder row in CoopSharedPauseCoordinator. Resolve the sender through the
+        // same authenticated peer table used by per-peer lobby progress. The sender-less fallback in
+        // registeredHostPeerId is retained only for the original, one-peer compatibility protocol.
+        String playerId = lobbyAdmission.registeredHostPeerId(message);
+        if (playerId == null) {
+            CoopLog.warn(CoopNetPump.class, "Coop ignoring pause intent from an unregistered peer senderId="
+                    + message.senderId());
+            return;
+        }
+        coop.session.CoopPeerSessionRegistry.PeerSnapshot peer =
+                sessionState.peerRegistry().find(playerId).orElse(null);
+        if (peer == null || !peer.handshakeValidated() || peer.sessionId() == null
+                || !peer.sessionId().equals(sessionState.sessionId())) {
+            CoopLog.warn(CoopNetPump.class, "Coop ignoring pause intent before this peer's accepted handshake"
+                    + " playerId=" + playerId);
+            return;
+        }
         CoopMessages.Payload payload = CoopMessages.payload(message);
         CoopMessages.PauseSource source = CoopMessages.PauseSource.valueOf(
                 payload.requiredString("source"));
         boolean paused = Boolean.parseBoolean(payload.requiredString("paused"));
+        if (paused && source == CoopMessages.PauseSource.SCREEN
+                && !battleBridge.otherGuestEncounterOwner(payload.optionalString("battleTarget", ""), playerId).isEmpty())
+            paused = false;
         long intentSeq = payload.requiredLong("intentSeq");
         boolean applied = source == CoopMessages.PauseSource.SCREEN
-                ? pauseCoordinator.applyGuestScreenPauseIntent(paused, intentSeq)
-                : pauseCoordinator.applyGuestKeyPauseIntent(paused, intentSeq);
+                ? pauseCoordinator.applyGuestScreenPauseIntent(playerId, paused, intentSeq)
+                : pauseCoordinator.applyGuestKeyPauseIntent(playerId, paused, intentSeq);
         if (applied) {
-            CoopLog.info(CoopNetPump.class, "Coop guest pause intent applied source=" + source
-                    + " paused=" + paused + " intentSeq=" + intentSeq);
+            CoopLog.info(CoopNetPump.class, "Coop guest pause intent applied playerId=" + playerId
+                    + " source=" + source + " paused=" + paused + " intentSeq=" + intentSeq);
         }
     }
 
     private void resetSharedPauseState() {
+        guestScreenBattleTarget = "";
         if (pauseCoordinator.reconnectHold()) {
             // Phase 21 made this reachable with a hold standing: a peer that drops while the lobby is
             // still open opens a grace window AND parks the shared-pause machinery on the same frame.
             // The grace hold is the session's, not this frame's, and clearing it here would drop the
-            // world's only pause in the middle of a reconnect.
+            // world's only pause in the middle of a primaryRecovery.coordinator().
             return;
         }
         // The bridge lever belongs to the session it was pulled in; carrying it across the edge would
@@ -6568,6 +4000,7 @@ public class CoopNetPump implements EveryFrameScript {
         pauseCoordinator.reset();
         hostSharedPauseInitialized = false;
         hostEffectivePauseApplied = false;
+        hostHadBlockingUi = false;
     }
 
     private void maybeApplyTimeSnapshot() {
@@ -6577,14 +4010,13 @@ public class CoopNetPump implements EveryFrameScript {
             return;
         }
 
-        // While the guest has its own interaction dialog open, let vanilla own the local clock. A
-        // docked station dialog auto-pauses but briefly advances to process core-tab transitions
-        // (e.g. closing the Trade screen and repopulating "You decide to..." options). Coop forcing
-        // sector.setPaused(true) every time vanilla tries to advance froze that transition: the
-        // trade tab stayed open (getCurrentCoreTab()==CARGO) and the option list never came back.
-        // The host still freezes meanwhile because the guest's screen-pause INTENT keeps the host
-        // paused, so the two worlds don't drift; the guest re-syncs the moment the dialog closes.
-        if (isGuestInteractionDialogOpen()) {
+        // D11CA: native dialogs own their LOCAL pause/transition state, including ordinary
+        // markets. Trading may release the HOST world through its separate SCREEN intent;
+        // that is not permission to overwrite the trader's native UI clock every frame.
+        // Mirroring false here can clobber the paused phase required to return from a core
+        // tab, just as mirroring true can clobber its brief advancing phase. Keep receiving
+        // snapshots; resume the normal mirror and fresh reconciliation once the dialog closes.
+        if (isGuestAnyInteractionDialogOpen()) {
             return;
         }
 
@@ -6629,11 +4061,15 @@ public class CoopNetPump implements EveryFrameScript {
         if (!active || service.role() != CoopConnectionRole.GUEST) {
             return;
         }
-        boolean dialogOpen = isGuestInteractionDialogOpen();
-        if (clockReconcilerDialogWasOpen && !dialogOpen) {
+        boolean dialogOpen = isGuestAnyInteractionDialogOpen();
+        if (clockReconcilerDialogWasOpen != dialogOpen) {
             clockReconciler.clearSamples();
         }
         clockReconcilerDialogWasOpen = dialogOpen;
+        // D11CA: no old slew target may write through native market/core-UI transitions.
+        if (dialogOpen) {
+            return;
+        }
         try {
             clockReconciler.tick(amount, isSectorPausedForStream());
         } catch (RuntimeException | LinkageError ex) {
@@ -6641,17 +4077,12 @@ public class CoopNetPump implements EveryFrameScript {
         }
     }
 
-    private boolean isGuestInteractionDialogOpen() {
+    private boolean isGuestAnyInteractionDialogOpen() {
         try {
-            SectorAPI sector = Global.getSector();
-            if (sector == null) {
-                return false;
-            }
-            CampaignUIAPI ui = sector.getCampaignUI();
-            return ui != null && ui.getCurrentInteractionDialog() != null;
-        } catch (RuntimeException | LinkageError ex) {
-            return false;
-        }
+            var sector = Global.getSector();
+            return sector != null && sector.getCampaignUI() != null
+                    && sector.getCampaignUI().getCurrentInteractionDialog() != null;
+        } catch (RuntimeException | LinkageError ex) { return false; }
     }
 
     private void maybeSendTimeSnapshot() {
@@ -6708,11 +4139,15 @@ public class CoopNetPump implements EveryFrameScript {
         // One clock read for the whole pass: the mirrors rate-limit their engine call against it (the
         // noEngaging fader lasts ~1 s, so refreshing it every frame per mirror was pure allocation).
         long now = clockMillis.getAsLong();
-        fleetMirror.assertEngagementShield(now);
-        // Phase 14b: the remote player's sensor identity has to be re-pinned every frame — the engine
-        // rewrites sensor strength from the roster each frame and local terrain re-applies its own
-        // detectability mods each frame. See CoopSensorSync.
-        fleetMirror.assertSensorState();
+        // All accepted remote player mirrors are protected, not only the V1 primary guest mirror.
+        // If no row has been created yet, preserve the old no-session test/transition behaviour.
+        playerFleetMirrorRegistry.assertEngagementShields(now);
+        playerFleetMirrorRegistry.assertSensorStates();
+        if (!playerFleetMirrorRegistry.containsMirror(fleetMirror)) {
+            fleetMirror.assertEngagementShield(now);
+            // Phase 14b: the remote player's sensor identity has to be re-pinned every frame.
+            fleetMirror.assertSensorState();
+        }
         if (npcFleetRegistry.size() == 0) {
             // Host (or a guest before the first NPC_FLEET_SET): nothing to shield, so skip the sector
             // read entirely rather than paying for it every frame.
@@ -6786,17 +4221,23 @@ public class CoopNetPump implements EveryFrameScript {
             // matched against ticks from a different fleet entirely. A resume re-sends FLEET_ROSTER
             // on its own, so resetting these on every link drop costs nothing extra.
             lastSentRosterHash = "";
+            pendingHostRosterRecipients.clear();
             rosterCache.reset();
+            playerFleetMirrorRegistry.resetRosters();
             nextRosterRequestAtMillis = 0L;
             // The mirror itself is disposed only on a real session end (b2c1988's sessionHeld rule),
             // not on a drop inside a reconnect grace window. Live evidence 2026-09-19: the partner's
             // player mirror was disposed on every blip alongside the NPC mirrors that fix already
             // covers, so the host's CoopGuestPresence logged "released (no guest mirror)" and every
             // vanilla disposable-fleet manager despawned the guest's fleets, which respawned under new
-            // ids on resume. reconnect.end() and a SESSION_LEAVE both still run this dispose, because
-            // reconnect.active() is false by then while shouldStreamFleet() still is too.
-            if (fleetMirror.hasMirrorFleet() && !reconnect.active()) {
-                fleetMirror.dispose();
+            // ids on resume. primaryRecovery.coordinator().end() and a SESSION_LEAVE both still run this dispose, because
+            // primaryRecovery.coordinator().active() is false by then while shouldStreamFleet() still is too.
+            if (!primaryRecovery.coordinator().active()) {
+                boolean primaryWasRegistered = playerFleetMirrorRegistry.containsMirror(fleetMirror);
+                playerFleetMirrorRegistry.disposeAll();
+                if (!primaryWasRegistered && fleetMirror.hasMirrorFleet()) {
+                    fleetMirror.dispose();
+                }
             }
         }
     }
@@ -6844,8 +4285,28 @@ public class CoopNetPump implements EveryFrameScript {
      * @return true when a roster went out (test seam)
      */
     boolean maybeSendFleetRoster(CoopFleetSnapshot snapshot) {
-        if (snapshot == null || snapshot.fleetHash16().equals(lastSentRosterHash)) {
+        if (snapshot == null) {
             return false;
+        }
+        boolean targetedSent = false;
+        if (service.role() == CoopConnectionRole.HOST && !pendingHostRosterRecipients.isEmpty()) {
+            for (String recipient : java.util.List.copyOf(pendingHostRosterRecipients)) {
+                if (!isReadyRosterRecipient(recipient)) {
+                    pendingHostRosterRecipients.remove(recipient);
+                    continue;
+                }
+                CoopMessages.Message response = CoopMessages.fleetRoster(sessionState.sessionId(),
+                        service.nextSeq(), clockMillis.getAsLong(),
+                        coop.fleet.CoopFleetRoster.of(snapshot).encode());
+                if (service.sendToPeerIfConnected(recipient, response)) {
+                    pendingHostRosterRecipients.remove(recipient);
+                    targetedSent = true;
+                    log("outbound", response);
+                }
+            }
+        }
+        if (snapshot.fleetHash16().equals(lastSentRosterHash)) {
+            return targetedSent;
         }
         CoopMessages.Message roster = CoopMessages.fleetRoster(sessionState.sessionId(),
                 service.nextSeq(), clockMillis.getAsLong(),
@@ -6858,7 +4319,7 @@ public class CoopNetPump implements EveryFrameScript {
         return true;
     }
 
-    /** Host or guest: the peer's roster, cached until its hash changes. */
+    /** Host or guest: the authenticated sender's roster, cached in that player's independent row. */
     private void handleFleetRoster(CoopMessages.Message message) {
         if (!isGameplaySessionActive()) {
             return;
@@ -6870,12 +4331,125 @@ public class CoopNetPump implements EveryFrameScript {
             CoopLog.warn(CoopNetPump.class, "Failed to decode coop FLEET_ROSTER", ex);
             return;
         }
-        if (!roster.playerId().equals(sessionState.remotePlayerId())) {
+        String playerId = roster.playerId();
+        if (!isAuthorizedFleetRosterSender(message, playerId)) {
+            CoopLog.warn(CoopNetPump.class, "Coop dropped FLEET_ROSTER whose body identity did not match"
+                    + " the authenticated sender (bodyPlayerId=" + playerId
+                    + ", senderId=" + message.senderId() + ")");
             return;
         }
-        rosterCache.accept(roster);
-        CoopLog.info(CoopNetPump.class, "Coop cached FLEET_ROSTER from " + roster.playerId()
+        String playerName = roster.username();
+        CoopFleetMirror preferredMirror = null;
+        coop.fleet.CoopRosterCache preferredCache = null;
+        coop.fleet.CoopMotionTimeline preferredTimeline = null;
+        if (playerId.equals(sessionState.remotePlayerId())) {
+            // Reuse the existing V1 objects for the current partner: this keeps combat hooks, HUD
+            // probes and the shipped one-guest behaviour tied to the same mirror instance.
+            preferredMirror = fleetMirror;
+            preferredCache = rosterCache;
+            preferredTimeline = motionTimeline;
+        }
+        if (!playerFleetMirrorRegistry.acceptRoster(playerId, playerName, roster,
+                preferredMirror, preferredCache, preferredTimeline)) {
+            CoopLog.warn(CoopNetPump.class, "Coop refused player fleet roster because the mirror registry"
+                    + " is full or its sender identity is inconsistent: " + playerId);
+            return;
+        }
+        CoopLog.info(CoopNetPump.class, "Coop cached FLEET_ROSTER from " + playerId
                 + " ships=" + roster.members().size() + " fleetHash16=" + roster.fleetHash16());
+        if (service.role() == CoopConnectionRole.HOST) {
+            // Existing guests need this player's roster, and this player needs the rosters already
+            // cached from existing guests. Do both at the roster edge: waiting for a mismatch request
+            // is insufficient because a motion tick without a roster is intentionally dropped.
+            relayPlayerFleetRoster(playerId, roster.encode());
+            sendKnownPlayerRostersTo(playerId);
+        }
+    }
+
+    /** Sends a validated guest roster to every other accepted guest, without the broadcast fallback. */
+    private void relayPlayerFleetRoster(String sourcePlayerId, String encodedRoster) {
+        if (service.role() != CoopConnectionRole.HOST || !isGameplaySessionActive()) {
+            return;
+        }
+        long now = clockMillis.getAsLong();
+        for (coop.session.CoopPeerSessionRegistry.PeerSnapshot target : sessionState.peerRegistry().snapshot()) {
+            if (target.playerId().equals(sourcePlayerId)
+                    || target.status() != coop.session.CoopPeerSessionRegistry.Status.CONNECTED
+                    || !target.handshakeValidated() || !target.seedLocked()) {
+                continue;
+            }
+            CoopMessages.Message relay = CoopMessages.fleetRoster(sessionState.sessionId(),
+                    service.nextSeq(), now, encodedRoster);
+            service.sendToPeerIfConnected(target.playerId(), relay);
+        }
+    }
+
+    /** Supplies already-cached guest rosters to a newly ready peer or to a peer requesting a re-send. */
+    private void sendKnownPlayerRostersTo(String recipientPlayerId) {
+        if (service.role() != CoopConnectionRole.HOST || !isGameplaySessionActive()
+                || !isReadyRosterRecipient(recipientPlayerId)) {
+            return;
+        }
+        // A new peer needs the unchanged host roster, but must not invalidate every peer's cache.
+        pendingHostRosterRecipients.add(recipientPlayerId);
+        for (String sourcePlayerId : playerFleetMirrorRegistry.playerIds()) {
+            if (sourcePlayerId.equals(recipientPlayerId) || !isReadyRosterRecipient(sourcePlayerId)) {
+                continue;
+            }
+            coop.fleet.CoopRosterCache cache = playerFleetMirrorRegistry.rosterCacheFor(sourcePlayerId);
+            coop.fleet.CoopFleetRoster roster = cache == null ? null : cache.current();
+            if (roster == null) {
+                continue;
+            }
+            CoopMessages.Message relay = CoopMessages.fleetRoster(sessionState.sessionId(),
+                    service.nextSeq(), clockMillis.getAsLong(), roster.encode());
+            service.sendToPeerIfConnected(recipientPlayerId, relay);
+        }
+    }
+
+    private boolean isReadyRosterRecipient(String playerId) {
+        if (playerId == null || sessionState.sessionId() == null) return false;
+        return sessionState.peerRegistry().find(playerId)
+                .filter(peer -> peer.status() == coop.session.CoopPeerSessionRegistry.Status.CONNECTED
+                        && peer.handshakeValidated() && peer.seedLocked()
+                        && sessionState.sessionId().equals(peer.sessionId()))
+                .isPresent();
+    }
+
+    /** Guest-side fleet messages may come only from the connected host in this campaign. */
+    private boolean isCurrentFleetHost(CoopMessages.Message message) {
+        if (message == null || service.role() != CoopConnectionRole.GUEST
+                || !isGameplaySessionActive() || sessionState.sessionId() == null
+                || !sessionState.sessionId().equals(message.sessionId())) return false;
+        String hostId = sessionState.remotePlayerId();
+        String senderId = message.senderId();
+        return hostId != null && (senderId == null || senderId.isEmpty() || hostId.equals(senderId));
+    }
+
+    /** Only accept a roster under the full identity proven by the TCP connection. */
+    private boolean isAuthorizedFleetRosterSender(CoopMessages.Message message, String rosterPlayerId) {
+        if (rosterPlayerId == null || rosterPlayerId.trim().isEmpty()) {
+            return false;
+        }
+        String senderId = message == null ? null : message.senderId();
+        if (service.role() == CoopConnectionRole.GUEST) {
+            String expectedHost = sessionState.remotePlayerId();
+            if (!isCurrentFleetHost(message)) {
+                return false;
+            }
+            // Compatibility: a legacy unstamped roster may only describe the connected host. A
+            // relayed guest roster must be explicitly host-stamped by the transport identity binder.
+            if (rosterPlayerId.equals(expectedHost)) {
+                return true;
+            }
+            return expectedHost.equals(senderId)
+                    && !rosterPlayerId.equals(sessionState.localPlayerId());
+        }
+        if (service.role() == CoopConnectionRole.HOST) {
+            String authenticatedId = authenticatedGameplayPeerId(message);
+            return authenticatedId != null && authenticatedId.equals(rosterPlayerId);
+        }
+        return false;
     }
 
     /**
@@ -6988,7 +4562,8 @@ public class CoopNetPump implements EveryFrameScript {
      * (5 s of ticks naming a roster it does not have); this turns the detection into a repair.
      */
     private void maybeRequestFleetRoster() {
-        if (!isGameplaySessionActive() || !rosterCache.mismatchLogged()) {
+        if (!isGameplaySessionActive()
+                || (!rosterCache.mismatchLogged() && !playerFleetMirrorRegistry.anyRosterMismatchLogged())) {
             return;
         }
         long now = clockMillis.getAsLong();
@@ -6998,23 +4573,35 @@ public class CoopNetPump implements EveryFrameScript {
         nextRosterRequestAtMillis = now + ROSTER_REQUEST_INTERVAL_MILLIS;
         CoopMessages.Message request = CoopMessages.fleetRosterRequest(
                 sessionState.sessionId(), service.nextSeq(), now);
-        service.send(request);
+        if (service.role() == CoopConnectionRole.HOST) {
+            for (coop.session.CoopPeerSessionRegistry.PeerSnapshot peer : sessionState.peerRegistry().snapshot()) {
+                coop.fleet.CoopRosterCache cache = playerFleetMirrorRegistry.rosterCacheFor(peer.playerId());
+                boolean mismatch = cache != null && cache.mismatchLogged();
+                if (peer.playerId().equals(sessionState.remotePlayerId())) mismatch |= rosterCache.mismatchLogged();
+                if (mismatch && isReadyRosterRecipient(peer.playerId())) {
+                    service.sendToPeerIfConnected(peer.playerId(), request);
+                }
+            }
+        } else {
+            service.send(request);
+        }
         log("outbound", request);
         CoopLog.info(CoopNetPump.class, "Coop asked the partner to re-send its FLEET_ROSTER;"
                 + " the local cache has been holding a stale roster");
     }
 
-    /**
-     * Peer: re-send the roster. Clearing the hash is the whole implementation - the ordinary send
-     * path fires on the next fleet tick because it compares against this field.
-     */
+    /** Authenticate the requester before scheduling a roster repair under its own identity. */
     private void handleFleetRosterRequest(CoopMessages.Message message) {
         if (!isGameplaySessionActive()) {
             return;
         }
-        CoopLog.info(CoopNetPump.class, "Coop partner asked for a FLEET_ROSTER re-send;"
-                + " forcing it on the next fleet tick");
-        lastSentRosterHash = "";
+        if (service.role() == CoopConnectionRole.HOST) {
+            String recipient = authenticatedGameplayPeerId(message);
+            if (recipient == null) return;
+            sendKnownPlayerRostersTo(recipient);
+        } else if (isCurrentFleetHost(message)) {
+            lastSentRosterHash = "";
+        }
     }
 
     /** Partner: banner the wipe, since the only other cue is the mirror teleporting across the sector. */
@@ -7028,13 +4615,11 @@ public class CoopNetPump implements EveryFrameScript {
             String destination = payload.requiredString("destinationName");
             String name = playerId.equals(sessionState.remotePlayerId()) ? sessionState.remoteName() : null;
             if (name == null || name.isEmpty()) {
-                name = "Remote player";
+                name = "远端玩家";
             }
-            // ASCII only: no vanilla string in data/strings uses an em dash, so the campaign font is
-            // not guaranteed to have the glyph and a missing one renders as a box.
             String banner = destination.isEmpty()
-                    ? name + "'s fleet was destroyed - respawned elsewhere in the sector"
-                    : name + "'s fleet was destroyed - respawned at " + destination;
+                    ? name + "的舰队已被摧毁，并在星区其他位置重建。"
+                    : name + "的舰队已被摧毁，并在“" + destination + "”重建。";
             CoopLog.info(CoopNetPump.class, "Coop " + banner);
             SectorAPI sector = sectorOrNull();
             CampaignUIAPI ui = sector == null ? null : sector.getCampaignUI();
@@ -7085,25 +4670,44 @@ public class CoopNetPump implements EveryFrameScript {
         }
     }
 
-    /** Host: hold the guest's latest state for the next {@code beforeGameSave()}. */
+    /** Host: hold a sender-bound guest snapshot for the next {@code beforeGameSave()}. */
     private void handleGuestSnapshot(CoopMessages.Message message) {
         if (service.role() != CoopConnectionRole.HOST || !isGameplaySessionActive()) {
             return;
         }
         try {
+            String senderId = lobbyAdmission.registeredHostPeerId(message);
+            if (senderId == null) {
+                CoopLog.warn(CoopNetPump.class,
+                        "Coop rejected GUEST_SNAPSHOT from an unregistered/disconnected peer");
+                return;
+            }
+            coop.session.CoopPeerSessionRegistry.PeerSnapshot peer =
+                    sessionState.peerRegistry().find(senderId).orElse(null);
+            if (peer == null || peer.status() != coop.session.CoopPeerSessionRegistry.Status.CONNECTED
+                    || !peer.handshakeValidated() || !peer.seedLocked()) {
+                CoopLog.warn(CoopNetPump.class, "Coop rejected GUEST_SNAPSHOT before peer seed-lock: "
+                        + senderId);
+                return;
+            }
             CoopGuestSnapshot snapshot = CoopGuestSnapshot.decodeBody(
                     CoopMessages.requiredPayloadString(message, "body"));
-            CoopGuestSnapshotStore.publish(snapshot);
-            // Phase 21 red-team item 12: the stats page's net-worth column is credits, and this is the
-            // only place the guest's credits ever reach the host. Sampled from the snapshot cadence
-            // rather than from the 1 Hz host sample, which has nothing to read them from.
-            String guestId = sessionState.remotePlayerId();
-            if (guestId != null && !guestId.isEmpty()) {
-                sessionStats().noteNetWorth(guestId, (long) snapshot.getCredits());
+            if (!sessionState.sessionId().equals(snapshot.getSessionId())) {
+                CoopLog.warn(CoopNetPump.class, "Coop rejected GUEST_SNAPSHOT from " + senderId
+                        + " because snapshot session does not match the active session");
+                return;
             }
+            if (!senderId.equals(snapshot.getPlayerId())) {
+                CoopLog.warn(CoopNetPump.class, "Coop rejected GUEST_SNAPSHOT identity mismatch: sender="
+                        + senderId + " bodyPlayerId=" + snapshot.getPlayerId());
+                return;
+            }
+            CoopGuestSnapshotStore.publish(senderId, snapshot);
+            // Credits belong to the authenticated sender, not the singleton compatibility guest.
+            statistics.sessionStats().noteNetWorth(senderId, (long) snapshot.getCredits());
             if (CoopDebug.diagnosticsEnabled()) {
                 CoopLog.info(CoopNetPump.class,
-                        "Coop guest snapshot received: " + snapshot.summary());
+                        "Coop guest snapshot received from " + senderId + ": " + snapshot.summary());
             }
         } catch (RuntimeException ex) {
             CoopLog.warn(CoopNetPump.class, "Failed to apply GUEST_SNAPSHOT", ex);
@@ -7203,21 +4807,19 @@ public class CoopNetPump implements EveryFrameScript {
                 CoopLog.info(CoopNetPump.class, "Coop save checkpoint " + checkpointId
                         + " is parked on the guest behind an open screen (" + waited
                         + " ms so far); it runs when the screen closes");
-                postFeed(FEED_SAVE_DEFERRED, now, "Co-op: " + name + " has a screen open; their save"
-                        + " will run when it closes.", FEED_WARN_COLOR);
+                postFeed(FEED_SAVE_DEFERRED, now, "联机：" + name + " 当前打开了会阻塞保存的界面，关闭界面后将继续保存。", FEED_WARN_COLOR);
             }
             case CoopMessages.CHECKPOINT_RESULT_SAVED -> {
                 CoopLog.info(CoopNetPump.class, "Coop save checkpoint " + checkpointId
                         + " finally saved on the guest after " + waited + " ms behind a screen");
-                postFeed(FEED_SAVE_CAUGHT_UP, now, "Co-op: " + name + "'s save caught up.",
+                postFeed(FEED_SAVE_CAUGHT_UP, now, "联机：" + name + " 的存档已完成补存。",
                         FEED_GOOD_COLOR);
             }
             case CoopMessages.CHECKPOINT_RESULT_ABANDONED -> {
                 CoopLog.warn(CoopNetPump.class, "Coop save checkpoint " + checkpointId
                         + " was never saved on the guest: a screen stayed open for " + waited
                         + " ms. The two saves are out of step until the next host save.");
-                postFeed(FEED_SAVE_ABANDONED, now, "Co-op: " + name + " never saved for checkpoint "
-                        + checkpointId + "; the two saves are out of step.", FEED_WARN_COLOR);
+                postFeed(FEED_SAVE_ABANDONED, now, "联机：" + name + " 未能完成第 " + checkpointId + " 次存档检查点，双方存档可能不同步。", FEED_WARN_COLOR);
             }
             default -> CoopLog.warn(CoopNetPump.class, "Coop ignoring SAVE_CHECKPOINT_RESULT with an"
                     + " unknown outcome '" + outcome + "' for checkpoint " + checkpointId);
@@ -7270,7 +4872,7 @@ public class CoopNetPump implements EveryFrameScript {
     }
 
     /**
-     * Tells the partner this player is leaving on purpose, written and flushed on the calling
+     * Tells the partner this campaign session is ending, written and flushed on the calling
      * thread. Public because {@code CoopModPlugin.onGameLoad} is the other producer: the watchdog
      * catches a quit to the title screen, {@code onGameLoad} catches loading a different save, and
      * whichever notices first is the only one that speaks.
@@ -7303,166 +4905,170 @@ public class CoopNetPump implements EveryFrameScript {
             CoopLog.info(CoopNetPump.class, "Coop told the partner this player is leaving ("
                     + reason + "); no reconnect grace is owed on the far side");
         } catch (RuntimeException | LinkageError ex) {
-            CoopLog.warn(CoopNetPump.class, "Coop could not announce a deliberate departure", ex);
+            CoopLog.warn(CoopNetPump.class, "Coop could not announce that the session was ending", ex);
         }
     }
 
     /**
-     * Peer: it left on purpose. Ends the session now, with an explanation, instead of letting the
-     * silence run into a link-death verdict and then a full grace window held for somebody who is
-     * standing at their title screen.
+     * An authenticated leave notice ends the session immediately. A JVM shutdown notice only
+     * confirms that the game process is exiting.
      *
      * <p>Two shapes, one outcome. If a grace window is already open — the pre-drop case, where the
      * leave was written just before the socket died and is read on the frame after the window opened
      * — {@link CoopReconnectCoordinator#end} runs the whole teardown through the listener, dialog
      * included. Otherwise the socket is still up and there is no window to close, so the same
-     * teardown runs here: {@link #endSessionAfterDrop()} (which is where the unacknowledged-reliable
+     * teardown runs here: {@code primaryRecovery.endSessionAfterDrop()} (which is where the unacknowledged-reliable
      * drain and the credit refunds live) and then the dialog.
      */
+    /**
+     * Cleans up only a non-primary guest after its authenticated {@code SESSION_LEAVE}.
+     *
+     * <p>The shared V1 reconnect coordinator is intentionally not involved here: its ids, timers,
+     * expected datagram token and global campaign state still represent the primary peer. Removing a
+     * secondary player must not clear any of those or dispose the other players' mirrors. This path
+     * is implemented ahead of increasing the runtime cap; the global disconnect detector still needs
+     * a per-peer generation/lifecycle migration before more than one live peer may be enabled.
+     */
+    private void handleSecondaryPeerLeave(CoopMessages.Message message, String peerId) {
+        coop.session.CoopPeerSessionRegistry.PeerSnapshot snapshot =
+                sessionState.peerRegistry().find(peerId).orElse(null);
+        String displayName = snapshot == null ? peerId : snapshot.name();
+        String reason = CoopMessages.parseSessionLeaveReason(message);
+        long now = clockMillis.getAsLong();
+
+        // A membership change before the lobby is released invalidates the group's previous ready
+        // decision. Remove the departing row first, then reset only the remaining guests' ready flags.
+        boolean rosterChanged = lobbyFlow.removeDepartedPeer(peerId, displayName, now);
+
+        peerLifecycle.registry().remove(peerId);
+        pauseCoordinator.removeGuestIntent(peerId);
+        lobbyFlow.removeReportedProgress(peerId);
+        boolean mirrorRemoved = playerFleetMirrorRegistry.removePeer(peerId);
+        releasePeerInteractions(peerId);
+        boolean stateRemoved = sessionState.removePeer(peerId);
+        boolean connectionRemoved = service.removePeerConnection(peerId, "SESSION_LEAVE: " + reason);
+
+        CoopLog.info(CoopNetPump.class, "Coop removed secondary player " + peerId
+                + " (" + displayName + ") after SESSION_LEAVE"
+                + "; sessionState=" + stateRemoved
+                + " roster=" + rosterChanged
+                + " fleetMirror=" + mirrorRemoved
+                + " connection=" + connectionRemoved);
+
+        // No session token reset, reconnect grace or desync dialog belongs to a secondary departure.
+        postFeed(FEED_PARTNER_LEFT, now, "联机：" + displayName + " 已离开共享会话。",
+                FEED_WARN_COLOR);
+    }
+
     private void handleSessionLeave(CoopMessages.Message message) {
+        // Once multi-guest capacity is enabled, a clean leave from a non-primary guest must only
+        // remove that guest. The original V1 disconnect/reconnect path below is deliberately retained
+        // for the primary peer and for guest-side receipt of the host's leave.
+        if (service.role() == CoopConnectionRole.HOST
+                && message.senderId() != null && !message.senderId().trim().isEmpty()) {
+            String peerId = lobbyAdmission.registeredHostPeerId(message);
+            if (peerId == null) {
+                // SESSION_LEAVE is connection-scoped and may omit a session id on shutdown, but an
+                // explicit unknown sender must never inherit the primary peer's authority to end the
+                // shared campaign.
+                CoopLog.warn(CoopNetPump.class, "Coop ignoring SESSION_LEAVE from an unregistered"
+                        + " peer senderId=" + message.senderId());
+                return;
+            }
+            String primaryId = sessionState.remotePlayerId();
+            if (sessionState.independentGuestRecovery() || primaryId == null || !peerId.equals(primaryId)) {
+                handleSecondaryPeerLeave(message, peerId);
+                return;
+            }
+        }
         if (!isGameplaySessionActive()) {
             return;
         }
         String reason = CoopMessages.parseSessionLeaveReason(message);
         String name = remoteDisplayName();
         long now = clockMillis.getAsLong();
-        CoopLog.warn(CoopNetPump.class, "Coop partner left the game on purpose (" + reason
-                + ") as " + service.role() + "; ending the session now rather than holding the world"
-                + " for a reconnect that is not coming");
-        postFeed(FEED_PARTNER_LEFT, now, "Co-op: " + name + " left the game.", FEED_WARN_COLOR);
+        CoopLog.warn(CoopNetPump.class, "Coop received a partner session leave (" + reason
+                + ") as " + service.role() + "; closing the shared session");
+        String departure = CoopMessages.LEAVE_REASON_EXIT.equals(reason)
+                ? " 的游戏进程已结束。" : " 已退出游戏。";
+        postFeed(FEED_PARTNER_LEFT, now, "联机：" + name + departure, FEED_WARN_COLOR);
         // Refuse the grace for the drop edge that follows this frame: the socket is about to close
         // behind the partner's process, and without this the ordinary edge would open a window.
-        partnerLeftDeliberately = true;
-        if (reconnect.active()) {
+        primaryRecovery.noteDeliberateLeave();
+        if (primaryRecovery.coordinator().active()) {
             // The listener runs releaseReconnectHold, endSessionAfterDrop and the dialog.
-            reconnect.end(CoopReconnectCoordinator.REASON_PARTNER_LEFT);
+            primaryRecovery.coordinator().end(CoopReconnectCoordinator.REASON_PARTNER_LEFT);
             return;
         }
         String correlationId = desyncCorrelationId();
         // Read before endSessionAfterDrop, exactly as ReconnectListener.onEnded does: that call
         // rewinds the session record and the correlation id goes with it.
-        peerDroppedAfterLiveSession = false;
+        primaryRecovery.clearDroppedFlag();
         service.setExpectedSessionToken(null);
-        endSessionAfterDrop();
+        primaryRecovery.endSessionAfterDrop();
         noteDesync(CoopReconnectCoordinator.REASON_PARTNER_LEFT,
                 coop.ui.CoopDesyncReason.Source.SESSION_RESUME, correlationId);
     }
 
+    private void drainCombatDatagrams() {
+        datagramInbox.drainCombat();
+    }
+
+    private void receiveCombatInputs(String playerId, CoopMessages.Datagram datagram) {
+        // Only the host turns authenticated guest input into local engine commands.
+        if (service.role() != CoopConnectionRole.HOST) return;
+        long receivedAt = Math.max(0L, clockMillis.getAsLong());
+        for (CoopMessages.DatagramSection section : datagram.sections()) {
+            CoopCombatInputCommand command = CoopCombatInputCommand.decodeBody(section.body());
+            battleBridge.enqueueCombatInput(playerId, command, receivedAt);
+        }
+    }
+
+    private void receiveCombatAuthorityChunks(String playerId, CoopMessages.Datagram datagram) {
+        // Reassemble host snapshots only on the guest, under the already authenticated identity.
+        if (service.role() != CoopConnectionRole.GUEST) return;
+        long receivedAt = Math.max(0L, clockMillis.getAsLong());
+        for (CoopMessages.DatagramSection section : datagram.sections()) {
+            battleBridge.enqueueAuthorityFrameChunk(playerId, section.body(), section.chunk(),
+                    section.epoch(), receivedAt);
+        }
+    }
+
     private void drainFleetDatagrams() {
-        String raw;
-        while ((raw = service.pollDatagram()) != null) {
-            ingestStateDatagram(raw);
-        }
+        datagramInbox.drainCampaign();
     }
 
-    /**
-     * The one apply path for a composed state datagram, whichever transport delivered it: UDP from
-     * {@link #drainFleetDatagrams}, or a {@code STATE_DATAGRAM} TCP message while the Phase 20.1
-     * fallback is on. Sharing it is the point — a fallback with its own parse/filter/apply code is a
-     * second set of semantics that only runs on broken networks, i.e. the one place nobody tests.
-     */
-    private void ingestStateDatagram(String raw) {
-        try {
-            CoopMessages.Datagram datagram = CoopMessages.parseDatagram(raw);
-            // Wiretap before the session filter and the watermark: a datagram this side decoded
-            // but then discarded is exactly what a desync investigation wants to see. Dormant
-            // unless -Dcoop.debug.wiretap=true / $coopWiretap.
-            wiretap.recordReceive(raw, datagram);
-            if (!sessionMatches(datagram.token())) {
-                return;
-            }
-            // Red-team A6/A9: the sender check moved up here from applyFleetSnapshotSection, and it
-            // now covers every datagram type rather than only FLEET_SNAPSHOT. Everything below this
-            // line stores state under the senderId - CoopDatagramWatermark's per-stream table and
-            // CoopLinkQuality's per-sender loss estimate both key on it - so running the check
-            // afterwards let anyone who knew the session token grow two unbounded maps under keys of
-            // their choosing, and corrupt the real peer's loss figures on the way past.
-            if (!isRemoteSender(datagram.senderId())) {
-                noteSenderMismatch(datagram.senderId());
-                return;
-            }
-            // The LAST section carries this datagram's own epoch; the earlier one is the redundant
-            // copy of the previous send. Counting distinct last-epochs against their span is the raw
-            // loss estimate (see CoopLinkQuality).
-            if (!datagram.sections().isEmpty()) {
-                linkQuality.noteInboundDatagram(datagram.senderId(),
-                        datagram.sections().get(datagram.sections().size() - 1).epoch(),
-                        clockMillis.getAsLong());
-            }
-            // Decode BEFORE the watermark filter (Phase 20 M4): an NPC_FLEET_MOTION delta section is
-            // coded against the section physically before it in this same datagram, so section 2 only
-            // decodes if section 1 was decoded too — even when section 1 was already applied and the
-            // watermark is about to drop it.
-            List<List<CoopNpcFleetMotion>> motionSections =
-                    datagram.type() == CoopMessages.Type.NPC_FLEET_MOTION
-                            ? CoopNpcFleetMotion.decodeDatagram(sectionBodies(datagram))
-                            : null;
-            // Sections at or below the (senderId, type) epoch watermark are dropped here: a reordered
-            // datagram applies nothing, a redundant section that already arrived applies nothing,
-            // and a redundant section covering a lost packet applies normally (oldest first). Chunks
-            // of one tick share an epoch and are accepted once each.
-            boolean[] fresh = datagramWatermark.acceptedMask(datagram);
-            // Phase 29 M2 jitter sample: one per FLEET_SNAPSHOT datagram whose own (last) section is
-            // new. The redundant earlier section is the previous send arriving a second time and
-            // would double-count every interval; a whole datagram that is pure duplicate contributes
-            // nothing, which is what makes the spacing a measurement of the path.
-            if (datagram.type() == CoopMessages.Type.FLEET_SNAPSHOT
-                    && fresh.length > 0 && fresh[fresh.length - 1]) {
-                linkQuality.noteStateSampleArrival(clockMillis.getAsLong());
-            }
-            for (int i = 0; i < fresh.length; i++) {
-                if (!fresh[i]) {
-                    continue;
-                }
-                CoopMessages.DatagramSection section = datagram.sections().get(i);
-                switch (datagram.type()) {
-                    case FLEET_SNAPSHOT -> applyFleetSnapshotSection(datagram.senderId(), section);
-                    case NPC_FLEET_MOTION -> handleNpcFleetMotion(section, motionSections.get(i));
-                    default -> { /* ignore unknown datagram types */ }
-                }
-            }
-        } catch (RuntimeException | LinkageError ex) {
-            // Red-team A11: rate-limited. This used to be a WARN with a full stack trace per packet,
-            // which turns one malformed-datagram flood into a log-write denial of service on the
-            // campaign thread. The running count is what keeps the rate limit honest.
-            datagramDecodeFailureCount++;
-            long now = clockMillis.getAsLong();
-            if (now >= nextDatagramDecodeLogAtMillis) {
-                nextDatagramDecodeLogAtMillis = now + FAILURE_LOG_INTERVAL_MILLIS;
-                CoopLog.warn(CoopNetPump.class, "Failed to apply coop fleet datagram ("
-                        + datagramDecodeFailureCount + " total)", ex);
-            }
-        }
-    }
-
-    /** Whether {@code senderId} is the remote coop player's wire token (red-team A6/A9). */
-    private boolean isRemoteSender(String senderId) {
-        String expected = remoteSenderToken();
-        return !expected.isEmpty() && expected.equals(senderId);
-    }
-
-    private void noteSenderMismatch(String senderId) {
-        datagramSenderMismatchCount++;
-        long now = clockMillis.getAsLong();
-        if (now < nextSenderMismatchLogAtMillis) {
-            return;
-        }
-        nextSenderMismatchLogAtMillis = now + FAILURE_LOG_INTERVAL_MILLIS;
-        CoopLog.warn(CoopNetPump.class, "Coop dropped a state datagram from senderId=" + senderId
-                + ", which is not this session's partner (" + datagramSenderMismatchCount + " total)");
-    }
-
-    /** State datagrams dropped on the sender check; test/bridge read. */
     long datagramSenderMismatchCount() {
-        return datagramSenderMismatchCount;
+        return datagramInbox.senderMismatches();
     }
 
-    /** State datagrams that failed to decode; test/bridge read. */
     long datagramDecodeFailureCount() {
-        return datagramDecodeFailureCount;
+        return datagramInbox.decodeFailures();
     }
 
-    // ---- Phase 20 red-team A8: sender stream-time validation --------------------------------------
+    private final class DatagramPort implements CoopDatagramInbox.Port {
+        public boolean matchesSession(String token) { return sessionMatches(token); }
+        public String playerForToken(String token) { return playerIdForSenderToken(token); }
+        public boolean routeDelegated(String player, CoopMessages.Datagram datagram, long now) {
+            return battleBridge.routeDelegatedDatagram(player, datagram, now);
+        }
+        public void combatInput(String player, CoopMessages.Datagram datagram) {
+            receiveCombatInputs(player, datagram);
+        }
+        public void authorityFrame(String player, CoopMessages.Datagram datagram) {
+            receiveCombatAuthorityChunks(player, datagram);
+        }
+        public void fleetTick(String player, CoopMessages.DatagramSection section) {
+            if (applyFleetSnapshotSection(player, section) && service.role() == CoopConnectionRole.HOST)
+                relayPlayerFleetTick(player, section);
+        }
+        public void relayedFleetTick(String sender, CoopMessages.DatagramSection section) {
+            applyRelayedFleetSnapshotSection(sender, section);
+        }
+        public void fleetMotion(CoopMessages.DatagramSection section, List<CoopNpcFleetMotion> motion) {
+            handleNpcFleetMotion(section, motion);
+        }
+    }
 
     /**
      * How far ahead of everything already known a sender stream-time stamp may jump: five game
@@ -7575,38 +5181,164 @@ public class CoopNetPump implements EveryFrameScript {
                 clockMillis.getAsLong(), datagram));
     }
 
-    /** The section bodies of one datagram, in wire order; the joint motion decode consumes these. */
-    private static List<String> sectionBodies(CoopMessages.Datagram datagram) {
-        List<String> bodies = new java.util.ArrayList<>(datagram.sections().size());
-        for (CoopMessages.DatagramSection section : datagram.sections()) {
-            bodies.add(section.body());
-        }
-        return bodies;
-    }
-
     /**
      * Phase 20 M4: the tick carries no identity of its own, so the sender is the envelope's
      * {@code senderId} — the field the transport validated — rather than a body field a spoofer would
      * get to choose. The roster cache turns the tick back into the snapshot the mirror has always
      * taken; mirror semantics are unchanged by this phase.
      */
-    private void applyFleetSnapshotSection(String senderId, CoopMessages.DatagramSection section) {
-        // The sender check that used to live here is now in ingestStateDatagram, ahead of the
-        // watermark and the loss estimate (red-team A6/A9); by this point the senderId has been
-        // matched against the remote player's token for every datagram type.
-        String remoteId = sessionState.remotePlayerId();
-        if (remoteId == null) {
-            return;
-        }
-        if (!acceptSampleStamp(section.sentGameTimeMillis())) {
-            return;
+    private boolean applyFleetSnapshotSection(String playerId, CoopMessages.DatagramSection section) {
+        String playerName = playerNameForPeer(playerId);
+        CoopFleetMirror preferredMirror = null;
+        coop.fleet.CoopRosterCache preferredCache = null;
+        coop.fleet.CoopMotionTimeline preferredTimeline = null;
+        if (playerId.equals(sessionState.remotePlayerId())) {
+            preferredMirror = fleetMirror;
+            preferredCache = rosterCache;
+            preferredTimeline = motionTimeline;
         }
         CoopFleetSnapshot.Tick tick = CoopFleetSnapshot.Tick.decode(section.body());
-        CoopFleetSnapshot snapshot = rosterCache.compose(tick, remoteId, sessionState.remoteName(),
-                clockMillis.getAsLong());
-        double sampleTimeSeconds = section.sentGameTimeMillis() / 1000.0;
-        motionTimeline.noteSample(sampleTimeSeconds);
-        fleetMirror.apply(snapshot, localPlayerFactionId(), sampleTimeSeconds);
+        coop.fleet.CoopPlayerFleetMirrorRegistry.ApplyResult result =
+                playerFleetMirrorRegistry.applyTick(playerId, playerName, tick,
+                        section.sentGameTimeMillis(), streamClock.gameTimeMillis(), clockMillis.getAsLong(),
+                        localPlayerFactionId(), preferredMirror, preferredCache, preferredTimeline);
+        if (result == coop.fleet.CoopPlayerFleetMirrorRegistry.ApplyResult.INVALID_SAMPLE_STAMP) {
+            // Keep the existing diagnostic counter for the singleton compatibility peer. Multi-peer
+            // rows enforce their own watermarks in the registry and can no longer poison one another.
+            if (playerId.equals(sessionState.remotePlayerId())) {
+                noteRejectedSampleStamp(section.sentGameTimeMillis(), "per-player future/negative stamp");
+            }
+            return false;
+        }
+        if (result == coop.fleet.CoopPlayerFleetMirrorRegistry.ApplyResult.CAPACITY_REACHED) {
+            CoopLog.warn(CoopNetPump.class, "Coop refused player fleet tick because the mirror registry"
+                    + " is full; playerId=" + playerId);
+            return false;
+        }
+        return result == coop.fleet.CoopPlayerFleetMirrorRegistry.ApplyResult.APPLIED;
+    }
+
+    /** Applies a guest-originated tick after the authenticated host has relayed it to other guests. */
+    private void applyRelayedFleetSnapshotSection(String relaySenderToken,
+                                                   CoopMessages.DatagramSection section) {
+        if (service.role() != CoopConnectionRole.GUEST || !isGameplaySessionActive()) {
+            return;
+        }
+        String relaySenderId = playerIdForSenderToken(relaySenderToken);
+        String expectedHost = sessionState.remotePlayerId();
+        // Only the connected host may assert another player's identity in a relay envelope.
+        if (expectedHost == null || !expectedHost.equals(relaySenderId)) {
+            datagramInbox.noteSenderMismatch(relaySenderToken);
+            return;
+        }
+        CoopPlayerFleetRelayCodec.Relay relay = CoopPlayerFleetRelayCodec.decode(section.body());
+        String sourcePlayerId = relay.playerId();
+        if (sourcePlayerId.equals(sessionState.localPlayerId()) || sourcePlayerId.equals(expectedHost)) {
+            CoopLog.warn(CoopNetPump.class, "Coop dropped relayed fleet tick with invalid origin identity="
+                    + sourcePlayerId);
+            return;
+        }
+        // Motion is meaningless until the host's reliable roster has arrived. Dropping this one tick
+        // is safe: the host emits another on the next cadence, unlike the structural roster itself.
+        if (!playerFleetMirrorRegistry.hasRoster(sourcePlayerId)) {
+            return;
+        }
+        CoopFleetSnapshot.Tick tick = CoopFleetSnapshot.Tick.decode(relay.encodedTick());
+        coop.fleet.CoopPlayerFleetMirrorRegistry.ApplyResult result =
+                playerFleetMirrorRegistry.applyTick(sourcePlayerId,
+                        playerNameForPeer(sourcePlayerId), tick,
+                        section.sentGameTimeMillis(), streamClock.gameTimeMillis(), clockMillis.getAsLong(),
+                        localPlayerFactionId(), null, null, null);
+        if (result == coop.fleet.CoopPlayerFleetMirrorRegistry.ApplyResult.INVALID_SAMPLE_STAMP) {
+            noteRejectedSampleStamp(section.sentGameTimeMillis(), "relayed peer future/negative stamp");
+        } else if (result == coop.fleet.CoopPlayerFleetMirrorRegistry.ApplyResult.CAPACITY_REACHED) {
+            CoopLog.warn(CoopNetPump.class, "Coop refused relayed fleet tick because the mirror registry"
+                    + " is full; playerId=" + sourcePlayerId);
+        }
+    }
+
+    /**
+     * Relays one already-authenticated player tick to the other seed-locked guests. The outgoing
+     * envelope is stamped with the host identity; the payload keeps the original player ID. A fresh
+     * host epoch gives all relayed players one collision-free stream watermark at each receiver.
+     */
+    private void relayPlayerFleetTick(String sourcePlayerId, CoopMessages.DatagramSection sourceSection) {
+        if (service.role() != CoopConnectionRole.HOST || !isGameplaySessionActive()
+                || sourcePlayerId == null || sourcePlayerId.equals(sessionState.localPlayerId())) {
+            return;
+        }
+        String encodedBody = CoopPlayerFleetRelayCodec.encode(sourcePlayerId, sourceSection.body());
+        String raw = CoopMessages.datagram(sessionToken(), localSenderToken(),
+                CoopMessages.Type.PLAYER_FLEET_RELAY, service.nextSeq(),
+                sourceSection.sentGameTimeMillis(), 0, encodedBody);
+        boolean fitsUdp = CoopMessages.utf8Length(raw) <= CoopNetService.MAX_DATAGRAM_BYTES;
+        for (coop.session.CoopPeerSessionRegistry.PeerSnapshot target : sessionState.peerRegistry().snapshot()) {
+            if (target.playerId().equals(sourcePlayerId)
+                    || target.status() != coop.session.CoopPeerSessionRegistry.Status.CONNECTED
+                    || !target.handshakeValidated() || !target.seedLocked()) {
+                continue;
+            }
+            if (fitsUdp && service.sendDatagramToPeerIfConnected(target.playerId(), raw)) {
+                continue;
+            }
+            // UDP relay can exceed the MTU by the origin envelope even when the source tick fitted.
+            // Existing TCP fallback runs the same parse/auth/watermark path on the other side.
+            CoopMessages.Message fallback = CoopMessages.stateDatagram(sessionState.sessionId(),
+                    service.nextSeq(), clockMillis.getAsLong(), raw);
+            service.sendToPeerIfConnected(target.playerId(), fallback);
+        }
+    }
+
+    private String playerNameForPeer(String playerId) {
+        if (playerId == null) {
+            return "";
+        }
+        if (playerId.equals(sessionState.remotePlayerId())) {
+            return sessionState.remoteName() == null ? playerId : sessionState.remoteName();
+        }
+        String name = playerFleetMirrorRegistry.playerNameFor(playerId);
+        return name == null || name.trim().isEmpty() ? playerId : name;
+    }
+
+    /** Maps a short wire token to the full player id held by the lobby/session registry. */
+    private String playerIdForSenderToken(String senderToken) {
+        if (senderToken == null || senderToken.isEmpty()) {
+            return null;
+        }
+        String singletonRemote = sessionState.remotePlayerId();
+        if (service.role() == CoopConnectionRole.GUEST) {
+            return singletonRemote != null && CoopMessages.wireToken(singletonRemote).equals(senderToken)
+                    ? singletonRemote : null;
+        }
+        if (service.role() != CoopConnectionRole.HOST) {
+            return null;
+        }
+
+        // The V1 singleton is also present in the peer registry once the lobby is accepted. Seed the
+        // match with it for compatibility, then walk every validated peer before returning. Returning
+        // early for the singleton used to miss a collision between its truncated token and another
+        // guest's token, which would have assigned the other guest's stream to the singleton mirror.
+        String match = singletonRemote != null
+                && CoopMessages.wireToken(singletonRemote).equals(senderToken) ? singletonRemote : null;
+        for (coop.session.CoopPeerSessionRegistry.PeerSnapshot peer : sessionState.peerRegistry().snapshot()) {
+            if (peer.status() != coop.session.CoopPeerSessionRegistry.Status.CONNECTED
+                    || !peer.handshakeValidated() || !peer.seedLocked()
+                    || !CoopMessages.wireToken(peer.playerId()).equals(senderToken)) {
+                continue;
+            }
+            if (match != null && !match.equals(peer.playerId())) {
+                // Fail closed on a truncated wire-token collision rather than assigning one player's
+                // state stream to whichever row happened to iterate first.
+                return null;
+            }
+            match = peer.playerId();
+        }
+        return match;
+    }
+
+    /** Narrow seam for identity-routing regression tests. */
+    String playerIdForSenderTokenForTest(String senderToken) {
+        return playerIdForSenderToken(senderToken);
     }
 
     private void handleNpcFleetMotion(CoopMessages.DatagramSection section,
@@ -7630,11 +5362,20 @@ public class CoopNetPump implements EveryFrameScript {
     private void advanceMirrorMotion(float amount) {
         double gameDt = isSectorPausedForStream() ? 0.0 : amount;
         double cursor = motionTimeline.advance(gameDt);
-        if (Double.isNaN(cursor)) {
-            return;
+        if (!Double.isNaN(cursor)) {
+            // The current V1 remote shares this cursor with the host-owned NPC mirrors on a guest.
+            // Extra accepted players each advance their own sender-time timeline.
+            playerFleetMirrorRegistry.advanceMotion(sessionState.remotePlayerId(), motionTimeline,
+                    cursor, gameDt);
+            if (!playerFleetMirrorRegistry.containsMirror(fleetMirror)) {
+                fleetMirror.advanceMotion(cursor, gameDt);
+            }
+            npcFleetRegistry.advanceMotion(cursor, gameDt);
+        } else {
+            // Extra peer streams may already have samples even while the legacy shared cursor has not.
+            playerFleetMirrorRegistry.advanceMotion(sessionState.remotePlayerId(), motionTimeline,
+                    Double.NaN, gameDt);
         }
-        fleetMirror.advanceMotion(cursor);
-        npcFleetRegistry.advanceMotion(cursor);
         if (CoopDebug.diagnosticsEnabled()) {
             String report = coop.fleet.CoopMotionSpeedProbe.INSTANCE.maybeReport(clockMillis.getAsLong());
             if (report != null) {
@@ -7671,6 +5412,18 @@ public class CoopNetPump implements EveryFrameScript {
         } catch (RuntimeException ex) {
             CoopLog.warn(CoopNetPump.class, "Failed to apply NPC_FLEET_SET", ex);
         }
+    }
+
+    private boolean applyBattleEntryFleets(CoopNpcFleetSetSnapshot targets, long stampMillis) {
+        if (!acceptSampleStamp(stampMillis)) {
+            return false;
+        }
+        if (!targets.fleets().isEmpty()) {
+            double sampleTimeSeconds = stampMillis / 1000.0;
+            motionTimeline.noteSample(sampleTimeSeconds);
+            npcFleetRegistry.upsertForBattle(targets, sampleTimeSeconds);
+        }
+        return true;
     }
 
     /**
@@ -7710,7 +5463,7 @@ public class CoopNetPump implements EveryFrameScript {
         boolean active = shouldStreamFleet();
         // Non-IDLE coordinator = the session record is being held for a resume, so the link being down
         // says nothing about whether the session is over.
-        boolean sessionHeld = reconnect.active();
+        boolean sessionHeld = primaryRecovery.coordinator().active();
         if (active && !npcReplicationStreaming) {
             // Fresh session start (first connect, or a new session after a window really expired):
             // rebroadcast the full set and re-arm the guest suppressor. A resume never reaches this
@@ -7718,7 +5471,7 @@ public class CoopNetPump implements EveryFrameScript {
             // reset here - including the guest's presence registration - is always the right call.
             npcFleetReplicator.reset();
             npcFleetSuppressor.reset();
-            npcThreatWatcher.reset();
+            npcThreatWatcher.reset();peerThreatWatchers.clear();
             battleResultReconciler.reset();
             wiretap.sessionStarted();
             npcReplicationStreaming = true;
@@ -7737,8 +5490,9 @@ public class CoopNetPump implements EveryFrameScript {
         if (active != npcLinkStreaming) {
             // Link edge, both directions and regardless of any hold: nothing that spans the outage may
             // be interpolated or believed. See the reset split in this method's javadoc.
-            datagramWatermark.reset();
+            datagramInbox.resetStreams();
             datagramRedundancy.reset();
+            playerFleetMirrorRegistry.resetStreamState();
             motionTimeline.reset();
             latestAcceptedSampleMillis = Long.MIN_VALUE;
             coop.fleet.CoopMotionSpeedProbe.INSTANCE.reset();
@@ -7779,7 +5533,7 @@ public class CoopNetPump implements EveryFrameScript {
      */
     private void syncBaseReplication() {
         boolean active = shouldStreamFleet();
-        boolean sessionHeld = reconnect.active();
+        boolean sessionHeld = primaryRecovery.coordinator().active();
         if (active && !baseReplicationStreaming) {
             baseAuthority.reset();
             baseReplicationStreaming = true;
@@ -8036,14 +5790,25 @@ public class CoopNetPump implements EveryFrameScript {
         }
         CoopMessages.Payload payload = CoopMessages.payload(message);
         String entityId = payload.requiredString("entityId");
+        var marketTarget = coop.time.CoopMarketTradePolicy.marketEntity(sectorOrNull(), entityId);
+        if (marketTarget != null) entityId = coop.time.CoopMarketTradePolicy.interactionEntityId(marketTarget);
         String entityName = payload.requiredString("entityName");
         String playerId = payload.requiredString("playerId");
+        String owner = battleBridge.otherGuestEncounterOwner(payload.optionalString("battleTarget", ""), message.senderId());
+        if (!owner.isEmpty()) {
+            CoopMessages.Message reject = CoopMessages.interactionReject(sessionState.sessionId(),
+                    service.nextSeq(), clockMillis.getAsLong(), entityId, "already_claimed_by:" + owner);
+            service.sendTo(message.senderId(), reject);
+            CoopLog.info(CoopNetPump.class, "Coop spectator fleet interaction rejected target="
+                    + payload.requiredString("battleTarget") + " localEntity=" + entityId);
+            return;
+        }
         CoopInteractionGate.ClaimResult result = interactionGate.arbitrate(entityId, playerId, entityName);
         if (result.accepted()) {
             CoopMessages.Message accept = CoopMessages.interactionAccept(
                     sessionState.sessionId(), service.nextSeq(), clockMillis.getAsLong(),
                     entityId, playerId, entityName, result.hostSeq());
-            service.sendTo(message.senderId(), accept);
+            service.send(accept);
             log("outbound", accept);
             CoopLog.info(CoopNetPump.class, "Coop interaction claim accepted entityId=" + entityId
                     + " playerId=" + playerId + " hostSeq=" + result.hostSeq());
@@ -8099,7 +5864,9 @@ public class CoopNetPump implements EveryFrameScript {
         String entityId = payload.requiredString("entityId");
         String reason = payload.requiredString("reason");
         claimWaitTracker.onAnswered(entityId);
-        if (rejectTracker.onRejected(entityId)) {
+        String holderId = reason.startsWith("already_claimed_by:")
+                ? reason.substring("already_claimed_by:".length()) : null;
+        if (rejectTracker.onRejected(entityId, holderId)) {
             CoopLog.warn(CoopNetPump.class, "Coop interaction rejected entityId=" + entityId + " "
                     + reason + "; closing the local dialog");
         }
@@ -8118,22 +5885,41 @@ public class CoopNetPump implements EveryFrameScript {
         applyInteractionRelease(message);
     }
 
+    /** Preserve locks during reconnect grace, release only the departing player's locks afterward. */
+    private void releasePeerInteractions(String playerId) {
+        for (var claim : interactionGate.claims()) {
+            if (claim.playerId().equals(playerId) && interactionGate.release(claim.entityId(), playerId)) {
+                service.send(CoopMessages.interactionRelease(sessionState.sessionId(), service.nextSeq(),
+                        clockMillis.getAsLong(), claim.entityId(), playerId));
+            }
+        }
+    }
+
     private void applyInteractionRelease(CoopMessages.Message message) {
         CoopMessages.Payload payload = CoopMessages.payload(message);
         String entityId = payload.requiredString("entityId");
         String playerId = payload.requiredString("playerId");
-        interactionGate.release(entityId, playerId);
+        boolean released = interactionGate.release(entityId, playerId);
+        if (released && service.role() == CoopConnectionRole.HOST) {
+            service.send(CoopMessages.interactionRelease(sessionState.sessionId(), service.nextSeq(),
+                    clockMillis.getAsLong(), entityId, playerId));
+        }
         // Deliberately does NOT cancel a pending forced close. If the winner releases the entity in
         // the same breath as our reject, letting our dialog stay would leave the guest holding an
         // open, unclaimed shop the host is now free to open too - the exact both-in-one-shop state
         // this phase exists to prevent. The dialog closes; re-docking re-claims it cleanly.
     }
 
+    public void beforeMarketRestockSave() { dockedFleetLogistics.beforeSave(); marketDialogMemory.beforeSave(); campaignReplicator.beforeMarketRestockSave(); }
+    public void afterMarketRestockSave() { try { campaignReplicator.afterMarketRestockSave(); } finally { marketDialogMemory.afterSave(isSessionPlayable()?sectorOrNull():null);dockedFleetLogistics.afterSave(sectorOrNull()); } }
+    public void releaseMarketUiState() { jumpInteractionHold.sync(null,false);coreUiHotkeys.sync(null,false);dockedFleetLogistics.sync(sectorOrNull(),false);marketDialogMemory.release();hostMarketUiClock.sync(sectorOrNull(),false); }
+
     private void syncInteractionGate() {
         if (service.role() == CoopConnectionRole.NONE
                 || !service.isConnected()
                 || !isGameplaySessionActive()) {
             resetInteractionState();
+            campaignReplicator.syncTradingMarkets(java.util.Set.of());
             return;
         }
         try {
@@ -8141,7 +5927,16 @@ public class CoopNetPump implements EveryFrameScript {
             if (sector == null) {
                 return;
             }
+            jumpInteractionHold.sync(sector, coreUiSessionActive());
             detectLocalInteraction(sector);
+            var claims = interactionGate.claims();
+            interactionTargets.retainClaims(sector, claims);
+            java.util.Set<String> tradingMarkets = new java.util.HashSet<>();
+            for (var claim : claims) {
+                var target = interactionMarketTarget(sector, claim.entityId());
+                if (coop.time.CoopMarketTradePolicy.isMarket(target)) tradingMarkets.add(target.getMarket().getId());
+            }
+            campaignReplicator.syncTradingMarkets(tradingMarkets);
             applyLocalBlocking(sector);
             pollClaimWait();
         } catch (RuntimeException | LinkageError ex) {
@@ -8188,38 +5983,15 @@ public class CoopNetPump implements EveryFrameScript {
     }
 
     private void detectLocalInteraction(SectorAPI sector) {
-        String currentEntityId = null;
-        String currentEntityName = null;
-        CampaignUIAPI ui = sector.getCampaignUI();
-        InteractionDialogAPI dialog = ui == null ? null : ui.getCurrentInteractionDialog();
-        // Every open dialog claims its target, including the fleet dialog the guest opens by
-        // engaging an NPC mirror: the mirror is a local entity with its own id, so the claim can
-        // never collide with the host's claim on the real fleet and the gate stays out of the
-        // engagement's way. (The Phase 14 spectator panel used to be excluded here; it was
-        // replaced by banners on 2026-08-19, so there is nothing left to exclude.)
-        if (dialog != null) {
-            SectorEntityToken target = dialog.getInteractionTarget();
-            if (target != null) {
-                currentEntityId = target.getId();
-                currentEntityName = target.getName();
-            }
+        var opened = CoopLocalInteraction.observe(sector, service.role() == CoopConnectionRole.GUEST,
+                jumpInteractionHold, battleBridge::usesBattleInteractionGate);
+        String currentEntityId = opened.claim().id();
+        if (opened.battleOwned()) {
+            releaseSharedEncounterInteraction(currentEntityId);
+            return;
         }
-        // Phase 24 colony management. The colony screen is a CORE TAB, not a dialog: reached from the
-        // command UI it docks nothing and has no interaction target at all, so the gate never saw it
-        // and both players could edit one colony at once - and COLONY_MGMT ships absolute state, so
-        // the loser's edit is overwritten with no refund for the credits it charged. One id for both
-        // players, deliberately: with no API for "which colony is on screen" the whole editor is the
-        // resource, and serialising it is what the plan's "the interaction gate prevents simultaneous
-        // editing" criterion asks for. It outranks the dialog target because the tab is what the
-        // player is actually editing; the dialog's own claim is re-taken when the tab closes.
-        if (isColonyManagementOpen(ui)) {
-            currentEntityId = COLONY_MANAGEMENT_ENTITY_ID;
-            currentEntityName = COLONY_MANAGEMENT_ENTITY_NAME;
-        }
-
-        // Phase 18: a claim the host rejected takes the dialog away again, before any of the
-        // claim/release bookkeeping below runs for it.
-        if (forceCloseRejectedDialog(ui, dialog, currentEntityId, currentEntityName)) {
+        if (forceCloseRejectedDialog(opened.visible().id(), opened.visible().name(), opened::dismissRejected)) {
+            if (opened.clearTransitAfterRejection()) jumpInteractionHold.clear();
             return;
         }
 
@@ -8241,8 +6013,24 @@ public class CoopNetPump implements EveryFrameScript {
         // guest requests the claim from the host. A still-rejected entity is skipped so a dialog
         // that reopens inside the forced-close window cannot restart the claim/reject ping-pong.
         if (currentEntityId != null && !rejectTracker.isRejected(currentEntityId)) {
-            beginLocalInteraction(currentEntityId, currentEntityName);
+            beginLocalInteraction(currentEntityId, opened.claim().name(), opened.battleRequestTarget());
         }
+    }
+
+    private void releaseSharedEncounterInteraction(String currentEntityId) {
+        if (currentEntityId != null) {
+            rejectTracker.onDialogClosed(currentEntityId);
+            claimWaitTracker.onAnswered(currentEntityId);
+        }
+        if (localInteractionEntityId == null) return;
+        // This branch deliberately retains the sent id across transport callbacks. The ordinary
+        // interaction-change path above deliberately reads the current field after sending.
+        String released = localInteractionEntityId;
+        sendInteractionRelease(released);
+        if (service.role() == CoopConnectionRole.HOST)
+            interactionGate.release(released, sessionState.localPlayerId());
+        rejectTracker.onDialogClosed(released);
+        localInteractionEntityId = null;
     }
 
     /**
@@ -8263,69 +6051,52 @@ public class CoopNetPump implements EveryFrameScript {
      */
     private boolean forceCloseRejectedDialog(CampaignUIAPI ui, InteractionDialogAPI dialog,
                                              String openEntityId, String openEntityName) {
+        return forceCloseRejectedDialog(openEntityId, openEntityName,
+                banner -> CoopLocalInteraction.dismissRejected(ui, dialog, openEntityId, banner));
+    }
+
+    private boolean forceCloseRejectedDialog(String openEntityId, String openEntityName, Consumer<String> dismiss) {
         CoopRejectTracker.Action action = rejectTracker.onFrame(openEntityId);
-        if (action == CoopRejectTracker.Action.NONE) {
-            return false;
-        }
+        if (action == CoopRejectTracker.Action.NONE) return false;
         try {
+            String banner = null;
             if (action == CoopRejectTracker.Action.DISMISS_AND_NOTIFY) {
-                String name = openEntityName == null || openEntityName.isEmpty()
-                        ? "this location" : openEntityName;
-                // ASCII only: the campaign font is not guaranteed to carry an em dash (see the
-                // Phase 17 respawn banner).
-                String banner = remoteDisplayName() + " is using " + name + " - try again shortly";
-                if (ui != null) {
-                    ui.addMessage(banner);
-                }
-                CoopLog.info(CoopNetPump.class, "Coop force-closing rejected interaction dialog"
-                        + " entityId=" + openEntityId);
-                if (dialog != null && ui != null && ui.getCurrentCoreTab() != null) {
-                    // Only reachable if the reject landed after the player already opened a core
-                    // tab (trade/refit) from the dialog, which the ~100 ms race window makes very
-                    // unlikely. Dismiss anyway: an open shop on the losing client is the defect
-                    // this phase exists to close. Logged so a live occurrence is not a mystery.
-                    CoopLog.warn(CoopNetPump.class, "Coop force-closing a rejected dialog while core"
-                            + " tab " + ui.getCurrentCoreTab() + " is open entityId=" + openEntityId);
-                }
+                String name = openEntityName == null || openEntityName.isEmpty() ? "此地点" : openEntityName;
+                String holderId = rejectTracker.holderFor(openEntityId);
+                if (holderId == null) holderId = interactionGate.holderOf(openEntityId);
+                banner = interactionPlayerName(holderId) + "正在使用“" + name + "”，请稍后重试。";
             }
-            if (dialog != null) {
-                dialog.dismiss();
-            } else if (COLONY_MANAGEMENT_ENTITY_ID.equals(openEntityId)) {
-                // The colony editor has no dialog to dismiss, so the equivalent of taking the screen
-                // away is switching the core UI off that tab. Re-issued every frame like the dismiss
-                // until the tab is really gone, and the player can walk straight back in once the
-                // other side lets go.
-                leaveColonyManagementTab(ui);
-            }
+            dismiss.accept(banner);
         } catch (RuntimeException | LinkageError ex) {
-            CoopLog.warn(CoopNetPump.class, "Failed to force-close rejected interaction dialog"
-                    + " entityId=" + openEntityId, ex);
+            CoopLog.warn(CoopNetPump.class, "Failed to force-close rejected interaction dialog entityId=" + openEntityId, ex);
         }
         return true;
     }
 
-    /** Whether the vanilla colony-management (OUTPOSTS) core tab is on screen. */
-    private static boolean isColonyManagementOpen(CampaignUIAPI ui) {
-        return ui != null && ui.getCurrentCoreTab() == com.fs.starfarer.api.campaign.CoreUITabId.OUTPOSTS;
+    /** Resolve the actual visitor, never the host that relayed the authoritative decision. */
+    private String interactionPlayerName(String playerId) {
+        if (playerId == null || playerId.isBlank()) return "其他玩家";
+        // Guests know other guests through the host's lobby roster, not a direct connection.
+        String known = interactionPlayerNames.get(playerId);
+        if (known != null && !known.isBlank()) return known;
+        var row = lobbyFlow.row(playerId);
+        if (row != null && row.name() != null && !row.name().isBlank()) return row.name();
+        String name = displayNameFor(playerId);
+        if (!playerId.equals(name) && name != null && !name.isBlank()) return name;
+        name = playerFleetMirrorRegistry.playerNameFor(playerId);
+        return name == null || name.isBlank() ? "其他玩家" : name;
     }
 
-    /**
-     * Bounces the local player out of the colony editor after a lost claim. There is no "close the
-     * core UI" API, so this switches to the intel tab - the screen the colony list is reached from -
-     * rather than leaving the player somewhere they cannot spend credits the peer's state is about
-     * to overwrite.
-     */
-    private void leaveColonyManagementTab(CampaignUIAPI ui) {
-        if (!isColonyManagementOpen(ui)) {
-            return;
-        }
-        ui.showCoreUITab(com.fs.starfarer.api.campaign.CoreUITabId.INTEL);
+    private String occupiedJumpNotice(String entityId) {
+        String holder = interactionGate.holderOf(entityId);
+        if (holder == null || holder.equals(sessionState.localPlayerId())) return null;
+        return interactionPlayerName(holder) + "正在使用此跳跃点，请等其完成跃迁后重试。";
     }
 
-    /** Display name for the player holding the claim we lost; falls back to a neutral label. */
+    /** Primary compatibility peer name for two-player connection status. */
     private String remoteDisplayName() {
         String name = sessionState.remoteName();
-        return name == null || name.isEmpty() ? "The other player" : name;
+        return name == null || name.isEmpty() ? "另一名玩家" : name;
     }
 
     /**
@@ -8334,13 +6105,15 @@ public class CoopNetPump implements EveryFrameScript {
      * per-frame observation stays authoritative — and the hook Phase 24's diff-on-close will use.
      */
     private void onLocalMarketClosed(String entityId, String marketId) {
+        var target = coop.time.CoopMarketTradePolicy.marketEntity(sectorOrNull(), entityId);
+        if (target != null) entityId = coop.time.CoopMarketTradePolicy.interactionEntityId(target);
         if (rejectTracker.onDialogClosed(entityId) || rejectTracker.onDialogClosed(marketId)) {
             CoopLog.info(CoopNetPump.class, "Coop rejected interaction cleared by market close"
                     + " marketId=" + marketId);
         }
     }
 
-    private void beginLocalInteraction(String entityId, String entityName) {
+    private void beginLocalInteraction(String entityId, String entityName, String battleTarget) {
         localInteractionEntityId = entityId;
         String localPlayerId = sessionState.localPlayerId();
         if (service.role() == CoopConnectionRole.HOST) {
@@ -8351,7 +6124,7 @@ public class CoopNetPump implements EveryFrameScript {
                         entityId, localPlayerId, entityName, result.hostSeq());
                 service.send(accept);
                 log("outbound", accept);
-            } else if (rejectTracker.onRejected(entityId)) {
+            } else if (rejectTracker.onRejected(entityId, result.rejectedByPlayerId())) {
                 // Phase 18 applied to the host's own lost race. Logging it and leaving the dialog up
                 // put both players in the same shop - exactly the state this gate exists to prevent,
                 // and the host is the side whose open market screen the guest's re-open re-rolls.
@@ -8364,7 +6137,7 @@ public class CoopNetPump implements EveryFrameScript {
         } else {
             CoopMessages.Message claim = CoopMessages.interactionClaim(
                     sessionState.sessionId(), service.nextSeq(), clockMillis.getAsLong(),
-                    entityId, entityName, localPlayerId);
+                    entityId, entityName, localPlayerId, battleTarget);
             service.send(claim);
             log("outbound", claim);
             // Phase 20 M6: start the round-trip clock. The dialog is already open (optimistic model);
@@ -8388,7 +6161,12 @@ public class CoopNetPump implements EveryFrameScript {
         String localPlayerId = sessionState.localPlayerId();
         CoopInteractionClaim blocking = localPlayerId == null
                 ? null
-                : interactionGate.blockingClaimFor(localPlayerId);
+                : interactionGate.blockingClaimFor(localPlayerId, claim -> {
+                    var target = interactionMarketTarget(sector, claim.entityId());
+                    return !battleBridge.isRemotePlayerInCombat(claim.playerId())
+                            && !interactionTargets.knownJumpPoint(claim.entityId())
+                            && !coop.time.CoopMarketTradePolicy.isMarket(target);
+                });
         if (blocking != null) {
             CampaignUIAPI ui = sector.getCampaignUI();
             if (ui != null) {
@@ -8397,19 +6175,29 @@ public class CoopNetPump implements EveryFrameScript {
             }
             // Guest-only input lock (consume world input except camera). No-op on host.
             timeLock.setInteractionBlocked(true);
-            if (!blocking.entityName().equals(lastBlockedEntityName)) {
+            String noticeKey = blocking.entityId() + "\n" + blocking.playerId() + "\n" + blocking.entityName();
+            if (!noticeKey.equals(lastBlockedInteractionKey)) {
                 if (ui != null) {
-                    ui.addMessage("Remote player is interacting: " + blocking.entityName());
+                    ui.addMessage(interactionPlayerName(blocking.playerId()) + "正在与此地点交互：" + blocking.entityName());
                 }
-                lastBlockedEntityName = blocking.entityName();
+                lastBlockedInteractionKey = noticeKey;
             }
         } else {
             timeLock.setInteractionBlocked(false);
-            lastBlockedEntityName = null;
+            lastBlockedInteractionKey = null;
         }
     }
 
+    /** A classification hint only; claim admission and native execution keep their fresh lookup. */
+    private SectorEntityToken interactionMarketTarget(SectorAPI sector, String entityId) {
+        return interactionTargets.marketEntity(sector, entityId, clockMillis.getAsLong(),
+                COLONY_MANAGEMENT_ENTITY_ID.equals(entityId) || npcFleetRegistry.containsFleetId(entityId));
+    }
+
     private void resetInteractionState() {
+        jumpInteractionHold.sync(null, false);
+        interactionTargets.clear();
+        interactionPlayerNames.clear();
         // Session end / disconnect also ends any pending forced close and drops parked claims: the
         // dialog the rejection referred to belongs to a session that no longer exists.
         boolean hadRejection = rejectTracker.clear();
@@ -8420,12 +6208,12 @@ public class CoopNetPump implements EveryFrameScript {
         // this frame's inbound drain is recorded in the gate and in none of them (applyLocalBlocking
         // has not run for it yet), so a link that dies on that same frame used to skip the clear and
         // carry the claim into the next session, where it blocked every local interaction.
-        if (localInteractionEntityId == null && lastBlockedEntityName == null
+        if (localInteractionEntityId == null && lastBlockedInteractionKey == null
                 && !hadRejection && !hadDelayedClaims && interactionGate.isEmpty()) {
             return;
         }
         localInteractionEntityId = null;
-        lastBlockedEntityName = null;
+        lastBlockedInteractionKey = null;
         interactionGate.clear();
         try {
             timeLock.setInteractionBlocked(false);
@@ -8501,6 +6289,7 @@ public class CoopNetPump implements EveryFrameScript {
      * session is down, so the bridge can log a discarded battle result and release the panel.
      */
     private void tickBattleBridge() {
+        flushSharedAllyResults();
         try {
             battleBridge.tickCampaign(Global.getSector(), isGameplaySessionActive(), clockMillis.getAsLong());
         } catch (RuntimeException | LinkageError ex) {
@@ -8509,11 +6298,21 @@ public class CoopNetPump implements EveryFrameScript {
     }
 
     private void handleBattleMessage(CoopMessages.Message message) {
+        handleBattleMessage(new CoopNetService.Inbound(message, dispatchingConnectionGeneration));
+    }
+
+    private void handleBattleMessage(CoopNetService.Inbound receipt) {
+        var message = receipt.message();
         if (!isGameplaySessionActive()) {
             CoopLog.warn(CoopNetPump.class,
                     "Coop ignoring pre-session battle message type=" + message.type());
             return;
         }
+        // A claimed player id/recipient lease is not proof of this socket. In
+        // particular, stale FIFO tail packets and spare reconnect sockets must
+        // never acquire tactical pause or delegated authority controls.
+        if (battleBridge.inboundRequiresProvenSocket(message.type())
+                && !service.isPeerConnectionProven(receipt.connectionGeneration(), message.senderId())) return;
         battleBridge.handle(message);
     }
 
@@ -8521,26 +6320,134 @@ public class CoopNetPump implements EveryFrameScript {
      * Phase 15 host side: the guest fought a battle and is reporting its campaign consequences. Only
      * the host integrates — {@code BATTLE_RESULT} is a guest&rarr;host report, never a broadcast.
      */
-    private void handleBattleResult(CoopMessages.Message message) {
+    private void handleBattleResult(CoopNetService.Inbound receipt) {
+        var message = receipt.message();
         if (service.role() != CoopConnectionRole.HOST || !isGameplaySessionActive()) {
             return;
         }
         try {
             CoopMessages.Payload payload = CoopMessages.payload(message);
+            String battleId = payload.requiredString("battleId");
+            String engagingPlayerId = payload.requiredString("engagingPlayerId");
+            if(!battleBridge.delegatedCampaignResultAllowed(message)){CoopLog.warn(CoopNetPump.class,"Coop delegated campaign result blocked until room return commit");return;}
+            if (!acceptsBattleResultOrigin(message, battleId, engagingPlayerId)) {
+                return;
+            }
             CoopBattleResult result = CoopBattleResult.decode(
-                    payload.requiredString("battleId"),
-                    payload.requiredString("engagingPlayerId"),
+                    battleId,
+                    engagingPlayerId,
                     payload.requiredString("outcome"),
                     (int) payload.requiredLong("engagingFleetSize"),
                     payload.requiredString("body"));
+            if (!battleBridge.canApplyEncounterTargets(result, payload.optionalString("patrolReceiptV1", ""),
+                    service.isPeerConnectionProven(receipt.connectionGeneration(), engagingPlayerId))) {
+                CoopLog.warn(CoopNetPump.class, "Coop battle result names a fleet in another active encounter");
+                return;
+            }
+            var station = battleBridge.prepareStationResult(result, payload.raw().containsKey("stationReceiptV1")
+                    ? payload.requiredString("stationReceiptV1") : "");
+            var sector = Global.getSector();
+            rememberExplorationDefeats(sector, result, battleId, engagingPlayerId);
+            if (service.isPeerConnectionProven(receipt.connectionGeneration(), engagingPlayerId))
+                coop.career.CoopZigguratVictory.applyGuestSoloReturn(sector, result);
             // Dedup guarantee: apply() is the battle-id ledger and returns false for a repeat, so a
             // resent BATTLE_RESULT cannot double-count the guest's battle.
-            if (battleResultReconciler.apply(result)) {
-                noteBattleForStats(result);
+            if (battleResultReconciler.apply(result, station, battleBridge.preparedPatrolTarget(battleId))) {
+                careerChannel.recordDiktatBattleResult(result);
+                battleBridge.encounterResultApplied(battleId);
+                battleBridge.reconciledBounty(result);
+                statistics.noteBattleForStats(result);
             }
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopNetPump.class, "Failed to apply BATTLE_RESULT", ex);
         }
+    }
+
+    private void rememberExplorationDefeats(SectorAPI sector, CoopBattleResult result, String battleId, String player) {
+        if (sector == null || !"WIN".equals(result.outcome())) return;
+        for (var target : result.destroyedFleetIds()) {
+            if (!target.startsWith(coop.campaign.CoopExplorationDefenders.PREFIX)) continue;
+            var defeat = coop.career.CoopEncounterRounds.defeat(sector.getPersistentData(), battleId, target);
+            if (defeat == null || !defeat.returnSettled() || !player.equals(defeat.authority())) continue;
+            coop.campaign.CoopDefenderMarker.remember(sector, battleId, target,
+                    coop.campaign.CoopExplorationDefenders.resolve(sector, target));
+        }
+    }
+
+    private boolean ownerRosterHasZiggurat(String owner, String member) {
+        return ownerRosterZigguratPresence(owner, member) == CoopDiktatHullPresence.PRESENT;
+    }
+
+    private CoopDiktatHullPresence ownerRosterZigguratPresence(String owner, String member) {
+        if (!isReadyRosterRecipient(owner) || !service.isPeerConnected(owner)) return CoopDiktatHullPresence.UNKNOWN;
+        var cache = playerFleetMirrorRegistry.rosterCacheFor(owner);
+        var roster = cache == null ? null : cache.current();
+        return CoopDiktatHullPresence.in(owner, member, roster, hullId -> {
+            var settings = Global.getSettings();
+            var hull = settings == null ? null : settings.getHullSpec(hullId);
+            return hull != null && "ziggurat".equals(hull.getBaseHullId());
+        });
+    }
+
+    private Set<String> commissionRoster(String player) {
+        var peer = sessionState.peerRegistry().find(player).orElse(null);
+        if (peer == null || !peer.seedLocked() || !peer.handshakeValidated()
+                || !Objects.equals(peer.sessionId(), sessionState.sessionId())) return Set.of();
+        var cache = playerFleetMirrorRegistry.rosterCacheFor(player);
+        var roster = cache == null ? null : cache.current();
+        if (roster == null || !player.equals(roster.playerId()) || roster.members().size() > 512) return Set.of();
+        return roster.members().stream().map(coop.fleet.CoopFleetSnapshot.Member::fleetMemberId)
+                .filter(id -> id != null && !id.isBlank() && id.length() <= 256)
+                .collect(java.util.stream.Collectors.toUnmodifiableSet());
+    }
+
+    /**
+     * A campaign result mutates host-owned fleets, so its claimed owner must be the authenticated
+     * TCP peer and, on new builds, must match the session/player namespace embedded in battleId.
+     * Legacy opaque ids remain accepted only for the one-peer compatibility transport.
+     */
+    private boolean acceptsBattleResultOrigin(CoopMessages.Message message, String battleId,
+                                              String engagingPlayerId) {
+        String senderId = message.senderId() == null ? "" : message.senderId().trim();
+        String ownerId = engagingPlayerId == null ? "" : engagingPlayerId.trim();
+        if (senderId.isEmpty()) {
+            CoopLog.warn(CoopNetPump.class, "Coop rejected BATTLE_RESULT without an authenticated TCP sender "
+                    + "engagingPlayerId=" + ownerId + " battleId=" + battleId);
+            return false;
+        }
+        if (!Objects.equals(message.sessionId(), sessionState.sessionId())) {
+            CoopLog.warn(CoopNetPump.class, "Coop rejected BATTLE_RESULT for a different session sender="
+                    + senderId + " envelopeSession=" + message.sessionId()
+                    + " currentSession=" + sessionState.sessionId() + " battleId=" + battleId);
+            return false;
+        }
+        if (ownerId.isEmpty() || !senderId.equals(ownerId)) {
+            CoopLog.warn(CoopNetPump.class, "Coop rejected BATTLE_RESULT sender/player mismatch sender="
+                    + senderId + " engagingPlayerId=" + ownerId + " battleId=" + battleId);
+            return false;
+        }
+        coop.session.CoopPeerSessionRegistry.PeerSnapshot peer =
+                sessionState.peerRegistry().find(senderId).orElse(null);
+        if (peer == null || !peer.handshakeValidated() || !peer.seedLocked()) {
+            CoopLog.warn(CoopNetPump.class, "Coop rejected BATTLE_RESULT from a peer that is not "
+                    + "handshake/seed-lock ready sender=" + senderId + " battleId=" + battleId);
+            return false;
+        }
+        if (coop.combat.CoopBattleIdentity.isNamespacedId(battleId)) {
+            if (!coop.combat.CoopBattleIdentity.belongsTo(
+                    battleId, message.sessionId(), ownerId)
+                    || !message.sessionId().equals(sessionState.sessionId())) {
+                CoopLog.warn(CoopNetPump.class, "Coop rejected BATTLE_RESULT with foreign battle identity "
+                        + "sender=" + senderId + " session=" + message.sessionId()
+                        + " currentSession=" + sessionState.sessionId() + " battleId=" + battleId);
+                return false;
+            }
+        } else if (service.peerCapacity() > 1) {
+            CoopLog.warn(CoopNetPump.class, "Coop rejected legacy unscoped BATTLE_RESULT on multi-peer "
+                    + "transport sender=" + senderId + " battleId=" + battleId);
+            return false;
+        }
+        return true;
     }
 
     // ---- Phase 33: AI-ally battles ---------------------------------------------------------------
@@ -8636,8 +6543,8 @@ public class CoopNetPump implements EveryFrameScript {
         }
         String pilot = displayNameFor(join.pilotPlayerId());
         String line = join.enemySummary().isEmpty()
-                ? "Your fleet is fighting alongside " + pilot
-                : "Your fleet is fighting alongside " + pilot + " against " + join.enemySummary();
+                ? "你的舰队正在与" + pilot + "并肩作战。"
+                : "你的舰队正在与" + pilot + "并肩对抗" + join.enemySummary() + "。";
         coop.ui.CoopHudNotice.show(line);
         CoopLog.info(CoopNetPump.class, "Coop ALLY_BATTLE_JOIN pilot=" + join.pilotPlayerId()
                 + " enemy=" + (join.enemySummary().isEmpty() ? "(unnamed)" : join.enemySummary()));
@@ -8652,6 +6559,63 @@ public class CoopNetPump implements EveryFrameScript {
      * carries a thirty second minimum per kind; two battles inside thirty seconds is an ordinary
      * afternoon, and swallowing the second one would lose the only record of what it cost.
      */
+    private final java.util.Map<String,CoopMessages.Message> pendingSharedAllyResults=new java.util.LinkedHashMap<>();
+    private long nextSharedResultRetryAt;
+    private final java.util.Map<String,SectorAPI> pendingSharedLossReceipts=new java.util.LinkedHashMap<>();
+    private static boolean outsideLossCampaign(){var settings=Global.getSettings();var state=settings==null?null:settings.getCurrentState();return state!=null&&state!=com.fs.starfarer.api.GameState.CAMPAIGN;}
+    private boolean hasPersistedSharedLoss(String id){var sector=Global.getSector();return sector!=null&&sector.getPersistentData()!=null&&Boolean.TRUE.equals(sector.getPersistentData().get("coop.appliedSharedLoss:"+id));}
+    private static final String SHARED_LOSS_INTENT="coop.applyingSharedLoss:";
+    private boolean beginSharedLossIntent(String id, String payload) {
+        var sector = Global.getSector();
+        if (sector == null || sector.getPersistentData() == null) return false;
+        var data = sector.getPersistentData();
+        String key = SHARED_LOSS_INTENT + id;
+        try {
+            if (data.containsKey(key)) {
+                CoopLog.warn(CoopNetPump.class, "Coop owner loss remains uncertain after interrupted application; retain save and logs ledger=" + id);
+                return false;
+            }
+            if (lossIntentJournalFull(data)) {
+                CoopLog.warn(CoopNetPump.class, "Coop owner loss intent journal full; application deferred");
+                return false;
+            }
+            data.put(key, payload);
+            return true;
+        } catch (RuntimeException ex) {
+            CoopLog.warn(CoopNetPump.class, "Coop owner loss intent or receipt store unavailable; no fleet writes attempted", ex);
+            return false;
+        }
+    }
+
+    private static boolean lossIntentJournalFull(java.util.Map<String, Object> data) {
+        int uncertain = 0;
+        for (String key : data.keySet()) {
+            if (!key.startsWith(SHARED_LOSS_INTENT)) continue;
+            String ledger = key.substring(SHARED_LOSS_INTENT.length());
+            if (Boolean.TRUE.equals(data.get("coop.appliedSharedLoss:" + ledger))) continue;
+            if (++uncertain >= 256) return true;
+        }
+        return false;
+    }
+
+    private void persistSharedLossReceipt(String id){var sector=Global.getSector();if(sector==null)return;
+        // Successful fleet writes must never be replayed because the receipt store was temporarily unavailable.
+        pendingSharedLossReceipts.put(id,sector);
+        try{sector.getPersistentData().put("coop.appliedSharedLoss:"+id,Boolean.TRUE);pendingSharedLossReceipts.remove(id);try{sector.getPersistentData().remove(SHARED_LOSS_INTENT+id);}catch(RuntimeException cleanup){CoopLog.warn(CoopNetPump.class,"Coop completed owner loss intent cleanup deferred",cleanup);}}
+        catch(RuntimeException ex){CoopLog.warn(CoopNetPump.class,"Coop owner loss receipt persistence deferred",ex);}
+    }
+
+    private void flushSharedAllyResults() {
+        if(!isGameplaySessionActive() || clockMillis.getAsLong()<nextSharedResultRetryAt)return;
+        for(String id:new java.util.ArrayList<>(pendingSharedLossReceipts.keySet())){if(pendingSharedLossReceipts.get(id)==Global.getSector())persistSharedLossReceipt(id);else pendingSharedLossReceipts.remove(id);}
+        if(pendingSharedAllyResults.isEmpty())return;
+        nextSharedResultRetryAt=clockMillis.getAsLong()+1000;
+        var sector=Global.getSector();
+        if(sector==null || outsideLossCampaign() || isVanillaBlockingScreenOpen(sector))return;
+        var messages=new java.util.ArrayList<>(pendingSharedAllyResults.values());pendingSharedAllyResults.clear();
+        for(var message:messages)if(java.util.Objects.equals(message.sessionId(),sessionState.sessionId()))handleAllyBattleResult(message);
+    }
+
     private void handleAllyBattleResult(CoopMessages.Message message) {
         if (droppedBeforeTheSession(message.type())) {
             return;
@@ -8666,25 +6630,21 @@ public class CoopNetPump implements EveryFrameScript {
         if (!isLocalAllyOwner(result.outcome().ownerPlayerId(), message.type())) {
             return;
         }
-        if (!appliedAllyLedgerIds.add(result.ledgerId())) {
-            CoopLog.info(CoopNetPump.class, "Coop ALLY_BATTLE_RESULT already applied ledger="
-                    + result.ledgerId() + "; nothing changed");
-            return;
-        }
-        while (appliedAllyLedgerIds.size() > ALLY_LEDGER_CAPACITY) {
-            java.util.Iterator<String> oldest = appliedAllyLedgerIds.iterator();
-            oldest.next();
-            oldest.remove();
-        }
+        String ledgerId = result.ledgerId();
+        boolean shared = ledgerId.startsWith("shared:");
+        if (shared && deferSharedAllyResultWhileBlocked(ledgerId, message)) return;
+        if (!claimAllyLedger(ledgerId, message, shared)) return;
         String pilot = displayNameFor(result.pilotPlayerId());
         coop.combat.CoopAllyLossApplier.Report report;
         try {
             report = coop.combat.CoopAllyLossApplier.apply(result.outcome(), allyFleetOps.get());
         } catch (RuntimeException | LinkageError ex) {
+            if (shared) retrySharedAllyResult(ledgerId, message);
             CoopLog.warn(CoopNetPump.class, "Failed to apply an ALLY_BATTLE_RESULT ledger="
                     + result.ledgerId(), ex);
             return;
         }
+        battleBridge.refreshDelegatedAssets();
         String banner = coop.combat.CoopAllyLossApplier.banner(pilot, report);
         coop.ui.CoopHudNotice.show(banner);
         if (report.changedAnything()) {
@@ -8694,14 +6654,65 @@ public class CoopNetPump implements EveryFrameScript {
                 + " pilot=" + result.pilotPlayerId()
                 + " removed=" + report.removed()
                 + " damaged=" + report.damaged().size());
-        if (!report.unknownIds().isEmpty() || report.failedWrites() > 0) {
+        finishAllyReceipt(ledgerId, shared, message, report);
+    }
+
+    private boolean claimAllyLedger(String ledgerId, CoopMessages.Message message, boolean shared) {
+        if (hasAppliedSharedLoss(ledgerId) || !appliedAllyLedgerIds.add(ledgerId)) {
+            if (pendingSharedLossReceipts.get(ledgerId) == Global.getSector()) persistSharedLossReceipt(ledgerId);
+            CoopLog.info(CoopNetPump.class, "Coop ALLY_BATTLE_RESULT already applied ledger="
+                    + ledgerId + "; nothing changed");
+            return false;
+        }
+        while (appliedAllyLedgerIds.size() > ALLY_LEDGER_CAPACITY) {
+            java.util.Iterator<String> oldest = appliedAllyLedgerIds.iterator();
+            oldest.next();
+            oldest.remove();
+        }
+        return !shared || beginSharedAllyResultApplication(ledgerId, message.payloadJson());
+    }
+
+    private void finishAllyReceipt(String ledgerId, boolean shared, CoopMessages.Message message,
+                                  coop.combat.CoopAllyLossApplier.Report report) {
+        boolean failedWrites = report.failedWrites() > 0;
+        if (shared) {
+            if (failedWrites) retrySharedAllyResult(ledgerId, message);
+            else if (Global.getSector() != null && Global.getSector().getPersistentData() != null)
+                persistSharedLossReceipt(ledgerId);
+        }
+        if (!report.unknownIds().isEmpty() || failedWrites) {
             // Either the two engines disagree about this fleet's roster or the engine refused a
             // write. Both mean the owner's fleet is not what the battle left, and the next snapshot
             // will not fix it: the owner is the snapshot's source.
-            CoopLog.warn(CoopNetPump.class, "Coop ALLY_BATTLE_RESULT ledger=" + result.ledgerId()
+            CoopLog.warn(CoopNetPump.class, "Coop ALLY_BATTLE_RESULT ledger=" + ledgerId
                     + " did not apply in full: unknownIds=" + report.unknownIds()
                     + " failedWrites=" + report.failedWrites());
         }
+    }
+
+    private boolean deferSharedAllyResultWhileBlocked(String ledgerId, CoopMessages.Message message) {
+        var sector = Global.getSector();
+        if (sector != null && !outsideLossCampaign() && !isVanillaBlockingScreenOpen(sector)) return false;
+        // The initial deferral may replace an existing ledger even at capacity; failure retry may not.
+        if (pendingSharedAllyResults.size() < 16 || pendingSharedAllyResults.containsKey(ledgerId))
+            pendingSharedAllyResults.put(ledgerId, message);
+        return true;
+    }
+
+    private boolean beginSharedAllyResultApplication(String ledgerId, String payload) {
+        if (pendingSharedLossReceipts.size() >= 256) {
+            appliedAllyLedgerIds.remove(ledgerId);
+            CoopLog.warn(CoopNetPump.class, "Coop owner loss receipt journal full; application deferred");
+            return false;
+        }
+        if (beginSharedLossIntent(ledgerId, payload)) return true;
+        appliedAllyLedgerIds.remove(ledgerId);
+        return false;
+    }
+
+    private void retrySharedAllyResult(String ledgerId, CoopMessages.Message message) {
+        appliedAllyLedgerIds.remove(ledgerId);
+        if (pendingSharedAllyResults.size() < 16) pendingSharedAllyResults.put(ledgerId, message);
     }
 
     /**
@@ -8737,8 +6748,8 @@ public class CoopNetPump implements EveryFrameScript {
         return false;
     }
 
-    /** A player id as a person: the two names the session knows, or the raw id for anything else. */
-    private String displayNameFor(String playerId) {
+    /** A player id as a person: local name, the primary compatibility name, or any registered peer name. */
+    String displayNameFor(String playerId) {
         if (playerId == null || playerId.isEmpty()) {
             return "your partner";
         }
@@ -8748,6 +6759,13 @@ public class CoopNetPump implements EveryFrameScript {
         }
         if (playerId.equals(sessionState.remotePlayerId())) {
             return remoteDisplayName();
+        }
+        // Do not fall back to the raw id for a registered secondary guest. Diagnostics and feed
+        // notices must use the same per-player registry as the message authorization path.
+        coop.session.CoopPeerSessionRegistry.PeerSnapshot peer =
+                sessionState.peerRegistry().find(playerId).orElse(null);
+        if (peer != null && peer.name() != null && !peer.name().isBlank()) {
+            return peer.name();
         }
         return playerId;
     }
@@ -8772,8 +6790,10 @@ public class CoopNetPump implements EveryFrameScript {
         try {
             if (service.role() == CoopConnectionRole.HOST) {
                 // Dedup guarantee: apply() is the battle-id ledger and returns false for a repeat.
-                if (battleResultReconciler.apply(result)) {
-                    noteBattleForStats(result);
+                if (battleResultReconciler.apply(result, null, battleBridge.localNativePatrolTarget(result.battleId()))) {
+                    careerChannel.recordDiktatBattleResult(result);
+                    battleBridge.reconciledBounty(result);
+                    statistics.noteBattleForStats(result);
                 }
                 return;
             }
@@ -8783,7 +6803,8 @@ public class CoopNetPump implements EveryFrameScript {
             }
             service.send(CoopMessages.battleResult(sessionState.sessionId(), service.nextSeq(), now,
                     result.battleId(), result.engagingPlayerId(), result.outcome(),
-                    result.engagingFleetSize(), result.encodeBody()));
+                    result.engagingFleetSize(), result.encodeBody(), battleBridge.stationResultReceipt(result),
+                    careerChannel.diktatResultReceipt(result.battleId())));
             service.flushOutbound();
             CoopLog.info(CoopNetPump.class, "Coop BATTLE_RESULT sent battleId=" + result.battleId()
                     + " destroyed=" + result.destroyedFleetIds().size()
@@ -8802,7 +6823,7 @@ public class CoopNetPump implements EveryFrameScript {
     private void onLocalBattleBegun(List<String> coopFleetIds) {
         // Phase 21, both roles: the pre-battle roster is the only unambiguous point to read the
         // fleet from, and the host fights its own battles here too.
-        captureRosterBeforeBattle();
+        statistics.captureRosterBeforeBattle();
         if (service.role() == CoopConnectionRole.HOST) {
             return;
         }
@@ -8831,7 +6852,7 @@ public class CoopNetPump implements EveryFrameScript {
         long now = clockMillis.getAsLong();
         // Phase 21: arm the hull-loss diff. It settles on a later frame, once the recovery screen is
         // gone -- see maybeSettleShipLosses.
-        armShipLossDiff();
+        statistics.armShipLossDiff();
         boolean host = service.role() == CoopConnectionRole.HOST;
         if (!host && !localBattle) {
             return;
@@ -8839,7 +6860,7 @@ public class CoopNetPump implements EveryFrameScript {
         for (String coopFleetId : coopFleetIds) {
             try {
                 if (host) {
-                    npcThreatWatcher.noteBattleConcluded(coopFleetId, now);
+                    notePeerThreatBattleConcluded(coopFleetId, now);
                 } else {
                     npcFleetRegistry.markPendingReconcile(coopFleetId, now);
                 }
@@ -8880,13 +6901,25 @@ public class CoopNetPump implements EveryFrameScript {
      * injected {@code INTERCEPT} chase, the customs {@code DIALOG_BEGIN}, and the load-bearing
      * battle-eject recovery. Host-only; the guest has no mirror of itself to defend.
      */
+    private void notePeerThreatBattleConcluded(String fleet,long at){
+        npcThreatWatcher.noteBattleConcluded(fleet,at);
+        for(var watcher:peerThreatWatchers.values())watcher.noteBattleConcluded(fleet,at);
+    }
     private void tickNpcThreatWatcher() {
         if (!shouldStreamFleet() || service.role() != CoopConnectionRole.HOST) {
             return;
         }
         try {
-            npcThreatWatcher.tick(Global.getSector(), clockMillis.getAsLong(),
-                    battleBridge.isAnyCoopBattleActive());
+            var ready=sessionState.peerRegistry().snapshot().stream().filter(p->p.status()==coop.session.CoopPeerSessionRegistry.Status.CONNECTED&&p.handshakeValidated()&&p.seedLocked()).toList();
+            var ids=new java.util.HashSet<String>();
+            for(var peer:ready){
+                ids.add(peer.playerId());
+                var watcher=peerThreatWatchers.computeIfAbsent(peer.playerId(),id->{
+                    var w=new CoopNpcThreatWatcher(service,sessionState,this::p95RttMillisOrZero,this::beginEncounterHandoffHold);w.scopePlayer(id);return w;
+                });
+                watcher.tick(Global.getSector(),clockMillis.getAsLong(),battleBridge.isAnyCoopBattleActive());
+            }
+            peerThreatWatchers.keySet().retainAll(ids);
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopNetPump.class, "Failed to tick coop NPC threat watcher", ex);
         }
@@ -8922,7 +6955,11 @@ public class CoopNetPump implements EveryFrameScript {
      * whole window (that is what the window is), so the replicator stays with it.
      */
     boolean campaignReplicatorShouldBeActive() {
-        return (service.isConnected() || reconnect.active()) && isGameplaySessionActive();
+        return (service.isConnected() || primaryRecovery.coordinator().active()) && isGameplaySessionActive();
+    }
+
+    private boolean coreUiSessionActive() {
+        return !closed&&service.isConnected()&&service.role()!=CoopConnectionRole.NONE&&isSessionPlayable();
     }
 
     private void syncGuestInputBlocker() {
@@ -8930,9 +6967,14 @@ public class CoopNetPump implements EveryFrameScript {
         boolean guest = service.role() == CoopConnectionRole.GUEST && connectedActive;
         boolean host = service.role() == CoopConnectionRole.HOST && connectedActive;
         try {
+            dockedFleetLogistics.sync(connectedActive?sectorOrNull():null,connectedActive);
+            marketDialogMemory.tick(connectedActive?sectorOrNull():null);
             timeLock.syncGuestInputBlocker(guest);
             // Phase 11: the host needs its pause-key interceptor so the shared clock never flickers.
             timeLock.syncHostInputListener(host);
+            hostMarketUiClock.sync(Global.getSector(), host || guest, host);
+            jumpInteractionHold.sync(connectedActive?sectorOrNull():null, connectedActive&&isSessionPlayable());
+            coreUiHotkeys.sync(Global.getSector(),connectedActive&&isSessionPlayable());
             // Suspend the guest blocker's consumption while a vanilla blocking screen owns the
             // keyboard, so the guest can advance/dismiss its own interaction dialog (spacebar to the
             // options, ESC to leave). The shared screen-pause already stops both clocks there.
@@ -9063,10 +7105,10 @@ public class CoopNetPump implements EveryFrameScript {
 
     private boolean markMayRequest() {
         return coop.ui.CoopDialogArbiter.mayRequest(coop.ui.CoopDialogArbiter.MARK,
-                reconnectDialogs.isRequested() ? coop.ui.CoopDialogArbiter.RECONNECT : null,
+                primaryRecovery.dialogs().isRequested() ? coop.ui.CoopDialogArbiter.RECONNECT : null,
                 desyncDialogs.isRequested() ? coop.ui.CoopDialogArbiter.DESYNC : null,
-                lobbyDialogs.isRequested() ? coop.ui.CoopDialogArbiter.LOBBY : null,
-                connectingDialogs.isRequested() ? coop.ui.CoopDialogArbiter.CONNECTING : null);
+                lobbyFlow.lobbyDialogController().isRequested() ? coop.ui.CoopDialogArbiter.LOBBY : null,
+                lobbyFlow.connectingDialogController().isRequested() ? coop.ui.CoopDialogArbiter.CONNECTING : null);
     }
 
     /**
@@ -9174,7 +7216,12 @@ public class CoopNetPump implements EveryFrameScript {
 
     /** The receive-side epoch watermark, so tests can assert a datagram reached the apply path. */
     CoopDatagramWatermark datagramWatermark() {
-        return datagramWatermark;
+        return datagramInbox.watermark();
+    }
+
+    /** PlayerId-keyed remote fleet mirrors; test seam for the Phase 27 multi-player migration. */
+    coop.fleet.CoopPlayerFleetMirrorRegistry playerFleetMirrorRegistryForTest() {
+        return playerFleetMirrorRegistry;
     }
 
     /** The guest NPC mirror registry; test read for the reconnect-grace hold. */
@@ -9325,7 +7372,7 @@ public class CoopNetPump implements EveryFrameScript {
         peerLinkStatus = null;
         peerLinkStatusAtMillis = 0L;
         guestDoctorLogged = false;
-        feedNextAtMillis.clear();
+        noticeDelivery.reset();
         // Phase 29 M2: a session edge is not a connection event, so the tier goes back to default
         // silently. Without this the next session would inherit the dead link's floor and spend its
         // first thirty seconds at 5 Hz for no reason.
@@ -9424,7 +7471,7 @@ public class CoopNetPump implements EveryFrameScript {
                 + " backlog=" + service.outboundQueueDepth()
                 + " fallback=" + stateStreamFallbackActive);
         postFeed(up ? FEED_CADENCE_UP : FEED_CADENCE_DOWN, now,
-                "Co-op: state stream " + tier.hz() + " Hz - " + reason,
+                "联机：状态同步频率已调整为 " + tier.hz() + " Hz。原因：" + displayCadenceReason(reason),
                 up ? FEED_GOOD_COLOR : FEED_WARN_COLOR);
     }
 
@@ -9498,6 +7545,7 @@ public class CoopNetPump implements EveryFrameScript {
         interpolationDelayMillis = target;
         interpolationDelayChangedAtMillis = now;
         motionTimeline.setDelaySeconds(target / 1000.0);
+        playerFleetMirrorRegistry.setDelaySeconds(target / 1000.0);
         CoopLog.info(CoopNetPump.class, "Coop interpolation delay -> " + target
                 + " ms (peer " + peerCadenceTier.hz() + " Hz, jitter sigma "
                 + linkQuality.jitterStdDevMillis() + " ms)");
@@ -9564,11 +7612,11 @@ public class CoopNetPump implements EveryFrameScript {
                 + " ms peerUdpOk=" + peerUdpInboundOkOrNull(now) + ")");
         if (active) {
             postFeed(FEED_FALLBACK, now,
-                    "Co-op: UDP blocked on this connection - partner updates now travel over TCP.",
+                    "联机：当前连接的 UDP 不可用，伙伴状态现已改用 TCP 传输。",
                     FEED_WARN_COLOR);
         } else {
             postFeed(FEED_FALLBACK_RECOVERED, now,
-                    "Co-op: UDP path recovered - partner updates back to normal.", FEED_GOOD_COLOR);
+                    "联机：UDP 连接已恢复，伙伴状态传输已恢复正常。", FEED_GOOD_COLOR);
         }
     }
 
@@ -9581,11 +7629,11 @@ public class CoopNetPump implements EveryFrameScript {
         }
         if (isDegraded) {
             Integer rtt = linkQuality.rttMillis();
-            postFeed(FEED_DEGRADED, now, "Co-op: connection degraded ("
-                    + (rtt == null ? "rtt unknown" : rtt + " ms")
-                    + ", " + linkQuality.lossPercent(now) + "% loss).", FEED_BAD_COLOR);
+            postFeed(FEED_DEGRADED, now, "联机：连接质量下降（往返延迟 "
+                    + (rtt == null ? "未知" : rtt + " 毫秒")
+                    + "，丢包率 " + linkQuality.lossPercent(now) + "%）。", FEED_BAD_COLOR);
         } else {
-            postFeed(FEED_DEGRADED_RECOVERED, now, "Co-op: connection recovered.", FEED_GOOD_COLOR);
+            postFeed(FEED_DEGRADED_RECOVERED, now, "联机：连接质量已恢复。", FEED_GOOD_COLOR);
         }
     }
 
@@ -9631,7 +7679,7 @@ public class CoopNetPump implements EveryFrameScript {
             return;
         }
         guestDoctorLogged = true;
-        CoopLog.info(CoopNetPump.class, CoopConnectionDoctor.guestReport(
+        CoopLog.infoNetworkReport(CoopNetPump.class, CoopConnectionDoctor.guestReport(
                 guestConnectHost, guestConnectPort, service.isConnected(), udpObserved,
                 linkQuality.snapshot(now), stats));
     }
@@ -9650,7 +7698,16 @@ public class CoopNetPump implements EveryFrameScript {
      * answer. Runs on the 1 s supervision cadence, so the log line cannot repeat at frame rate.
      */
     private void maybeDeclareLinkDead(long now) {
-        if (!service.isConnected() || !isGameplaySessionActive() || reconnect.active()) {
+        if (!service.isConnected() || !isGameplaySessionActive() || primaryRecovery.coordinator().active()) {
+            return;
+        }
+        if (sessionState.independentGuestRecovery()) {
+            for (var peer : service.provenPeerActivity()) {
+                boolean inCombat = pauseCoordinator.eitherInCombat() || battleBridge.isRemotePlayerInCombat(peer.playerId());
+                var verdict = linkQuality.evaluateLinkDeath(now, inCombat, lastSaveCheckpointAtMillis,
+                        Math.max(0L, now - peer.lastTcp()), Math.max(0L, now - peer.lastUdp()));
+                if (verdict.dead()) service.dropSilentPeer(peer, verdict.describe());
+            }
             return;
         }
         boolean peerInCombat = battleBridge.isRemoteBattleActive() || pauseCoordinator.eitherInCombat();
@@ -9682,20 +7739,34 @@ public class CoopNetPump implements EveryFrameScript {
         log("outbound", status);
     }
 
+    /** Converts internal reconnect reason tokens to concise Simplified Chinese for player-facing feeds. */
+    static String displayReconnectReason(String reason) {
+        return CoopPrimaryRecoveryFlow.displayReconnectReason(reason);
+    }
+
+    /** Converts the cadence controller's diagnostic reason into a player-facing phrase. */
+    static String displayCadenceReason(String reason) {
+        if (reason == null || reason.isBlank()) return "未提供原因";
+        if (CoopCadenceController.REASON_BACKLOG.equals(reason)) return "发送队列积压";
+        if (CoopCadenceController.REASON_INITIAL.equals(reason)) return "初始状态";
+        if (CoopCadenceController.REASON_FALLBACK.equals(reason)) return "UDP 不可用，已回退到 TCP";
+        if (reason.equals(CoopCadenceController.REASON_CLEAN)) {
+            return "连接持续稳定 " + (CoopCadenceController.CLEAN_WINDOW_MILLIS / 1000L) + " 秒";
+        }
+        String lower = reason.toLowerCase(java.util.Locale.ROOT);
+        if (lower.startsWith("loss ")) return "丢包率 " + reason.substring(5);
+        if (lower.startsWith("rtt ")) return "往返延迟 " + reason.substring(4) + " 毫秒";
+        return reason;
+    }
+
     /** Posts one feed notice per kind per {@link #FEED_MIN_INTERVAL_MILLIS}; a flapping link cannot spam. */
     private void postFeed(String kind, long now, String text, java.awt.Color color) {
-        Long allowedAt = feedNextAtMillis.get(kind);
-        if (allowedAt != null && now < allowedAt) {
-            return;
-        }
-        feedNextAtMillis.put(kind, now + FEED_MIN_INTERVAL_MILLIS);
-        coop.ui.CoopFeed.post(text, color);
-        // Phase 20.6: the feed line scrolls away, the intel page's event log does not. Hooked here
-        // rather than at each call site so a transition can never post a banner without also being
-        // recorded — the two are the same event by construction. The kind and the colour go with it
-        // for the bridge's `feed` verb, which needs to say which transition a line was and how it was
-        // drawn; the page still renders the line alone.
-        intelFeed.noteEvent(kind, text, color);
+        noticeDelivery.post(kind, now, text, color);
+    }
+
+    private void deliverNotice(CoopNoticeDelivery.Notice<java.awt.Color> notice) {
+        coop.ui.CoopFeed.post(notice.text(), notice.color());
+        intelFeed.noteEvent(notice.kind(), notice.text(), notice.color());
     }
 
     /**
@@ -9726,14 +7797,7 @@ public class CoopNetPump implements EveryFrameScript {
 
     /** Lobby / handshake / seed lock / resume: the pre-session control plane. */
     static boolean isControlPlane(CoopMessages.Type type) {
-        return switch (type) {
-            case LOBBY_HELLO, LOBBY_CHALLENGE, LOBBY_ACCEPT, LOBBY_REJECT,
-                 HANDSHAKE_MANIFEST, HANDSHAKE_RESULT,
-                 SEED_LOCK_REQUEST, SEED_LOCK_ACK, SEED_LOCK_REJECT,
-                 SESSION_RESUME_REQUEST, SESSION_RESUME_ACCEPT,
-                 SESSION_RESUME_REJECT -> true;
-            default -> false;
-        };
+        return CoopMessageRoutingPolicy.isControlPlane(type);
     }
 
     /**
@@ -9750,7 +7814,7 @@ public class CoopNetPump implements EveryFrameScript {
      * the window where a half-open connection would otherwise stay invisible.
      */
     private boolean mayAnswerUnprovenPeer(CoopMessages.Type type) {
-        if (peerAccepted() || isGameplaySessionActive() || reconnect.active()) {
+        if (peerAccepted() || isGameplaySessionActive() || primaryRecovery.coordinator().active()) {
             return true;
         }
         unprovenPeerAnswersRefused++;
@@ -9786,13 +7850,56 @@ public class CoopNetPump implements EveryFrameScript {
     }
 
     static boolean isHighFrequency(CoopMessages.Type type) {
-        return type == CoopMessages.Type.PING
-                || type == CoopMessages.Type.PONG
-                || type == CoopMessages.Type.LINK_STATUS
-                || type == CoopMessages.Type.STATE_DATAGRAM
-                || type == CoopMessages.Type.TIME_SNAPSHOT
-                || type == CoopMessages.Type.FLEET_SNAPSHOT
-                || type == CoopMessages.Type.NPC_FLEET_MOTION
-                || type == CoopMessages.Type.BATTLE_STATUS;
+        return CoopMessageRoutingPolicy.isHighFrequency(type);
+    }
+
+    /** Native clock/stream and other owned protocol capabilities used by primary recovery. */
+    private final class RecoveryPort implements CoopPrimaryRecoveryFlow.Port {
+        public boolean gameplaySessionActive(){return isGameplaySessionActive();}
+        public boolean guestPassedSeedLock(){
+            coop.session.CoopJoinPhase phase=sessionState.remotePlayerId()==null?null:
+                    lobbyFlow.reportedPhase(sessionState.remotePlayerId());
+            return handshakeFlow.guestPassedSeedLock(phase);
+        }
+        public String remoteDisplayName(){return CoopNetPump.this.remoteDisplayName();}
+        public void drainTerminalRejectsBeforeDrop(){CoopNetPump.this.drainTerminalRejectsBeforeDrop();}
+        public void resetJoinRoundAfterDrop(){
+            lobbyAdmission.dropResetRound();handshakeFlow.resetOutgoingRound();
+            preSessionCampaignDropWarned=false;unprovenPeerRefusalLogged=false;unprovenPeerAnswersRefused=0L;
+        }
+        public void resetOutgoingJoinRound(){lobbyAdmission.resetHello();handshakeFlow.resetOutgoingRound();}
+        public void resetConnectionMeasurements(){
+            linkSupervisionArmed=false;
+            applyStateStreamFallback(false,"peer disconnected",false,clockMillis.getAsLong());
+            resetLinkSupervision(clockMillis.getAsLong());
+        }
+        public void resetInteractionState(){CoopNetPump.this.resetInteractionState();}
+        public void clearAdmittedLobbyConnections(){lobbyAdmission.endSessionAdmission();}
+        public void clearGuestSeedAck(){handshakeFlow.clearGuestSeedAck();}
+        public void clearLatestTimeSnapshot(){latestTimeSnapshot=null;}
+        public void processPeerDisconnectEvents(long now){CoopNetPump.this.processPeerDisconnectEvents(now);}
+        public long dispatchGeneration(){return dispatchingConnectionGeneration;}
+        public boolean checkResumePassword(CoopMessages.Message message){return lobbyAdmission.checkResumePassword(message);}
+        public void warnIfResumePasswordEmpty(){lobbyAdmission.warnIfResumePasswordEmpty();}
+        public String resumePasswordProof(String nonce){return lobbyAdmission.resumePasswordProof(nonce);}
+        public void replyToInboundConnection(CoopMessages.Message request,CoopMessages.Message response){CoopNetPump.this.replyToInboundConnection(request,response);}
+        public void log(String direction,CoopMessages.Message message){CoopNetPump.this.log(direction,message);}
+        public String desyncCorrelationId(){return CoopNetPump.this.desyncCorrelationId();}
+        public void noteDesyncMarkerOnly(String reason,coop.ui.CoopDesyncReason.Source kind,String id){CoopNetPump.this.noteDesyncMarkerOnly(reason,kind,id);}
+        public void noteDesync(String reason,coop.ui.CoopDesyncReason.Source kind,String id){CoopNetPump.this.noteDesync(reason,kind,id);}
+        public void postFeed(String kind,long now,String text,java.awt.Color color){CoopNetPump.this.postFeed(kind,now,text,color);}
+        public void closeLobbyUi(){lobbyFlow.closeLobbyUi();}
+        public void claimOwnedPauseForReconnect(){claimCoopPauseHoldForReconnect();}
+        public void holdGuestClockForReconnect(){CoopNetPump.this.holdGuestClockForReconnect();}
+        public void resetRosterStreamsForResume(){
+            lastSentRosterHash="";pendingHostRosterRecipients.clear();rosterCache.reset();
+            playerFleetMirrorRegistry.resetRosters();playerFleetMirrorRegistry.resetStreamState();
+        }
+        public void clearGuestTimeSnapshots(){latestTimeSnapshot=null;lastReconciledTimeSnapshot=null;}
+        public void forceFullRebroadcast(){CoopNetPump.this.forceFullRebroadcast();}
+        public boolean forgetDepartedGuestLobbyRows(String id,String why){return lobbyFlow.forgetDepartedGuestLobbyRows(id,why);}
+        public void prependDeferred(CoopMessages.Message message,long generation){
+            inboundSchedule.prepend(message, generation);
+        }
     }
 }

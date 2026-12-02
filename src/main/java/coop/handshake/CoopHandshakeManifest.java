@@ -123,7 +123,12 @@ public record CoopHandshakeManifest(
 
     private static ModEntry fromModSpec(ModSpecAPI spec) {
         LinkedHashMap<String, String> checksums = new LinkedHashMap<>();
-        checksums.put("mod_info.json", modInfoChecksum(spec.getId()));
+        checksums.put("mod_info.json", modInfoChecksum(spec.getId(), spec.getVersion()));
+        CoopOptionalModDataParity.capture(spec.getId(), checksums);
+        if ("nexerelin".equals(spec.getId())) {
+            checksums.put(coop.compat.CoopNexWorldgenProfile.CHECKSUM_KEY, coop.compat.CoopNexWorldgenProfile.checksum(Global.getSector()));
+            checksums.put(coop.config.CoopNexWorldgenData.MANIFEST_KEY,coop.compat.CoopNexWorldgenProfile.handshakeValue(Global.getSector()));
+        }
 
         List<String> jars = spec.getJars() == null ? List.of() : spec.getJars().stream()
                 .map(CoopHandshakeManifest::normalizePath)
@@ -150,12 +155,13 @@ public record CoopHandshakeManifest(
      * whole capture. Jar checksums stay unavailable: no engine surface hands back jar bytes and the
      * sandbox forbids opening them directly.
      */
-    private static String modInfoChecksum(String modId) {
+    private static String modInfoChecksum(String modId, String version) {
         try {
             String text = Global.getSettings().loadText("mod_info.json", modId);
             if (text == null || text.isBlank()) {
                 return CoopChecksum.unavailable("empty-mod-info");
             }
+            if ("nexerelin".equals(modId)) text = coop.config.CoopNexVersions.normalizedMetadata(text, version);
             // Normalize line endings so a CRLF/LF checkout difference does not read as a mismatch.
             return CoopChecksum.sha256Text(text.replace("\r\n", "\n").replace('\r', '\n'));
         } catch (Throwable ex) {
@@ -262,6 +268,12 @@ public record CoopHandshakeManifest(
         return normalized;
     }
 
+    private static String relativeModFile(String directory, String value) {
+        String file = normalizePath(value);
+        return !directory.isEmpty() && file.startsWith(directory + "/")
+                ? file.substring(directory.length() + 1) : file;
+    }
+
     public record ModEntry(
             String id,
             String name,
@@ -275,10 +287,12 @@ public record CoopHandshakeManifest(
             id = requireText(id, "id");
             name = normalize(name, "");
             version = normalize(version, "");
+            if ("nexerelin".equals(id)) version = coop.config.CoopNexVersions.identity(version);
             gameVersion = normalize(gameVersion, "");
             path = normalizePath(path);
+            String directory = path.endsWith("/") ? path.substring(0, path.length() - 1) : path;
             jars = jars == null ? List.of() : jars.stream()
-                    .map(CoopHandshakeManifest::normalizePath)
+                    .map(file -> relativeModFile(directory, file))
                     .sorted()
                     .toList();
             LinkedHashMap<String, String> sortedChecksums = new LinkedHashMap<>();
@@ -286,7 +300,7 @@ public record CoopHandshakeManifest(
                 checksums.entrySet().stream()
                         .sorted(Map.Entry.comparingByKey())
                         .forEach(entry -> sortedChecksums.put(
-                                normalizePath(entry.getKey()),
+                                relativeModFile(directory, entry.getKey()),
                                 normalize(entry.getValue(), CoopChecksum.unavailable("unknown"))));
             }
             checksums = Collections.unmodifiableMap(sortedChecksums);

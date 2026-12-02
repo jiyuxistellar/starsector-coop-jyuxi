@@ -1,10 +1,15 @@
 package coop.campaign;
 
 import com.fs.starfarer.api.Global;
+import com.fs.starfarer.api.campaign.FactionAPI;
+import com.fs.starfarer.api.campaign.RepLevel;
+import com.fs.starfarer.api.campaign.ReputationActionResponsePlugin.ReputationAdjustmentResult;
 import com.fs.starfarer.api.campaign.SectorAPI;
 import com.fs.starfarer.api.characters.ImportantPeopleAPI;
 import com.fs.starfarer.api.characters.PersonAPI;
 import com.fs.starfarer.api.characters.RelationshipAPI;
+import com.fs.starfarer.api.impl.campaign.CoreReputationPlugin.CustomRepImpact;
+import com.fs.starfarer.api.impl.campaign.CoreReputationPlugin.RepActionEnvelope;
 import coop.net.CoopConnectionRole;
 import coop.net.CoopMessages;
 import coop.net.CoopNetService;
@@ -16,9 +21,13 @@ import org.junit.jupiter.api.Test;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.HashMap;
+import java.util.Map;
 import coop.testing.RecordingNetService;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static coop.testing.ProxyDefaults.defaultValue;
 import static coop.testing.TestSessions.activeGuestSession;
 import static coop.testing.TestSessions.activeHostSession;
@@ -66,6 +75,78 @@ class CoopCampaignReplicatorRepTest {
         assertEquals("p_contact", CoopMessages.requiredPayloadString(message, "targetId"));
         assertEquals(-0.25f, CoopMessages.requiredPayloadFloat(message, "delta"));
         assertEquals(-0.15f, CoopMessages.requiredPayloadFloat(message, "resultingValue"), 0.0001f);
+    }
+
+    @Test
+    void personalFactionAndNativeCommanderReputationNeverForwardAndSurviveHostRefreshAndReload() {
+        var f = new GuestStanding();
+        Global.setSector(f.sector);
+        assertEquals("APPLIED", CoopPersonalReputation.applyFaction(f.sector, "guest-player", "resign", "original",
+                "sindrian_diktat", -.10f, null));
+        assertThrows(IllegalStateException.class, () -> CoopPersonalReputation.capturePerson(f.sector, "guest-player",
+                "paid-parley", "original", f.contact, .30f, RepLevel.COOPERATIVE, () -> {
+                    f.contactStanding.rel += .30f;
+                    f.replicator.onPlayerReputationChange(f.contact, .30f);
+                    throw new IllegalStateException("dialog ended after native reputation changed");
+                }));
+        assertTrue(f.wire.sent.isEmpty());
+        assertEquals(.30f, f.factionStanding, .0001f);
+        assertEquals(.40f, f.contactStanding.rel, .0001f);
+
+        // Host resends canonical standing after the authenticated actor reconnects. The live value
+        // proves the interrupted original callback did land. Replaying its receipt must not redo it.
+        f.replicator = new CoopCampaignReplicator(f.wire, activeGuestSession(), () -> 62000L);
+        f.replicator.handle(CoopMessages.repDelta("session-a", 1L, 10L, "PERSON", "p_contact", .10f, .20f));
+        f.replicator.handle(CoopMessages.repDelta("session-a", 2L, 10L, "FACTION", "sindrian_diktat", .12f, .52f));
+        f.replicator.handle(CoopMessages.playerRepSnapshot("session-a", 3L, 11L,
+                CoopRepDelta.encodeFactionStandings(Map.of("sindrian_diktat", .60f))));
+        f.replicator.tickPlayerRepSync();
+        assertEquals(.50f, f.factionStanding, .0001f);
+        assertEquals(.50f, f.contactStanding.rel, .0001f);
+        assertEquals("APPLIED", CoopPersonalReputation.capturePerson(f.sector, "guest-player", "paid-parley",
+                "original", f.contact, .30f, RepLevel.COOPERATIVE, () -> { throw new AssertionError("native replay"); }));
+        assertEquals("APPLIED", CoopPersonalReputation.applyFaction(f.sector, "guest-player", "resign", "original",
+                "sindrian_diktat", -.10f, null));
+        assertEquals("REVIEW", CoopPersonalReputation.applyFaction(f.sector, "guest-player", "resign", "changed",
+                "sindrian_diktat", -.20f, null));
+        assertEquals(.60f, CoopPersonalReputation.project(f.sector, "other-guest", CoopRepDelta.TargetType.FACTION,
+                "sindrian_diktat", .60f, .60f));
+        assertTrue(f.wire.sent.isEmpty());
+
+        f.replicator.onPlayerReputationChange("sindrian_diktat", .02f);
+        assertEquals(CoopMessages.Type.GUEST_REP_DELTA, f.wire.sent.get(0).type());
+    }
+
+    private static final class GuestStanding {
+        final RecordingNetService wire = new RecordingNetService(CoopConnectionRole.GUEST);
+        CoopCampaignReplicator replicator = new CoopCampaignReplicator(wire, activeGuestSession(), () -> 1000L);
+        final RecordingRelationship contactStanding = new RecordingRelationship(.10f);
+        final PersonAPI contact = person("p_contact", contactStanding.proxy());
+        final Map<String, Object> save = new HashMap<>();
+        float factionStanding = .40f;
+        final FactionAPI player = (FactionAPI) Proxy.newProxyInstance(FactionAPI.class.getClassLoader(),
+                new Class<?>[]{FactionAPI.class}, (proxy, method, args) -> switch (method.getName()) {
+                    case "getRelationship" -> factionStanding;
+                    case "setRelationship" -> { factionStanding = (float) args[1]; yield null; }
+                    default -> defaultValue(method.getReturnType());
+                });
+        final FactionAPI diktat = (FactionAPI) Proxy.newProxyInstance(FactionAPI.class.getClassLoader(),
+                new Class<?>[]{FactionAPI.class}, (proxy, method, args) -> defaultValue(method.getReturnType()));
+        final SectorAPI original = sectorWithPerson(contact);
+        final SectorAPI sector = (SectorAPI) Proxy.newProxyInstance(SectorAPI.class.getClassLoader(),
+                new Class<?>[]{SectorAPI.class}, (proxy, method, args) -> switch (method.getName()) {
+                    case "getPersistentData" -> save;
+                    case "getPlayerFaction" -> player;
+                    case "getFaction" -> "sindrian_diktat".equals(args[0]) ? diktat : null;
+                    case "getImportantPeople" -> original.getImportantPeople();
+                    case "adjustPlayerReputation" -> {
+                        var effect = (CustomRepImpact) ((RepActionEnvelope) args[0]).param;
+                        factionStanding += effect.delta;
+                        replicator.onPlayerReputationChange((String) args[1], effect.delta);
+                        yield new ReputationAdjustmentResult(effect.delta);
+                    }
+                    default -> defaultValue(method.getReturnType());
+                });
     }
 
     private static PersonAPI person(String id, RelationshipAPI relationship) {

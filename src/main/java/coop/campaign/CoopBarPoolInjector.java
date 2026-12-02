@@ -8,13 +8,20 @@ import java.util.Map;
 import java.util.Set;
 
 import com.fs.starfarer.api.Global;
+import com.fs.starfarer.api.campaign.CampaignFleetAPI;
+import com.fs.starfarer.api.campaign.InteractionDialogAPI;
+import com.fs.starfarer.api.campaign.OptionPanelAPI;
 import com.fs.starfarer.api.campaign.SectorAPI;
+import com.fs.starfarer.api.campaign.SectorEntityToken;
 import com.fs.starfarer.api.campaign.econ.MarketAPI;
+import com.fs.starfarer.api.campaign.rules.MemoryAPI;
 import com.fs.starfarer.api.impl.campaign.intel.bar.PortsideBarData;
 import com.fs.starfarer.api.impl.campaign.intel.bar.PortsideBarEvent;
 import com.fs.starfarer.api.impl.campaign.intel.bar.events.BarEventManager;
 import com.fs.starfarer.api.impl.campaign.intel.bar.events.SpecBarEventCreator;
+import com.fs.starfarer.api.impl.campaign.missions.hub.HubMission;
 import com.fs.starfarer.api.impl.campaign.missions.hub.HubMissionBarEventWrapper;
+import com.fs.starfarer.api.impl.campaign.rulecmd.missions.BarCMD;
 
 import coop.util.CoopLog;
 
@@ -23,7 +30,8 @@ import coop.util.CoopLog;
  * the host's ordered snapshot.
  *
  * <p><b>Managed subset.</b> The guest's pool is split in two. Everything the host can replicate is
- * <em>managed</em> and is cleared and rebuilt wholesale on each snapshot. The intel-backed offers
+ * <em>managed</em> and is rebuilt on each snapshot, retaining unchanged native offers that still
+ * own a visible option or active task. The intel-backed offers
  * ({@link CoopBarPoolCapture#isIntelBacked}) are <em>protected</em>: they carry a live intel
  * reference that cannot cross the wire, the guest generates its own from Phase 13's replicated base
  * intel, and they are never touched here. Membership is decided by class, not by remembering what we
@@ -55,6 +63,12 @@ public final class CoopBarPoolInjector {
     /** Discriminator for the one bar event whose id is a spec id rather than its own class name. */
     static final String MISSION_WRAPPER_KIND = "HubMissionBarEventWrapper";
 
+    /** Native RC8 and Nex bar opening IDs audited from the corresponding *_optionBar rules. */
+    private static final Set<String> STANDARD_BAR_OFFERS = Set.of(
+            "cheapCom", "proCom", "hmdf", "dcom", "cpm", "cpc", "psb", "sShip", "ssat",
+            "extr", "mcb", "ucb", "locrlf", "smug", "dhi", "dsp", "tabo", "seco", "hijack",
+            "jabr", "ddro", "sitm", "nex_dcom", "nex_msb");
+
     /**
      * The seam the rebuild runs against, so the ordering and managed-subset logic is unit-testable
      * without an engine. {@link EnginePool} is the real implementation.
@@ -75,12 +89,14 @@ public final class CoopBarPoolInjector {
     }
 
     private String lastAppliedSignature;
+    private Map<String, CoopMissionBoardSync.Entry> lastAppliedOffers = Map.of();
     /** Lazily probed event-id -> creator index; null means "not built for this session yet". */
     private Map<String, BarEventManager.GenericBarEventCreator> creatorsByEventId;
 
     /** Session (re)start: forget the creator index and force the next snapshot to rebuild. */
     public void reset() {
         lastAppliedSignature = null;
+        lastAppliedOffers = Map.of();
         creatorsByEventId = null;
     }
 
@@ -99,9 +115,13 @@ public final class CoopBarPoolInjector {
             if (data == null || data.getEvents() == null) {
                 return null;
             }
-            EnginePool pool = new EnginePool(data);
+            EnginePool pool = new EnginePool(data, offers);
             Rebuild result = rebuild(pool, offers);
+            pool.reconcileDialog();
             lastAppliedSignature = signature;
+            Map<String, CoopMissionBoardSync.Entry> applied = new HashMap<>();
+            for (var offer : offers) applied.put(offer.missionId(), offer);
+            lastAppliedOffers = Map.copyOf(applied);
             CoopLog.info(CoopBarPoolInjector.class, "Coop guest rebuilt portside bar pool: removed="
                     + result.removed() + " keptIntelBacked=" + result.kept()
                     + " injected=" + result.injected() + " failed=" + result.failed());
@@ -187,9 +207,38 @@ public final class CoopBarPoolInjector {
         private final List<PortsideBarEvent> snapshot;
         private final List<String> injected = new ArrayList<>();
 
-        private EnginePool(PortsideBarData data) {
+        private final Map<String, RetainedOffer> retained = new HashMap<>();
+        private final Map<HubMissionBarEventWrapper, ShownOffer> shown = new HashMap<>();
+        private CoopActiveBarOffer active;
+        private EnginePool(PortsideBarData data, List<CoopMissionBoardSync.Entry> offers) {
             this.data = data;
             this.snapshot = new ArrayList<>(data.getEvents());
+            collectLiveOffers(offers);
+        }
+        private void collectLiveOffers(List<CoopMissionBoardSync.Entry> offers) {
+            Map<String, CoopMissionBoardSync.Entry> incoming = new HashMap<>();
+            for (var offer : offers) incoming.put(offer.missionId(), offer);
+            for (var event : snapshot) {
+                if (!(event instanceof HubMissionBarEventWrapper wrapper)) continue;
+                var id = wrapper.getBarEventId();
+                var visible = ShownOffer.capture(wrapper);
+                if (visible != null) shown.put(wrapper, visible);
+                var task = CoopActiveBarOffer.capture(currentDialog(), wrapper);
+                if (task != null) active = task;
+                var entry = incoming.get(id);
+                if (entry == null || entry.contentSeed() == 0L || retained.containsKey(id)) continue;
+                var previous = lastAppliedOffers.get(id);
+                if (visible != null && matchesHost(wrapper, visible.market(), entry)) {
+                    retained.put(id, new RetainedOffer(wrapper, visible, null));
+                } else if (task != null && previous != null && matchesHost(wrapper, task.market(), entry)) {
+                    retained.put(id, new RetainedOffer(wrapper, null, task));
+                }
+            }
+        }
+
+        private void reconcileDialog() {
+            shown.forEach((wrapper, visible) -> visible.withdrawIfDetached(data, wrapper));
+            if (active != null && !containsEvent(data, active.wrapper())) active.returnToBar(currentDialog());
         }
 
         @Override
@@ -213,7 +262,9 @@ public final class CoopBarPoolInjector {
 
         @Override
         public boolean append(CoopMissionBoardSync.Entry entry) {
-            PortsideBarEvent event = construct(entry);
+            var carried = retained.get(entry.missionId());
+            PortsideBarEvent event = carried != null && carried.stillOwned()
+                    ? carried.wrapper() : construct(entry);
             if (event == null) {
                 return false;
             }
@@ -232,6 +283,106 @@ public final class CoopBarPoolInjector {
             injected.add(entry.missionId());
             return true;
         }
+    }
+
+    private static boolean matchesHost(HubMissionBarEventWrapper wrapper, MarketAPI market,
+                                       CoopMissionBoardSync.Entry entry) {
+        return MISSION_WRAPPER_KIND.equals(entry.eventKind())
+                && (entry.marketId().isEmpty() || entry.marketId().equals(market.getId()))
+                && Long.valueOf(entry.contentSeed()).equals(CoopBarSync.readEventSeed(wrapper));
+    }
+
+    private record RetainedOffer(HubMissionBarEventWrapper wrapper, ShownOffer shown, CoopActiveBarOffer active) {
+        boolean stillOwned() {
+            return shown == null ? active.ownsTask(currentDialog()) : shown.isVisible(wrapper);
+        }
+    }
+
+    /** Unselected offers point at an initialized wrapper before the native bar sets an active person.
+     * Record its exact button and lookup result before removal, then recheck ownership at append. */
+    private record ShownOffer(InteractionDialogAPI dialog, BarCMD bar, SectorEntityToken target,
+            MarketAPI market, Map<String, MemoryAPI> memory, HubMission mission, String option) {
+        static ShownOffer capture(HubMissionBarEventWrapper wrapper) {
+            try {
+                var dialog = currentDialog();
+                if (dialog == null || !(dialog.getPlugin() instanceof BarCMD bar)) return null;
+                var target = dialog.getInteractionTarget();
+                if (target == null || target instanceof CampaignFleetAPI) return null;
+                var market = target.getMarket();
+                var mission = wrapper.getMission();
+                var memory = bar.getMemoryMap();
+                if (market == null || wrapper.getShownAt() != market || mission == null
+                        || mission.isMissionCreationAborted() || memory == null) return null;
+                var option = displayedBarOption(dialog.getOptionPanel(), wrapper.getBarEventId());
+                if (option == null || bar.getWrapperFor(option) != wrapper) return null;
+                return new ShownOffer(dialog, bar, target, market, memory, mission, option);
+            } catch (RuntimeException | LinkageError unavailable) { return null; }
+        }
+
+        void withdrawIfDetached(PortsideBarData pool, HubMissionBarEventWrapper wrapper) {
+            try {
+                if (!ownsPage() || containsEvent(pool, wrapper) || wrapper.getMission() != mission) return;
+                var panel = dialog.getOptionPanel();
+                if (panel != null) panel.removeOption(option);
+                // Vanilla pool removal leaves the initialized mission and its giver references alive.
+                wrapper.abortMission();
+            } catch (RuntimeException | LinkageError ex) {
+                CoopLog.warn(CoopBarPoolInjector.class, "Could not withdraw a replaced bar option", ex);
+            }
+        }
+
+        boolean isVisible(HubMissionBarEventWrapper wrapper) {
+            try {
+                if (!ownsPage() || wrapper.getShownAt() != market || wrapper.getMission() != mission
+                        || mission.isMissionCreationAborted()) return false;
+                var panel = dialog.getOptionPanel();
+                return panel != null && panel.hasOption(option);
+            } catch (RuntimeException | LinkageError unavailable) { return false; }
+        }
+
+        private boolean ownsPage() {
+            return currentDialog() == dialog && dialog.getPlugin() == bar && bar.getMemoryMap() == memory
+                    && dialog.getInteractionTarget() == target && target.getMarket() == market;
+        }
+    }
+
+    private static String displayedBarOption(OptionPanelAPI panel, String id) {
+        if (panel == null || id == null) return null;
+        if (STANDARD_BAR_OFFERS.contains(id)) {
+            String option = id + "_startBar";
+            return panel.hasOption(option) ? option : null;
+        }
+        return switch (id) {
+            case "lpt" -> panel.hasOption("lpt_startBarRich") ? "lpt_startBarRich"
+                    : panel.hasOption("lpt_startBarPoor") ? "lpt_startBarPoor" : null;
+            case "avipt" -> panel.hasOption("avipt_textBar1") ? "avipt_textBar1" : null;
+            case "motr" -> panel.hasOption("motr_textBar1") ? "motr_textBar1" : null;
+            case "nex_bShip" -> panel.hasOption("nex_bShip_start") ? "nex_bShip_start" : null;
+            default -> null;
+        };
+    }
+
+    private static InteractionDialogAPI currentDialog() {
+        var sector = Global.getSector();
+        var ui = sector == null ? null : sector.getCampaignUI();
+        return ui == null ? null : ui.getCurrentInteractionDialog();
+    }
+
+    private static boolean containsEvent(PortsideBarData pool, PortsideBarEvent event) {
+        return pool.getEvents().stream().anyMatch(candidate -> candidate == event);
+    }
+
+    /** Capture while the native bar can still look up the live wrapper. Apply only after removal. */
+    static Runnable onOfferRemoved(PortsideBarData pool, PortsideBarEvent event) {
+        if (event instanceof HubMissionBarEventWrapper wrapper) {
+            var active = CoopActiveBarOffer.capture(currentDialog(), wrapper);
+            if (active != null) return () -> {
+                if (!containsEvent(pool, wrapper)) active.returnToBar(currentDialog());
+            };
+            var shown = ShownOffer.capture(wrapper);
+            if (shown != null) return () -> shown.withdrawIfDetached(pool, wrapper);
+        }
+        return () -> {};
     }
 
     /**

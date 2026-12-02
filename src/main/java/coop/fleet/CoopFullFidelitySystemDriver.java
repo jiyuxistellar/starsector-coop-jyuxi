@@ -50,7 +50,7 @@ import java.util.List;
  *
  * <p><b>Fail-safe.</b> Everything reachable only through {@link MethodHandles} ({@code starSystems},
  * {@code frame}, and the two-argument {@code advance} pair whose second parameter is the obfuscated
- * class {@code com.fs.starfarer.util.A.new}) is resolved lazily on first use; {@code java.lang.reflect}
+ * class (Windows {@code com.fs.starfarer.util.A.new}; Linux/macOS {@code com.fs.starfarer.util.super.B})) is resolved lazily on first use; {@code java.lang.reflect}
  * is blocked by the script classloader, which is why this goes through {@code java.lang.invoke} -- the
  * proven {@code CoopBarSync} pattern. A resolve failure, or any
  * throw out of the drive, disables the feature permanently for the process after one warning and the
@@ -79,7 +79,10 @@ public final class CoopFullFidelitySystemDriver {
             Boolean.parseBoolean(System.getProperty(ENABLED_PROPERTY, "true"));
 
     /** The obfuscated, unused second parameter of {@code BaseLocation.advance}. Always passed null. */
-    private static final String ADVANCE_PARAM_CLASS = "com.fs.starfarer.util.A.new";
+    private static final String[] ADVANCE_PARAM_CLASSES = {
+            "com.fs.starfarer.util.A.new",       // supplied Windows 0.98a-RC8
+            "com.fs.starfarer.util.super.B"      // supplied Linux/macOS 0.98a-RC8
+    };
 
     private static boolean handlesResolved;
     private static boolean permanentlyDisabled;
@@ -202,7 +205,7 @@ public final class CoopFullFidelitySystemDriver {
         boolean canDrive = enabled && !permanentlyDisabled && !saveInProgress && !fastAdvance;
         LocationAPI guestSystem = canDrive ? guestLocation() : null;
         boolean hyperspace = guestSystem != null && guestSystem.isHyperspace();
-        String guestId = guestSystem == null || hyperspace ? "" : String.valueOf(guestSystem.getId());
+        String guestId = guestSystem == null || hyperspace ? "" : coop.seed.CoopWorldIdentityRegistry.locationKey(guestSystem);
         boolean engineAdvanced = !guestId.isEmpty() && activeThisFrame(guestSystem);
 
         CoopSystemDriveState.Decision decision = CoopSystemDriveState.decide(new CoopSystemDriveState.Input(
@@ -340,9 +343,6 @@ public final class CoopFullFidelitySystemDriver {
         try {
             Class<?> engineClass = sector.getClass();
             Class<?> systemClass = system.getClass();
-            Class<?> advanceParam = Class.forName(
-                    ADVANCE_PARAM_CLASS, false, systemClass.getClassLoader());
-
             starSystemsGetter = findGetter(engineClass, "starSystems", List.class)
                     .asType(MethodType.methodType(List.class, Object.class));
             frameGetter = findGetter(engineClass, "frame", long.class)
@@ -350,11 +350,9 @@ public final class CoopFullFidelitySystemDriver {
 
             MethodHandles.Lookup lookup =
                     MethodHandles.privateLookupIn(systemClass, MethodHandles.lookup());
-            MethodType advanceType = MethodType.methodType(void.class, float.class, advanceParam);
-            MethodType generic = MethodType.methodType(void.class, Object.class, float.class, Object.class);
-            advanceHandle = lookup.findVirtual(systemClass, "advance", advanceType).asType(generic);
-            advanceEvenIfPausedHandle =
-                    lookup.findVirtual(systemClass, "advanceEvenIfPaused", advanceType).asType(generic);
+            AdvancePair pair = resolveAdvancePair(systemClass);
+            advanceHandle = pair.advance();
+            advanceEvenIfPausedHandle = pair.advanceEvenIfPaused();
             setActiveThisFrameHandle = lookup
                     .findVirtual(systemClass, "setActiveThisFrame",
                             MethodType.methodType(void.class, boolean.class))
@@ -365,6 +363,28 @@ public final class CoopFullFidelitySystemDriver {
                     + "guest-system drive", t);
             return false;
         }
+    }
+
+    private record AdvancePair(MethodHandle advance, MethodHandle advanceEvenIfPaused) {}
+
+    /** Only inspected platform signatures are candidates. No reflective method enumeration is
+     * permitted in the script sandbox, and both halves must resolve before one profile is used. */
+    private static AdvancePair resolveAdvancePair(Class<?> systemClass) throws ReflectiveOperationException {
+        MethodHandles.Lookup lookup = MethodHandles.privateLookupIn(systemClass, MethodHandles.lookup());
+        MethodType generic = MethodType.methodType(void.class, Object.class, float.class, Object.class);
+        ReflectiveOperationException last = null;
+        for (String parameterName : ADVANCE_PARAM_CLASSES) {
+            try {
+                Class<?> parameter = Class.forName(parameterName, false, systemClass.getClassLoader());
+                MethodType type = MethodType.methodType(void.class, float.class, parameter);
+                MethodHandle advance = lookup.findVirtual(systemClass, "advance", type).asType(generic);
+                MethodHandle paused = lookup.findVirtual(systemClass, "advanceEvenIfPaused", type).asType(generic);
+                return new AdvancePair(advance, paused);
+            } catch (ClassNotFoundException | NoSuchMethodException ex) {
+                last = ex;
+            }
+        }
+        throw last == null ? new NoSuchMethodException("unsupported BaseLocation advance profile") : last;
     }
 
     /** Walks up from {@code start} until a class declaring {@code name} is found. */
@@ -400,7 +420,7 @@ public final class CoopFullFidelitySystemDriver {
     private static String currentLocationId(SectorAPI sector) {
         try {
             LocationAPI current = sector.getCurrentLocation();
-            return current == null ? "" : String.valueOf(current.getId());
+            return coop.seed.CoopWorldIdentityRegistry.locationKey(current);
         } catch (RuntimeException | LinkageError ex) {
             return "";
         }

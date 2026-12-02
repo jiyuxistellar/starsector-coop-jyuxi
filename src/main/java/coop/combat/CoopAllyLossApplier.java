@@ -165,16 +165,16 @@ public final class CoopAllyLossApplier {
      */
     public static String banner(String partnerName, Report report) {
         String partner = partnerName == null || partnerName.trim().isEmpty()
-                ? "your partner" : partnerName.trim();
+                ? "你的联机伙伴" : partnerName.trim();
         if (report == null || !report.changedAnything()) {
-            return "Your fleet fought alongside " + partner + " and came through untouched.";
+            return "你的舰队与" + partner + "并肩作战，未受到损伤或损失。";
         }
-        StringBuilder out = new StringBuilder("Your fleet fought alongside ").append(partner).append('.');
+        StringBuilder out = new StringBuilder("你的舰队与").append(partner).append("并肩作战。");
         if (!report.removed().isEmpty()) {
-            out.append(" Lost: ").append(names(report.removed())).append('.');
+            out.append(" 损失舰船：").append(names(report.removed())).append("。");
         }
         if (!report.damaged().isEmpty()) {
-            out.append(" Damaged: ").append(names(report.damaged())).append('.');
+            out.append(" 受损舰船：").append(names(report.damaged())).append("。");
         }
         return out.toString();
     }
@@ -184,13 +184,13 @@ public final class CoopAllyLossApplier {
         int shown = Math.min(names.size(), BANNER_NAMES_MAX);
         for (int i = 0; i < shown; i++) {
             if (i > 0) {
-                out.append(", ");
+                out.append("、");
             }
             out.append(names.get(i));
         }
         int more = names.size() - shown;
         if (more > 0) {
-            out.append(" and ").append(more).append(" more");
+            out.append("等另外 ").append(more).append(" 艘");
         }
         return out.toString();
     }

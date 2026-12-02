@@ -13,7 +13,8 @@ import java.util.ArrayList;
  * <p>Mirror fleets are created at runtime by {@link CoopFleetMirror} and disposed when a session
  * ends, but a save taken mid-session keeps them: they are ordinary persisted fleets carrying
  * {@code $coopMirrorFleet} or {@code $coopNpcFleetId} in memory, all with {@code setNoAutoDespawn}.
- * The registry that could dispose them is a fresh, empty object after a load, so nothing owns them.
+ * The runtime registry starts empty after a load. A campaign can keep the exact native recipient of
+ * a surrendered Ziggurat in its custody index until that fleet reaches its native conclusion.
  *
  * <p><b>This is primarily reconnect hygiene, not a solo-play feature.</b> When a guest loads its coop
  * save to <em>resume</em> the campaign (the supported flow), the saved mirrors are unknown to the new
@@ -35,8 +36,8 @@ public final class CoopMirrorOrphanSweeper {
     }
 
     /**
-     * Scans every location (hyperspace included — see {@link CoopLocations}) and removes any fleet
-     * tagged as a coop mirror. Returns the number removed; logs one line when that is non-zero and
+     * Scans every location (hyperspace included — see {@link CoopLocations}) and removes orphaned
+     * coop mirrors. Returns the number removed; logs one line when that is non-zero and
      * stays silent otherwise (this runs on every load, including for players who have never used coop).
      */
     public static int sweep(SectorAPI sector) {
@@ -47,7 +48,7 @@ public final class CoopMirrorOrphanSweeper {
         try {
             CoopLocations.forEach(sector, location -> {
                 for (CampaignFleetAPI fleet : new ArrayList<>(location.getFleets())) {
-                    if (isCoopMirror(fleet)) {
+                    if (isOrphan(sector, fleet)) {
                         location.removeEntity(fleet);
                         removedRef[0]++;
                     }
@@ -65,11 +66,13 @@ public final class CoopMirrorOrphanSweeper {
         return removed;
     }
 
-    private static boolean isCoopMirror(CampaignFleetAPI fleet) {
+    private static boolean isOrphan(SectorAPI sector, CampaignFleetAPI fleet) {
         if (fleet == null) {
             return false;
         }
         MemoryAPI memory = fleet.getMemoryWithoutUpdate();
+        if (memory != null && memory.get(NPC_MIRROR_TAG) instanceof String hostId
+                && CoopFleetMirrorRegistry.isSavedDiktatRecipient(sector, hostId, fleet)) return false;
         return isCoopMirrorMemory(memory != null && memory.getBoolean(PLAYER_MIRROR_TAG),
                 memory != null && memory.contains(NPC_MIRROR_TAG));
     }

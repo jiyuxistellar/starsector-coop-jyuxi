@@ -1,0 +1,38 @@
+[
+  {
+    "id": "marketDock",
+    "trigger": "MarketPostDock",
+    "conditions": "",
+    "script": "$menuState = main 0\nFireAll PopulateOptions",
+    "text": "",
+    "options": "",
+    "notes": ""
+  },
+  {
+    "id": "marketPostOpenDefault",
+    "trigger": "MarketPostOpen",
+    "conditions": "$hasMarket\n$player.transponderOn\n!$faction.isNeutralFaction",
+    "script": "$tradeMode = OPEN 0\nFireBest MarketPostDock",
+    "text": "你的$shipOrFleet通过应答器发送了识别代码。很快便收到了停靠许可。",
+    "options": "",
+    "notes": ""
+  },
+  {
+    "id": "marketOptTradeMulti",
+    "trigger": "PopulateOptions",
+    "conditions": "$hasMarket\n$menuState == main\n$tradeMode != NONE\n!$faction.isNeutralFaction\n$faction.id != player",
+    "script": "MakeOptionOpenCore marketOpenCoreUI CARGO $tradeMode",
+    "text": "",
+    "options": "10:marketOpenCoreUI:进行货物贸易或雇用船员 [I]，买卖舰船 [F]，或改装舰船 [R]。",
+    "notes": "10:marketOpenCoreUI:Trade goods or hire crew, buy or sell ships, or refit"
+  },
+  {
+    "id": "marketAddOptionLeave",
+    "trigger": "PopulateOptions",
+    "conditions": "$hasMarket\n$menuState == main",
+    "script": "SetTooltip marketLeave $marketLeaveTooltip\nSetShortcut marketLeave \"ESCAPE\"",
+    "text": "",
+    "options": "100:marketLeave:离开",
+    "notes": ""
+  }
+]

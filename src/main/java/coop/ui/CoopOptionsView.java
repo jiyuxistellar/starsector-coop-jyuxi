@@ -63,32 +63,31 @@ public record CoopOptionsView(List<Section> sections) {
     }
 
     /** Where a row's displayed value came from, in the words the page prints. */
-    public static final String TAG_COMMAND_LINE = "(command line)";
-    public static final String TAG_HOST_SETTING = "(host setting)";
-    public static final String TAG_CAMPAIGN = "(this campaign)";
-    public static final String TAG_LOCAL = "(your settings)";
-    public static final String TAG_DEFAULT = "(default)";
+    public static final String TAG_COMMAND_LINE = "（启动参数）";
+    public static final String TAG_HOST_SETTING = "（房主设置）";
+    public static final String TAG_CAMPAIGN = "（当前战役）";
+    public static final String TAG_LOCAL = "（本机设置）";
+    public static final String TAG_DEFAULT = "（默认值）";
 
     /** The note on a launch row while a session is running. */
-    public static final String NOTE_NEXT_LAUNCH = "takes effect at next launch";
+    public static final String NOTE_NEXT_LAUNCH = "下次启动游戏时生效";
     /** The note on a text row the page cannot edit. */
-    public static final String NOTE_FILE_ONLY = "text setting - edit saves/common/coop_options.json.data";
+    public static final String NOTE_FIXED_CORE_PAUSE = "页面暂停规则已固定：角色/舰队/改装/货物/综合管理不暂停，情报/星图暂停。旧设置仅保留用于兼容。";
+    public static final String NOTE_FILE_ONLY = "文本设置：请编辑 saves/common/coop_options.json.data";
 
     /** Section titles. */
-    public static final String SECTION_POLICY = "Session rules (host)";
-    public static final String SECTION_CLIENT = "Your preferences";
-    public static final String SECTION_LAUNCH = "Connection (read at launch)";
+    public static final String SECTION_POLICY = "战役规则（房主设置）";
+    public static final String SECTION_CLIENT = "个人偏好";
+    public static final String SECTION_LAUNCH = "连接设置（启动时读取）";
 
     /** Shown instead of the rows when the registry itself cannot be read. */
-    public static final String UNAVAILABLE_LINE = "Coop options are unavailable.";
+    public static final String UNAVAILABLE_LINE = "暂时无法读取联机模组设置。";
 
     /**
      * The keys a change to is worth stopping the player over. The set is short on purpose: a confirm
      * dialog on every row trains the player to dismiss it, which is the same as having none.
      */
-    public static final Set<String> CONFIRM_REQUIRED = Set.of(
-            CoopOptionsRegistry.PAUSE_ON_GUEST_SCREENS,
-            CoopOptionsRegistry.PASSWORD);
+    public static final Set<String> CONFIRM_REQUIRED = Set.of(CoopOptionsRegistry.PASSWORD);
 
     /**
      * Policy keys whose owning phase has not built, so the value is stored, synced and shown but
@@ -96,6 +95,7 @@ public record CoopOptionsView(List<Section> sections) {
      * saying "this does nothing yet" has to be exactly right.
      */
     public static final Set<String> INERT_KEYS = Set.of(
+            CoopOptionsRegistry.PAUSE_ON_GUEST_SCREENS,
             CoopOptionsRegistry.ALLOW_GUEST_PAUSE,
             CoopOptionsRegistry.ALLOW_MID_SESSION_JOIN,
             CoopOptionsRegistry.LOOT_SPLIT,
@@ -119,25 +119,29 @@ public record CoopOptionsView(List<Section> sections) {
     private static final Map<String, Integer> STEPS = new LinkedHashMap<>();
 
     static {
-        LABELS.put(CoopOptionsRegistry.HOST_PORT, "Host port");
-        LABELS.put(CoopOptionsRegistry.CONNECT_HOST, "Join address");
-        LABELS.put(CoopOptionsRegistry.CONNECT_PORT, "Join port");
-        LABELS.put(CoopOptionsRegistry.PORT_MAPPING, "Router port mapping");
-        LABELS.put(CoopOptionsRegistry.PASSWORD, "Session password");
-        LABELS.put(CoopOptionsRegistry.PLAYER_NAME, "Your display name");
-        LABELS.put(CoopOptionsRegistry.MAX_GUESTS, "Maximum guests");
-        LABELS.put(CoopOptionsRegistry.RECONNECT_GRACE_SECONDS, "Reconnect grace");
-        LABELS.put(CoopOptionsRegistry.ALLOW_GUEST_PAUSE, "Guest may pause the world");
-        LABELS.put(CoopOptionsRegistry.PAUSE_ON_GUEST_SCREENS, "Pause while a guest reads a screen");
-        LABELS.put(CoopOptionsRegistry.ALLOW_MID_SESSION_JOIN, "Allow joining a session in progress");
-        LABELS.put(CoopOptionsRegistry.LOOT_SPLIT, "Battle loot split");
-        LABELS.put(CoopOptionsRegistry.INCOME_SPLIT, "Colony income split");
-        LABELS.put(CoopOptionsRegistry.GUEST_COLONIZATION_CONSENT, "Guest asks before colonizing");
-        LABELS.put(CoopOptionsRegistry.HUD_DISABLE, "Hide the link HUD");
-        LABELS.put(CoopOptionsRegistry.HUD_CORNER, "Link HUD corner");
-        LABELS.put(CoopOptionsRegistry.FEED_VERBOSITY, "Event feed detail");
-        LABELS.put(CoopOptionsRegistry.PARTNER_COLOR, "Partner marker colour");
-        LABELS.put(CoopOptionsRegistry.MARK_KEY, "Log marker key");
+        LABELS.put(CoopOptionsRegistry.HOST_PORT, "房主端口");
+        LABELS.put(CoopOptionsRegistry.CONNECT_HOST, "房主地址");
+        LABELS.put(CoopOptionsRegistry.CONNECT_PORT, "房主端口");
+        LABELS.put(CoopOptionsRegistry.PORT_MAPPING, "路由器端口映射");
+        LABELS.put(CoopOptionsRegistry.PASSWORD, "联机密码");
+        LABELS.put(CoopOptionsRegistry.PLAYER_NAME, "玩家显示名称");
+        LABELS.put(CoopOptionsRegistry.MAX_GUESTS, "加入玩家上限");
+        LABELS.put(CoopOptionsRegistry.RECONNECT_GRACE_SECONDS, "断线重连等待时间");
+        LABELS.put(CoopOptionsRegistry.ALLOW_GUEST_PAUSE, "允许加入者暂停世界");
+        LABELS.put(CoopOptionsRegistry.PAUSE_ON_GUEST_SCREENS, "旧界面暂停设置（已停用）");
+        LABELS.put(CoopOptionsRegistry.ALLOW_MID_SESSION_JOIN, "允许中途加入联机");
+        LABELS.put(CoopOptionsRegistry.LOOT_SPLIT, "战斗战利品分配");
+        LABELS.put(CoopOptionsRegistry.INCOME_SPLIT, "殖民地收入分配");
+        LABELS.put(CoopOptionsRegistry.GUEST_COLONIZATION_CONSENT, "加入者殖民前征求同意");
+        LABELS.put(CoopOptionsRegistry.HUD_DISABLE, "隐藏联机状态显示");
+        LABELS.put(CoopOptionsRegistry.HUD_CORNER, "联机状态显示位置");
+        LABELS.put(CoopOptionsRegistry.FEED_VERBOSITY, "事件动态详细程度");
+        LABELS.put(CoopOptionsRegistry.PARTNER_COLOR, "联机伙伴标记颜色");
+        LABELS.put(CoopOptionsRegistry.ACCURATE_BALLISTICS,"实弹精确轨迹同步");
+        LABELS.put(CoopOptionsRegistry.ACCURATE_MISSILES,"导弹精确轨迹同步");
+        LABELS.put(CoopOptionsRegistry.ACCURATE_FIGHTERS,"战机精确位置同步");
+        LABELS.put(CoopOptionsRegistry.MARK_KEY, "日志标记快捷键");
+        LABELS.put(CoopOptionsRegistry.VIDEO_FALLBACK_ENABLED, "启用联机战斗视频观战回退");
 
         // 15 s is the granularity a reconnect window is actually chosen at; 1 s steps would mean 60
         // presses to cross the default. Ports get no stepper at all - nobody finds 7777 by clicking.
@@ -208,14 +212,14 @@ public record CoopOptionsView(List<Section> sections) {
         boolean guest = role == CoopConnectionRole.GUEST;
         List<Section> sections = new ArrayList<>();
         sections.add(new Section(SECTION_POLICY, guest
-                ? "Set by the host. You see them here so you know the rules you are playing under."
-                : "These travel with this campaign's save, not with your install.",
+                ? "由房主设置。此处显示当前联机战役采用的规则。"
+                : "这些设置保存在当前战役存档中，不属于本机安装设置。",
                 rows(CoopOptionsRegistry.Tier.POLICY, role, sessionActive, reader)));
-        sections.add(new Section(SECTION_CLIENT, "Local to this install; never sent to your partner.",
+        sections.add(new Section(SECTION_CLIENT, "仅影响本机，不会发送给联机伙伴。",
                 rows(CoopOptionsRegistry.Tier.CLIENT, role, sessionActive, reader)));
         sections.add(new Section(SECTION_LAUNCH, sessionActive
-                ? "Read before a session starts, so changes here apply to the next one."
-                : "Read before a session starts. Editing one here sets your install default.",
+                ? "联机会话开始前读取；此处修改将在下次联机时生效。"
+                : "联机会话开始前读取；此处修改会成为本机默认值。",
                 rows(CoopOptionsRegistry.Tier.LAUNCH, role, sessionActive, reader)));
         return new CoopOptionsView(sections);
     }
@@ -281,12 +285,13 @@ public record CoopOptionsView(List<Section> sections) {
 
         return new Row(key, label(key), option.tier(), valueText(option, value), value, tag,
                 editable, control, CONFIRM_REQUIRED.contains(key),
-                policy && reader.policyPending(key)
-                        ? "pending - applies " + option.appliesAt() : "",
+                policy && !CoopOptionsRegistry.PAUSE_ON_GUEST_SCREENS.equals(key) && reader.policyPending(key)
+                        ? "等待生效：" + appliesAtText(option.appliesAt()) : "",
                 note(option, sessionActive, control), option.description());
     }
 
     private static Control control(CoopOptionsRegistry.Option option) {
+        if(CoopOptionsRegistry.PAUSE_ON_GUEST_SCREENS.equals(option.key()))return Control.NONE;
         if (LAUNCH_READ_POLICY_KEYS.contains(option.key())) {
             // Read-only, and the row's own note says why. These sync and display, but the value in
             // force on each install is that install's launch setting, so a working stepper here
@@ -311,15 +316,16 @@ public record CoopOptionsView(List<Section> sections) {
 
     private static String note(CoopOptionsRegistry.Option option, boolean sessionActive,
                                Control control) {
+        if(CoopOptionsRegistry.PAUSE_ON_GUEST_SCREENS.equals(option.key()))return NOTE_FIXED_CORE_PAUSE;
         if (INERT_KEYS.contains(option.key())) {
             // 2026-09-14: used to say "<owner> wires it", which promises a specific phase will
             // start reading the key. Three of these owners (Phase 24 x2, Phase 8) already shipped
             // without ever consulting their key - see the option descriptions for what actually
             // happens instead. The suffix no longer promises a future; it states the present fact.
-            return "no effect in this build (key not wired; owner " + option.owner() + ")";
+            return "当前版本中暂未生效（该设置尚未接入功能）";
         }
         if (LAUNCH_READ_POLICY_KEYS.contains(option.key())) {
-            return "each install reads its own value at launch; shown here so both players can see it";
+            return "每台电脑在启动时读取自己的设置；此处仅用于让双方查看当前值";
         }
         if (option.tier() == CoopOptionsRegistry.Tier.LAUNCH && sessionActive) {
             return NOTE_NEXT_LAUNCH;
@@ -330,9 +336,21 @@ public record CoopOptionsView(List<Section> sections) {
         if (control == Control.NONE && option.type() == CoopOptionsRegistry.Type.INT
                 && !STEPS.containsKey(option.key())) {
             return option.min() == option.max()
-                    ? "fixed at " + option.min() + " in this build" : NOTE_FILE_ONLY;
+                    ? "当前版本固定为 " + option.min() : NOTE_FILE_ONLY;
         }
         return "";
+    }
+
+    private static String appliesAtText(String canonical) {
+        if (canonical == null || canonical.isEmpty()) {
+            return "";
+        }
+        return switch (canonical) {
+            case "next screen open/close" -> "下一次打开或关闭界面时";
+            case "next launch" -> "下次启动时";
+            case "immediately" -> "立即生效";
+            default -> canonical;
+        };
     }
 
     /** The value as a player reads it. */
@@ -341,22 +359,84 @@ public record CoopOptionsView(List<Section> sections) {
         if (CoopOptionsRegistry.PASSWORD.equals(option.key())) {
             // Never printed: the intel screen is shareable in a screenshot, and the password is the
             // one value here that a screenshot must not leak.
-            return raw.isEmpty() ? "none" : "set";
+            return raw.isEmpty() ? "未设置" : "已设置";
         }
         switch (option.type()) {
             case BOOL:
-                return Boolean.parseBoolean(raw) ? "on" : "off";
+                return Boolean.parseBoolean(raw) ? "开启" : "关闭";
             case INT:
                 if (raw.isEmpty()) {
-                    return "not set";
+                    return "未设置";
                 }
                 return CoopOptionsRegistry.RECONNECT_GRACE_SECONDS.equals(option.key())
-                        ? raw + " s" : raw;
+                        ? raw + " 秒" : raw;
             case ENUM:
             case STRING:
             default:
-                return raw.isEmpty() ? "not set" : raw;
+                return raw.isEmpty() ? "未设置" : valueLabel(option.key(), raw);
         }
+    }
+
+    /**
+     * Translates canonical option values for display only. Raw values remain unchanged for storage
+     * and wire compatibility.
+     */
+    public static String valueLabel(String key, String value) {
+        if (value == null || value.isEmpty()) {
+            return "未设置";
+        }
+        return switch (key == null ? "" : key) {
+            case CoopOptionsRegistry.PORT_MAPPING -> switch (value) {
+                case "auto" -> "自动";
+                case "off" -> "关闭";
+                default -> value;
+            };
+            case CoopOptionsRegistry.LOOT_SPLIT -> switch (value) {
+                case "equal" -> "均分";
+                default -> value;
+            };
+            case CoopOptionsRegistry.INCOME_SPLIT -> switch (value) {
+                case "equal" -> "均分";
+                case "host-banks" -> "归房主所有";
+                default -> value;
+            };
+            case CoopOptionsRegistry.HUD_CORNER -> switch (value) {
+                case "TR" -> "右上";
+                case "TL" -> "左上";
+                case "BR" -> "右下";
+                case "BL" -> "左下";
+                default -> value;
+            };
+            case CoopOptionsRegistry.FEED_VERBOSITY -> switch (value) {
+                case "all" -> "全部";
+                case "important" -> "重要事件";
+                case "off" -> "关闭";
+                default -> value;
+            };
+            case CoopOptionsRegistry.PARTNER_COLOR -> switch (value.toLowerCase(java.util.Locale.ROOT)) {
+                case "blue" -> "蓝色";
+                case "green" -> "绿色";
+                case "yellow" -> "黄色";
+                case "orange" -> "橙色";
+                case "red" -> "红色";
+                case "purple" -> "紫色";
+                case "white" -> "白色";
+                default -> value;
+            };
+            default -> switch (value.toLowerCase(java.util.Locale.ROOT)) {
+                case "auto" -> "自动";
+                case "on", "true" -> "开启";
+                case "off", "false" -> "关闭";
+                case "small" -> "小型";
+                case "normal" -> "标准";
+                case "young" -> "年轻";
+                case "average" -> "普通";
+                case "old" -> "古老";
+                case "mixed", "any" -> "混合";
+                case "none", "unset", "not set" -> "未设置";
+                default -> value;
+            };
+        };
     }
 
     /**
@@ -409,21 +489,8 @@ public record CoopOptionsView(List<Section> sections) {
      * "are you sure" is a dialog the player learns to click through.
      */
     public static String confirmPrompt(String key, String current) {
-        if (CoopOptionsRegistry.PAUSE_ON_GUEST_SCREENS.equals(key)) {
-            return Boolean.parseBoolean(current)
-                    ? "Turn off the pause while a guest reads a screen?\n\nThe world moves while your"
-                            + " partner reads: their map, cargo and refit screens will no longer stop"
-                            + " time for either of you. Interaction dialogs and combat still pause."
-                            + "\n\nThe change takes effect the next time a screen opens or closes,"
-                            + " never underneath one that is already open."
-                    : "Pause the world while a guest reads a screen?\n\nThis is the default: time"
-                            + " stops for both players whenever either of you opens the map, cargo,"
-                            + " refit or another core screen.";
-        }
         if (CoopOptionsRegistry.PASSWORD.equals(key)) {
-            return "Clear the session password?\n\nAnyone who can reach your host port will be able"
-                    + " to join. Set a new one in saves/common/coop_options.json.data or with"
-                    + " -Dcoop.password=... before you host again.";
+            return "清除联机密码？\n\n任何能够连接到房主端口的玩家都可能加入。再次创建联机前，可在 saves/common/coop_options.json.data 中设置新密码，或使用 -Dcoop.password=... 启动参数。";
         }
         // coop.reconnectGraceSeconds used to have a prompt here. It no longer has a control (see
         // LAUNCH_READ_POLICY_KEYS in control()), so there is nothing left to confirm.
@@ -458,16 +525,13 @@ public record CoopOptionsView(List<Section> sections) {
      * reads as "everything on this page" and that is not what it does.
      */
     public static String resetPrompt(boolean guest) {
-        String local = "Your preferences - " + labelList(resetKeys())
-                + " - go back to what the mod ships with. Your connection settings ("
-                + labelList(launchKeys()) + ") are not touched, and neither is anything set on the"
-                + " command line.";
+        String local = "个人偏好（" + labelList(resetKeys())
+                + "）将恢复为模组默认值。连接设置（" + labelList(launchKeys())
+                + "）不会更改，启动参数中设置的值也不会更改。";
         return guest
-                ? "Reset your own preferences to the shipped defaults?\n\n" + local
-                        + "\n\nThe session rules belong to the host and are not touched."
-                : "Reset this campaign's session rules and your own preferences?\n\nEvery session"
-                        + " rule in the first section goes back to its shipped value for this"
-                        + " campaign.\n\n" + local;
+                ? "将个人偏好恢复为默认值？\n\n" + local
+                        + "\n\n房主负责管理的战役规则不会更改。"
+                : "将当前战役规则和个人偏好恢复为默认值？\n\n本页第一部分中的战役规则将恢复为默认值。\n\n" + local;
     }
 
     private static List<String> launchKeys() {
@@ -497,7 +561,7 @@ public record CoopOptionsView(List<Section> sections) {
      * sides: a reset moves several keys at once, so naming them would be a paragraph, and the host
      * reading "the host reset..." is clearer than a first-person line that does not say who.
      */
-    public static final String RESET_LINE = "Co-op: the host reset the session rules.";
+    public static final String RESET_LINE = "联机：房主重置了战役规则。";
 
     /**
      * The feed line for a policy change, on both sides of the link.
@@ -508,7 +572,7 @@ public record CoopOptionsView(List<Section> sections) {
         CoopOptionsRegistry.Option option = CoopOptionsRegistry.option(key);
         String text = option == null ? String.valueOf(value) : valueText(option, value);
         return local
-                ? "Co-op: " + label(key) + " set to " + text + "."
-                : "Co-op: the host set " + label(key) + " to " + text + ".";
+                ? "联机：" + label(key) + "已设置为" + text + "。"
+                : "联机：房主将" + label(key) + "设置为" + text + "。";
     }
 }

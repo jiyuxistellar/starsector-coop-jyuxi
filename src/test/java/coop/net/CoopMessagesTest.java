@@ -120,7 +120,16 @@ class CoopMessagesTest {
         assertEquals("session-a", decoded.sessionId());
         assertEquals("true", payload.get("accepted"));
         assertEquals("session-a", payload.get("sessionId"));
+        assertEquals("session-a", payload.get("peerSessionId"), "legacy helper has a deterministic compatibility lease");
         assertEquals("", payload.get("diff"));
+    }
+
+    @Test
+    void handshakeAcceptCarriesAnIndependentPeerSessionLease() {
+        CoopMessages.Message result = CoopMessages.handshakeResultAccept(70L, 8001L, "shared", "peer-lease-3");
+        Map<String, Object> payload = CoopMessages.decodePayload(CoopMessages.decode(CoopMessages.encode(result)));
+        assertEquals("shared", payload.get("sessionId"));
+        assertEquals("peer-lease-3", payload.get("peerSessionId"));
     }
 
     @Test

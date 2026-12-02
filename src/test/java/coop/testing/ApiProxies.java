@@ -36,6 +36,16 @@ public final class ApiProxies {
     private ApiProxies() {
     }
 
+
+    public static <T> T proxy(Class<T> type, java.util.function.BiFunction<String, Object[], Object> values) {
+        return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type}, (proxy, method, args) -> {
+            if (method.getName().equals("equals")) return proxy == args[0];
+            if (method.getName().equals("hashCode")) return System.identityHashCode(proxy);
+            Object value = values.apply(method.getName(), args);
+            return value == null ? defaultValue(method.getReturnType()) : value;
+        }));
+    }
+
     /**
      * A {@link SettingsAPI} whose only real answer is {@code getColor}, which is white. Everything
      * else falls through to {@link ProxyDefaults#defaultValue(Class)}.

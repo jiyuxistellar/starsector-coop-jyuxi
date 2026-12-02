@@ -1,0 +1,21 @@
+{
+  "gameVersion": "0.98a-RC8",
+  "localizationVersion": "2026.10.15",
+  "localizationBranch": "master",
+  "author": "远星汉化组",
+  "archiveName": "Starsector远行星号 0.98a-RC8 中文汉化版黑体版 v2026.10.15 [远星汉化组].zip",
+  "archiveSha256": "fa08c52a12aff8612b2674a7ef2dcc0d1da1fb15595b01d73cde307fd423bc10",
+  "engineProfile": "windows-cn-master-20261015-0.98a-RC8",
+  "coreJars": {
+    "starfarer_obf.jar": "2e207732388bfb8290406362647c3578e00a4fdb6c1a4b9ef04a68001f69ed82",
+    "starfarer.api.jar": "769c8e9478df6303f3be1fb2514049e3d40453bc5478f4e0271da7c836e3ee2e",
+    "fs.common_obf.jar": "b04b6f0203241f70e513fcd25b97b905e073eaa8acf8d2eacc83efe5966d6d13",
+    "fs.sound_obf.jar": "81df15baebf134eb3a9feca017223fa3e4a310704c7ab180f5aa1bbd4cc409fc"
+  },
+  "defaultFontResources": {
+    "graphics/fonts/insignia15LTaa.fnt": "84249d93b16405e59c9e86659a7f27b498479bb5ea66c97047a95f9292c18f9e",
+    "graphics/fonts/insignia15LTaa_0.png": "9ef4e10dfe0a10cdfed4883d42b955b9cc1b440deda795b77f5fb4d78c42ab2e"
+  },
+  "defaultFont": "info face=\"insignia15LTaa.fnt(h+1,y+1)+方正兰亭中粗黑@15x8(h+2,hint:light)\" size=15 bold=0 italic=0 charset=\"\" unicode=1 stretchH=100 smooth=1 aa=4 padding=0,0,0,0 spacing=1,1 outline=0",
+  "nativeWindowsAcceptance": false
+}

@@ -56,12 +56,12 @@ public final class CoopLobbyDialog implements InteractionDialogPlugin, CoopDismi
     private static final Object OPTION_READY = new Object();
     private static final Object OPTION_NOT_READY = new Object();
 
-    static final String TEXT_CANCEL_COUNTDOWN = "Cancel countdown";
-    static final String TEXT_START_ANYWAY = "Start anyway (guest not ready)";
-    static final String TEXT_START_ANYWAY_CONFIRM = "Yes, start anyway";
-    static final String TEXT_START_ANYWAY_BACK = "Back";
-    static final String TEXT_READY = "Ready";
-    static final String TEXT_NOT_READY = "Not ready";
+    static final String TEXT_CANCEL_COUNTDOWN = "取消倒计时";
+    static final String TEXT_START_ANYWAY = "无视加入者未准备，仍然开始";
+    static final String TEXT_START_ANYWAY_CONFIRM = "确认强制开始";
+    static final String TEXT_START_ANYWAY_BACK = "返回";
+    static final String TEXT_READY = "准备就绪";
+    static final String TEXT_NOT_READY = "尚未准备";
 
     /**
      * Cap on full rebuilds. Structural change is player-driven and rare; this only exists so a peer
@@ -202,7 +202,7 @@ public final class CoopLobbyDialog implements InteractionDialogPlugin, CoopDismi
             // clear()-and-rebuild: the roster is a handful of short lines and, now that the ticking
             // numbers are handled separately, it changes only on player actions.
             text.clear();
-            text.addPara("Co-op lobby - the campaign is held until every player is ready.");
+            text.addPara("联机大厅：在所有玩家准备就绪前，战役时间会暂停。");
             for (CoopLobbyView.Row row : view.rows()) {
                 text.addPara(row.line());
             }
@@ -210,8 +210,8 @@ public final class CoopLobbyDialog implements InteractionDialogPlugin, CoopDismi
                 text.addPara(line);
             }
             if (view.afkHint()) {
-                text.addPara("Still waiting after two minutes. \"" + TEXT_START_ANYWAY
-                        + "\" starts without them; the guest will mirror a running world.");
+                text.addPara("已等待两分钟。点击“" + TEXT_START_ANYWAY
+                        + "”将不等待对方，直接开始；加入者将同步一个已经运行的世界。");
             }
             // Nothing that ticks goes in here. The elapsed counter, the countdown and the link
             // sample are the label in the visual panel; a text panel written once per second is
@@ -237,10 +237,9 @@ public final class CoopLobbyDialog implements InteractionDialogPlugin, CoopDismi
             options.clearOptions();
             if (confirmingStartAnyway) {
                 options.addOption(TEXT_START_ANYWAY_CONFIRM, OPTION_START_ANYWAY_CONFIRM,
-                        "Starts the session with a player who has not readied. They will join a"
-                                + " world that is already running.");
+                        "即使有玩家尚未准备，也会开始联机；该玩家加入时，游戏世界已经开始运行。");
                 options.addOption(TEXT_START_ANYWAY_BACK, OPTION_START_ANYWAY_BACK,
-                        "Keeps waiting.");
+                        "继续等待。");
                 return true;
             }
             // The same predicate the structural key uses, so "a countdown started" always reaches
@@ -249,33 +248,33 @@ public final class CoopLobbyDialog implements InteractionDialogPlugin, CoopDismi
             if (view.localRole() == CoopConnectionRole.HOST) {
                 if (counting) {
                     options.addOption(TEXT_CANCEL_COUNTDOWN, OPTION_CANCEL_COUNTDOWN,
-                            "Stops the countdown; the campaign stays held.");
+                            "取消倒计时；战役仍保持暂停。");
                     return true;
                 }
                 options.addOption(view.startLabel(), OPTION_START,
                         view.allReady()
-                                ? "Starts the session after a short countdown either player can cancel."
-                                : "Arms once every player is ready.");
+                                ? "短暂倒计时后开始联机，任何一方都可以取消。"
+                                : "所有玩家准备就绪后即可开始。");
                 options.setEnabled(OPTION_START, view.allReady());
                 if (!view.allReady()) {
                     options.addOption(TEXT_START_ANYWAY, OPTION_START_ANYWAY,
-                            "Overrides the ready gate. Asks for confirmation first.");
+                            "忽略准备状态限制。开始前会再次确认。");
                 }
                 return true;
             }
             if (counting) {
                 options.addOption(TEXT_CANCEL_COUNTDOWN, OPTION_CANCEL_COUNTDOWN,
-                        "Stops the countdown; the campaign stays held. Any player may cancel.");
+                        "取消倒计时；战役仍保持暂停。任何玩家都可以取消。");
                 return true;
             }
             if (view.localReady()) {
                 options.addOption(TEXT_NOT_READY, OPTION_NOT_READY,
-                        "Takes your ready back. You can do this at any point before the session starts.");
+                        "取消自己的准备状态。联机开始前随时可以操作。");
             } else {
                 options.addOption(TEXT_READY, OPTION_READY,
                         view.canReady()
-                                ? "Tells the host you are ready to start."
-                                : "Available once your campaign has the host's world.");
+                                ? "通知房主你已准备好开始。"
+                                : "房主世界准备好后即可操作。");
                 options.setEnabled(OPTION_READY, view.canReady());
             }
             return true;

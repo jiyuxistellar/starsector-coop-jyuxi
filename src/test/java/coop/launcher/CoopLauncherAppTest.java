@@ -1,6 +1,7 @@
 package coop.launcher;
 
 import coop.config.CoopOptionsRegistry;
+import coop.net.CoopPortMapper;
 import coop.util.CoopDebug;
 
 import java.io.File;
@@ -23,6 +24,21 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * co-op port and the address field once they land back on the event dispatch thread.
  */
 class CoopLauncherAppTest {
+
+    @Test
+    void desktopJoinsDirectInvitesAndRoutesWorldWaitInvitesToTheBrowser() {
+        String link = "coop://203.0.113.9:7787/?seed=MN-8402913377120455081";
+        var direct = CoopLauncherApp.parseDesktopInvite(link);
+        assertTrue(direct.ok());
+        assertEquals(7787, direct.invite().port());
+
+        String worldWaitLink = link + "&wait=" + "a".repeat(64);
+        assertTrue(CoopInvite.parse(worldWaitLink).ok());
+        var worldWait = CoopLauncherApp.parseDesktopInvite(worldWaitLink);
+        assertFalse(worldWait.ok());
+        assertTrue(worldWait.error().contains("浏览器启动器"));
+        assertFalse(CoopLauncherApp.parseDesktopInvite("not an invite").ok());
+    }
 
     // ---- the Advanced card's spinners ------------------------------------------------------------
 
@@ -78,17 +94,39 @@ class CoopLauncherAppTest {
         assertFalse(CoopLauncherApp.checkResultStillApplies(3, 3, false, false));
     }
 
-    /**
-     * The check maps the port and then releases the mapping. Mid-session that is the running game's
-     * mapping, and deleting it stops the guest's traffic reaching the host.
-     */
+    /** A running game owns the co-op port and its router mapping; launcher preflight must not touch it. */
     @Test
     void aCheckIsRefusedWhileTheGameIsRunning() {
         String reason = CoopLauncherApp.connectionCheckBlockedReason(true);
 
         assertNotNull(reason);
-        assertTrue(reason.contains("router mapping"), reason);
+        assertTrue(reason.contains("路由器映射"), reason);
         assertNull(CoopLauncherApp.connectionCheckBlockedReason(false));
+    }
+
+    @Test
+    void aUsablePublicMappingMustStayOpenWhileGuestRunsTheLauncherProbe() {
+        CoopPortMapper.Result publicMapping = new CoopPortMapper.Result(
+                CoopPortMapper.Tier.UPNP, "192.168.1.1", "Router", "198.51.100.20",
+                7777, false, "", true);
+        assertTrue(CoopLauncherApp.shouldKeepMappingForGuestProbe(publicMapping));
+    }
+
+    @Test
+    void unusableOrCgnatMappingsAreReleasedInsteadOfPresentedAsPublicReachability() {
+        CoopPortMapper.Result cgnat = new CoopPortMapper.Result(
+                CoopPortMapper.Tier.UPNP, "192.168.1.1", "Router", "100.64.0.20",
+                7777, true, "", true);
+        CoopPortMapper.Result noWanAddress = new CoopPortMapper.Result(
+                CoopPortMapper.Tier.UPNP, "192.168.1.1", "Router", "",
+                7777, false, "", true);
+        CoopPortMapper.Result failed = new CoopPortMapper.Result(
+                CoopPortMapper.Tier.NONE, "", "", "", 0,
+                false, "no mapping", true);
+        assertFalse(CoopLauncherApp.shouldKeepMappingForGuestProbe(cgnat));
+        assertFalse(CoopLauncherApp.shouldKeepMappingForGuestProbe(noWanAddress));
+        assertFalse(CoopLauncherApp.shouldKeepMappingForGuestProbe(failed));
+        assertFalse(CoopLauncherApp.shouldKeepMappingForGuestProbe(null));
     }
 
     // ---- the public address lookup ---------------------------------------------------------------
@@ -208,9 +246,9 @@ class CoopLauncherAppTest {
         List<String> lines = CoopLauncherApp.bugReportStatusLines(result);
 
         assertEquals(3, lines.size(), lines.toString());
-        assertTrue(lines.get(0).startsWith("Saved C:\\zips\\coop.zip"), lines.get(0));
-        assertTrue(lines.get(1).contains("does not parse as JSON"), lines.get(1));
-        assertTrue(lines.get(2).contains("still being written"), lines.get(2));
+        assertTrue(lines.get(0).startsWith("已保存 C:\\zips\\coop.zip"), lines.get(0));
+        assertTrue(lines.get(1).contains("无法解析为 JSON"), lines.get(1));
+        assertTrue(lines.get(2).contains("仍在写入"), lines.get(2));
     }
 
     @Test
@@ -233,12 +271,12 @@ class CoopLauncherAppTest {
     }
 
     /**
-     * The seed-lock desync dialog quotes the adopt-campaign checkbox by name, and the launcher cannot
-     * import that class (its source set has no game API), so the string is written twice. This is the
-     * only thing stopping the two from drifting into advice that names a control nobody can find.
+     * The seed-lock dialog quotes the launcher checkbox by name. Keep both user-visible copies in
+     * Simplified Chinese so the instructions refer to the control the player can actually find.
      */
     @Test
-    void theAdoptCampaignCheckboxLabelIsTheOneTheDesyncDialogQuotes() {
+    void launcherAndDesyncDialogUseTheSameChineseAdoptCampaignLabel() {
+        assertTrue(CoopLauncherApp.ADOPT_CAMPAIGN_LABEL.contains("重新开始并加入房主当前战役"));
         assertEquals(CoopLauncherApp.ADOPT_CAMPAIGN_LABEL,
                 coop.ui.CoopDesyncDialog.ADOPT_CAMPAIGN_CHECKBOX);
     }

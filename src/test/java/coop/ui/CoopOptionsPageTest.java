@@ -78,7 +78,7 @@ class CoopOptionsPageTest {
         CoopOptionsPage.CreditRow row = CoopOptionsPage.liveCreditRow();
 
         assertFalse(row.sendEnabled(), "no session, nobody to send to");
-        assertTrue(row.note().contains("No co-op session"));
+        assertTrue(row.note().contains("当前没有联机玩家"));
     }
 
     @Test
@@ -101,7 +101,7 @@ class CoopOptionsPageTest {
 
         assertFalse(row.sendEnabled());
         assertEquals("", row.walletText(), "no wallet line rather than a fake zero");
-        assertEquals("Your wallet could not be read; credits cannot be sent right now.", row.note());
+        assertEquals("无法读取信用点余额，暂时不能转账。", row.note());
     }
 
     // ---- the typed amount -------------------------------------------------------------------------
@@ -121,20 +121,20 @@ class CoopOptionsPageTest {
     void anEmptyOrZeroOrNegativeOrNonNumericAmountIsRefusedInWriting() {
         assertFalse(CoopOptionsPage.parseAmount("", 250_000L).ok());
         assertFalse(CoopOptionsPage.parseAmount("   ", 250_000L).ok());
-        assertTrue(CoopOptionsPage.parseAmount("", 250_000L).refusal().contains("Type an amount"));
+        assertTrue(CoopOptionsPage.parseAmount("", 250_000L).refusal().contains("输入金额"));
 
         assertFalse(CoopOptionsPage.parseAmount("0", 250_000L).ok());
-        assertTrue(CoopOptionsPage.parseAmount("0", 250_000L).refusal().contains("above zero"));
+        assertTrue(CoopOptionsPage.parseAmount("0", 250_000L).refusal().contains("大于 0"));
 
         assertFalse(CoopOptionsPage.parseAmount("-500", 250_000L).ok());
-        assertTrue(CoopOptionsPage.parseAmount("-500", 250_000L).refusal().contains("positive"));
+        assertTrue(CoopOptionsPage.parseAmount("-500", 250_000L).refusal().contains("正数"));
 
         assertFalse(CoopOptionsPage.parseAmount("lots", 250_000L).ok());
-        assertTrue(CoopOptionsPage.parseAmount("lots", 250_000L).refusal().contains("not an amount"));
+        assertTrue(CoopOptionsPage.parseAmount("lots", 250_000L).refusal().contains("有效的信用点金额"));
 
         // Stripping the point would turn 1.5 into 15 and send fifteen credits without a word.
         assertFalse(CoopOptionsPage.parseAmount("1.5", 250_000L).ok());
-        assertTrue(CoopOptionsPage.parseAmount("1.5", 250_000L).refusal().contains("whole numbers"));
+        assertTrue(CoopOptionsPage.parseAmount("1.5", 250_000L).refusal().contains("整数"));
     }
 
     @Test
@@ -147,7 +147,7 @@ class CoopOptionsPageTest {
         assertFalse(CoopOptionsPage.parseAmount("99999999999999999999", Long.MAX_VALUE).ok());
 
         String overBalance = CoopOptionsPage.parseAmount("100,001", 100_000L).refusal();
-        assertTrue(overBalance.contains("only 100,000 credits"), overBalance);
+        assertTrue(overBalance.contains("100,000 信用点"), overBalance);
 
         assertTrue(CoopOptionsPage.parseAmount("100,000", 100_000L).ok(), "the whole wallet is fine");
         assertTrue(CoopOptionsPage.parseAmount("100,001", -1L).ok(),
@@ -161,9 +161,9 @@ class CoopOptionsPageTest {
         String prompt = CoopOptionsPage.sendCreditsPrompt(7_500);
 
         assertTrue(prompt.contains("7,500"), prompt);
-        assertTrue(prompt.contains("they come back to you"),
+        assertTrue(prompt.contains("收到明确拒绝后才会退款"),
                 "the refund path is the honest half of the promise (credit red-team P1-4): " + prompt);
-        assertTrue(prompt.contains("Once they arrive there is no way to take them back"), prompt);
+        assertTrue(prompt.contains("转账到账后无法撤回"), prompt);
     }
 
     @Test
@@ -178,7 +178,7 @@ class CoopOptionsPageTest {
                 "there is nothing to confirm about a typo");
 
         page.buttonPressConfirmed(CoopOptionsPage.BUTTON_SEND_CREDITS, null);
-        assertTrue(page.lastCreditRefusal().contains("not an amount"),
+        assertTrue(page.lastCreditRefusal().contains("有效的信用点金额"),
                 "a refused press has to say why: " + page.lastCreditRefusal());
     }
 
@@ -189,7 +189,7 @@ class CoopOptionsPageTest {
 
         page.buttonPressConfirmed(CoopOptionsPage.BUTTON_SEND_CREDITS, null);
 
-        assertEquals("You have only 1,000 credits.", page.lastCreditRefusal());
+        assertEquals("你的余额只有 1,000 信用点。", page.lastCreditRefusal());
     }
 
     // ---- P3-1: button routing ---------------------------------------------------------------------
@@ -212,7 +212,7 @@ class CoopOptionsPageTest {
         page.buttonPressConfirmed(CoopOptionsPage.BUTTON_SEND_CREDITS, null);
         assertEquals(1, link.sent);
         assertEquals(75_000L, engine.credits);
-        assertTrue(page.lastCreditRefusal().contains("Type an amount"));
+        assertTrue(page.lastCreditRefusal().contains("输入金额"));
 
         coop.campaign.CoopCreditTransfer.uninstall();
     }
@@ -224,7 +224,7 @@ class CoopOptionsPageTest {
 
         page.buttonPressConfirmed(CoopOptionsPage.BUTTON_SEND_CREDITS, null);
 
-        assertTrue(page.lastCreditRefusal().contains("No co-op session"), page.lastCreditRefusal());
+        assertTrue(page.lastCreditRefusal().contains("当前没有联机玩家"), page.lastCreditRefusal());
         assertEquals("5,000", page.amountText.get(),
                 "no session to send into, so what the player typed stays put");
     }

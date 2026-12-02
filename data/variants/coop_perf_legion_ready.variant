@@ -1,0 +1,62 @@
+{
+  "displayName": "性能测试整备型",
+  "fluxCapacitors": 0,
+  "fluxVents": 39,
+  "goalVariant": true,
+  "hullId": "legion",
+  "hullMods": [
+    "heavyarmor",
+    "missleracks",
+    "armoredweapons",
+    "autorepair",
+    "dedicated_targeting_core"
+  ],
+  "permaMods": [
+    "coop_test_supplies_01"
+  ],
+  "sMods": [],
+  "variantId": "coop_perf_legion_ready",
+  "weaponGroups": [
+    {
+      "autofire": true,
+      "mode": "LINKED",
+      "weapons": {
+        "WS 000": "mark9"
+      }
+    },
+    {
+      "autofire": false,
+      "mode": "ALTERNATING",
+      "weapons": {
+        "WS 002": "typhoon",
+        "WS 003": "typhoon",
+        "WS 004": "typhoon",
+        "WS 005": "typhoon",
+        "WS 007": "typhoon"
+      }
+    },
+    {
+      "autofire": true,
+      "mode": "LINKED",
+      "weapons": {
+        "WS 001": "hephag"
+      }
+    },
+    {
+      "autofire": true,
+      "mode": "LINKED",
+      "weapons": {
+        "WS 018": "vulcan",
+        "WS 019": "vulcan",
+        "WS 020": "vulcan",
+        "WS 021": "vulcan"
+      }
+    }
+  ],
+  "wings": [
+    "broadsword_wing",
+    "broadsword_wing",
+    "broadsword_wing",
+    "broadsword_wing"
+  ]
+}

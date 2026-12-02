@@ -1,0 +1,21 @@
+{
+  "source": "supplied 0.98a-RC8 CN 2026.10.15 data/campaign/rules.csv",
+  "sha256": "e828b6c228db9515217a380f8539cac7528296e3fe19aa570b978c6401bf27b4",
+  "rules": [
+    {
+      "id": "aiCores_turnInOption",
+      "conditions": "$isPerson\nAICores personCanAcceptCores",
+      "script": "FireBest DisableTurnInCoresOptionIfNeeded"
+    },
+    {
+      "id": "aiCores_turnInOptionSelected",
+      "conditions": "$option == aiCores_selectCores",
+      "script": "AICores selectCores"
+    },
+    {
+      "id": "proComDeliverOptionSel",
+      "conditions": "$option == proCom_deliver",
+      "script": "FireBest ProComCompletedText\nAddCommodity credits $proCom_totalPrice\nRemoveCommodity $proCom_commodityId $proCom_quantity\n$proCom_completed = true\nCall $proCom_ref updateStage\nFireAll PopulateOptions"
+    }
+  ]
+}

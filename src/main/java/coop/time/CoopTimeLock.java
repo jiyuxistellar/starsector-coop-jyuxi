@@ -13,6 +13,7 @@ import coop.net.CoopMessages;
 import coop.util.CoopLog;
 
 import java.util.Objects;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 public class CoopTimeLock {
@@ -25,6 +26,7 @@ public class CoopTimeLock {
     // Phase 7b: owns every MethodHandles touch of the engine's fast-forward state. Null until the
     // pump injects it (and in legacy/unit paths), in which case apply() simply mirrors no speed.
     private CoopFastForwardLock fastForwardLock;
+    private BooleanSupplier hostPauseInputAllowed = () -> true;
 
     public CoopTimeLock() {
         this(Global::getSector);
@@ -40,6 +42,11 @@ public class CoopTimeLock {
 
     public void setFastForwardLock(CoopFastForwardLock fastForwardLock) {
         this.fastForwardLock = fastForwardLock;
+    }
+
+    /** The host may toggle the shared clock only after the co-op lobby has released the campaign. */
+    public void setHostPauseInputAllowed(BooleanSupplier allowed) {
+        this.hostPauseInputAllowed = Objects.requireNonNull(allowed, "allowed");
     }
 
     /**
@@ -134,7 +141,7 @@ public class CoopTimeLock {
         }
         boolean installed = listeners.hasListenerOfClass(CoopHostPauseInputListener.class);
         if (active && !installed) {
-            listeners.addListener(new CoopHostPauseInputListener(pauseCoordinator), true);
+            listeners.addListener(new CoopHostPauseInputListener(pauseCoordinator, hostPauseInputAllowed), true);
         } else if (!active && installed) {
             listeners.removeListenerOfClass(CoopHostPauseInputListener.class);
         }

@@ -24,16 +24,10 @@ import coop.util.CoopLog;
  * ({@code FactionCommissionIntel.java:107}, {@code :120}). Writing it on the guest is therefore the
  * complete fix for the one clause of shared-submarket access that diverges between the engines.
  *
- * <p><b>The guest never gets a {@code FactionCommissionIntel}, and the mod enforces that.</b> This
- * used to be asserted here and left to good behaviour; nothing stopped a guest docking at any
- * faction market and signing one through vanilla (red-team P1-5). It now cannot: the mod's
- * {@code data/campaign/rules.csv} replaces vanilla's {@code cmsn_askForCommissionOpt} and
- * {@code cmsn_resignCommissionOpt} rows — the only two {@code PopulateOptions} entries that offer
- * {@code cmsn_askCommission} and {@code cmsn_resignCommission} — with copies carrying
- * {@link CoopStoryChainGate#GUEST_RULE_CONDITION}, exactly the mechanism the Galatia Academy chain
- * is gated with. Resigning is gated for the same reason as signing: the flag this class writes makes
- * {@code Commission hasFactionCommission} true on the guest, so vanilla would have offered a guest
- * the option to resign a commission that belongs to the host's intel, and unset the mirrored key.
+ * <p>Guests hold personal commissions on the host's career ledger. Their native issuer
+ * conversation handles the explanation and cancellation, but the personal accept and resign
+ * guards send the same owner-scoped request as the career Intel. Only the host can create or
+ * end its native commission Intel. The guest projection takes precedence over the host mirror.
  *
  * <p>The intel object is the thing
  * that runs the commission: it is registered as a sector script and a listener, it pays the monthly
@@ -82,6 +76,57 @@ public final class CoopCommissionSync {
     }
 
     private final Engine engine;
+    private static final java.util.List<String> MUTATIONS = java.util.List.of(
+            "cmsn_askCommission", "cmsn_accept", "cmsn_resignCommission", "cmsn_resignConfirm");
+    private static final java.util.List<String> OTHER_PAGES = java.util.List.of(
+            "cmsn_continueMeetsReq", "cmsn_cancel", "cmsn_resignCancel", coop.career.PersonalCommissions.BACK);
+
+    public static boolean isCommissionPage(com.fs.starfarer.api.campaign.OptionPanelAPI options) {
+        return MUTATIONS.stream().anyMatch(options::hasOption) || OTHER_PAGES.stream().anyMatch(options::hasOption);
+    }
+
+    /** A restored or unsupported guest dialog still needs an exit even if it has no live issuer. */
+    public static void gateGuestOptions(com.fs.starfarer.api.campaign.CampaignUIAPI ui) {
+        updateOptions(ui, true);
+    }
+
+    public static void ensureIssuerExit(com.fs.starfarer.api.campaign.CampaignUIAPI ui) {
+        updateOptions(ui, false);
+    }
+
+    private static void updateOptions(com.fs.starfarer.api.campaign.CampaignUIAPI ui, boolean guest) {
+        try {
+            var dialog = ui == null ? null : ui.getCurrentInteractionDialog();
+            if (dialog == null) return;
+            var options = dialog.getOptionPanel();
+            if (options == null || !isCommissionPage(options)) return;
+            boolean issuer = coop.career.PersonalCommissions.isIssuerContact(dialog);
+            if (!issuer) {
+                if (!guest) return;
+                for (String id : MUTATIONS) if (options.hasOption(id)) options.removeOption(id);
+            } else if (options.getOptionDataBeingConfirmed() != null) return;
+
+            // Stock RC8 binds the polite ESC shortcut to the misspelled cutCommLinkPolit.
+            // The ordinary exit already has its binding after stock (or our first insertion).
+            if (issuer && !options.hasOption("cutCommLinkPolite") && options.hasOption("cutCommLink")) return;
+            String leave = null;
+            for (String id : java.util.List.of("cutCommLinkPolite", "cutCommLink", "marketLeave", "defaultLeave")) {
+                if (options.hasOption(id)) {
+                    leave = id;
+                    break;
+                }
+            }
+            if (leave == null) {
+                leave = "cutCommLink";
+                options.addOption("切断通讯链接", leave);
+            }
+            options.setEnabled(leave, true);
+            options.setShortcut(leave, 1, false, false, false, true);
+        } catch (RuntimeException | LinkageError unavailable) {
+            // The selection-time rules also protect the native commission during UI transitions.
+        }
+    }
+
     private String lastSeen;
     private boolean seeded;
     private long lastPollMillis;
@@ -232,6 +277,8 @@ public final class CoopCommissionSync {
                             "Coop COMMISSION dropped: no character memory to write " + MEMORY_KEY);
                     return;
                 }
+                if (memory.contains(coop.career.PersonalCommissions.LOCAL))
+                    factionId = memory.getString(coop.career.PersonalCommissions.LOCAL);
                 if (factionId == null || factionId.isEmpty()) {
                     memory.unset(MEMORY_KEY);
                 } else {

@@ -164,7 +164,10 @@ public final class CoopInstallCheck {
         // shared-mods install those are different files, and reading the local one answered a
         // question nobody asked while the game ran somebody else's build.
         File forksIdentityJar = entryExists && !entryIsLocalJar ? resolvedEntry : layout.forksJar();
-        return rows(new Inputs(
+        Row engine = inspectEngine(layout);
+        String gameVersion = readGameVersion(layout);
+        if (gameVersion == null && engine.status() != Status.FAIL) gameVersion = CoopEngineProfiles.GAME_VERSION;
+        List<Row> checks = new ArrayList<>(rows(new Inputs(
                 layout.installRoot().getPath(),
                 layout.starsectorExe().isFile(),
                 layout.javaw().isFile(),
@@ -177,7 +180,7 @@ public final class CoopInstallCheck {
                 readJarVersion(layout.coopJar()),
                 settingsError,
                 readModInfoGameVersion(layout.modInfo()),
-                readGameVersion(layout),
+                gameVersion,
                 allowGameVersionMismatch,
                 readJarAttribute(layout.coopJar(), GIT_COMMIT_ATTRIBUTE),
                 readJarVersion(forksIdentityJar),
@@ -186,8 +189,37 @@ public final class CoopInstallCheck {
                 resolvedEntry == null ? "" : canonicalPath(resolvedEntry),
                 entryExists,
                 canonicalPath(layout.forksJar()),
-                canonicalPath(forksIdentityJar)));
+                canonicalPath(forksIdentityJar))));
+        checks.add(engine);
+        String assets = CoopGameResources.problem(layout.modRoot().toPath());
+        checks.add(assets.isEmpty() ? new Row("Coop 战役数据和图形资源", Status.OK, "SHA-256 一致", "")
+                : new Row("Coop 战役数据和图形资源", Status.FAIL, assets, "使用浏览器启动器修复安装。"));
+        try {
+            CoopNativeLibraries.verify(layout.installRoot().toPath(), layout.starsectorCore().toPath(), "windows",
+                    CoopLaunchTokens.literalTokens(vmparamsText == null ? "" : vmparamsText, false));
+            checks.add(new Row("游戏原生库", Status.OK, "Windows x86-64", ""));
+        } catch (java.io.IOException failure) {
+            checks.add(new Row("游戏原生库", Status.FAIL, failure.getMessage(), "请从同版本的游戏本体恢复原生库。"));
+        }
+        return List.copyOf(checks);
     }
+
+    private static Row inspectEngine(CoopInstallLayout layout) {
+        String label = "引擎私有接口适配";
+        String fix = "请恢复同一份受支持的 0.98a-RC8 本体文件。";
+        try {
+            var result = CoopEngineProfiles.inspect(layout.installRoot().toPath(), layout.starsectorCore().toPath(), "windows");
+            if (result.supported()) {
+                String detail = result.edition().isEmpty() ? result.profile() : result.edition() + " · " + result.profile();
+                if (result.localizationWarning().isEmpty()) return new Row(label, Status.OK, detail, "");
+                return new Row(label, Status.WARN, detail, result.localizationWarning());
+            }
+            return new Row(label, Status.FAIL, "四个引擎 JAR 的组合与已适配的 Windows 本体不符。", fix);
+        } catch (java.io.IOException failure) {
+            return new Row(label, Status.FAIL, failure.getMessage(), fix);
+        }
+    }
+
 
     /** The manifest attribute that tells two builds of the same version apart. */
     static final String GIT_COMMIT_ATTRIBUTE = "Coop-Git-Commit";
@@ -206,8 +238,11 @@ public final class CoopInstallCheck {
         if (entry == null || entry.isEmpty() || !CoopVmparamsText.isForksEntry(entry)) {
             return null;
         }
-        File file = new File(entry.replace('/', File.separatorChar));
-        return file.isAbsolute() ? file : new File(layout.starsectorCore(), entry);
+        // vmparams is a Windows file even when an install is inspected on another OS.
+        if (entry.matches("(?i)[a-z]:[\\\\/].*") || entry.startsWith("\\\\")) return new File(entry);
+        String localPath = entry.replace('\\', File.separatorChar).replace('/', File.separatorChar);
+        File file = new File(localPath);
+        return file.isAbsolute() ? file : new File(layout.starsectorCore(), localPath);
     }
 
     /** True when two paths name the same file on disk, canonical form and all. */
@@ -376,6 +411,11 @@ public final class CoopInstallCheck {
             return new Row(label, Status.FAIL, "enabled_mods.json is not valid JSON",
                     "Delete it and re-tick the mod in the Starsector launcher.");
         }
+        if (CoopLauncherJson.hasUtf8Bom(enabledModsText)) {
+            return new Row(label, Status.FAIL, "游戏无法读取带 UTF-8 BOM 的启用列表",
+                    byButtonOr("将 enabled_mods.json 保存为无 BOM 的 UTF-8，并勾选星际共航。"),
+                    CoopInstallFixer.Target.ENABLED_MODS);
+        }
         if (enabled) {
             return new Row(label, Status.OK, "yes", "");
         }
@@ -514,7 +554,7 @@ public final class CoopInstallCheck {
      */
     static Boolean enabledModsContains(String text, String modId) {
         try {
-            JSONObject json = new JSONObject(text);
+            JSONObject json = CoopLauncherJson.parse(text);
             JSONArray mods = json.optJSONArray("enabledMods");
             if (mods == null) {
                 return Boolean.FALSE;
@@ -564,7 +604,7 @@ public final class CoopInstallCheck {
             return null;
         }
         try {
-            String value = new JSONObject(text).optString(field, "");
+            String value = CoopLauncherJson.parse(text).optString(field, "");
             return value.isEmpty() ? null : value;
         } catch (Exception ex) {
             return null;

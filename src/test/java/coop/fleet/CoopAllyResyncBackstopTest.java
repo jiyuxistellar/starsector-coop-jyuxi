@@ -3,6 +3,7 @@ package coop.fleet;
 import com.fs.starfarer.api.campaign.BattleAPI;
 import com.fs.starfarer.api.campaign.CampaignFleetAPI;
 import com.fs.starfarer.api.campaign.FleetDataAPI;
+import com.fs.starfarer.api.campaign.rules.MemoryAPI;
 import com.fs.starfarer.api.fleet.FleetMemberAPI;
 import com.fs.starfarer.api.fleet.FleetMemberStatusAPI;
 import com.fs.starfarer.api.fleet.RepairTrackerAPI;
@@ -121,12 +122,24 @@ class CoopAllyResyncBackstopTest {
                     case "equals" -> proxy == args[0];
                     default -> defaultValue(method.getReturnType());
                 });
+        MemoryAPI memory = (MemoryAPI) Proxy.newProxyInstance(
+                MemoryAPI.class.getClassLoader(), new Class<?>[] {MemoryAPI.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getBoolean" -> CoopMirrorTags.ALLY_ALLOWED_FLAG.equals(args[0]);
+                    case "contains" -> CoopMirrorTags.ALLY_ALLOWED_FLAG.equals(args[0]);
+                    case "get" -> CoopMirrorTags.ALLY_ALLOWED_FLAG.equals(args[0]) ? Boolean.TRUE : null;
+                    case "toString" -> "MirrorMemory";
+                    case "hashCode" -> System.identityHashCode(proxy);
+                    case "equals" -> proxy == args[0];
+                    default -> defaultValue(method.getReturnType());
+                });
         return (CampaignFleetAPI) Proxy.newProxyInstance(
                 CampaignFleetAPI.class.getClassLoader(),
                 new Class<?>[] {CampaignFleetAPI.class},
                 (proxy, method, args) -> switch (method.getName()) {
                     case "getBattle" -> battle.get();
                     case "getFleetData" -> data;
+                    case "getMemoryWithoutUpdate" -> memory;
                     case "toString" -> "Mirror";
                     case "hashCode" -> System.identityHashCode(proxy);
                     case "equals" -> proxy == args[0];

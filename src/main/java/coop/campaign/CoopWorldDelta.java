@@ -166,7 +166,9 @@ public record CoopWorldDelta(String entityId, Kind kind, boolean consumed,
          * the same faction later, so the value returns to one it already held and a set-based key
          * would freeze the guest on the first faction it ever heard about.
          */
-        COMMISSION;
+        COMMISSION,
+        /** Host-finalized original salvage-site defenders, without consumption or reward replay. */
+        DEFENDER_FINALIZED;
 
         /**
          * Whether the {@link Ledger} should dedup this kind by <em>payload</em> rather than by the
@@ -196,7 +198,7 @@ public record CoopWorldDelta(String entityId, Kind kind, boolean consumed,
          * test per delta.
          */
         public boolean hostOnly() {
-            return this == DECIV || this == COMMISSION;
+            return this == DECIV || this == COMMISSION || this == DEFENDER_FINALIZED;
         }
     }
 

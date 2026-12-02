@@ -6,6 +6,7 @@ import java.awt.Component;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.Font;
+import java.awt.GraphicsEnvironment;
 import java.awt.Graphics;
 import java.awt.Graphics2D;
 import java.awt.GridBagConstraints;
@@ -13,6 +14,8 @@ import java.awt.GridBagLayout;
 import java.awt.Insets;
 import java.awt.RenderingHints;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.Locale;
 import java.util.Map;
 
 import javax.swing.BorderFactory;
@@ -27,63 +30,72 @@ import javax.swing.JTextField;
 import javax.swing.JToggleButton;
 import javax.swing.UIManager;
 
-import com.formdev.flatlaf.FlatDarkLaf;
+import com.formdev.flatlaf.FlatLightLaf;
 import com.formdev.flatlaf.FlatLaf;
 
 import org.apache.log4j.Logger;
 
 /**
- * The launcher's look: one dark palette, a handful of component factories, and the two custom
- * surfaces (cards and chips) that FlatLaf does not draw for us.
- *
- * <p>Everything visual is decided here so {@link CoopLauncherApp} stays about behaviour. The palette
- * follows the direction the user gave on 2026-09-03 (dark only, in the spirit of TriOS): a navy
- * background, one cyan accent for the primary action, and the four status colours used by the
- * install rows and the connection chips.
+ * The launcher's visual system: quiet light neutrals, precise typography, generous spacing, and
+ * a focused blue action colour. The feel is premium and restrained without copying any specific
+ * website layout. All visual tokens live here so behaviour stays independent of the skin.
  */
 final class CoopTheme {
 
     private static final Logger LOG = Logger.getLogger(CoopTheme.class);
 
-    static final Color BG = hex("#111820");
-    static final Color CARD = hex("#1a232d");
-    static final Color CARD_BORDER = hex("#283442");
-    static final Color FIELD = hex("#0e141b");
-    static final Color TEXT = hex("#e6edf3");
-    static final Color MUTED = hex("#a0adbc");
-    static final Color ACCENT = hex("#4fd1e8");
-    static final Color ACCENT_HOVER = hex("#72dcef");
-    static final Color ACCENT_PRESSED = hex("#36b9d1");
-    static final Color ON_ACCENT = hex("#0b1218");
-    static final Color OK = hex("#3ecf8e");
-    static final Color WARN = hex("#f4a63a");
-    static final Color FAIL = hex("#f0584f");
-    static final Color INFO = hex("#7b8794");
+    // A warm-neutral canvas, white surfaces, graphite text, and a restrained system blue.
+    static final Color BG = hex("#f5f5f7");
+    static final Color CARD = hex("#ffffff");
+    static final Color CARD_BORDER = hex("#dedee3");
+    static final Color FIELD = hex("#ffffff");
+    static final Color TEXT = hex("#1d1d1f");
+    static final Color MUTED = hex("#6e6e73");
+    static final Color ACCENT = hex("#0071e3");
+    static final Color ACCENT_HOVER = hex("#0077ed");
+    static final Color ACCENT_PRESSED = hex("#005bb5");
+    static final Color ON_ACCENT = hex("#ffffff");
+    static final Color OK = hex("#248a3d");
+    static final Color WARN = hex("#9a6700");
+    static final Color FAIL = hex("#c62828");
+    static final Color INFO = hex("#6e6e73");
 
-    static final int CARD_ARC = 14;
+    static final int CARD_ARC = 16;
+
+    /** Text used to validate the font's Chinese glyph coverage before assigning it to Swing. */
+    static final String CJK_GLYPH_PROBE = "简体中文联机战役舰队设置打开星际共航启动器退出桥接服务（游戏继续运行）显示模拟日志检查连接房主加入保存错误警告提示确认取消【诊断】：，。ABC0123";
+
+    private static volatile String uiFontFamily;
 
     private CoopTheme() {
     }
 
-    /** Installs FlatLaf dark with the launcher's palette. Call once, before any component exists. */
+    /** Installs the launcher's light, low-noise theme before any component exists. */
     static void install() {
         Map<String, String> extra = new HashMap<>();
-        extra.put("@background", "#111820");
-        extra.put("@foreground", "#e6edf3");
-        extra.put("@accentColor", "#4fd1e8");
+        extra.put("@background", "#f5f5f7");
+        extra.put("@foreground", "#1d1d1f");
+        extra.put("@accentColor", "#0071e3");
         FlatLaf.setGlobalExtraDefaults(extra);
-        if (!FlatDarkLaf.setup()) {
+        if (!FlatLightLaf.setup()) {
             LOG.warn("FlatLaf did not install; the window will use the default look and feel");
         }
-        UIManager.put("Component.arc", 10);
-        UIManager.put("Button.arc", 10);
+        // Softer radii and a little more vertical room make the UI feel deliberate rather than dense.
+        UIManager.put("Component.arc", 12);
+        UIManager.put("Button.arc", 12);
         UIManager.put("TextComponent.arc", 10);
         UIManager.put("ComboBox.arc", 10);
-        UIManager.put("Component.focusWidth", 1);
+        UIManager.put("Component.focusWidth", 2);
         UIManager.put("Component.minimumHeight", 32);
         UIManager.put("Component.innerFocusWidth", 0);
         UIManager.put("Component.borderColor", CARD_BORDER);
         UIManager.put("Component.disabledBorderColor", CARD_BORDER);
+        UIManager.put("Component.focusColor", ACCENT);
+        UIManager.put("Component.focusedBorderColor", ACCENT);
+        UIManager.put("Button.default.background", ACCENT);
+        UIManager.put("Button.default.foreground", ON_ACCENT);
+        UIManager.put("Button.default.focusedBackground", ACCENT_HOVER);
+        UIManager.put("Button.default.hoverBackground", ACCENT_HOVER);
         UIManager.put("TextField.background", FIELD);
         UIManager.put("PasswordField.background", FIELD);
         UIManager.put("FormattedTextField.background", FIELD);
@@ -101,10 +113,113 @@ final class CoopTheme {
         UIManager.put("ToolTip.border", BorderFactory.createLineBorder(CARD_BORDER));
         UIManager.put("OptionPane.background", CARD);
         UIManager.put("Panel.background", BG);
-        Font base = UIManager.getFont("defaultFont");
-        if (base != null) {
-            UIManager.put("defaultFont", base.deriveFont((float) base.getSize() + 1f));
+        UIManager.put("Label.foreground", TEXT);
+        UIManager.put("TextArea.foreground", TEXT);
+        UIManager.put("TextArea.background", CARD);
+        UIManager.put("CheckBox.background", CARD);
+        UIManager.put("CheckBox.foreground", TEXT);
+        UIManager.put("TabbedPane.background", BG);
+        UIManager.put("TabbedPane.foreground", TEXT);
+        UIManager.put("TabbedPane.selectedBackground", CARD);
+        UIManager.put("Separator.foreground", CARD_BORDER);
+        // Do not pin the UI to Segoe UI: it does not contain Chinese glyphs, and some bundled
+        // Windows JRE/font configurations do not fall back from a physical font, producing tofu.
+        // Prefer a known CJK-capable installed font; the logical Dialog font is the final composite
+        // fallback so glyphs can be resolved from the user's installed language fonts.
+        uiFontFamily = selectCjkCapableFontFamily();
+        Font base = UIManager.getFont("Label.font");
+        int fontSize = base == null ? 13 : Math.max(12, base.getSize());
+        Font regular = new Font(uiFontFamily, Font.PLAIN, fontSize);
+        Font medium = new Font(uiFontFamily, Font.BOLD, fontSize);
+        int cjkMissingAt = regular.canDisplayUpTo(CJK_GLYPH_PROBE);
+        LOG.info("Launcher UI font selected: " + uiFontFamily + "; CJK glyph test="
+                + (cjkMissingAt < 0 ? "PASS" : "FAIL at index " + cjkMissingAt));
+        if (cjkMissingAt >= 0) {
+            LOG.warn("No installed UI font could display the complete Simplified Chinese probe. "
+                    + "Install a Chinese-capable system font and restart the Coop launcher.");
         }
+        UIManager.put("defaultFont", regular);
+        UIManager.put("Label.font", regular);
+        UIManager.put("Button.font", regular);
+        UIManager.put("ToggleButton.font", regular);
+        UIManager.put("TextField.font", regular);
+        UIManager.put("PasswordField.font", regular);
+        UIManager.put("TextArea.font", regular);
+        UIManager.put("ComboBox.font", regular);
+        UIManager.put("CheckBox.font", regular);
+        UIManager.put("RadioButton.font", regular);
+        UIManager.put("TabbedPane.font", medium);
+        UIManager.put("Table.font", regular);
+        UIManager.put("TableHeader.font", medium);
+        for (String key : new String[]{"Menu.font", "MenuItem.font", "PopupMenu.font",
+                "CheckBoxMenuItem.font", "RadioButtonMenuItem.font", "ToolTip.font",
+                "OptionPane.font", "OptionPane.messageFont", "OptionPane.buttonFont"})
+            UIManager.put(key, regular);
+    }
+
+    /**
+     * Selects an actually installed font that can render Simplified Chinese, rather than assuming
+     * that a Latin-oriented physical font will trigger glyph fallback in every bundled JRE.
+     *
+     * <p>Package-private so regression tests can assert real glyph coverage on the test host.
+     */
+    static String selectCjkCapableFontFamily() {
+        String[] installed = GraphicsEnvironment.getLocalGraphicsEnvironment()
+                .getAvailableFontFamilyNames(Locale.ROOT);
+        Map<String, String> byLowerCase = new LinkedHashMap<>();
+        for (String family : installed) {
+            byLowerCase.putIfAbsent(family.toLowerCase(Locale.ROOT), family);
+        }
+        String[] preferred = {
+                "Microsoft YaHei UI", "Microsoft YaHei", "微软雅黑 UI", "微软雅黑",
+                "PingFang SC", "苹方-简", "Hiragino Sans GB", "冬青黑体简体中文",
+                "Noto Sans CJK SC", "Source Han Sans SC", "思源黑体 CN",
+                "SimHei", "黑体", "SimSun", "宋体", "WenQuanYi Zen Hei", "文泉驿微米黑"
+        };
+        for (String candidate : preferred) {
+            String actual = byLowerCase.get(candidate.toLowerCase(Locale.ROOT));
+            if (actual == null) {
+                continue;
+            }
+            Font font = new Font(actual, Font.PLAIN, 13);
+            if (font.canDisplayUpTo(CJK_GLYPH_PROBE) < 0) {
+                return actual;
+            }
+        }
+
+        // Native AWT menus need a physical CJK font where one is installed;
+        // Java composite glyph coverage alone does not ensure native peer mapping.
+        for (String family : installed) {
+            if (family.equalsIgnoreCase(Font.DIALOG) || family.equalsIgnoreCase(Font.DIALOG_INPUT)
+                    || family.equalsIgnoreCase(Font.MONOSPACED) || family.equalsIgnoreCase(Font.SERIF)
+                    || family.equalsIgnoreCase(Font.SANS_SERIF)) continue;
+            if (new Font(family, Font.PLAIN, 13).canDisplayUpTo(CJK_GLYPH_PROBE) < 0) {
+                return family;
+            }
+        }
+        return Font.DIALOG;
+    }
+
+    /** Preserve CJK monospacing when available; never force a Latin-only log font. */
+    static Font logFont(int size) {
+        String[] installed = GraphicsEnvironment.getLocalGraphicsEnvironment().getAvailableFontFamilyNames(Locale.ROOT);
+        for (String preferred : new String[]{"Noto Sans Mono CJK SC", "Sarasa Mono SC", "Sarasa Term SC"})
+            for (String actual : installed)
+                if (actual.equalsIgnoreCase(preferred)) {
+                    Font font = new Font(actual, Font.PLAIN, size);
+                    if (font.canDisplayUpTo(CJK_GLYPH_PROBE) < 0) return font;
+                }
+        Font logical = new Font(Font.MONOSPACED, Font.PLAIN, size);
+        return logical.canDisplayUpTo(CJK_GLYPH_PROBE) < 0 ? logical : uiFont(Font.PLAIN, size);
+    }
+
+    /** Returns a UI font with a family selected for Chinese glyph coverage. */
+    static Font uiFont(int style, int size) {
+        String family = uiFontFamily;
+        if (family == null) {
+            family = selectCjkCapableFontFamily();
+        }
+        return new Font(family, style, size);
     }
 
     // ---- surfaces -------------------------------------------------------------------------------
@@ -165,11 +280,16 @@ final class CoopTheme {
             Graphics2D g2 = (Graphics2D) g.create();
             try {
                 g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                // Very restrained layered shadow: depth is present, but the canvas stays calm.
+                g2.setColor(new Color(29, 29, 31, 7));
+                g2.fillRoundRect(1, 3, getWidth() - 2, getHeight() - 3, CARD_ARC + 2, CARD_ARC + 2);
+                g2.setColor(new Color(29, 29, 31, 5));
+                g2.fillRoundRect(1, 2, getWidth() - 2, getHeight() - 3, CARD_ARC + 2, CARD_ARC + 2);
                 g2.setColor(CARD);
-                g2.fillRoundRect(0, 0, getWidth() - 1, getHeight() - 1, CARD_ARC, CARD_ARC);
+                g2.fillRoundRect(0, 0, getWidth() - 1, getHeight() - 2, CARD_ARC, CARD_ARC);
                 g2.setColor(CARD_BORDER);
                 g2.setStroke(new BasicStroke(1f));
-                g2.drawRoundRect(0, 0, getWidth() - 1, getHeight() - 1, CARD_ARC, CARD_ARC);
+                g2.drawRoundRect(0, 0, getWidth() - 1, getHeight() - 2, CARD_ARC, CARD_ARC);
             } finally {
                 g2.dispose();
             }
@@ -220,7 +340,7 @@ final class CoopTheme {
             try {
                 g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
                 int arc = getHeight() - 1;
-                g2.setColor(FIELD);
+                g2.setColor(hex("#f0f0f5"));
                 g2.fillRoundRect(0, 0, getWidth() - 1, getHeight() - 1, arc, arc);
                 g2.setColor(CARD_BORDER);
                 g2.drawRoundRect(0, 0, getWidth() - 1, getHeight() - 1, arc, arc);
@@ -332,13 +452,13 @@ final class CoopTheme {
         return null;
     }
 
-    /** The one cyan button: Launch. */
+    /** The one blue button: the primary action for the current screen. */
     static JButton primary(String text) {
         JButton button = new JButton(text);
         button.putClientProperty("FlatLaf.style",
-                "background: #4fd1e8; foreground: #0b1218; hoverBackground: #72dcef;"
-                        + " pressedBackground: #36b9d1; disabledBackground: #2a3644;"
-                        + " disabledText: #a0adbc; borderWidth: 0; focusWidth: 1; arc: 8;"
+                "background: #0071e3; foreground: #ffffff; hoverBackground: #0077ed;"
+                        + " pressedBackground: #005bb5; disabledBackground: #d2d2d7;"
+                        + " disabledText: #6e6e73; borderWidth: 0; focusWidth: 2; arc: 12;"
                         + " margin: 9,20,9,20");
         button.setFont(button.getFont().deriveFont(Font.BOLD, (float) button.getFont().getSize() + 1f));
         return button;
@@ -348,9 +468,9 @@ final class CoopTheme {
     static JButton secondary(String text) {
         JButton button = new JButton(text);
         button.putClientProperty("FlatLaf.style",
-                "background: #1f2a36; hoverBackground: #283442; pressedBackground: #16202a;"
-                        + " borderColor: #34424f; focusedBorderColor: #4fd1e8; arc: 8;"
-                        + " margin: 6,16,6,16");
+                "background: #f5f5f7; foreground: #1d1d1f; hoverBackground: #e8e8ed;"
+                        + " pressedBackground: #d2d2d7; borderColor: #dedee3;"
+                        + " focusedBorderColor: #0071e3; arc: 12; margin: 6,16,6,16");
         return button;
     }
 
@@ -359,8 +479,8 @@ final class CoopTheme {
         JButton button = new JButton(text);
         button.putClientProperty("JButton.buttonType", "toolBarButton");
         button.putClientProperty("FlatLaf.style",
-                "toolbar.hoverBackground: #283442; toolbar.pressedBackground: #16202a;"
-                        + " margin: 6,12,6,12; arc: 8");
+                "toolbar.hoverBackground: #e8e8ed; toolbar.pressedBackground: #d2d2d7;"
+                        + " margin: 7,12,7,12; arc: 10");
         button.setForeground(MUTED);
         return button;
     }
@@ -370,7 +490,7 @@ final class CoopTheme {
         JButton button = new JButton(text);
         button.putClientProperty("JButton.buttonType", "toolBarButton");
         button.putClientProperty("FlatLaf.style",
-                "toolbar.hoverBackground: #283442; margin: 2,8,2,8; arc: 8");
+                "toolbar.hoverBackground: #e8e8ed; margin: 3,8,3,8; arc: 10");
         button.setForeground(ACCENT);
         return button;
     }
@@ -378,9 +498,9 @@ final class CoopTheme {
     static JToggleButton segment(String text) {
         JToggleButton button = new JToggleButton(text);
         button.putClientProperty("FlatLaf.style",
-                "background: #0e141b; foreground: #a0adbc; hoverBackground: #283442;"
-                        + " selectedBackground: #233441; selectedForeground: #e6edf3;"
-                        + " pressedBackground: #35495b; borderWidth: 0; focusWidth: 1; arc: 8;"
+                "background: #f0f0f5; foreground: #6e6e73; hoverBackground: #e8e8ed;"
+                        + " selectedBackground: #ffffff; selectedForeground: #1d1d1f;"
+                        + " pressedBackground: #d2d2d7; borderWidth: 0; focusWidth: 1; arc: 10;"
                         + " margin: 8,22,8,22");
         button.setFont(button.getFont().deriveFont(Font.BOLD));
         button.setForeground(MUTED);

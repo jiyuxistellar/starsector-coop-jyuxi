@@ -54,7 +54,7 @@ import java.util.function.Supplier;
 public class CoopOptionsPage extends BaseIntelPlugin {
 
     /** The entry's title, and its sort string. Sorts after the other two coop entries. */
-    public static final String NAME = "Coop Options";
+    public static final String NAME = "联机设置";
 
     /** Sector-memory key holding the pin state across the remove/recreate cycle. */
     public static final String PIN_MEMORY_KEY = "$coopOptionsPinned";
@@ -66,7 +66,7 @@ public class CoopOptionsPage extends BaseIntelPlugin {
     public static final Object BUTTON_SEND_CREDITS = new Object();
 
     /** Heading of the credit-transfer block. */
-    static final String CREDITS_HEADING = "Send credits";
+    static final String CREDITS_HEADING = "转账信用点";
 
     /**
      * Characters the amount field takes. {@code 1,000,000,000} is thirteen, which is the largest
@@ -100,6 +100,23 @@ public class CoopOptionsPage extends BaseIntelPlugin {
      * nothing to any other part of the mod, and it must not outlive the entry across a save.
      */
     private String lastCreditRefusal = "";
+    private String creditRecipientId="";
+    record CreditRecipient(String playerId){}
+    private record CreditIntent(String playerId,String label,int amount,coop.campaign.CoopCreditTransfer transfer){}
+    private transient CreditIntent creditIntent;
+    private String selectedCreditRecipient(coop.campaign.CoopCreditTransfer transfer){
+        if(transfer==null||transfer.directed()==null)return "";
+        var recipients=transfer.directed().recipients();
+        if((creditRecipientId==null||creditRecipientId.isBlank())&&recipients.size()==1)creditRecipientId=recipients.get(0).playerId();
+        return creditRecipientId==null?"":creditRecipientId;
+    }
+    private CreditIntent currentCreditIntent(){
+        var transfer=coop.campaign.CoopCreditTransfer.active();var typed=typedAmount();
+        if(transfer==null||!typed.ok())return null;
+        var id=selectedCreditRecipient(transfer);
+        if(transfer.directed()!=null&&!transfer.directed().canSendTo(id))return null;
+        return new CreditIntent(id,transfer.directed()==null?transfer.partnerLabelForUi():transfer.directed().label(id),typed.amount(),transfer);
+    }
 
     /** One button press: which key, and which way. */
     record Press(String key, int direction) {
@@ -318,8 +335,8 @@ public class CoopOptionsPage extends BaseIntelPlugin {
 
     static String listLine() {
         return role() == CoopConnectionRole.GUEST
-                ? "Your preferences; the host's session rules, read-only"
-                : "Session rules and local preferences";
+                ? "个人偏好；房主的会话规则为只读"
+                : "会话规则与本机偏好";
     }
 
     // ---- page ------------------------------------------------------------------------------------
@@ -463,12 +480,12 @@ public class CoopOptionsPage extends BaseIntelPlugin {
             return;
         }
         switch (row.control()) {
-            case TOGGLE -> addButton(info, Boolean.parseBoolean(row.rawValue()) ? "Turn off" : "Turn on",
+            case TOGGLE -> addButton(info, Boolean.parseBoolean(row.rawValue()) ? "关闭" : "开启",
                     new Press(row.key(), 1), width);
             case CYCLE -> {
                 String next = CoopOptionsView.nextValue(row.key(), row.rawValue(), 1);
                 if (next != null) {
-                    addButton(info, "Change to " + next, new Press(row.key(), 1), width);
+                    addButton(info, "切换为 " + CoopOptionsView.valueLabel(row.key(), next), new Press(row.key(), 1), width);
                 }
             }
             case STEPPER -> {
@@ -476,15 +493,15 @@ public class CoopOptionsPage extends BaseIntelPlugin {
                 // vertically and hand-positioning them is the kind of layout maths that breaks on a
                 // screen size nobody tested.
                 if (CoopOptionsView.nextValue(row.key(), row.rawValue(), -1) != null) {
-                    addButton(info, "Less", new Press(row.key(), -1), width);
+                    addButton(info, "减少", new Press(row.key(), -1), width);
                 }
                 if (CoopOptionsView.nextValue(row.key(), row.rawValue(), 1) != null) {
-                    addButton(info, "More", new Press(row.key(), 1), width);
+                    addButton(info, "增加", new Press(row.key(), 1), width);
                 }
             }
             case CLEAR -> {
                 if (!row.rawValue().isEmpty()) {
-                    addButton(info, "Clear", new Press(row.key(), 0), width);
+                    addButton(info, "清除", new Press(row.key(), 0), width);
                 }
             }
             default -> {
@@ -517,11 +534,11 @@ public class CoopOptionsPage extends BaseIntelPlugin {
                 : coop.campaign.CoopCreditTransfer.format(credits);
         if (!canSend) {
             return new CreditRow(walletText,
-                    "No co-op session; there is nobody to send credits to.", false);
+                    "当前没有联机玩家，无法转账。", false);
         }
         if (credits < 0) {
             return new CreditRow(walletText,
-                    "Your wallet could not be read; credits cannot be sent right now.", false);
+                    "无法读取信用点余额，暂时不能转账。", false);
         }
         return new CreditRow(walletText, "", true);
     }
@@ -557,13 +574,13 @@ public class CoopOptionsPage extends BaseIntelPlugin {
     static TypedAmount parseAmount(String typed, long credits) {
         String text = typed == null ? "" : typed.trim();
         if (text.isEmpty()) {
-            return new TypedAmount(0, "Type an amount into the field, then press Send credits.");
+            return new TypedAmount(0, "请先输入金额，再点击“转账”。");
         }
         if (text.startsWith("-")) {
-            return new TypedAmount(0, "Credits can only be sent in positive amounts.");
+            return new TypedAmount(0, "转账金额必须为正数。");
         }
         if (text.indexOf('.') >= 0) {
-            return new TypedAmount(0, "Credits are whole numbers; leave the decimal point out.");
+            return new TypedAmount(0, "信用点金额必须是整数，请勿输入小数点。");
         }
         StringBuilder digits = new StringBuilder();
         for (int i = 0; i < text.length(); i++) {
@@ -572,12 +589,12 @@ public class CoopOptionsPage extends BaseIntelPlugin {
                 continue;
             }
             if (c < '0' || c > '9') {
-                return new TypedAmount(0, "\"" + text + "\" is not an amount of credits.");
+                return new TypedAmount(0, "“" + text + "”不是有效的信用点金额。");
             }
             digits.append(c);
         }
         if (digits.length() == 0) {
-            return new TypedAmount(0, "Type an amount into the field, then press Send credits.");
+            return new TypedAmount(0, "请先输入金额，再点击“转账”。");
         }
         long value;
         try {
@@ -587,16 +604,16 @@ public class CoopOptionsPage extends BaseIntelPlugin {
             value = Long.MAX_VALUE;
         }
         if (value <= 0L) {
-            return new TypedAmount(0, "Type an amount above zero.");
+            return new TypedAmount(0, "请输入大于 0 的金额。");
         }
         if (value > coop.campaign.CoopCreditTransfer.MAX_AMOUNT) {
-            return new TypedAmount(0, "The most that can be sent at once is "
+            return new TypedAmount(0, "单次最多可转账 "
                     + coop.campaign.CoopCreditTransfer.format(
-                            coop.campaign.CoopCreditTransfer.MAX_AMOUNT) + " credits.");
+                            coop.campaign.CoopCreditTransfer.MAX_AMOUNT) + " 信用点。");
         }
         if (credits >= 0L && value > credits) {
-            return new TypedAmount(0, "You have only "
-                    + coop.campaign.CoopCreditTransfer.format(credits) + " credits.");
+            return new TypedAmount(0, "你的余额只有 "
+                    + coop.campaign.CoopCreditTransfer.format(credits) + " 信用点。");
         }
         return new TypedAmount((int) value, "");
     }
@@ -614,13 +631,26 @@ public class CoopOptionsPage extends BaseIntelPlugin {
         Color gray = Misc.getGrayColor();
         Color warn = Misc.getNegativeHighlightColor();
         info.addSectionHeading(CREDITS_HEADING, Alignment.MID, 12f);
-        info.addPara("Hands credits straight to your partner. The amount leaves your account when you"
-                + " press Send credits; it arrives once, even across a reconnect; and if it cannot be"
-                + " delivered at all, it comes back to you.", gray, 6f);
-        if (!row.walletText().isEmpty()) {
-            info.addPara(BULLET + "You have " + row.walletText() + " credits", gray, 6f);
+        info.addPara("先选择收款玩家，再填写金额。点击“转账”后会扣除相应信用点，等待对方到账确认；断线时保留待确认记录，恢复后继续核对，不会因缺少确认而直接退款。收款失败并明确拒绝后，信用点退回。", gray, 6f);
+        var transfer=coop.campaign.CoopCreditTransfer.active();
+        String recipient=selectedCreditRecipient(transfer);
+        boolean selected=true;
+        if(transfer!=null&&transfer.directed()!=null){
+            info.addPara("收款玩家：",highlight,6f);
+            var recipients=transfer.directed().recipients();
+            for(var player:recipients){
+                addButton(info,(player.playerId().equals(recipient)?"已选择：":"选择：")+player.name(),new CreditRecipient(player.playerId()),width);
+                info.addPara("玩家 ID："+player.playerId(),gray,2f);
+            }
+            selected=transfer.directed().canSendTo(recipient);
+            if(!selected)info.addPara(recipients.isEmpty()?"当前没有可转账的在线玩家。":"请选择收款玩家；原收款人离线时不会自动改转给别人。",gray,4f);
+            long pending=transfer.directed().pendingCount();
+            if(pending>0)info.addPara("等待到账确认："+pending+" 笔。连接恢复后会继续核对。",gray,4f);
         }
-        info.addPara("Amount to send:", row.sendEnabled() ? highlight : gray, 6f);
+        if (!row.walletText().isEmpty()) {
+            info.addPara(BULLET + "当前余额：" + row.walletText() + " 信用点", gray, 6f);
+        }
+        info.addPara("转账金额：", row.sendEnabled() ? highlight : gray, 6f);
         addAmountField(info, width);
         if (!row.note().isEmpty()) {
             info.addPara(BULLET + row.note(), gray, 2f);
@@ -630,8 +660,8 @@ public class CoopOptionsPage extends BaseIntelPlugin {
             // the wallet cannot cover, or a typo, produced no dialog and no change on the page.
             info.addPara(BULLET + lastCreditRefusal, warn, 2f);
         }
-        ButtonAPI send = addButton(info, "Send credits", BUTTON_SEND_CREDITS, width);
-        if (send != null && !row.sendEnabled()) {
+        ButtonAPI send = addButton(info, "转账", BUTTON_SEND_CREDITS, width);
+        if (send != null && (!row.sendEnabled()||!selected)) {
             send.setEnabled(false);
         }
     }
@@ -695,7 +725,7 @@ public class CoopOptionsPage extends BaseIntelPlugin {
     }
 
     private void addResetButton(TooltipMakerAPI info, float width) {
-        addButton(info, "Reset to defaults", BUTTON_RESET, width);
+        addButton(info, "恢复默认设置", BUTTON_RESET, width);
     }
 
     /** @return the widget, or null when the engine refused to build it (already logged). */
@@ -718,12 +748,13 @@ public class CoopOptionsPage extends BaseIntelPlugin {
                 return true;
             }
             if (buttonId == BUTTON_SEND_CREDITS) {
+                creditIntent=currentCreditIntent();
                 // Money, and irreversible: there is no take-back message and no escrow to cancel, so
                 // a good amount always gets the confirm step. A bad one skips it and goes straight to
                 // buttonPressConfirmed, which is what puts the refusal on the page - there is nothing
                 // to confirm about a typo, and a confirm dialog for one would be a worse way to say
                 // no than a line under the field.
-                return typedAmount().ok();
+                return creditIntent!=null;
             }
             return buttonId instanceof Press press
                     && CoopOptionsView.CONFIRM_REQUIRED.contains(press.key());
@@ -749,7 +780,8 @@ public class CoopOptionsPage extends BaseIntelPlugin {
             if (buttonId == BUTTON_RESET) {
                 text = CoopOptionsView.resetPrompt(role() == CoopConnectionRole.GUEST);
             } else if (buttonId == BUTTON_SEND_CREDITS) {
-                text = sendCreditsPrompt(typedAmount().amount());
+                if(creditIntent==null)creditIntent=currentCreditIntent();
+                text = creditIntent==null?"请选择在线收款玩家并填写有效金额。":sendCreditsPrompt(creditIntent.amount(),creditIntent.label());
             } else if (buttonId instanceof Press press) {
                 text = CoopOptionsView.confirmPrompt(press.key(), currentValue(press.key()));
             } else {
@@ -775,6 +807,8 @@ public class CoopOptionsPage extends BaseIntelPlugin {
                 resetToDefaults();
             } else if (buttonId == BUTTON_SEND_CREDITS) {
                 sendTypedCredits();
+            } else if(buttonId instanceof CreditRecipient recipient){
+                creditRecipientId=recipient.playerId();creditIntent=null;lastCreditRefusal="";
             } else if (buttonId instanceof Press press) {
                 apply(press);
             }
@@ -835,12 +869,15 @@ public class CoopOptionsPage extends BaseIntelPlugin {
     static String sendCreditsPrompt(int typedAmount) {
         coop.campaign.CoopCreditTransfer transfer = coop.campaign.CoopCreditTransfer.active();
         String amount = coop.campaign.CoopCreditTransfer.format(Math.max(0, typedAmount));
-        String partner = transfer == null ? "your co-op partner" : transfer.partnerLabelForUi();
-        return "Send " + amount + " credits to " + partner + "?\n"
-                + "The credits leave your account now and arrive on the other side once, even if the"
-                + " link drops in between. If they cannot be delivered at all, they come back to"
-                + " you.\n"
-                + "Once they arrive there is no way to take them back.";
+        String partner = transfer == null ? "联机伙伴" : transfer.partnerLabelForUi();
+        return sendCreditsPrompt(typedAmount,partner);
+    }
+    private static String sendCreditsPrompt(int typedAmount,String partner){
+        String amount=coop.campaign.CoopCreditTransfer.format(Math.max(0,typedAmount));
+        return "向" + partner + "转账 " + amount + " 信用点？\n"
+                + "信用点会立即从你的账户扣除，收款人和金额以此确认框为准。断线后保留待确认记录，恢复后核对到账；"
+                + "收到明确拒绝后才会退款，避免对方已到账又重复退款。\n"
+                + "转账到账后无法撤回。";
     }
 
     /**
@@ -849,19 +886,22 @@ public class CoopOptionsPage extends BaseIntelPlugin {
      * second press cannot repeat a gift by accident.
      */
     private void sendTypedCredits() {
-        TypedAmount typed = typedAmount();
+        CreditIntent intent=creditIntent==null?currentCreditIntent():creditIntent;
+        creditIntent=null;
+        TypedAmount typed = intent==null?typedAmount():new TypedAmount(intent.amount(),"");
         if (!typed.ok()) {
             lastCreditRefusal = typed.refusal();
             return;
         }
         coop.campaign.CoopCreditTransfer transfer = coop.campaign.CoopCreditTransfer.active();
         if (transfer == null) {
-            lastCreditRefusal = "No co-op session; there is nobody to send credits to.";
+            lastCreditRefusal = "当前没有联机玩家，无法转账。";
             CoopLog.warn(CoopOptionsPage.class,
                     "Coop credits cannot be sent: no session is installed");
             return;
         }
-        coop.campaign.CoopCreditTransfer.Result result = transfer.send(typed.amount());
+        if(intent==null||intent.transfer()!=transfer){lastCreditRefusal="请选择在线收款玩家后重试。";return;}
+        coop.campaign.CoopCreditTransfer.Result result = transfer.directed()==null?transfer.send(intent.amount()):transfer.directed().send(intent.playerId(),intent.amount());
         if (result == coop.campaign.CoopCreditTransfer.Result.SENT) {
             lastCreditRefusal = "";
             clearAmountField();
@@ -870,10 +910,11 @@ public class CoopOptionsPage extends BaseIntelPlugin {
         // send() has already put the exact reason in the campaign feed; this is the same news on the
         // page the player is looking at, so a refused press is never a button that just did nothing.
         lastCreditRefusal = switch (result) {
-            case NO_SESSION -> "No co-op session; there is nobody to send credits to.";
-            case INSUFFICIENT_FUNDS -> "You do not have that many credits.";
-            case BAD_AMOUNT -> "That is not an amount of credits that can be sent.";
-            default -> "The credits could not be sent; nothing left your account.";
+            case NO_SESSION -> "当前没有联机玩家，无法转账。";
+            case NO_RECIPIENT -> "收款玩家已离线或未选择，信用点未扣除。";
+            case INSUFFICIENT_FUNDS -> "信用点不足。";
+            case BAD_AMOUNT -> "请输入有效的转账金额。";
+            default -> "转账失败，信用点未扣除。";
         };
     }
 

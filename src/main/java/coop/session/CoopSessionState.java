@@ -9,9 +9,19 @@ import java.util.function.Supplier;
 import static coop.util.CoopText.requireText;
 
 public class CoopSessionState {
+    private long lifecycleEpoch;
+    public synchronized long lifecycleEpoch(){return lifecycleEpoch;}
     private final Supplier<String> idSupplier;
+    /**
+     * Per-peer lifecycle table introduced as the first Phase 27 migration step. The existing V1
+     * pump still uses the compatibility single-remote getters; this table must be made authoritative
+     * for dispatch, mirrors and pause arbitration before multi-guest mode is enabled.
+     */
+    private final CoopPeerSessionRegistry peerRegistry = new CoopPeerSessionRegistry();
 
     private String sessionId;
+    /** Host-issued token scoped to this guest connection, separate from the shared campaign session. */
+    private String peerSessionId;
     private String provisionalLobbyId;
     private String localPlayerId;
     private String remotePlayerId;
@@ -40,6 +50,7 @@ public class CoopSessionState {
      * ready-up for a session both players already started.
      */
     private boolean lobbyReleased;
+    private boolean independentGuestRecovery;
     /**
      * Why the last handshake was rejected (the {@code CoopHandshakeDiff} text, a seed mismatch, a
      * campaign-id mismatch). Kept rather than discarded because the desync dialogs have nothing to
@@ -90,36 +101,113 @@ public class CoopSessionState {
         if (id.isEmpty() || id.equals(localPlayerId)) {
             return;
         }
-        if (role == CoopConnectionRole.NONE || remotePlayerId != null || sessionId != null) {
+        if (role == CoopConnectionRole.NONE || remotePlayerId != null || sessionId != null
+                || !peerRegistry.snapshot().isEmpty()) {
             throw new IllegalStateException("Local player id can only be adopted before a peer joins");
         }
         localPlayerId = id;
     }
 
+    /**
+     * Legacy single-guest admission guard. Kept for callers that have not yet migrated to the
+     * capacity-aware path; the running client still clamps its configured capacity to one.
+     */
     public synchronized boolean canAcceptGuest() {
-        return role == CoopConnectionRole.HOST
-                && connectionState == CoopLobbyState.HOST_WAITING
-                && remotePlayerId == null;
+        return canAcceptGuest(null, 1);
     }
 
-    public synchronized void hostAcceptGuest(CoopPlayerInfo guest) {
-        Objects.requireNonNull(guest, "guest");
-        if (!canAcceptGuest()) {
-            throw new IllegalStateException(rejectReasonForGuest(guest));
+    /**
+     * Capacity-aware admission check for the host lobby. A host can accept a first peer while
+     * waiting and additional peers while already connected, but only into an explicitly provisioned
+     * transport capacity. Existing IDs can reclaim their reserved slot only if their row is not
+     * currently connected. This method does not itself enable multi-guest runtime mode: callers must
+     * pass the actual {@link coop.net.CoopNetService#peerCapacity()} and the shipped config still
+     * provisions one slot until the end-to-end gameplay work is validated.
+     */
+    public synchronized boolean canAcceptGuest(String playerId, int maximumGuests) {
+        if (role != CoopConnectionRole.HOST
+                || (connectionState != CoopLobbyState.HOST_WAITING
+                && connectionState != CoopLobbyState.HOST_CONNECTED)) {
+            return false;
         }
-        remotePlayerId = guest.playerId();
-        remoteName = guest.name();
+        int effectiveCapacity = Math.min(maximumGuests, peerRegistry.capacity());
+        if (effectiveCapacity < 1) {
+            return false;
+        }
+        if (playerId == null || playerId.trim().isEmpty()) {
+            // The no-argument compatibility check is allowed only for an empty, single-peer lobby.
+            return maximumGuests == 1 && remotePlayerId == null && peerRegistry.size() == 0
+                    && connectionState == CoopLobbyState.HOST_WAITING;
+        }
+        String id = playerId.trim();
+        if (id.equals(localPlayerId)) {
+            return false;
+        }
+        CoopPeerSessionRegistry.PeerSnapshot existing = peerRegistry.find(id).orElse(null);
+        if (existing != null) {
+            return existing.status() != CoopPeerSessionRegistry.Status.CONNECTED;
+        }
+        return peerRegistry.size() < effectiveCapacity;
+    }
+
+    /** Legacy single-guest admission API. */
+    public synchronized void hostAcceptGuest(CoopPlayerInfo guest) {
+        hostAcceptGuest(guest, 1);
+    }
+
+    /**
+     * Accepts a guest within the transport's actual peer capacity. The first guest establishes the
+     * compatibility {@code remotePlayerId}; later guests are recorded by full player ID and must not
+     * clear the canonical campaign session or reset the first guest's compatibility state.
+     */
+    public synchronized void hostAcceptGuest(CoopPlayerInfo guest, int maximumGuests) {
+        Objects.requireNonNull(guest, "guest");
+        if (!canAcceptGuest(guest.playerId(), maximumGuests)) {
+            throw new IllegalStateException(rejectReasonForGuest(guest, maximumGuests));
+        }
+        boolean firstPeer = peerRegistry.size() == 0;
+        if (!peerRegistry.register(guest)) {
+            throw new IllegalStateException("Remote peer registry is full");
+        }
+        if (remotePlayerId == null) {
+            remotePlayerId = guest.playerId();
+            remoteName = guest.name();
+        }
         connectionState = CoopLobbyState.HOST_CONNECTED;
-        clearCanonicalSession();
+        if (firstPeer && !independentGuestRecovery) {
+            clearCanonicalSession();
+        }
     }
 
     public synchronized String rejectReasonForGuest(CoopPlayerInfo guest) {
+        return rejectReasonForGuest(guest, 1);
+    }
+
+    public static final String HOST_ID_CONFLICT = "Host cannot join its own lobby as a guest";
+
+    /** Human-readable reason from the same rules used by the capacity-aware admission check. */
+    public synchronized String rejectReasonForGuest(CoopPlayerInfo guest, int maximumGuests) {
         Objects.requireNonNull(guest, "guest");
         if (role != CoopConnectionRole.HOST) {
             return "Host lobby is not active";
         }
-        if (remotePlayerId != null || connectionState == CoopLobbyState.HOST_CONNECTED) {
-            return "Lobby already has a guest";
+        if (connectionState != CoopLobbyState.HOST_WAITING
+                && connectionState != CoopLobbyState.HOST_CONNECTED) {
+            return "Host lobby is not accepting guests";
+        }
+        if (guest.playerId().equals(localPlayerId)) {
+            return HOST_ID_CONFLICT;
+        }
+        CoopPeerSessionRegistry.PeerSnapshot existing = peerRegistry.find(guest.playerId()).orElse(null);
+        if (existing != null && existing.status() == CoopPeerSessionRegistry.Status.CONNECTED) {
+            return maximumGuests <= 1 ? "Lobby already has a guest"
+                    : "Player is already connected to this lobby";
+        }
+        int effectiveCapacity = Math.min(maximumGuests, peerRegistry.capacity());
+        if (effectiveCapacity < 1 || peerRegistry.size() >= effectiveCapacity && existing == null) {
+            return effectiveCapacity <= 1 && remotePlayerId != null
+                    ? "Lobby already has a guest"
+                    : "Lobby is full (maximum " + Math.max(0, effectiveCapacity) + " guests)";
         }
         return "Host lobby is not accepting guests";
     }
@@ -130,6 +218,9 @@ public class CoopSessionState {
             throw new IllegalStateException("Guest lobby is not waiting for accept");
         }
         provisionalLobbyId = requireText(acceptedProvisionalLobbyId, "provisionalLobbyId");
+        if (!peerRegistry.register(host)) {
+            throw new IllegalStateException("Remote peer registry is full");
+        }
         remotePlayerId = host.playerId();
         remoteName = host.name();
         connectionState = CoopLobbyState.GUEST_CONNECTED;
@@ -193,6 +284,7 @@ public class CoopSessionState {
         remotePlayerId = null;
         remoteName = null;
         provisionalLobbyId = null;
+        peerRegistry.clear();
         clearCanonicalSession();
         return true;
     }
@@ -229,10 +321,11 @@ public class CoopSessionState {
         CoopLobbyState target = role == CoopConnectionRole.HOST
                 ? CoopLobbyState.HOST_WAITING
                 : CoopLobbyState.GUEST_CONNECTING;
-        boolean changed = remotePlayerId != null || sessionId != null
+        boolean changed = !peerRegistry.snapshot().isEmpty() || remotePlayerId != null || sessionId != null
                 || handshakeValidated || seedLong != null || connectionState != target;
         remotePlayerId = null;
         remoteName = null;
+        peerRegistry.clear();
         handshakeRejectReason = null;
         // The retryable reject died with the connection that carried it. Leaving it set is what made
         // a reject-then-drop ordering stick: the rewind out of REJECTED means guestRearmLobby() (the
@@ -250,23 +343,104 @@ public class CoopSessionState {
     }
 
     public synchronized String hostAcceptHandshake() {
+        if (remotePlayerId == null) {
+            throw new IllegalStateException("Host has no registered guest for handshake acceptance");
+        }
+        return hostAcceptHandshakeForPeer(remotePlayerId);
+    }
+
+    /**
+     * Accepts a handshake for one registered peer. The canonical session id belongs to the shared
+     * campaign: the first peer creates it, while a later peer joining an existing campaign reuses it.
+     * Per-peer handshake status is recorded independently in {@link #peerRegistry()}.
+     *
+     * <p>This is groundwork only while the host admission guard and startup capacity remain at one;
+     * it deliberately does not make a second peer admissible by itself.
+     */
+    public synchronized String hostAcceptHandshakeForPeer(String playerId) {
         if (role != CoopConnectionRole.HOST || connectionState != CoopLobbyState.HOST_CONNECTED) {
             throw new IllegalStateException("Host lobby is not ready for handshake acceptance");
         }
-        if (handshakeValidated) {
-            return sessionId;
+        String id = requireText(playerId, "playerId");
+        CoopPeerSessionRegistry.PeerSnapshot peer = peerRegistry.find(id)
+                .orElseThrow(() -> new IllegalArgumentException("Handshake peer is not registered: " + id));
+        if (peer.status() != CoopPeerSessionRegistry.Status.CONNECTED) {
+            throw new IllegalStateException("Handshake peer is not connected: " + id);
         }
-        sessionId = nextId("sessionId");
+        if (sessionId == null) {
+            sessionId = nextId("sessionId");
+        }
         handshakeValidated = true;
+        peerRegistry.markHandshakeValidated(id, sessionId);
         return sessionId;
     }
 
+    /** Records a host's outgoing seed-lock offer without marking the recipient ready before its ACK. */
+    public synchronized void recordHostSeedLockOfferForPeer(String playerId, long offeredSeedLong,
+                                                             String offeredSeedString,
+                                                             String offeredSectorFingerprint) {
+        if (role != CoopConnectionRole.HOST || !handshakeValidated || sessionId == null) {
+            throw new IllegalStateException("Seed-lock offer requires a host session");
+        }
+        String id = requireText(playerId, "playerId");
+        CoopPeerSessionRegistry.PeerSnapshot peer = peerRegistry.find(id)
+                .orElseThrow(() -> new IllegalArgumentException("Seed-lock peer is not registered: " + id));
+        if (!peer.handshakeValidated() || !sessionId.equals(peer.sessionId())) {
+            throw new IllegalStateException("Seed-lock offer requires this peer's accepted handshake");
+        }
+        String checkedSeed = requireText(offeredSeedString, "seedString");
+        String checkedFingerprint = requireText(offeredSectorFingerprint, "sectorFingerprint");
+        if (seedLong != null && (seedLong != offeredSeedLong
+                || !Objects.equals(seedString, checkedSeed)
+                || !Objects.equals(sectorFingerprint, checkedFingerprint))) {
+            throw new IllegalStateException("Peer seed-lock offer differs from the canonical campaign seed");
+        }
+        seedLong = offeredSeedLong;
+        seedString = checkedSeed;
+        sectorFingerprint = checkedFingerprint;
+        peerRegistry.recordSeedLockOffer(id, offeredSeedLong, checkedSeed, checkedFingerprint);
+    }
+
+    /** Confirms one peer's seed-lock ACK without changing any other peer's readiness. */
+    public synchronized boolean confirmPeerSeedLock(String playerId) {
+        CoopPeerSessionRegistry.PeerSnapshot peer = peerRegistry.find(playerId).orElse(null);
+        if (peer == null || sessionId == null || !sessionId.equals(peer.sessionId())) {
+            return false;
+        }
+        boolean confirmed = peerRegistry.confirmSeedLock(playerId);
+        if (confirmed) updateGuestRecoveryMode();
+        return confirmed;
+    }
+
+    /** Removes one rejected/expired peer without clearing the canonical shared campaign. */
+    public synchronized boolean removePeer(String playerId) {
+        if (!peerRegistry.remove(playerId)) return false;
+        if (independentGuestRecovery && Objects.equals(remotePlayerId, playerId)) {
+            var remaining = peerRegistry.snapshot();
+            var next = remaining.stream().filter(peer -> peer.status() == CoopPeerSessionRegistry.Status.CONNECTED
+                    && peer.seedLocked()).findFirst().orElse(remaining.isEmpty() ? null : remaining.get(0));
+            remotePlayerId = next == null ? null : next.playerId();
+            remoteName = next == null ? null : next.name();
+        }
+        return true;
+    }
+
     public synchronized void guestAcceptHandshake(String acceptedSessionId) {
+        // Compatibility seam used by headless unit fixtures. The actual network handshake calls the
+        // overload with the fresh peer-session lease sent by the host.
+        guestAcceptHandshake(acceptedSessionId, acceptedSessionId);
+    }
+
+    public synchronized void guestAcceptHandshake(String acceptedSessionId, String acceptedPeerSessionId) {
         if (role != CoopConnectionRole.GUEST || connectionState != CoopLobbyState.GUEST_CONNECTED) {
             throw new IllegalStateException("Guest lobby is not ready for handshake acceptance");
         }
         sessionId = requireText(acceptedSessionId, "sessionId");
+        peerSessionId = requireText(acceptedPeerSessionId, "peerSessionId");
         handshakeValidated = true;
+        if (remotePlayerId != null) {
+            peerRegistry.markHandshakeValidated(remotePlayerId, sessionId);
+        }
     }
 
     /**
@@ -323,7 +497,21 @@ public class CoopSessionState {
             return false;
         }
         lobbyReleased = true;
+        updateGuestRecoveryMode();
         return true;
+    }
+
+    /** A released campaign with two seed-confirmed guests keeps its clock and leases independently. */
+    private void updateGuestRecoveryMode() {
+        if (independentGuestRecovery || role != CoopConnectionRole.HOST || !lobbyReleased
+                || sessionId == null || peerRegistry.size() < 2) return;
+        independentGuestRecovery = peerRegistry.snapshot().stream().filter(peer ->
+                peer.status() == CoopPeerSessionRegistry.Status.CONNECTED && peer.handshakeValidated()
+                && peer.seedLocked() && sessionId.equals(peer.sessionId())).limit(2).count() == 2;
+    }
+
+    public synchronized boolean independentGuestRecovery() {
+        return independentGuestRecovery;
     }
 
     /** Whether the lobby has been released and normal play may proceed. */
@@ -339,6 +527,10 @@ public class CoopSessionState {
         seedLong = acceptedSeedLong;
         seedString = requireText(acceptedSeedString, "seedString");
         sectorFingerprint = requireText(acceptedSectorFingerprint, "sectorFingerprint");
+        if (remotePlayerId != null && peerRegistry.find(remotePlayerId).isPresent()) {
+            peerRegistry.recordSeedLock(remotePlayerId, acceptedSeedLong, seedString, sectorFingerprint);
+            updateGuestRecoveryMode();
+        }
     }
 
     public synchronized CoopPlayerInfo localPlayerInfo() {
@@ -348,8 +540,21 @@ public class CoopSessionState {
         return new CoopPlayerInfo(localPlayerId, localName);
     }
 
+    /**
+     * Per-peer records for the current remote participants. V1 still connects one peer; multi-guest
+     * migration code should use this registry rather than adding more singleton remote fields.
+     */
+    public CoopPeerSessionRegistry peerRegistry() {
+        return peerRegistry;
+    }
+
     public synchronized String sessionId() {
         return sessionId;
+    }
+
+    /** Host-issued connection lease for this local guest; changes after a new accepted handshake. */
+    public synchronized String peerSessionId() {
+        return peerSessionId;
     }
 
     public synchronized String provisionalLobbyId() {
@@ -397,8 +602,11 @@ public class CoopSessionState {
     }
 
     public synchronized void reset() {
+        lifecycleEpoch++;
         sessionId = null;
+        peerSessionId = null;
         provisionalLobbyId = null;
+        peerRegistry.clear();
         localPlayerId = null;
         remotePlayerId = null;
         localName = null;
@@ -412,6 +620,7 @@ public class CoopSessionState {
         rejectReason = null;
         rejectTerminal = false;
         lobbyReleased = false;
+        independentGuestRecovery = false;
         handshakeRejectReason = null;
     }
 
@@ -425,6 +634,7 @@ public class CoopSessionState {
 
     private void clearCanonicalSession() {
         sessionId = null;
+        peerSessionId = null;
         handshakeValidated = false;
         seedLong = null;
         seedString = null;
@@ -432,6 +642,7 @@ public class CoopSessionState {
         // Phase 21: the gate closes with the session it belonged to, so a fresh handshake always
         // reopens the lobby rather than dropping a newly admitted partner into a running world.
         lobbyReleased = false;
+        independentGuestRecovery = false;
     }
 
     private String nextId(String fieldName) {

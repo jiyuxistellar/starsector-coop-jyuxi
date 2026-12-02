@@ -301,15 +301,15 @@ public class CoopExpeditionWarningIntel extends BaseIntelPlugin implements CoopI
     @Override
     public String getName() {
         String kind = switch (kind()) {
-            case PUNITIVE_EXPEDITION -> "Punitive Expedition";
-            case INSPECTION -> "Inspection";
-            case HOSTILE_ACTIVITY -> "Hostile Fleets";
-            case RAID -> "Raid";
+            case PUNITIVE_EXPEDITION -> "惩罚远征";
+            case INSPECTION -> "检查舰队";
+            case HOSTILE_ACTIVITY -> "敌对舰队";
+            case RAID -> "袭击";
         };
         String faction = factionDisplayName();
         String prefix = faction.isEmpty() ? kind : faction + " " + kind;
         String target = targetDisplayName();
-        return target.isEmpty() ? prefix : prefix + " - " + target;
+        return target.isEmpty() ? prefix : prefix + " · " + target;
     }
 
     /**
@@ -325,12 +325,12 @@ public class CoopExpeditionWarningIntel extends BaseIntelPlugin implements CoopI
         float pad = initPad;
         String target = targetDisplayName();
         if (!target.isEmpty()) {
-            info.addPara("Target: %s", pad, tc, targetHighlightColor(), target);
+            info.addPara("目标：%s", pad, tc, targetHighlightColor(), target);
             pad = 0f;
         }
         String goal = goalText();
         if (!goal.isEmpty()) {
-            info.addPara("Goal: %s", pad, tc, goalHighlightColor(), goal);
+            info.addPara("行动目标：%s", pad, tc, goalHighlightColor(), goal);
             pad = 0f;
         }
         String etaHighlight = etaHighlight();
@@ -344,19 +344,18 @@ public class CoopExpeditionWarningIntel extends BaseIntelPlugin implements CoopI
     @Override
     public void createSmallDescription(TooltipMakerAPI info, float width, float height) {
         float pad = 10f;
-        info.addPara("Reported by your partner's client. The attacking force is simulated on their"
-                + " machine and its fleets are mirrored to yours.", pad);
+        info.addPara("此威胁由联机伙伴的客户端报告。攻击舰队由对方的游戏模拟，相关舰队会镜像同步到你的世界。", pad);
         String faction = factionDisplayName();
         if (!faction.isEmpty()) {
-            info.addPara("Faction: %s", pad, factionHighlightColor(), faction);
+            info.addPara("派系：%s", pad, factionHighlightColor(), faction);
         }
         String target = targetDisplayName();
         if (!target.isEmpty()) {
-            info.addPara("Target colony: %s", pad, targetHighlightColor(), target);
+            info.addPara("目标殖民地：%s", pad, targetHighlightColor(), target);
         }
         String goal = goalText();
         if (!goal.isEmpty()) {
-            info.addPara("Goal: %s", pad, goalHighlightColor(), goal);
+            info.addPara("行动目标：%s", pad, goalHighlightColor(), goal);
         }
         String etaHighlight = etaHighlight();
         if (etaHighlight.isEmpty()) {
@@ -367,17 +366,17 @@ public class CoopExpeditionWarningIntel extends BaseIntelPlugin implements CoopI
     }
 
     /**
-     * The ETA sentence with a {@code %s} where the day count goes, so the count can be highlighted.
-     * ASCII only, and singular/plural handled: this is player-facing text.
+     * The localized ETA sentence with a {@code %s} where the day count goes, so the count can be
+     * highlighted while the surrounding Chinese wording remains consistent.
      */
     String etaFormat() {
         if (status() == CoopExpeditionWarning.Status.ARRIVED) {
-            return "Status: in the target system now.";
+            return "状态：已进入目标星系。";
         }
         if (etaDays <= 0) {
-            return "Status: arriving imminently.";
+            return "状态：即将抵达。";
         }
-        return "Estimated arrival: %s" + (etaDays == 1 ? " day." : " days.");
+        return "预计抵达：%s 天";
     }
 
     /** The substring of {@link #etaFormat()} to highlight, or empty when the line has no variable. */
@@ -450,7 +449,7 @@ public class CoopExpeditionWarningIntel extends BaseIntelPlugin implements CoopI
 
     @Override
     public String getSortString() {
-        return "Colony Threat";
+        return "殖民地威胁";
     }
 
     /**

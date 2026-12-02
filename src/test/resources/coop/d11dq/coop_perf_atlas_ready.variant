@@ -1,0 +1,27 @@
+{
+  "displayName": "性能测试整备型",
+  "fluxCapacitors": 20,
+  "fluxVents": 16,
+  "goalVariant": true,
+  "hullId": "atlas",
+  "hullMods": [
+    "auxiliarythrusters",
+    "expanded_cargo_holds"
+  ],
+  "permaMods": [
+    "expanded_cargo_holds"
+  ],
+  "sMods": [],
+  "variantId": "coop_perf_atlas_ready",
+  "weaponGroups": [
+    {
+      "autofire": true,
+      "mode": "LINKED",
+      "weapons": {
+        "WS 001": "lightmg",
+        "WS 002": "lightmg",
+        "WS 003": "lightmg"
+      }
+    }
+  ]
+}

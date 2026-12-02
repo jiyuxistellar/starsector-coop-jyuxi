@@ -10,6 +10,7 @@ package coop.fleet;
  * the literals are spelled.
  */
 public final class CoopMirrorTags {
+    public static final String DIKTAT_PROJECTED_MEMBER = "$coopDiktatProjectedMember";
 
     public static final String PLAYER_MIRROR_TAG = "$coopMirrorFleet";
     public static final String NPC_MIRROR_TAG = "$coopNpcFleetId";

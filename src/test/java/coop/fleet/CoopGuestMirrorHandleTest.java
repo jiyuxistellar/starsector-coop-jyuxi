@@ -16,6 +16,7 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * The handle three per-frame host paths read instead of scanning the sector for the guest mirror.
@@ -47,6 +48,51 @@ class CoopGuestMirrorHandleTest {
     @Test
     void anEmptySlotIsNullRatherThanAScan() {
         assertNull(CoopGuestMirrorHandle.current());
+    }
+
+    @Test
+    void keyedPlayerMirrorsDoNotOverwriteEachOtherAndClearIndependently() {
+        FakeFleet alice = FakeFleet.mirror();
+        FakeFleet bob = FakeFleet.mirror();
+        FakeLocation aliceLocation = new FakeLocation("alice-location", alice);
+        FakeLocation bobLocation = new FakeLocation("bob-location", bob);
+        CampaignFleetAPI aliceProxy = aliceLocation.proxyFor(alice);
+        CampaignFleetAPI bobProxy = bobLocation.proxyFor(bob);
+
+        CoopGuestMirrorHandle.publish("alice", aliceProxy);
+        CoopGuestMirrorHandle.publish("bob", bobProxy);
+
+        assertSame(aliceProxy, CoopGuestMirrorHandle.current(),
+                "publishing another peer must not replace the stable primary handle");
+        assertSame(aliceProxy, CoopGuestMirrorHandle.current("alice"));
+        assertSame(bobProxy, CoopGuestMirrorHandle.current("bob"));
+        assertEquals(2, CoopGuestMirrorHandle.allCurrent().size());
+
+        CoopGuestMirrorHandle.clearIfSame("bob", bobProxy);
+        assertSame(aliceProxy, CoopGuestMirrorHandle.current());
+        assertSame(aliceProxy, CoopGuestMirrorHandle.current("alice"));
+        assertNull(CoopGuestMirrorHandle.current("bob"));
+
+        CoopGuestMirrorHandle.clearIfSame("alice", aliceProxy);
+        assertNull(CoopGuestMirrorHandle.current());
+        assertTrue(CoopGuestMirrorHandle.allCurrent().isEmpty());
+    }
+
+    @Test
+    void clearingPrimaryKeyedMirrorPromotesTheNextLivePeer() {
+        FakeFleet alice = FakeFleet.mirror();
+        FakeFleet bob = FakeFleet.mirror();
+        FakeLocation aliceLocation = new FakeLocation("alice-location", alice);
+        FakeLocation bobLocation = new FakeLocation("bob-location", bob);
+        CampaignFleetAPI aliceProxy = aliceLocation.proxyFor(alice);
+        CampaignFleetAPI bobProxy = bobLocation.proxyFor(bob);
+
+        CoopGuestMirrorHandle.publish("alice", aliceProxy);
+        CoopGuestMirrorHandle.publish("bob", bobProxy);
+        CoopGuestMirrorHandle.clearIfSame("alice", aliceProxy);
+
+        assertSame(bobProxy, CoopGuestMirrorHandle.current());
+        assertSame(bobProxy, CoopGuestMirrorHandle.current("bob"));
     }
 
     @Test

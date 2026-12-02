@@ -1,9 +1,16 @@
 package coop.fleet;
 
+import com.fs.starfarer.api.Global;
+import com.fs.starfarer.api.campaign.CampaignFleetAPI;
+import com.fs.starfarer.api.campaign.SectorAPI;
+import com.fs.starfarer.api.fleet.FleetMemberAPI;
+import com.fs.starfarer.api.impl.campaign.ids.Factions;
+import coop.seed.CoopSeedSync;
 import coop.util.CoopLog;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -78,6 +85,10 @@ import java.util.function.Supplier;
  * snapshot is applied the moment the dialog closes, so a mirror can never be left behind the host.
  */
 public final class CoopFleetMirrorRegistry {
+    private static final String DIKTAT_RECIPIENTS = "coop.diktatNativeRecipients.v1";
+    private static final String DIKTAT_MARKER = "$coopDiktatNativeRecipient";
+    private static final String DIKTAT_TERMINAL = "TERMINAL";
+    private static final int MAX_DIKTAT_ROSTER = 512;
 
     /**
      * How long a mirror may stay frozen after the battle bridge's <em>last</em> re-mark. The bridge
@@ -99,6 +110,55 @@ public final class CoopFleetMirrorRegistry {
     private final Supplier<? extends CoopNpcMirror> mirrorFactory;
     private final LongSupplier clockMillis;
     private final Map<String, CoopNpcMirror> mirrors = new LinkedHashMap<>();
+    private final Map<String, CampaignFleetAPI> authorizedDiktatRecipients = new HashMap<>();
+    private SectorAPI diktatSector;
+    private record CombatPatrol(String id, CampaignFleetAPI fleet, String encounter, String round, long revision) {}
+    private CombatPatrol combatPatrol;
+    private boolean releasingCombatPatrol;
+
+    public boolean reserveCombatPatrol(String id, CampaignFleetAPI fleet, String encounter, String round, long revision) {
+        return reserveCombatPatrol(id, fleet, encounter, round, revision, "");
+    }
+
+    public boolean reserveCombatPatrol(String id, CampaignFleetAPI fleet, String encounter, String round,
+                                       long revision, String witnessedRound) {
+        if (!(mirrors.get(id) instanceof CoopFleetMirror mirror) || mirror.mirrorFleetOrNull() != fleet || fleet == null
+                || encounter.isBlank() || round.isBlank() || revision < 1) return false;
+        var requested = new CombatPatrol(id, fleet, encounter, round, revision);
+        if (fleet.getBattle() != null && (combatPatrol == null || witnessedRound.isEmpty()
+                || !id.equals(combatPatrol.id()) || !witnessedRound.equals(combatPatrol.round())
+                || witnessedRound.equals(round))) return false;
+        if (combatPatrol != null) {
+            if (combatPatrol.equals(requested)) return !releasingCombatPatrol;
+            if (combatPatrol.fleet() != fleet || !combatPatrol.encounter().equals(encounter)
+                    || revision != combatPatrol.revision() + 1 || combatPatrol.round().equals(round)) return false;
+        }
+        combatPatrol = requested;
+        releasingCombatPatrol = false;
+        pendingReconcile.remove(id);
+        if (id.equals(dialogMirrorId)) dialogDeferredSnapshot = null;
+        return true;
+    }
+
+    public void releaseCombatPatrol(String round) {
+        if (combatPatrol != null && combatPatrol.round().equals(round)) {
+            releasingCombatPatrol = true;
+            finishCombatPatrolRelease();
+        }
+    }
+
+    private void finishCombatPatrolRelease() {
+        if (!releasingCombatPatrol || combatPatrol == null || combatPatrol.fleet().getBattle() != null) return;
+        String id = combatPatrol.id();
+        if (mirrors.get(id) instanceof CoopFleetMirror mirror && mirror.mirrorFleetOrNull() == combatPatrol.fleet())
+            mirror.invalidateRoster();
+        pendingReconcile.remove(id);
+        lastAppliedHash.remove(id);
+        combatPatrol = null;
+        releasingCombatPatrol = false;
+    }
+
+    private boolean reservedPatrol(String id) { return combatPatrol != null && combatPatrol.id().equals(id); }
     /** The {@code fleetHash} of the last snapshot actually applied per fleet (freeze release test). */
     private final Map<String, String> lastAppliedHash = new HashMap<>();
     private final Map<String, PendingReconcile> pendingReconcile = new LinkedHashMap<>();
@@ -124,6 +184,187 @@ public final class CoopFleetMirrorRegistry {
         this.clockMillis = Objects.requireNonNull(clockMillis, "clockMillis");
     }
 
+    /** Finds the native object already driven for this host fleet on the current machine. */
+    public CampaignFleetAPI trackedNpcFleet(String hostId) {
+        var retained = diktatRecipient(hostId);
+        if (retained != null) return retained;
+        return mirrors.get(hostId) instanceof CoopFleetMirror mirror ? mirror.mirrorFleetOrNull() : null;
+    }
+
+    /** Adopts an exact, fully tracked Lion's Guard replica without creating or changing any member. */
+    public boolean retainDiktatRecipient(String hostId, CampaignFleetAPI expected) {
+        var sector = currentDiktatSector();
+        if (sector == null || !usableDiktatFleet(hostId, expected)) return false;
+        var saved = diktatRecipients(sector, false);
+        if (saved.containsKey(hostId)) return diktatRecipient(hostId) == expected;
+        if (expected.getContainingLocation() == null || pendingReconcile.containsKey(hostId)
+                || hostId.equals(dialogMirrorId) || !(mirrors.get(hostId) instanceof CoopFleetMirror mirror)) return false;
+        var identities = mirror.trackedDiktatRoster(hostId, expected);
+        if (identities == null || identities.size() > MAX_DIKTAT_ROSTER || campaign(sector) == null) return false;
+        var index = diktatRecipients(sector, true);
+        if (index == null || index.containsKey(hostId)) return false;
+        stampDiktatRecipient(sector, expected, identities);
+        index.put(hostId, expected);
+        authorizedDiktatRecipients.put(hostId, expected);
+        forgetOrdinaryMirror(hostId);
+        return true;
+    }
+
+    /** Rebinds the saved original after the caller authenticates the new campaign lease. */
+    public boolean rebindDiktatRecipient(String hostId, CampaignFleetAPI saved) {
+        return rebindDiktatRecipient(hostId, saved, null);
+    }
+
+    /** A saved interrupted attachment may already contain the exact escrow member. */
+    public boolean rebindDiktatRecipient(String hostId, CampaignFleetAPI saved, FleetMemberAPI alreadyAttached) {
+        var sector = currentDiktatSector();
+        if (sector == null || !usableDiktatFleet(hostId, saved) || diktatRecipients(sector, false).get(hostId) != saved)
+            return false;
+        var identities = diktatIdentities(sector, saved);
+        if (identities == null || mirrors.containsKey(hostId)) return false;
+        if (!CoopFleetMirror.matchesDiktatRoster(saved, identities)) {
+            if (alreadyAttached == null || !registerDiktatMember(saved, identities, alreadyAttached, alreadyAttached.getId())) return false;
+            stampDiktatRecipient(sector, saved, identities);
+        }
+        authorizedDiktatRecipients.put(hostId, saved);
+        return true;
+    }
+
+    public CampaignFleetAPI diktatRecipient(String hostId) {
+        var sector = currentDiktatSector();
+        var fleet = authorizedDiktatRecipients.get(hostId);
+        return sector != null && fleet != null && diktatRecipients(sector, false).get(hostId) == fleet ? fleet : null;
+    }
+
+    public boolean ownsSavedDiktatBattleRecipient(String hostId, CampaignFleetAPI expected) {
+        return isSavedDiktatRecipient(currentDiktatSector(), hostId, expected);
+    }
+
+    /** The campaign keeps this original fleet across loads, before the room renews its lease. */
+    static boolean isSavedDiktatRecipient(SectorAPI sector, String hostId, CampaignFleetAPI expected) {
+        return sector != null && hostId != null && !hostId.isBlank() && expected != null
+                && diktatRecipients(sector, false).get(hostId) == expected
+                && diktatIdentities(sector, expected) != null;
+    }
+
+    public String savedDiktatBattleMemberId(String hostId, CampaignFleetAPI expected, FleetMemberAPI member) {
+        if (member == null || !ownsSavedDiktatBattleRecipient(hostId, expected)
+                || member.getFleetData() != expected.getFleetData()) return "";
+        var identities = diktatIdentities(diktatSector, expected);
+        return identities == null ? "" : identities.getOrDefault(member.getId(), "");
+    }
+
+    public boolean recordDiktatBattleSurvivors(String hostId, CampaignFleetAPI expected, Set<String> survivors) {
+        if (!ownsSavedDiktatBattleRecipient(hostId,expected)) return false;
+        var sector = currentDiktatSector();
+        var original = diktatIdentities(sector,expected);
+        if (original == null || survivors.isEmpty()) return false;
+        var retained = new LinkedHashMap<String,String>();
+        for (var member : CoopFleetMirror.nativeDiktatMembers(expected.getFleetData())) {
+            String id = original.get(member.getId());
+            if (id == null || !survivors.contains(id)) return false;
+            retained.put(member.getId(),id);
+        }
+        if (retained.size() != survivors.size()) return false;
+        stampDiktatRecipient(sector,expected,retained);
+        authorizedDiktatRecipients.put(hostId,expected);
+        return true;
+    }
+
+    /** Adds the host's stable member identity after the owner has attached that same native member. */
+    public boolean recordDiktatRecipientMember(String hostId, CampaignFleetAPI expected, FleetMemberAPI member,
+                                                String hostMemberId) {
+        var sector = currentDiktatSector();
+        if (sector == null || !usableDiktatFleet(hostId, expected) || diktatRecipient(hostId) != expected) return false;
+        var identities = diktatIdentities(sector, expected);
+        if (identities == null || !registerDiktatMember(expected, identities, member, hostMemberId)) return false;
+        stampDiktatRecipient(sector, expected, identities);
+        return true;
+    }
+
+    private static boolean registerDiktatMember(CampaignFleetAPI expected, Map<String, String> identities,
+                                               FleetMemberAPI member, String hostMemberId) {
+        if (member == null || hostMemberId == null || hostMemberId.isBlank() || !hostMemberId.equals(member.getId())
+                || member.getFleetData() != expected.getFleetData() || member.getHullSpec() == null
+                || !"ziggurat".equals(member.getHullSpec().getBaseHullId())) return false;
+        if (CoopFleetMirror.nativeDiktatMembers(expected.getFleetData()).stream()
+                .noneMatch(candidate -> candidate == member)) return false;
+        String before = identities.get(member.getId());
+        if (before != null) return hostMemberId.equals(before) && CoopFleetMirror.matchesDiktatRoster(expected, identities);
+        if (identities.size() >= MAX_DIKTAT_ROSTER || identities.containsValue(hostMemberId)) return false;
+        identities.put(member.getId(), hostMemberId);
+        return CoopFleetMirror.matchesDiktatRoster(expected, identities);
+    }
+
+    /** Keeps a retired native recipient from reappearing through an older ordinary NPC set. */
+    public boolean finishDiktatRecipient(String hostId, CampaignFleetAPI exact) {
+        var sector = currentDiktatSector();
+        if (sector == null || exact == null || diktatRecipients(sector, false).get(hostId) != exact
+                || diktatIdentities(sector, exact) == null
+                || exact.isAlive() && !exact.isDespawning()) return false;
+        diktatRecipients(sector, true).put(hostId, DIKTAT_TERMINAL);
+        authorizedDiktatRecipients.remove(hostId);
+        return true;
+    }
+
+    private SectorAPI currentDiktatSector() {
+        var sector = Global.getSector();
+        if (diktatSector != sector) {
+            authorizedDiktatRecipients.clear();
+            diktatSector = sector;
+        }
+        return sector;
+    }
+
+    private static boolean usableDiktatFleet(String hostId, CampaignFleetAPI fleet) {
+        if (hostId == null || hostId.isBlank() || fleet == null || !fleet.isAlive() || fleet.isDespawning()
+                || fleet.getBattle() != null || fleet.isInHyperspaceTransition() || fleet.getFleetData() == null
+                || fleet.getFaction() == null || !Factions.DIKTAT.equals(fleet.getFaction().getId())) return false;
+        var memory = fleet.getMemoryWithoutUpdate();
+        return memory != null && hostId.equals(memory.get(CoopMirrorTags.NPC_MIRROR_TAG));
+    }
+
+    private static String campaign(SectorAPI sector) {
+        var save = sector == null ? null : sector.getPersistentData();
+        return save != null && save.get(CoopSeedSync.PERSISTENT_CAMPAIGN_ID) instanceof String id && !id.isBlank() ? id : null;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> diktatRecipients(SectorAPI sector, boolean create) {
+        if (campaign(sector) == null) return Map.of();
+        var save = sector.getPersistentData();
+        Object existing = create ? save.computeIfAbsent(DIKTAT_RECIPIENTS, key -> new LinkedHashMap<String, Object>())
+                : save.get(DIKTAT_RECIPIENTS);
+        return existing instanceof Map<?, ?> entries ? (Map<String, Object>) entries : create ? null : Map.of();
+    }
+
+    private static Map<String, String> diktatIdentities(SectorAPI sector, CampaignFleetAPI fleet) {
+        var memory = fleet.getMemoryWithoutUpdate();
+        if (memory == null || !(memory.get(DIKTAT_MARKER) instanceof List<?> row) || row.size() != 2
+                || !Objects.equals(campaign(sector), row.get(0)) || !(row.get(1) instanceof Map<?, ?> ids)
+                || ids.isEmpty() || ids.size() > MAX_DIKTAT_ROSTER) return null;
+        var result = new LinkedHashMap<String, String>();
+        var hosts = new HashSet<String>();
+        for (var entry : ids.entrySet()) {
+            if (!(entry.getKey() instanceof String local) || local.isBlank() || !(entry.getValue() instanceof String host)
+                    || host.isBlank() || !hosts.add(host)) return null;
+            result.put(local, host);
+        }
+        return result;
+    }
+
+    private static void stampDiktatRecipient(SectorAPI sector, CampaignFleetAPI fleet, Map<String, String> identities) {
+        // Keep the exact NPC identity tag. The guest suppressor exempts tagged fleets from sweeps.
+        fleet.getMemoryWithoutUpdate().set(DIKTAT_MARKER,
+                new ArrayList<>(List.of(campaign(sector), new LinkedHashMap<>(identities))));
+    }
+
+    private void forgetOrdinaryMirror(String id) {
+        mirrors.remove(id);
+        pendingReconcile.remove(id);
+        lastAppliedHash.remove(id);
+    }
+
     /**
      * Reconciles the local mirror set against the host's authoritative set. Idempotent.
      * {@code sampleTimeSeconds} (Phase 29 M1) stamps each entry's position/velocity into its mirror's
@@ -138,54 +379,17 @@ public final class CoopFleetMirrorRegistry {
     public void applySet(CoopNpcFleetSetSnapshot set, double sampleTimeSeconds, long nowMillis) {
         Objects.requireNonNull(set, "set");
 
+        finishCombatPatrolRelease();
         Set<String> incoming = new java.util.HashSet<>();
         for (CoopNpcFleetSnapshot snapshot : set.fleets()) {
-            String id = snapshot.coopFleetId();
-            incoming.add(id);
-            PendingReconcile pending = pendingReconcile.get(id);
-            if (pending != null) {
-                if (shouldDeferReassert(pending.markHash(), pending.markedAtMillis(),
-                        snapshot.fleetHash(), nowMillis)) {
-                    // Frozen: the local battle changed this fleet and the host has not caught up yet.
-                    // Keep the snapshot (replacing any older deferred one) so the timeout has
-                    // something to apply if the host never sends another set.
-                    pendingReconcile.put(id, new PendingReconcile(pending.markHash(),
-                            pending.markedAtMillis(), snapshot, sampleTimeSeconds));
-                    continue;
-                }
-                pendingReconcile.remove(id);
-                CoopLog.debug(CoopFleetMirrorRegistry.class, "Coop mirror released from post-battle"
-                        + " freeze coopFleetId=" + id + " fleetHash=" + snapshot.fleetHash());
-            }
-            if (shouldHoldForDialog(dialogMirrorId, dialogHoldStartedAtMillis, id,
-                    lastAppliedHash.get(id), snapshot.fleetHash(), nowMillis)) {
-                // The player is standing in an encounter dialog on this exact mirror and the host
-                // just changed its roster. Rebuilding now empties every member's crew composition
-                // under the open dialog and the paused world never syncs it back, so the dialog reads
-                // 0% CR for every ship. Keep the newest snapshot and apply it on close.
-                dialogDeferredSnapshot = snapshot;
-                dialogDeferredSampleTimeSeconds = sampleTimeSeconds;
-                if (!Objects.equals(dialogHeldLoggedHash, snapshot.fleetHash())) {
-                    dialogHeldLoggedHash = snapshot.fleetHash();
-                    CoopLog.info(CoopFleetMirrorRegistry.class, "Coop mirror roster rebuild held"
-                            + " while the player's dialog is open coopFleetId=" + id
-                            + " fleetHash=" + snapshot.fleetHash());
-                }
-                continue;
-            }
-            CoopNpcMirror mirror = mirrors.get(id);
-            if (mirror == null) {
-                mirror = Objects.requireNonNull(mirrorFactory.get(), "mirrorFactory.get()");
-                mirrors.put(id, mirror);
-            }
-            mirror.applySnapshot(snapshot, sampleTimeSeconds);
-            lastAppliedHash.put(id, snapshot.fleetHash());
+            incoming.add(snapshot.coopFleetId());
+            applySnapshot(snapshot, sampleTimeSeconds, nowMillis);
         }
 
         // Dispose mirrors the host no longer reports.
         List<String> removed = new ArrayList<>();
         for (String id : mirrors.keySet()) {
-            if (!incoming.contains(id)) {
+            if (!incoming.contains(id) && !reservedPatrol(id)) {
                 removed.add(id);
             }
         }
@@ -209,6 +413,57 @@ public final class CoopFleetMirrorRegistry {
         pendingReconcile.keySet().retainAll(mirrors.keySet());
     }
 
+    /** Update only the invited targets. Omission from this subset has no removal semantics. */
+    public void upsertForBattle(CoopNpcFleetSetSnapshot targets, double sampleTimeSeconds) {
+        long now = clockMillis.getAsLong();
+        for (CoopNpcFleetSnapshot snapshot : targets.fleets()) {
+            applySnapshot(snapshot, sampleTimeSeconds, now);
+        }
+    }
+
+    private void applySnapshot(CoopNpcFleetSnapshot snapshot, double sampleTimeSeconds, long nowMillis) {
+        String id = snapshot.coopFleetId();
+        if (reservedPatrol(id) || diktatRecipients(currentDiktatSector(), false).containsKey(id)) return;
+        PendingReconcile pending = pendingReconcile.get(id);
+        if (pending != null) {
+            if (shouldDeferReassert(pending.markHash(), pending.markedAtMillis(),
+                    snapshot.fleetHash(), nowMillis)) {
+                // Frozen: the local battle changed this fleet and the host has not caught up yet.
+                // Keep the snapshot (replacing any older deferred one) so the timeout has
+                // something to apply if the host never sends another set.
+                pendingReconcile.put(id, new PendingReconcile(pending.markHash(),
+                        pending.markedAtMillis(), snapshot, sampleTimeSeconds));
+                return;
+            }
+            pendingReconcile.remove(id);
+            CoopLog.debug(CoopFleetMirrorRegistry.class, "Coop mirror released from post-battle"
+                    + " freeze coopFleetId=" + id + " fleetHash=" + snapshot.fleetHash());
+        }
+        if (shouldHoldForDialog(dialogMirrorId, dialogHoldStartedAtMillis, id,
+                lastAppliedHash.get(id), snapshot.fleetHash(), nowMillis)) {
+            // The player is standing in an encounter dialog on this exact mirror and the host
+            // just changed its roster. Rebuilding now empties every member's crew composition
+            // under the open dialog and the paused world never syncs it back, so the dialog reads
+            // 0% CR for every ship. Keep the newest snapshot and apply it on close.
+            dialogDeferredSnapshot = snapshot;
+            dialogDeferredSampleTimeSeconds = sampleTimeSeconds;
+            if (!Objects.equals(dialogHeldLoggedHash, snapshot.fleetHash())) {
+                dialogHeldLoggedHash = snapshot.fleetHash();
+                CoopLog.info(CoopFleetMirrorRegistry.class, "Coop mirror roster rebuild held"
+                        + " while the player's dialog is open coopFleetId=" + id
+                        + " fleetHash=" + snapshot.fleetHash());
+            }
+            return;
+        }
+        CoopNpcMirror mirror = mirrors.get(id);
+        if (mirror == null) {
+            mirror = Objects.requireNonNull(mirrorFactory.get(), "mirrorFactory.get()");
+            mirrors.put(id, mirror);
+        }
+        mirror.applySnapshot(snapshot, sampleTimeSeconds);
+        lastAppliedHash.put(id, snapshot.fleetHash());
+    }
+
     /**
      * Freezes a mirror the local battle just changed until the host's set reflects the outcome. See
      * the class doc for the release conditions. Re-marking an already-marked fleet only refreshes the
@@ -217,7 +472,7 @@ public final class CoopFleetMirrorRegistry {
      * host's latest word to apply.
      */
     public void markPendingReconcile(String coopFleetId, long nowMillis) {
-        if (coopFleetId == null || coopFleetId.isEmpty() || !mirrors.containsKey(coopFleetId)) {
+        if (coopFleetId == null || coopFleetId.isEmpty() || reservedPatrol(coopFleetId) || !mirrors.containsKey(coopFleetId)) {
             return;
         }
         PendingReconcile existing = pendingReconcile.get(coopFleetId);
@@ -318,7 +573,7 @@ public final class CoopFleetMirrorRegistry {
         dialogDeferredSnapshot = null;
         dialogDeferredSampleTimeSeconds = 0.0;
         dialogHeldLoggedHash = null;
-        if (deferred == null || id == null) {
+        if (deferred == null || id == null || reservedPatrol(id)) {
             return;
         }
         CoopNpcMirror mirror = mirrors.get(id);
@@ -341,6 +596,20 @@ public final class CoopFleetMirrorRegistry {
         lastAppliedHash.put(id, deferred.fleetHash());
         CoopLog.info(CoopFleetMirrorRegistry.class, "Coop mirror roster rebuild released ("
                 + reason + ") coopFleetId=" + id + " fleetHash=" + deferred.fleetHash());
+    }
+
+    public String hostMemberId(String target, Object engineFleet, String engineMemberId) {
+        var retained = diktatRecipient(target);
+        if (retained != null && retained == engineFleet) {
+            var identities = diktatIdentities(diktatSector, retained);
+            return identities == null ? "" : identities.getOrDefault(engineMemberId, "");
+        }
+        CoopNpcMirror mirror = mirrors.get(target);
+        if (mirror == null || !mirror.isMirrorFleet(engineFleet)) return "";
+        if (engineFleet instanceof CampaignFleetAPI fleet && fleet.getMemoryWithoutUpdate() != null
+                && fleet.getMemoryWithoutUpdate().get(CoopMirrorTags.DIKTAT_PROJECTED_MEMBER) instanceof FleetMemberAPI projected
+                && engineMemberId != null && engineMemberId.equals(projected.getId())) return engineMemberId;
+        return mirror.hostMemberId(engineMemberId);
     }
 
     /** Which mirror owns this engine fleet, or null. Identity-based; see {@link CoopNpcMirror#isMirrorFleet}. */
@@ -378,6 +647,7 @@ public final class CoopFleetMirrorRegistry {
      * @param nowMillis the pump's wall clock for this frame
      */
     public void expirePendingReconcile(long nowMillis) {
+        finishCombatPatrolRelease();
         if (pendingReconcile.isEmpty()) {
             return;
         }
@@ -417,6 +687,7 @@ public final class CoopFleetMirrorRegistry {
             return;
         }
         for (CoopNpcFleetMotion motion : motions) {
+            if (reservedPatrol(motion.coopFleetId())) continue;
             CoopNpcMirror mirror = mirrors.get(motion.coopFleetId());
             if (mirror != null) {
                 // Deliberately not gated on the post-battle freeze: motion carries no roster, and a
@@ -431,11 +702,15 @@ public final class CoopFleetMirrorRegistry {
      * shared cursor. Runs (harmlessly) while paused — the cursor simply has not moved.
      */
     public void advanceMotion(double cursorSeconds) {
+        advanceMotion(cursorSeconds, Double.NaN);
+    }
+
+    public void advanceMotion(double cursorSeconds, double gameDtSeconds) {
         if (Double.isNaN(cursorSeconds)) {
             return;
         }
         for (CoopNpcMirror mirror : mirrors.values()) {
-            mirror.advanceMotion(cursorSeconds);
+            if (combatPatrol == null || mirror != mirrors.get(combatPatrol.id())) mirror.advanceMotion(cursorSeconds, gameDtSeconds);
         }
     }
 
@@ -475,6 +750,9 @@ public final class CoopFleetMirrorRegistry {
             mirror.dispose();
         }
         mirrors.clear();
+        combatPatrol = null;
+        releasingCombatPatrol = false;
+        authorizedDiktatRecipients.clear();
         pendingReconcile.clear();
         lastAppliedHash.clear();
         dialogMirrorId = null;
@@ -486,6 +764,11 @@ public final class CoopFleetMirrorRegistry {
 
     public int size() {
         return mirrors.size();
+    }
+
+    /** Current host-id membership without copying the registry's id set. */
+    public boolean containsFleetId(String id) {
+        return mirrors.containsKey(id);
     }
 
     /** The currently mirrored host fleet ids (used by the CoopDebug NPC-set dump). */

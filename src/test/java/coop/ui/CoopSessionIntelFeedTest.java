@@ -166,9 +166,9 @@ class CoopSessionIntelFeedTest {
 
         assertEquals(2, events.size());
         assertEquals("UDP recovered", events.get(0).line());
-        assertEquals("just now", events.get(0).ageText());
+        assertEquals("刚刚", events.get(0).ageText());
         assertEquals("UDP blocked - state stream moved to TCP", events.get(1).line());
-        assertEquals("1m ago", events.get(1).ageText());
+        assertEquals("1 分钟前", events.get(1).ageText());
     }
 
     // ---- peer status -----------------------------------------------------------------------------
@@ -232,9 +232,9 @@ class CoopSessionIntelFeedTest {
         CoopSessionIntelModel.Reachability reach = feed.snapshot().reachability();
 
         assertNotNull(reach);
-        assertEquals("mapped via UPNP, but CGNAT makes the mapped port unreachable", reach.tierText());
+        assertEquals("已通过 UPNP 映射端口，但运营商级 NAT 会导致该端口无法从外部访问", reach.tierText());
         assertEquals("100.72.1.9:7777", reach.externalEndpoint());
-        assertTrue(reach.cgnatVerdict().startsWith("yes - 100.72.1.9 is private"));
+        assertTrue(reach.cgnatVerdict().startsWith("是——100.72.1.9属于私有地址"));
     }
 
     // ---- the agent bridge's ring -------------------------------------------------------------------

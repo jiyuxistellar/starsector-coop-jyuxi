@@ -1,0 +1,52 @@
+{
+  "displayName": "性能测试整备型",
+  "fluxCapacitors": 12,
+  "fluxVents": 26,
+  "goalVariant": true,
+  "hullId": "falcon",
+  "hullMods": [
+    "autorepair",
+    "heavyarmor"
+  ],
+  "permaMods": [
+    "coop_test_supplies_01"
+  ],
+  "sMods": [],
+  "variantId": "coop_perf_falcon_ready",
+  "weaponGroups": [
+    {
+      "autofire": true,
+      "mode": "LINKED",
+      "weapons": {
+        "WS 007": "heavymg",
+        "WS 008": "heavymg"
+      }
+    },
+    {
+      "autofire": false,
+      "mode": "ALTERNATING",
+      "weapons": {
+        "WS 001": "heatseeker",
+        "WS 002": "heatseeker"
+      }
+    },
+    {
+      "autofire": true,
+      "mode": "LINKED",
+      "weapons": {
+        "WS 005": "pulselaser",
+        "WS 006": "pulselaser"
+      }
+    },
+    {
+      "autofire": true,
+      "mode": "LINKED",
+      "weapons": {
+        "WS 003": "pdlaser",
+        "WS 004": "pdlaser",
+        "WS 009": "pdlaser",
+        "WS 010": "pdlaser"
+      }
+    }
+  ]
+}

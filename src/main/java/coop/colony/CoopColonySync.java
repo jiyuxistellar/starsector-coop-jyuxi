@@ -113,7 +113,7 @@ public final class CoopColonySync {
     /**
      * One market condition and whether the colonizing engine had it surveyed.
      *
-     * <p>Conditions are gen-time on both engines <em>except</em> the population condition
+     * <p>Replicated conditions are gen-time on both engines <em>except</em> the population condition
      * colonization adds and the {@code DECIVILIZED} &rarr; {@code DECIVILIZED_SUBPOP} swap it
      * performs, so the list is applied as an absolute set (add missing, drop extra) rather than as
      * one-directional presence assertions. The surveyed flag rides along because colonization marks
@@ -311,6 +311,9 @@ public final class CoopColonySync {
      */
     public static final class Ledger {
         private final Set<String> appliedEventIds = new LinkedHashSet<>();
+        // Persisted authority may reuse old session ids. Observations must not consume a new
+        // native listener's session counter, even while legacy diagnostic queries see the state.
+        private final Set<String> observedEventIds = new LinkedHashSet<>();
         private final Map<String, Kind> latestByPlanet = new HashMap<>();
 
         /** Returns true only for an event that is both new and a genuine state change. */
@@ -323,8 +326,17 @@ public final class CoopColonySync {
             return previous != event.kind();
         }
 
+        /** Records a successful authoritative observation without consuming a live event id. */
+        public void observe(Event event) {
+            Objects.requireNonNull(event, "event");
+            observedEventIds.add(event.eventId());
+            while (observedEventIds.size() > 512) observedEventIds.remove(observedEventIds.iterator().next());
+            latestByPlanet.put(event.planetId(), event.kind());
+        }
+
         public boolean isApplied(String eventId) {
-            return appliedEventIds.contains(requireText(eventId, "eventId"));
+            String id = requireText(eventId, "eventId");
+            return appliedEventIds.contains(id) || observedEventIds.contains(id);
         }
 
         /** The last lifecycle state applied for a planet, or {@code null} if none. */
@@ -333,11 +345,14 @@ public final class CoopColonySync {
         }
 
         public int size() {
-            return appliedEventIds.size();
+            Set<String> ids = new LinkedHashSet<>(appliedEventIds);
+            ids.addAll(observedEventIds);
+            return ids.size();
         }
 
         public void clear() {
             appliedEventIds.clear();
+            observedEventIds.clear();
             latestByPlanet.clear();
         }
     }
@@ -506,7 +521,7 @@ public final class CoopColonySync {
         List<MarketConditionAPI> live = market.getConditions();
         if (live != null) {
             for (MarketConditionAPI condition : live) {
-                if (condition == null || condition.getId() == null) {
+                if (condition == null || !CoopColonyConditions.replicates(condition.getId())) {
                     continue;
                 }
                 conditions.add(new ConditionState(condition.getId(), condition.isSurveyed()));
@@ -557,6 +572,65 @@ public final class CoopColonySync {
             return;
         }
         applyToMarket(market, event);
+    }
+
+    /** Checked recovery apply; retains the existing public void applyToEngine(Event).
+     * Absolute native state only. No founding dialog, credit/cargo charge or statistics. */
+    public static boolean tryApplyToEngine(Event event, CoopColonyManagement.State management) {
+        Objects.requireNonNull(event,"event");
+        try {
+            MarketAPI market=resolveMarket(event.planetId(),event.marketId());
+            if(market==null||!Objects.equals(event.marketId(),market.getId()))return false;
+            var primary=market.getPrimaryEntity();
+            if(primary==null||!Objects.equals(event.planetId(),primary.getId()))return false;
+            if(event.kind()==Kind.ABANDONED){
+                if(management!=null)return false;
+                applyToMarket(market,event);
+                return market.isPlanetConditionMarketOnly()&&!market.isPlayerOwned()&&!market.isInEconomy();
+            }
+            if(management==null||!event.marketId().equals(management.marketId())
+                    ||event.freePort()!=management.freePort()||!event.queue().equals(management.queue()))return false;
+            // All industry additions/build transitions belong to the management reconciler. Passing
+            // legacy current industry's id through the founding recipe would complete BUILDING or
+            // UPGRADING for free, and a retry would restart/complete real progress again.
+            Event skeleton=new Event(event.eventId(),event.kind(),event.planetId(),event.marketId(),event.actingPlayerId(),
+                    event.name(),event.factionId(),event.size(),event.freePort(),event.surveyLevel(),event.storageUnlocked(),
+                    event.conditions(),List.of(),event.submarkets(),event.queue());
+            applyToMarket(market,skeleton);
+            if(market.isPlanetConditionMarketOnly()||!market.isPlayerOwned()||!market.isInEconomy()
+                    ||market.getSize()!=event.size()||!Objects.equals(market.getFactionId(),event.factionId())
+                    ||!Objects.equals(market.getName(),event.name())||market.isFreePort()!=event.freePort())return false;
+            var conditions=new LinkedHashMap<String,Boolean>();
+            for(var c:market.getConditions())
+                if(c!=null&&CoopColonyConditions.replicates(c.getId()))conditions.put(c.getId(),c.isSurveyed());
+            if(!conditions.equals(replicatedConditions(event)))return false;
+            for(var id:event.submarkets())if(!market.hasSubmarket(id))return false;
+            if(!CoopColonyManagement.applyToMarket(market,management))return false;
+            if(!CoopColonyManagement.captureQueue(market).equals(management.queue()))return false;
+            if(!event.surveyLevel().isEmpty()&&(market.getSurveyLevel()==null||!market.getSurveyLevel().name().equals(event.surveyLevel())))return false;
+            if(event.storageUnlocked()&&!CoopStorageUnlock.isUnlocked(Global.getSector(),market))return false;
+            // The existing management policy deliberately permits an already-finished BUILDING
+            // mirror to stay finished. This recovery does not recreate that industry's timer.
+            var actual=CoopColonyManagement.capture("verify",event.actingPlayerId(),market);
+            if(actual.freePort()!=management.freePort()||actual.immigrationClosed()!=management.immigrationClosed()
+                    ||actual.immigrationIncentives()!=management.immigrationIncentives()
+                    ||actual.useStockpilesForShortages()!=management.useStockpilesForShortages())return false;
+            var byId=new LinkedHashMap<String,CoopColonyManagement.IndustryState>();
+            for(var i:actual.industries())byId.put(i.industryId(),i);
+            if(byId.size()!=management.industries().size())return false;
+            for(var i:management.industries()){
+                var live=byId.get(i.industryId());if(live==null)return false;
+                if(!Objects.equals(live.aiCoreId(),i.aiCoreId())||live.improved()!=i.improved()
+                        ||!Objects.equals(live.specialItemId(),i.specialItemId())||!Objects.equals(live.specialItemData(),i.specialItemData()))return false;
+                if(live.buildState()!=i.buildState()&&!(i.buildState()==CoopColonyManagement.BuildState.BUILDING
+                        &&live.buildState()==CoopColonyManagement.BuildState.NONE))return false;
+                if(i.buildState()==CoopColonyManagement.BuildState.UPGRADING&&!Objects.equals(live.upgradeId(),i.upgradeId()))return false;
+            }
+            if(primary instanceof PlanetAPI&&!event.name().isBlank())primary.setName(event.name());
+            return true;
+        }catch(RuntimeException|LinkageError failure){
+            CoopLog.warn(CoopColonySync.class,"Coop colony recovery apply incomplete; keep pending and do not commit",failure);return false;
+        }
     }
 
     /**
@@ -706,38 +780,42 @@ public final class CoopColonySync {
      * made.
      */
     private static void applyConditions(MarketAPI market, Event event) {
-        Set<String> wanted = new LinkedHashSet<>();
-        for (ConditionState condition : event.conditions()) {
-            wanted.add(condition.conditionId());
-        }
+        CoopColonyConditions.removeOrphans(market);
+        Map<String, Boolean> wanted = replicatedConditions(event);
         List<MarketConditionAPI> live = market.getConditions();
         if (live != null) {
             for (MarketConditionAPI condition : new ArrayList<>(live)) {
-                if (condition != null && condition.getId() != null
-                        && !wanted.contains(condition.getId())) {
+                if (condition != null && CoopColonyConditions.replicates(condition.getId())
+                        && !wanted.containsKey(condition.getId())) {
                     market.removeCondition(condition.getId());
                 }
             }
         }
-        for (ConditionState condition : event.conditions()) {
-            if (!market.hasCondition(condition.conditionId())) {
-                market.addCondition(condition.conditionId());
+        for (String id : wanted.keySet()) {
+            if (!market.hasCondition(id)) {
+                market.addCondition(id);
             }
         }
         List<MarketConditionAPI> applied = market.getConditions();
         if (applied == null) {
             return;
         }
-        Map<String, Boolean> surveyedById = new HashMap<>();
-        for (ConditionState condition : event.conditions()) {
-            surveyedById.put(condition.conditionId(), condition.surveyed());
-        }
         for (MarketConditionAPI condition : applied) {
-            Boolean surveyed = condition == null ? null : surveyedById.get(condition.getId());
+            Boolean surveyed = condition == null ? null : wanted.get(condition.getId());
             if (surveyed != null && condition.isSurveyed() != surveyed) {
                 condition.setSurveyed(surveyed);
             }
         }
+    }
+
+    private static Map<String, Boolean> replicatedConditions(Event event) {
+        Map<String, Boolean> conditions = new LinkedHashMap<>();
+        for (ConditionState condition : event.conditions()) {
+            if (CoopColonyConditions.replicates(condition.conditionId())) {
+                conditions.put(condition.conditionId(), condition.surveyed());
+            }
+        }
+        return conditions;
     }
 
     private static void applySurveyLevel(MarketAPI market, String surveyLevel) {

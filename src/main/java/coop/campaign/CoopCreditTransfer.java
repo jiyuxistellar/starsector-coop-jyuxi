@@ -93,6 +93,8 @@ public final class CoopCreditTransfer implements coop.net.CoopOutboundDiscardLis
         BAD_AMOUNT,
         /** No live session to send into; nothing happened. */
         NO_SESSION,
+        /** Pick a specific connected player before sending. */
+        NO_RECIPIENT,
         /** The local player cannot cover it; nothing happened. */
         INSUFFICIENT_FUNDS,
         /** The transport threw. The debit was rolled back, so the sender still has the money. */
@@ -108,7 +110,7 @@ public final class CoopCreditTransfer implements coop.net.CoopOutboundDiscardLis
          * Adds {@code delta} to the local player's credits; negative debits.
          *
          * <p><b>Reports whether the write landed, and every caller checks</b> (credit red-team P0-1).
-         * The wallet is reached through {@code Global.getSector().getPlayerFleet().getCargo()}, and
+         * The live wallet belongs to the Sector captured when this engine was created, and
          * there are frames where the sector exists and the fleet does not — the Phase 17 wipe/respawn
          * window is the concrete one. This used to return {@code void} and log a warning on that
          * path, so an inbound grant was marked applied, credited nothing, and told the player it had
@@ -132,6 +134,8 @@ public final class CoopCreditTransfer implements coop.net.CoopOutboundDiscardLis
 
         /** The partner's display name, or {@code ""} when there is none to show. */
         String partnerName();
+        /** Per-player campaign journal. Null is allowed for engine-free test seams. */
+        default java.util.Map<String,String> creditJournal(String playerId){return null;}
     }
 
     /** Everything that touches the wire. */
@@ -180,6 +184,9 @@ public final class CoopCreditTransfer implements coop.net.CoopOutboundDiscardLis
 
     private final Engine engine;
     private final Link link;
+    private CoopDirectedCreditTransfer directed;
+    public void enableDirected(CoopDirectedCreditTransfer.Context context){directed=new CoopDirectedCreditTransfer(engine,context);}
+    public CoopDirectedCreditTransfer directed(){return directed;}
 
     /** Ledger ids already credited, oldest first; see {@link #LEDGER_CAPACITY}. */
     private final Set<String> applied = new LinkedHashSet<>();
@@ -212,18 +219,20 @@ public final class CoopCreditTransfer implements coop.net.CoopOutboundDiscardLis
      * the only ordering that guarantees that is "gone here before it is anywhere else".
      */
     public Result send(int amount) {
+        if(directed!=null){var recipients=directed.recipients();return recipients.size()==1
+                ?directed.send(recipients.get(0).playerId(),amount):Result.NO_RECIPIENT;}
         if (amount <= 0 || amount > MAX_AMOUNT) {
-            engine.feed("Coop: " + format(amount) + " credits is not an amount that can be sent.");
+            engine.feed("联机：" + format(amount) + " 信用点无法转账，请检查金额。");
             return Result.BAD_AMOUNT;
         }
         if (!link.canSend()) {
-            engine.feed("Coop: no session to send credits to.");
+            engine.feed("联机：当前没有可用的联机会话，无法转账。");
             return Result.NO_SESSION;
         }
         long credits = engine.credits();
         if (credits < amount) {
-            engine.feed("Coop: not enough credits — " + format(amount) + " needed, "
-                    + format(Math.max(0L, credits)) + " available.");
+            engine.feed("联机：信用点不足，需要 " + format(amount) + "，当前余额为 "
+                    + format(Math.max(0L, credits)) + "。");
             CoopLog.info(CoopCreditTransfer.class, "Coop credits send refused amount=" + amount
                     + " available=" + credits);
             return Result.INSUFFICIENT_FUNDS;
@@ -233,7 +242,7 @@ public final class CoopCreditTransfer implements coop.net.CoopOutboundDiscardLis
             ledgerId = coop.util.CoopText.requireText(link.mintLedgerId(), "ledgerId");
         } catch (RuntimeException ex) {
             CoopLog.warn(CoopCreditTransfer.class, "Coop credits send failed: no ledger id", ex);
-            engine.feed("Coop: could not send credits.");
+            engine.feed("联机：信用点转账失败。");
             return Result.SEND_FAILED;
         }
         if (!engine.addCredits(-amount)) {
@@ -241,7 +250,7 @@ public final class CoopCreditTransfer implements coop.net.CoopOutboundDiscardLis
             // on the far side out of nothing.
             CoopLog.warn(CoopCreditTransfer.class, "Coop credits send failed amount=" + amount
                     + " ledger=" + ledgerId + ": the wallet could not be debited; nothing was sent");
-            engine.feed("Coop: could not send credits.");
+            engine.feed("联机：信用点转账失败。");
             return Result.SEND_FAILED;
         }
         try {
@@ -253,19 +262,18 @@ public final class CoopCreditTransfer implements coop.net.CoopOutboundDiscardLis
                 CoopLog.warn(CoopCreditTransfer.class, "Coop credits send failed amount=" + amount
                         + " ledger=" + ledgerId + " AND THE ROLLBACK ALSO FAILED: the wallet could not"
                         + " be written, so this amount is debited with nothing on the wire", ex);
-                engine.feed("Coop: could not send credits, and the amount could not be returned to"
-                        + " your account. See the log.");
+                engine.feed("联机：信用点转账失败，而且无法将金额退回账户。请查看日志。");
                 return Result.SEND_FAILED;
             }
             CoopLog.warn(CoopCreditTransfer.class, "Coop credits send failed amount=" + amount
                     + " ledger=" + ledgerId + "; the debit was rolled back", ex);
-            engine.feed("Coop: could not send credits.");
+            engine.feed("联机：信用点转账失败。");
             return Result.SEND_FAILED;
         }
         rememberSent(ledgerId);
         CoopLog.info(CoopCreditTransfer.class, "Coop credits sent amount=" + amount
                 + " ledger=" + ledgerId + " reason=" + REASON_GIFT);
-        engine.feed("Sent " + format(amount) + " credits to " + partnerLabel() + ".");
+        engine.feed("已向 " + partnerLabel() + " 转账 " + format(amount) + " 信用点。");
         return Result.SENT;
     }
 
@@ -320,9 +328,9 @@ public final class CoopCreditTransfer implements coop.net.CoopOutboundDiscardLis
         int colon = reason.indexOf(':');
         String prefix = colon < 0 ? reason : reason.substring(0, colon);
         return switch (prefix) {
-            case REASON_GIFT -> partnerLabel() + " sent you " + format(amount) + " credits.";
-            case REASON_BOUNTY -> "Bounty payout: " + format(amount) + " credits.";
-            default -> "Received " + format(amount) + " credits.";
+            case REASON_GIFT -> partnerLabel() + "向你转入了 " + format(amount) + " 信用点。";
+            case REASON_BOUNTY -> "悬赏奖励：" + format(amount) + " 信用点。";
+            default -> "收到 " + format(amount) + " 信用点。";
         };
     }
 
@@ -341,6 +349,9 @@ public final class CoopCreditTransfer implements coop.net.CoopOutboundDiscardLis
      */
     @Override
     public void onOutboundDiscarded(coop.net.CoopMessages.Message message, String cause) {
+        // A directed gift may already be applied behind a lost ACK. Only the host's
+        // application result can refund it; the journal retries after reconnect.
+        if(message!=null&&CoopDirectedCreditTransfer.directed(message))return;
         if (message == null || message.type() != coop.net.CoopMessages.Type.CREDITS_GRANT) {
             return;
         }
@@ -387,8 +398,8 @@ public final class CoopCreditTransfer implements coop.net.CoopOutboundDiscardLis
         sent.remove(id);
         CoopLog.warn(CoopCreditTransfer.class, "Coop credits refunded amount=" + amount
                 + " ledger=" + id + " cause=" + site);
-        String line = "Your " + format(amount) + " credits to " + partnerLabel()
-                + " could not be delivered and were returned.";
+        String line = "向 " + partnerLabel() + " 转出的 " + format(amount)
+                + " 信用点未能送达，已退回你的账户。";
         engine.feed(line);
         noteIntel(line);
         return true;
@@ -499,7 +510,7 @@ public final class CoopCreditTransfer implements coop.net.CoopOutboundDiscardLis
         } catch (RuntimeException | LinkageError ex) {
             name = null;
         }
-        return name == null || name.isBlank() ? "Your co-op partner" : name.trim();
+        return name == null || name.isBlank() ? "你的联机伙伴" : name.trim();
     }
 
     /** Grouped digits, locale-independent so the wording is the same on every install. */
@@ -515,6 +526,22 @@ public final class CoopCreditTransfer implements coop.net.CoopOutboundDiscardLis
      * that received the message.
      */
     public static final class LiveEngine implements Engine {
+        private final SectorAPI ownerSector;
+
+        public LiveEngine() {
+            ownerSector = Global.getSector();
+        }
+
+        @Override @SuppressWarnings("unchecked")
+        public java.util.Map<String,String> creditJournal(String playerId){
+            var sector=ownerSector;if(sector==null)return null;
+            if(sector.getPersistentData()==null)return null;
+            String key="coopDirectedCreditsV1:"+playerId;
+            Object existing=sector.getPersistentData().get(key);
+            if(existing==null){var map=new java.util.LinkedHashMap<String,String>();sector.getPersistentData().put(key,map);return map;}
+            if(!(existing instanceof java.util.Map<?,?>))throw new IllegalStateException("invalid credit journal");
+            return (java.util.Map<String,String>)existing;
+        }
 
         @Override
         public long credits() {
@@ -542,11 +569,13 @@ public final class CoopCreditTransfer implements coop.net.CoopOutboundDiscardLis
 
         @Override
         public void feed(String line) {
+            if (ownerSector == null || Global.getSector() != ownerSector) return;
             CoopFeed.post(line, null);
         }
 
         @Override
         public void intel(String line) {
+            if (ownerSector == null || Global.getSector() != ownerSector) return;
             CoopSessionIntelFeed feed = CoopSessionIntelFeed.active();
             if (feed == null) {
                 return;
@@ -556,6 +585,7 @@ public final class CoopCreditTransfer implements coop.net.CoopOutboundDiscardLis
 
         @Override
         public String partnerName() {
+            if (ownerSector == null || Global.getSector() != ownerSector) return "";
             try {
                 return CoopSessionIntelFeed.currentModel().partnerName();
             } catch (RuntimeException | LinkageError ex) {
@@ -563,9 +593,11 @@ public final class CoopCreditTransfer implements coop.net.CoopOutboundDiscardLis
             }
         }
 
-        private static MutableValue wallet() {
+        private MutableValue wallet() {
             try {
-                SectorAPI sector = Global.getSector();
+                // A delayed legacy refund still returns to the outgoing player's wallet. Never
+                // fall back to the entering campaign; same-sector native fleet replacement stays live.
+                SectorAPI sector = ownerSector;
                 if (sector == null) {
                     return null;
                 }

@@ -260,6 +260,20 @@ class CoopMessagesGoldenTest {
     }
 
     @Test
+    void engageGuestHandoffMarkerIsOptionalAndUsesTheExistingStringBooleanConvention() {
+        CoopMessages.Message legacy = CoopMessages.engageGuest("session-a", 1L, 0L,
+                "fleet-a", "Raiders", "pirates");
+        assertEquals("COMBAT", CoopMessages.requiredPayloadString(legacy, "kind"));
+        assertEquals("false", CoopMessages.optionalPayloadString(legacy, "hostHandoffHold", "false"));
+        assertTrue(!legacy.payloadJson().contains("hostHandoffHold"),
+                "legacy wire payload must remain byte-compatible when no hold was established");
+
+        CoopMessages.Message held = CoopMessages.engageGuest("session-a", 2L, 1L,
+                "fleet-a", "Raiders", "pirates", true);
+        assertEquals("true", CoopMessages.optionalPayloadString(held, "hostHandoffHold", "false"));
+    }
+
+    @Test
     void emptyObjectDecodesToNoFields() {
         assertTrue(CoopMessages.decodePayload(payload("{}")).isEmpty());
         assertTrue(CoopMessages.decodePayload(payload("  {  }  ")).isEmpty());

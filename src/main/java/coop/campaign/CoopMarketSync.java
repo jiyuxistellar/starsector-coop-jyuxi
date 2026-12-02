@@ -214,14 +214,13 @@ public final class CoopMarketSync {
 
     // ---- Hire detection (Phase 12c gap 2d) ------------------------------------------------------
 
-    /** Split of a market's previously-applied hireable pool into "was hired" and "still there". */
+    /** Split of a market's previously-applied hireable pool into missing and still listed. */
     public record HireDiff(Map<String, ItemKind> hired, Map<String, ItemKind> remaining) {
     }
 
     /**
-     * The engine fires no event when a player hires an officer, mercenary or administrator, so the
-     * acting client detects its own hires by diffing: anyone the last snapshot put in the pool who is
-     * no longer hireable when the market screen closes was hired.
+     * The engine fires no hire event, so the acting client starts with a diff of the last pool.
+     * It must confirm that each missing candidate actually joined its own roster.
      *
      * <p>One-directional on purpose. A person appearing who was <em>not</em> in the applied set is not
      * a hire and is not reported — that is the local {@code OfficerManagerEvent} rolling its own

@@ -1,0 +1,69 @@
+{
+  "source": "supplied RC8 native rules.csv",
+  "sha256": "e828b6c228db9515217a380f8539cac7528296e3fe19aa570b978c6401bf27b4",
+  "rows": [
+    {
+      "id": "contactMissionAcceptGeneric",
+      "trigger": "DialogOptionSelected",
+      "conditions": "$option == contact_accept",
+      "script": "FireBest ContactPrintAcceptText\r\nCall $mHub accept $missionId\r\nFireBest ContactPostAccept\r\nCall $mHub returnToList",
+      "options": ""
+    },
+    {
+      "id": "contactMissionDeclineGeneric",
+      "trigger": "DialogOptionSelected",
+      "conditions": "$option == contact_decline",
+      "script": "ShowPersonVisual\r\nFireBest ContactPrintDeclineText\r\nCall $mHub returnToList",
+      "options": ""
+    },
+    {
+      "id": "contactMissionAcceptGenericBar",
+      "trigger": "DialogOptionSelected",
+      "conditions": "$option == contact_acceptBar",
+      "script": "FireBest ContactPrintAcceptText\r\nBarCMD accept $missionId\r\nFireBest ContactPostAccept\r\nBarCMD returnFromEvent true",
+      "options": ""
+    },
+    {
+      "id": "contactMissionDeclineGenericBarNC",
+      "trigger": "DialogOptionSelected",
+      "conditions": "$option == contact_declineBarNoContinue",
+      "script": "BarCMD returnFromEvent false",
+      "options": ""
+    },
+    {
+      "id": "mcbOfferTextBar",
+      "trigger": "DialogOptionSelected",
+      "conditions": "$option == mcb_startBar",
+      "script": "$missionId = mcb\r\n$option = mcb_showOptionsBar 0\r\nFireBest DialogOptionSelected",
+      "options": ""
+    },
+    {
+      "id": "MCBShowBounty",
+      "trigger": "MCBShowBounty",
+      "conditions": "",
+      "script": "Call $mcb_ref showBountyDetail",
+      "options": "mcb_showIntel:继续"
+    },
+    {
+      "id": "MCBShowBountyShowShips",
+      "trigger": "DialogOptionSelected",
+      "conditions": "$option == mcb_showIntel",
+      "script": "Call $mcb_ref showBountyAssessment",
+      "options": "contact_accept:接受\r\ncontact_decline:谢绝\r\nmcb_showOptions:问问其它的目标"
+    },
+    {
+      "id": "MCBShowBountyBar",
+      "trigger": "MCBShowBounty",
+      "conditions": "$mcb_barEvent",
+      "script": "Call $mcb_ref showBountyDetail",
+      "options": "mcb_showIntelBar:继续"
+    },
+    {
+      "id": "MCBShowBountyShowShipsBar",
+      "trigger": "DialogOptionSelected",
+      "conditions": "$option == mcb_showIntelBar",
+      "script": "Call $mcb_ref showBountyAssessment",
+      "options": "contact_acceptBar:接受\r\ncontact_declineBarNoContinue:谢绝\r\nmcb_showOptionsBar:问问其它的目标"
+    }
+  ]
+}

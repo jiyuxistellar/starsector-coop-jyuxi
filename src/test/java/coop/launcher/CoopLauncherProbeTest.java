@@ -34,7 +34,7 @@ class CoopLauncherProbeTest {
             assertEquals("0.1.0-test", result.launcherVersion());
             assertTrue(result.udpEchoed(), result.message());
             assertTrue(result.rttMillis() >= 0, result.message());
-            assertTrue(result.message().contains("round trip"), result.message());
+            assertTrue(result.message().contains("往返时间"), result.message());
         }
     }
 
@@ -93,7 +93,7 @@ class CoopLauncherProbeTest {
             assertFalse(result.launcherAnswered(), result.message());
             assertFalse(result.udpEchoed(), result.message());
             assertEquals(-1L, result.rttMillis());
-            assertTrue(result.message().contains("not the co-op launcher"), result.message());
+            assertTrue(result.message().contains("不是联机启动器"), result.message());
 
             assertTrue(served.await(10, TimeUnit.SECONDS), "the silent listener never finished");
             assertEquals(null, failure.get());
@@ -142,8 +142,8 @@ class CoopLauncherProbeTest {
                 CoopLauncherProbe.GuestProber.probe(LOOPBACK.getHostAddress(), port);
 
         assertFalse(result.tcpReachable(), result.message());
-        assertTrue(result.message().contains("Could not connect"), result.message());
-        assertTrue(result.message().contains("firewall"), result.message());
+        assertTrue(result.message().contains("无法连接"), result.message());
+        assertTrue(result.message().contains("防火墙"), result.message());
     }
 
     @Test
@@ -152,17 +152,17 @@ class CoopLauncherProbeTest {
                 .probe("no-such-host.invalid", 7777);
 
         assertFalse(result.tcpReachable());
-        assertTrue(result.message().contains("could not be looked up"), result.message());
+        assertTrue(result.message().contains("无法解析"), result.message());
     }
 
     @Test
     void anEmptyAddressOrABadPortIsRefusedBeforeAnySocketIsOpened() {
         assertTrue(CoopLauncherProbe.GuestProber.probe("  ", 7777).message()
-                .contains("address first"));
+                .contains("请先输入房主地址"));
         assertTrue(CoopLauncherProbe.GuestProber.probe("127.0.0.1", 0).message()
-                .contains("1 and 65535"));
+                .contains("1 到 65535"));
         assertTrue(CoopLauncherProbe.GuestProber.probe("127.0.0.1", 70000).message()
-                .contains("1 and 65535"));
+                .contains("1 到 65535"));
     }
 
     @Test

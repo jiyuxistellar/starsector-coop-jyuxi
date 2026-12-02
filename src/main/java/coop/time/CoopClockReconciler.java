@@ -118,6 +118,11 @@ public final class CoopClockReconciler {
     public interface ClockPort {
         long getTimestamp() throws Throwable;
 
+        /** Calendar time already elapsed on this native date. Used to protect month-end callbacks. */
+        default long millisIntoDate(long timestamp) throws Throwable {
+            return Math.floorMod(timestamp, MILLIS_PER_GAME_DAY);
+        }
+
         /** Writes {@code cal} AND the cached {@code timestamp} field to the same value, in that order. */
         void setTimestamp(long value) throws Throwable;
     }
@@ -150,6 +155,8 @@ public final class CoopClockReconciler {
     private long lastHostTimestampMillis;
 
     private boolean correcting;
+    private long lastGuestTickTimestamp = Long.MIN_VALUE;
+    private long lastAcceptedSnapshotAt;
 
     private int bigDriftStreak;
     private long bigDriftFirstSeenMillis;
@@ -253,6 +260,8 @@ public final class CoopClockReconciler {
         }
         driftEstimateMillis = median();
 
+        if (lastGuestTickTimestamp == Long.MIN_VALUE) lastGuestTickTimestamp = guestTimestampMillis;
+        lastAcceptedSnapshotAt = wallClockMillis.getAsLong();
         updateBigDriftPersistence();
         updateGuestAheadTracking();
     }
@@ -279,6 +288,7 @@ public final class CoopClockReconciler {
         boolean inEpisode = updateEpisode(drift);
         maybeLogDiagnostics(now, drift, inEpisode, guestPaused);
         if (!inEpisode) {
+            lastGuestTickTimestamp = Long.MIN_VALUE;
             return;
         }
 
@@ -324,32 +334,41 @@ public final class CoopClockReconciler {
             return;
         }
 
-        // (4) Slew. The clamp is a fraction of the frame's OWN clock advance, so a negative
-        // correction is strictly smaller than what the engine just added: the clock still moves
-        // forward this frame. That is the monotonicity guarantee, by construction.
+        // Use observed native progress when withholding time. The pump's dt can exceed the
+        // time actually advanced by the engine during a transition or a stalled world frame.
         if (amountSeconds <= 0f) {
             return;
         }
         double frameMillis = amountSeconds * MILLIS_PER_REAL_SECOND;
         double rate = Math.abs(drift) > TAPER_THRESHOLD_MILLIS ? FAST_SLEW_RATE : SLEW_RATE;
-        long limit = (long) (rate * frameMillis);
-        if (limit <= 0L) {
-            return;
-        }
-        long correction = Math.max(-limit, Math.min(limit, drift));
-        if (correction == 0L) {
-            return;
-        }
         long current;
+        long limit;
         try {
             current = port.getTimestamp();
+            if (drift < 0) {
+                long nativeAdvance = lastGuestTickTimestamp == Long.MIN_VALUE
+                        ? 0 : Math.max(0L, current - lastGuestTickTimestamp);
+                // A host sharing a CPU with several games can progress much slower than a guest.
+                // Once fresh snapshots confirm sustained lead, progressively withhold more of
+                // the guest's native frame, without changing combat, motion or engine frame dt.
+                if (guestAheadTracking && now - guestAheadSinceMillis >= BIG_DRIFT_MIN_SPAN_MILLIS
+                        && now - lastAcceptedSnapshotAt <= BIG_DRIFT_MIN_SPAN_MILLIS
+                        && -drift > TAPER_THRESHOLD_MILLIS) {
+                    double lead = (-drift - TAPER_THRESHOLD_MILLIS) / (double) MILLIS_PER_GAME_DAY;
+                    rate = Math.min(0.98, FAST_SLEW_RATE + 2.0 * lead);
+                }
+                limit = Math.min((long) (rate * nativeAdvance), port.millisIntoDate(current));
+            } else {
+                limit = (long) (rate * frameMillis);
+            }
         } catch (Throwable ex) {
             fail("Failed to read the guest campaign clock", ex);
             return;
         }
-        if (!write(current + correction)) {
-            return;
-        }
+        lastGuestTickTimestamp = current;
+        long correction = Math.max(-limit, Math.min(limit, drift));
+        if (correction == 0 || !write(current + correction)) return;
+        lastGuestTickTimestamp = current + correction;
         // Anti-windup. Source's AdjustAverageDifferenceBy exists solely to stop the filter
         // re-commanding a correction it already issued; at 5 Hz without this the loop over-corrects
         // by up to a full ring of stale samples.
@@ -367,6 +386,8 @@ public final class CoopClockReconciler {
      */
     public void clearSamples() {
         resetRing();
+        lastGuestTickTimestamp = Long.MIN_VALUE;
+        lastAcceptedSnapshotAt = 0L;
         correcting = false;
         bigDriftStreak = 0;
         bigDriftFirstSeenMillis = 0L;
@@ -652,6 +673,14 @@ public final class CoopClockReconciler {
         @Override
         public long getTimestamp() {
             return clock().getTimestamp();
+        }
+
+        @Override
+        public long millisIntoDate(long timestamp) {
+            var calendar = clock().getCal();
+            return ((calendar.get(java.util.Calendar.HOUR_OF_DAY) * 60L + calendar.get(java.util.Calendar.MINUTE))
+                    * 60L + calendar.get(java.util.Calendar.SECOND)) * 1000L
+                    + calendar.get(java.util.Calendar.MILLISECOND);
         }
 
         @Override

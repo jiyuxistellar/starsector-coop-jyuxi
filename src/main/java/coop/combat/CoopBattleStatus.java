@@ -18,12 +18,12 @@ import java.util.Objects;
  * {@link CoopDelimited#field(String)} — the same pattern as {@code CoopBaseRecord} and
  * {@code CoopMarketSync}.
  *
- * <p><b>Forward compatibility (Phase 22 hook).</b> Each record line starts with a one-letter type
+ * <p><b>Forward compatibility (Phase 22 / 34A).</b> Each record line starts with a one-letter type
  * token ({@code S} = ship, {@code K} = kill-feed entry). {@link #decode} ignores unknown tokens and
- * ignores extra trailing fields on a known one, so a later phase can append optional position/facing
- * fields to {@code S} lines, or add a new record type, without breaking an older peer. (Older peers
- * are impossible inside a session — the Phase 5 handshake pins the exact build — but the tolerance
- * costs nothing and keeps the codec honest for the tactical-map upgrade.)
+ * accepts old eight-field {@code S} rows. Phase 34A appends an all-or-nothing transform tuple
+ * (position, velocity, facing and angular velocity) to new {@code S} rows. That tuple is low-rate
+ * observer telemetry only; it is not an authoritative shared-combat frame and is not applied to any
+ * local combat entity. Future state transport uses {@link CoopSharedCombatFrame} instead.
  *
  * <p><b>Latest-wins.</b> {@code BATTLE_STATUS} is stateless: {@link #isNewer} decides whether an
  * arriving snapshot supersedes the one on screen. A snapshot for a <em>different</em> battle id
@@ -48,7 +48,16 @@ public record CoopBattleStatus(String battleId, long statusSeq, long elapsedMill
      * (owner 0 = the engaging player's side, anything else = the opposing side).
      */
     public record ShipRecord(String shipId, String hullId, String name, boolean enemy,
-                             float hullFraction, float fluxLevel, ShipState state) {
+                             float hullFraction, float fluxLevel, ShipState state,
+                             boolean hasTransform, float x, float y, float velocityX, float velocityY,
+                             float facing, float angularVelocity) {
+        /** Legacy constructor retained for status sources/tests that only know health and flux. */
+        public ShipRecord(String shipId, String hullId, String name, boolean enemy,
+                          float hullFraction, float fluxLevel, ShipState state) {
+            this(shipId, hullId, name, enemy, hullFraction, fluxLevel, state,
+                    false, 0f, 0f, 0f, 0f, 0f, 0f);
+        }
+
         public ShipRecord {
             shipId = CoopDelimited.normalize(shipId);
             hullId = CoopDelimited.normalize(hullId);
@@ -56,6 +65,26 @@ public record CoopBattleStatus(String battleId, long statusSeq, long elapsedMill
             state = state == null ? ShipState.ALIVE : state;
             hullFraction = clamp(hullFraction);
             fluxLevel = clamp(fluxLevel);
+            // Non-finite transforms must never enter a wire frame. If the engine failed to expose a
+            // complete transform, the caller sets hasTransform=false and these values are ignored.
+            x = finiteOrZero(x);
+            y = finiteOrZero(y);
+            velocityX = finiteOrZero(velocityX);
+            velocityY = finiteOrZero(velocityY);
+            facing = finiteOrZero(facing);
+            angularVelocity = finiteOrZero(angularVelocity);
+            if (hasTransform) {
+                facing %= 360f;
+                if (facing < 0f) {
+                    facing += 360f;
+                }
+            } else {
+                x = y = velocityX = velocityY = facing = angularVelocity = 0f;
+            }
+        }
+
+        private static float finiteOrZero(float value) {
+            return Float.isFinite(value) ? value : 0f;
         }
     }
 
@@ -122,7 +151,14 @@ public record CoopBattleStatus(String battleId, long statusSeq, long elapsedMill
                     + FIELD_SEPARATOR + (ship.enemy() ? "1" : "0")
                     + FIELD_SEPARATOR + ship.hullFraction()
                     + FIELD_SEPARATOR + ship.fluxLevel()
-                    + FIELD_SEPARATOR + ship.state().name());
+                    + FIELD_SEPARATOR + ship.state().name()
+                    + FIELD_SEPARATOR + (ship.hasTransform() ? "1" : "0")
+                    + FIELD_SEPARATOR + ship.x()
+                    + FIELD_SEPARATOR + ship.y()
+                    + FIELD_SEPARATOR + ship.velocityX()
+                    + FIELD_SEPARATOR + ship.velocityY()
+                    + FIELD_SEPARATOR + ship.facing()
+                    + FIELD_SEPARATOR + ship.angularVelocity());
         }
         for (String kill : killFeed) {
             lines.add(KILL_TOKEN + FIELD_SEPARATOR + CoopDelimited.field(CoopDelimited.normalize(kill)));
@@ -147,14 +183,22 @@ public record CoopBattleStatus(String battleId, long statusSeq, long elapsedMill
                         throw new IllegalArgumentException("Expected at least " + SHIP_FIELD_COUNT
                                 + " battle-status ship fields, got " + fields.size());
                     }
-                    ships.add(new ShipRecord(
-                            fields.get(1),
-                            fields.get(2),
-                            fields.get(3),
-                            "1".equals(fields.get(4)),
-                            parseFloat(fields.get(5)),
-                            parseFloat(fields.get(6)),
-                            parseState(fields.get(7))));
+                    if (fields.size() >= 15) {
+                        ships.add(new ShipRecord(
+                                fields.get(1), fields.get(2), fields.get(3),
+                                "1".equals(fields.get(4)), parseFloat(fields.get(5)), parseFloat(fields.get(6)),
+                                parseState(fields.get(7)), "1".equals(fields.get(8)),
+                                parseFloat(fields.get(9)), parseFloat(fields.get(10)),
+                                parseFloat(fields.get(11)), parseFloat(fields.get(12)),
+                                parseFloat(fields.get(13)), parseFloat(fields.get(14))));
+                    } else {
+                        // Older body variants and partial future extensions keep the legacy summary
+                        // semantics. Transform fields are only meaningful as one complete tuple.
+                        ships.add(new ShipRecord(
+                                fields.get(1), fields.get(2), fields.get(3),
+                                "1".equals(fields.get(4)), parseFloat(fields.get(5)), parseFloat(fields.get(6)),
+                                parseState(fields.get(7))));
+                    }
                 } else if (KILL_TOKEN.equals(token)) {
                     killFeed.add(fields.size() > 1 ? fields.get(1) : "");
                 }

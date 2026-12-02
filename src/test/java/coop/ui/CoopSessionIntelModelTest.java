@@ -48,8 +48,8 @@ class CoopSessionIntelModelTest {
     @Test
     void listsAreDefensivelyCopied() {
         List<CoopSessionIntelModel.Event> events = new ArrayList<>();
-        events.add(new CoopSessionIntelModel.Event("just now", "Link degraded"));
-        CoopSessionIntelModel model = new CoopSessionIntelModel(CoopConnectionRole.HOST, "session active",
+        events.add(new CoopSessionIntelModel.Event("刚刚", "Link degraded"));
+        CoopSessionIntelModel model = new CoopSessionIntelModel(CoopConnectionRole.HOST, "联机中",
                 "partner", null, null, null, List.of(), null, events);
 
         events.clear();
@@ -70,16 +70,16 @@ class CoopSessionIntelModelTest {
 
     @Test
     void roleTextCoversEveryRoleAndNull() {
-        assertEquals("Host", CoopSessionIntelModel.roleText(CoopConnectionRole.HOST));
-        assertEquals("Guest", CoopSessionIntelModel.roleText(CoopConnectionRole.GUEST));
-        assertEquals("No session", CoopSessionIntelModel.roleText(CoopConnectionRole.NONE));
-        assertEquals("No session", CoopSessionIntelModel.roleText(null));
+        assertEquals("房主", CoopSessionIntelModel.roleText(CoopConnectionRole.HOST));
+        assertEquals("加入者", CoopSessionIntelModel.roleText(CoopConnectionRole.GUEST));
+        assertEquals("未开始联机", CoopSessionIntelModel.roleText(CoopConnectionRole.NONE));
+        assertEquals("未开始联机", CoopSessionIntelModel.roleText(null));
     }
 
     @Test
     void rttFormattingTreatsNullAndTheWireSentinelAsUnmeasured() {
-        assertEquals("42 ms", CoopSessionIntelModel.formatRtt(42));
-        assertEquals("0 ms", CoopSessionIntelModel.formatRtt(0));
+        assertEquals("42 毫秒", CoopSessionIntelModel.formatRtt(42));
+        assertEquals("0 毫秒", CoopSessionIntelModel.formatRtt(0));
         assertEquals(CoopSessionIntelModel.UNKNOWN, CoopSessionIntelModel.formatRtt(null));
         assertEquals(CoopSessionIntelModel.UNKNOWN, CoopSessionIntelModel.formatRtt(-1));
     }
@@ -94,7 +94,7 @@ class CoopSessionIntelModelTest {
     @Test
     void transportWordingMapsTokensAndPassesUnknownsThrough() {
         assertEquals("UDP", CoopSessionIntelModel.describeTransport(CoopSessionIntelModel.TRANSPORT_UDP));
-        assertEquals("TCP fallback",
+        assertEquals("TCP 回退",
                 CoopSessionIntelModel.describeTransport(CoopSessionIntelModel.TRANSPORT_TCP_FALLBACK));
         assertEquals("QUIC", CoopSessionIntelModel.describeTransport("QUIC"));
         assertEquals(CoopSessionIntelModel.UNKNOWN, CoopSessionIntelModel.describeTransport(null));
@@ -103,29 +103,29 @@ class CoopSessionIntelModelTest {
 
     @Test
     void udpPathWording() {
-        assertEquals("inbound UDP OK", CoopSessionIntelModel.describeUdpPath(true));
-        assertEquals("no inbound UDP", CoopSessionIntelModel.describeUdpPath(false));
+        assertEquals("UDP 入站正常", CoopSessionIntelModel.describeUdpPath(true));
+        assertEquals("UDP 入站不可用", CoopSessionIntelModel.describeUdpPath(false));
     }
 
     @Test
     void durationsSwitchFromMillisecondsToSecondsAtOneSecond() {
-        assertEquals("0 ms", CoopSessionIntelModel.formatDuration(0L));
-        assertEquals("999 ms", CoopSessionIntelModel.formatDuration(999L));
-        assertEquals("1.0 s", CoopSessionIntelModel.formatDuration(1000L));
-        assertEquals("12.3 s", CoopSessionIntelModel.formatDuration(12_345L));
+        assertEquals("0 毫秒", CoopSessionIntelModel.formatDuration(0L));
+        assertEquals("999 毫秒", CoopSessionIntelModel.formatDuration(999L));
+        assertEquals("1.0 秒", CoopSessionIntelModel.formatDuration(1000L));
+        assertEquals("12.3 秒", CoopSessionIntelModel.formatDuration(12_345L));
         assertEquals(CoopSessionIntelModel.UNKNOWN, CoopSessionIntelModel.formatDuration(-1L));
     }
 
     @Test
     void ageWordingIsCoarseAndClampsNegatives() {
-        assertEquals("just now", CoopSessionIntelModel.formatAge(-5_000L));
-        assertEquals("just now", CoopSessionIntelModel.formatAge(4_999L));
-        assertEquals("5s ago", CoopSessionIntelModel.formatAge(5_000L));
-        assertEquals("59s ago", CoopSessionIntelModel.formatAge(59_999L));
-        assertEquals("1m ago", CoopSessionIntelModel.formatAge(60_000L));
-        assertEquals("59m ago", CoopSessionIntelModel.formatAge(59L * 60_000L));
-        assertEquals("1h 5m ago", CoopSessionIntelModel.formatAge(65L * 60_000L));
-        assertEquals("1d ago", CoopSessionIntelModel.formatAge(25L * 3_600_000L));
+        assertEquals("刚刚", CoopSessionIntelModel.formatAge(-5_000L));
+        assertEquals("刚刚", CoopSessionIntelModel.formatAge(4_999L));
+        assertEquals("5 秒前", CoopSessionIntelModel.formatAge(5_000L));
+        assertEquals("59 秒前", CoopSessionIntelModel.formatAge(59_999L));
+        assertEquals("1 分钟前", CoopSessionIntelModel.formatAge(60_000L));
+        assertEquals("59 分钟前", CoopSessionIntelModel.formatAge(59L * 60_000L));
+        assertEquals("1 小时 5 分钟前", CoopSessionIntelModel.formatAge(65L * 60_000L));
+        assertEquals("1 天前", CoopSessionIntelModel.formatAge(25L * 3_600_000L));
     }
 
     @Test
@@ -145,7 +145,7 @@ class CoopSessionIntelModelTest {
     void theStateStreamLineNamesThePathAndTheRate() {
         assertEquals("UDP 10 Hz", CoopSessionIntelModel.describeStateStream(
                 CoopSessionIntelModel.TRANSPORT_UDP, 10));
-        assertEquals("TCP fallback 5 Hz", CoopSessionIntelModel.describeStateStream(
+        assertEquals("TCP 回退 5 Hz", CoopSessionIntelModel.describeStateStream(
                 CoopSessionIntelModel.TRANSPORT_TCP_FALLBACK, 5));
         assertEquals(CoopSessionIntelModel.UNKNOWN + " 10 Hz",
                 CoopSessionIntelModel.describeStateStream("", 10));
@@ -249,15 +249,15 @@ class CoopSessionIntelModelTest {
 
     @Test
     void reachabilityTierWording() {
-        assertEquals("mapped via UPNP",
+        assertEquals("已通过 UPNP 映射端口",
                 CoopSessionIntelModel.reachabilityTierText("UPNP", true, true, false, ""));
-        assertEquals("mapped via NAT_PMP, but CGNAT makes the mapped port unreachable",
+        assertEquals("已通过 NAT_PMP 映射端口，但运营商级 NAT 会导致该端口无法从外部访问",
                 CoopSessionIntelModel.reachabilityTierText("NAT_PMP", true, true, true, ""));
-        assertEquals("still negotiating with the router",
+        assertEquals("正在与路由器协商端口映射",
                 CoopSessionIntelModel.reachabilityTierText("NONE", false, false, false, ""));
-        assertEquals("no mapping (not attempted)",
+        assertEquals("未映射（尚未尝试）",
                 CoopSessionIntelModel.reachabilityTierText(null, false, true, false, "  "));
-        assertEquals("no mapping (no UPnP gateway answered)",
+        assertEquals("未映射（no UPnP gateway answered）",
                 CoopSessionIntelModel.reachabilityTierText("NONE", false, true, false,
                         "no UPnP gateway answered"));
     }
@@ -265,20 +265,19 @@ class CoopSessionIntelModelTest {
     @Test
     void reachabilityEndpointWording() {
         assertEquals("1.2.3.4:7777", CoopSessionIntelModel.reachabilityEndpointText("1.2.3.4:7777"));
-        assertEquals("not discovered", CoopSessionIntelModel.reachabilityEndpointText(""));
-        assertEquals("not discovered", CoopSessionIntelModel.reachabilityEndpointText(null));
+        assertEquals("尚未检测到", CoopSessionIntelModel.reachabilityEndpointText(""));
+        assertEquals("尚未检测到", CoopSessionIntelModel.reachabilityEndpointText(null));
     }
 
     @Test
     void cgnatWording() {
-        assertEquals("yes - 100.72.1.9 is private; no IPv4 port forward can reach you",
+        assertEquals("是——100.72.1.9属于私有地址，IPv4 端口转发无法让外网连接到你",
                 CoopSessionIntelModel.cgnatText(true, "100.72.1.9"));
-        assertEquals("yes - the router's external address is private;"
-                        + " no IPv4 port forward can reach you",
+        assertEquals("是——路由器的外部地址属于私有地址，IPv4 端口转发无法让外网连接到你",
                 CoopSessionIntelModel.cgnatText(true, null));
-        assertEquals("no - 84.10.2.3 is a public address",
+        assertEquals("否——84.10.2.3是公网地址",
                 CoopSessionIntelModel.cgnatText(false, " 84.10.2.3 "));
-        assertEquals("unknown (no external address was discovered)",
+        assertEquals("未知（尚未检测到外部地址）",
                 CoopSessionIntelModel.cgnatText(false, ""));
     }
 
@@ -296,24 +295,24 @@ class CoopSessionIntelModelTest {
 
     @Test
     void listLineFallsBackToTheStateWhenThereIsNoRtt() {
-        assertEquals("no session", CoopSessionIntelModel.listLine(null));
-        assertEquals("no session", CoopSessionIntelModel.listLine(CoopSessionIntelModel.empty()));
-        assertEquals("waiting for guest", CoopSessionIntelModel.listLine(
-                new CoopSessionIntelModel(CoopConnectionRole.HOST, "waiting for guest", "", null,
+        assertEquals("未开始联机", CoopSessionIntelModel.listLine(null));
+        assertEquals("未开始联机", CoopSessionIntelModel.listLine(CoopSessionIntelModel.empty()));
+        assertEquals("等待加入者", CoopSessionIntelModel.listLine(
+                new CoopSessionIntelModel(CoopConnectionRole.HOST, "等待加入者", "", null,
                         null, null, List.of(), null, List.of())));
     }
 
     @Test
     void listLineShowsRttAndFlagsTheFallback() {
         CoopSessionIntelModel udp = new CoopSessionIntelModel(CoopConnectionRole.HOST,
-                "session active", "Ayo", sample(42, 0, CoopSessionIntelModel.TRANSPORT_UDP),
+                "联机中", "Ayo", sample(42, 0, CoopSessionIntelModel.TRANSPORT_UDP),
                 null, null, List.of(), null, List.of());
         CoopSessionIntelModel tcp = new CoopSessionIntelModel(CoopConnectionRole.HOST,
-                "session active", "Ayo",
+                "联机中", "Ayo",
                 sample(180, 0, CoopSessionIntelModel.TRANSPORT_TCP_FALLBACK),
                 null, null, List.of(), null, List.of());
 
-        assertEquals("session active - 42 ms", CoopSessionIntelModel.listLine(udp));
-        assertEquals("session active - 180 ms (TCP fallback)", CoopSessionIntelModel.listLine(tcp));
+        assertEquals("联机中 · 42 毫秒", CoopSessionIntelModel.listLine(udp));
+        assertEquals("联机中 · 180 毫秒（TCP 回退）", CoopSessionIntelModel.listLine(tcp));
     }
 }

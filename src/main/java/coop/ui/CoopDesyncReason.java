@@ -124,6 +124,7 @@ public final class CoopDesyncReason {
         MISSING_ON_HOST,
         /** Same version on both sides, different file contents - the case users refuse to believe. */
         CONTENT_DIFFERS,
+        CREATION_SETTINGS_DIFFER,
         /** Same version and contents, but some other manifest field differs (path, jars, name). */
         OTHER_DIFFERS
     }
@@ -190,37 +191,38 @@ public final class CoopDesyncReason {
          */
         public String verdictText(CoopConnectionRole role) {
             boolean host = role == CoopConnectionRole.HOST;
-            String partner = host ? "the guest" : "the host";
+            String partner = host ? "加入者" : "房主";
             return switch (verdict) {
-                case VERSION_DIFFERS -> "you have " + orUnknown(localVersion(role))
-                        + " / " + partner + " has " + orUnknown(remoteVersion(role));
+                case VERSION_DIFFERS -> "本机版本：" + orUnknown(localVersion(role))
+                        + "；" + partner + "版本：" + orUnknown(remoteVersion(role));
                 case MISSING_ON_GUEST -> host
-                        ? "not installed on " + partner + "'s side"
-                        : "not installed";
+                        ? "加入者未安装此模组"
+                        : "未安装此模组";
                 case MISSING_ON_HOST -> host
-                        ? "not installed here, only on " + partner + "'s side"
-                        : "not on host - disable it";
-                case CONTENT_DIFFERS -> "same version, different contents";
+                        ? "本机未安装此模组，只有加入者安装了它"
+                        : "房主未安装此模组，请禁用它";
+                case CONTENT_DIFFERS -> "版本号相同，但文件内容不同";
+                case CREATION_SETTINGS_DIFFER -> "势力争霸开局设置不同（" + detail + "）";
                 case OTHER_DIFFERS -> detail.isEmpty()
-                        ? "installed differently on the two sides"
-                        : "installed differently on the two sides (" + detail + ")";
+                        ? "双方的安装信息不同"
+                        : "双方的安装信息不同（" + displayModField(detail) + "）";
             };
         }
 
         /** The row's own remedy verb, in the reading side's terms. */
         public String remedyText(CoopConnectionRole role) {
             boolean host = role == CoopConnectionRole.HOST;
-            String partner = host ? "the guest" : "the host";
+            String partner = host ? "加入者" : "房主";
             return switch (verdict) {
                 case VERSION_DIFFERS -> versionRemedy(role, partner);
                 case MISSING_ON_GUEST -> host
-                        ? "ask " + partner + " to install it"
-                        : "install it and enable it in the launcher";
+                        ? "请让加入者安装此模组"
+                        : "请安装此模组，并在启动器中启用它";
                 case MISSING_ON_HOST -> host
-                        ? "ask " + partner + " to disable it"
-                        : "disable it in the launcher";
-                case CONTENT_DIFFERS -> "reinstall it from the same download " + partner + " used";
-                case OTHER_DIFFERS -> "reinstall it from the same download " + partner + " used";
+                        ? "请让加入者禁用此模组"
+                        : "请在启动器中禁用此模组";
+                case CONTENT_DIFFERS, OTHER_DIFFERS -> "请使用与" + partner + "相同的下载包重新安装此模组";
+                case CREATION_SETTINGS_DIFFER -> "请导入房主当前战役的邀请并使用相同共享设置新建；已有存档请核对其原始开局配置";
             };
         }
 
@@ -231,20 +233,35 @@ public final class CoopDesyncReason {
             if (stale != StaleSide.UNKNOWN && !localIsStale) {
                 // Blame routed away from the reader when the reader is the up-to-date one; a player
                 // told to "update" a mod that is already newer stops trusting the whole dialog.
-                return "ask " + partner + " to update it to " + orUnknown(localVersion(role));
+                return "请让" + partner + "将此模组更新到 " + orUnknown(localVersion(role));
             }
             if (localIsHost) {
                 // The host is authoritative, so an unclear comparison still points at the host: the
                 // guest matching the host is always a correct fix, the reverse is not.
                 return stale == StaleSide.UNKNOWN
-                        ? "match versions with " + partner
-                        : "update it to " + orUnknown(remoteVersion(role));
+                        ? "请与" + partner + "保持版本一致（以房主的版本为准）"
+                        : "请将此模组更新到 " + orUnknown(remoteVersion(role));
             }
-            return "match the host: switch to " + orUnknown(remoteVersion(role));
+            return "请与房主保持版本一致：切换到 " + orUnknown(remoteVersion(role));
+        }
+
+        private static String displayModField(String field) {
+            return switch (field.toLowerCase(Locale.ROOT)) {
+                case "name" -> "名称";
+                case "version" -> "版本";
+                case "description" -> "描述";
+                case "author" -> "作者";
+                case "gameversion", "game_version" -> "游戏版本";
+                case "path" -> "文件路径";
+                case "jars" -> "JAR 清单";
+                case "modplugin", "mod_plugin" -> "模组入口";
+                case "dependencies" -> "依赖项";
+                default -> field;
+            };
         }
 
         private static String orUnknown(String version) {
-            return version.isEmpty() ? "no version" : version;
+            return version.isEmpty() ? "未知版本" : version;
         }
     }
 
@@ -254,7 +271,7 @@ public final class CoopDesyncReason {
     /** Sentinel from {@link #compareVersions}: the two strings cannot be ordered. */
     private static final int INCOMPARABLE = Integer.MIN_VALUE;
 
-    private static final String NO_REASON = "no reason recorded";
+    private static final String NO_REASON = "未记录原因";
 
     private final Kind kind;
     private final Source source;
@@ -636,6 +653,14 @@ public final class CoopDesyncReason {
         String head = rest.substring(0, colon);
         String tail = rest.substring(colon + 2).trim();
 
+        if(head.startsWith("nexerelin.nexWorldgen ")){
+            RowDraft draft=draftFor(drafts,"nexerelin");
+            draft.creationDiffers=true;
+            String field=head.substring("nexerelin.nexWorldgen ".length());
+            draft.detail=draft.detail.isEmpty()?field:draft.detail+"、"+field;
+            return;
+        }
+
         int checksumAt = head.indexOf(".checksum ");
         if (checksumAt > 0) {
             draftFor(drafts, head.substring(0, checksumAt)).contentDiffers = true;
@@ -906,6 +931,7 @@ public final class CoopDesyncReason {
         private String guestVersion = "";
         private boolean versionDiffers;
         private boolean contentDiffers;
+        private boolean creationDiffers;
         private boolean missingOnGuest;
         private boolean missingOnHost;
         private String detail = "";
@@ -926,6 +952,8 @@ public final class CoopDesyncReason {
                 verdict = ModVerdict.VERSION_DIFFERS;
             } else if (contentDiffers) {
                 verdict = ModVerdict.CONTENT_DIFFERS;
+            } else if (creationDiffers) {
+                verdict = ModVerdict.CREATION_SETTINGS_DIFFER;
             } else {
                 verdict = ModVerdict.OTHER_DIFFERS;
             }

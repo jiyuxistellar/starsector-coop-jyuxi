@@ -348,4 +348,25 @@ class CoopWiretapTest {
     private static CoopMessages.Datagram parse(String wire) {
         return CoopMessages.parseDatagram(wire);
     }
+
+    @Test void d11de_denseCombatTraceIsBoundedButEveryPacketIsCounted() {
+        for(int n=0;n<1000;n++)wiretap.recordSend(datagramOfSize(CoopMessages.Type.COMBAT_AUTHORITY_FRAME,n,1100),1100);
+        assertEquals(1,lines.size());
+        assertTrue(lines.get(0).contains("<compressed chars="));
+        assertTrue(lines.get(0).length()<240);
+        wiretap.summarize("bounded");
+        assertTrue(lines.stream().anyMatch(l->l.contains("COMBAT_AUTHORITY_FRAME n=1000")));
+        assertTrue(lines.stream().anyMatch(l->l.contains("traceLinesSuppressed=99")));
+    }
+    @Test void d11de_combatTraceResumesAfterBudgetAndSessionReset() {
+        var packet=datagramOfSize(CoopMessages.Type.COMBAT_AUTHORITY_FRAME,1,1100);
+        wiretap.recordSend(packet,1100);clock.advanceMillis(250);
+        for(int n=0;n<10;n++)wiretap.recordSend(packet,1100);
+        assertEquals(2,lines.size());wiretap.sessionStarted();wiretap.recordSend(packet,1100);assertEquals(3,lines.size());
+    }
+    @Test void d11de_explicitFullCaptureKeepsPayloads() {
+        CoopWiretap.setSampleIntervalForTesting(1);
+        for(int n=0;n<20;n++)wiretap.recordSend(datagramOfSize(CoopMessages.Type.COMBAT_AUTHORITY_FRAME,n,1100),1100);
+        assertEquals(20,lines.size());assertTrue(lines.get(0).contains("body=xxxx"));
+    }
 }

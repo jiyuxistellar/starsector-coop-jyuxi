@@ -27,6 +27,7 @@ class CoopSessionStateTest {
         assertEquals("Host", state.localName());
         assertNull(state.sessionId());
         assertFalse(state.handshakeValidated());
+        assertEquals(0, state.peerRegistry().size());
 
         assertTrue(state.canAcceptGuest());
         state.hostAcceptGuest(new CoopPlayerInfo("guest-player", "Guest"));
@@ -36,6 +37,55 @@ class CoopSessionStateTest {
         assertEquals("Guest", state.remoteName());
         assertNull(state.sessionId());
         assertFalse(state.handshakeValidated());
+        assertEquals(List.of("guest-player"), state.peerRegistry().snapshot().stream()
+                .map(CoopPeerSessionRegistry.PeerSnapshot::playerId).toList());
+    }
+
+    @Test
+    void handshakeAndSeedReadinessAreTrackedPerPeerWithoutChangingTheCanonicalSession() {
+        CoopSessionState state = new CoopSessionState(
+                new SequencedIds("lobby-a", "host-player", "session-shared"));
+        state.startHost("Host");
+        state.hostAcceptGuest(new CoopPlayerInfo("guest-a", "Guest A"));
+        String sessionId = state.hostAcceptHandshakeForPeer("guest-a");
+        state.recordHostSeedLockOfferForPeer("guest-a", 42L, "MN-42", "sector-a");
+
+        CoopPeerSessionRegistry.PeerSnapshot firstBeforeAck =
+                state.peerRegistry().find("guest-a").orElseThrow();
+        assertEquals(sessionId, firstBeforeAck.sessionId());
+        assertTrue(firstBeforeAck.handshakeValidated());
+        assertTrue(firstBeforeAck.hasSeedLockOffer());
+        assertFalse(firstBeforeAck.seedLocked(), "the host's outgoing request is not an ACK");
+        assertTrue(state.confirmPeerSeedLock("guest-a"));
+
+        // Model a later peer admitted by the future multi-guest lobby path. It shares the canonical
+        // campaign id but starts with its own handshake and seed-lock status.
+        assertTrue(state.peerRegistry().register(new CoopPlayerInfo("guest-b", "Guest B")));
+        assertEquals(sessionId, state.hostAcceptHandshakeForPeer("guest-b"));
+        assertFalse(state.peerRegistry().find("guest-b").orElseThrow().seedLocked());
+        state.recordHostSeedLockOfferForPeer("guest-b", 42L, "MN-42", "sector-a");
+
+        assertTrue(state.peerRegistry().find("guest-a").orElseThrow().seedLocked());
+        assertFalse(state.peerRegistry().find("guest-b").orElseThrow().seedLocked());
+        assertTrue(state.confirmPeerSeedLock("guest-b"));
+        assertTrue(state.peerRegistry().find("guest-b").orElseThrow().seedLocked());
+        assertEquals(sessionId, state.sessionId(), "a new peer must not mint or clear the campaign session");
+    }
+
+    @Test
+    void removingSecondaryPeerDoesNotClearCanonicalCampaignState() {
+        CoopSessionState state = new CoopSessionState(
+                new SequencedIds("lobby-a", "host-player", "session-shared"));
+        state.startHost("Host");
+        state.hostAcceptGuest(new CoopPlayerInfo("guest-a", "Guest A"));
+        String sessionId = state.hostAcceptHandshakeForPeer("guest-a");
+        assertTrue(state.peerRegistry().register(new CoopPlayerInfo("guest-b", "Guest B")));
+        state.hostAcceptHandshakeForPeer("guest-b");
+
+        assertTrue(state.removePeer("guest-b"));
+        assertEquals(sessionId, state.sessionId());
+        assertTrue(state.handshakeValidated());
+        assertTrue(state.peerRegistry().find("guest-a").isPresent());
     }
 
     @Test
@@ -46,6 +96,7 @@ class CoopSessionStateTest {
         state.hostAcceptGuest(new CoopPlayerInfo("guest-a", "Guest A"));
         state.hostAcceptHandshake();
         state.recordSeedLock(42L, "coop-seed", "fingerprint");
+        assertTrue(state.peerRegistry().find("guest-a").orElseThrow().seedLocked());
 
         assertTrue(state.onChannelDisconnected());
 
@@ -58,6 +109,7 @@ class CoopSessionStateTest {
         assertNull(state.sessionId());
         assertFalse(state.handshakeValidated());
         assertNull(state.seedLong());
+        assertEquals(0, state.peerRegistry().size());
 
         // A different guest can now join.
         state.hostAcceptGuest(new CoopPlayerInfo("guest-b", "Guest B"));
@@ -161,6 +213,76 @@ class CoopSessionStateTest {
     }
 
     @Test
+    void capacityAwareAdmissionAcceptsFourGuestsWithoutResettingTheSharedCampaign() {
+        CoopSessionState state = new CoopSessionState(
+                new SequencedIds("lobby-a", "host-player", "session-shared"));
+        state.startHost("Host");
+
+        state.hostAcceptGuest(new CoopPlayerInfo("guest-a", "Guest A"), 4);
+        String sessionId = state.hostAcceptHandshakeForPeer("guest-a");
+        state.recordHostSeedLockOfferForPeer("guest-a", 42L, "MN-42", "sector-a");
+        assertTrue(state.confirmPeerSeedLock("guest-a"));
+
+        // Additional admissions are capacity-gated and must preserve the canonical session plus
+        // every already accepted peer's handshake/seed-lock state.
+        state.hostAcceptGuest(new CoopPlayerInfo("guest-b", "Guest B"), 4);
+        assertEquals("guest-a", state.remotePlayerId(), "legacy primary identity remains stable");
+        assertEquals(sessionId, state.sessionId(), "secondary admission must not mint/clear a session");
+        assertTrue(state.handshakeValidated());
+        assertTrue(state.peerRegistry().find("guest-a").orElseThrow().seedLocked());
+        assertEquals(sessionId, state.hostAcceptHandshakeForPeer("guest-b"));
+        state.hostAcceptGuest(new CoopPlayerInfo("guest-c", "Guest C"), 4);
+        state.hostAcceptHandshakeForPeer("guest-c");
+        state.hostAcceptGuest(new CoopPlayerInfo("guest-d", "Guest D"), 4);
+        state.hostAcceptHandshakeForPeer("guest-d");
+
+        assertEquals(4, state.peerRegistry().size());
+        assertEquals(4, state.peerRegistry().connectedCount());
+        assertEquals(List.of("guest-a", "guest-b", "guest-c", "guest-d"),
+                state.peerRegistry().snapshot().stream()
+                        .map(CoopPeerSessionRegistry.PeerSnapshot::playerId).toList());
+        assertEquals(sessionId, state.sessionId());
+        assertTrue(state.peerRegistry().find("guest-a").orElseThrow().seedLocked());
+    }
+
+    @Test
+    void capacityAwareAdmissionRefusesFifthGuestAndDuplicateLiveIdentity() {
+        CoopSessionState state = new CoopSessionState(new SequencedIds("lobby-a", "host-player"));
+        state.startHost("Host");
+        for (String playerId : List.of("guest-a", "guest-b", "guest-c", "guest-d")) {
+            state.hostAcceptGuest(new CoopPlayerInfo(playerId, playerId), 4);
+        }
+
+        CoopPlayerInfo fifth = new CoopPlayerInfo("guest-e", "Guest E");
+        assertFalse(state.canAcceptGuest(fifth.playerId(), 4));
+        assertEquals("Lobby is full (maximum 4 guests)", state.rejectReasonForGuest(fifth, 4));
+        assertThrows(IllegalStateException.class, () -> state.hostAcceptGuest(fifth, 4));
+
+        CoopPlayerInfo duplicate = new CoopPlayerInfo("guest-a", "Imposter A");
+        assertFalse(state.canAcceptGuest(duplicate.playerId(), 4));
+        assertEquals("Player is already connected to this lobby", state.rejectReasonForGuest(duplicate, 4));
+        assertEquals(4, state.peerRegistry().size());
+        assertEquals("guest-a", state.peerRegistry().find("guest-a").orElseThrow().name());
+    }
+
+    @Test
+    void capacityAwareAdmissionCanReclaimDisconnectedIdentityWithoutTakingAnotherSlot() {
+        CoopSessionState state = new CoopSessionState(new SequencedIds("lobby-a", "host-player"));
+        state.startHost("Host");
+        state.hostAcceptGuest(new CoopPlayerInfo("guest-a", "Guest A"), 4);
+        state.hostAcceptGuest(new CoopPlayerInfo("guest-b", "Guest B"), 4);
+        assertTrue(state.peerRegistry().markDisconnected("guest-b"));
+
+        assertTrue(state.canAcceptGuest("guest-b", 4));
+        state.hostAcceptGuest(new CoopPlayerInfo("guest-b", "Guest B returned"), 4);
+
+        assertEquals(2, state.peerRegistry().size(), "reconnect should reuse the reserved row");
+        assertEquals(CoopPeerSessionRegistry.Status.CONNECTED,
+                state.peerRegistry().find("guest-b").orElseThrow().status());
+        assertEquals("guest-a", state.remotePlayerId(), "rejoining a secondary peer must not change primary");
+    }
+
+    @Test
     void hostAllocatesCanonicalSessionOnlyAfterHandshakeAcceptance() {
         CoopSessionState state = new CoopSessionState(new SequencedIds("lobby-a", "host-player", "session-a"));
         state.startHost("Host");
@@ -183,6 +305,21 @@ class CoopSessionStateTest {
 
         assertEquals("session-a", state.sessionId());
         assertTrue(state.handshakeValidated());
+    }
+
+    @Test
+    void guestStoresHostIssuedPeerSessionAndClearsItOnDisconnect() {
+        CoopSessionState state = new CoopSessionState(new SequencedIds("guest-player"));
+        state.startGuest("Guest");
+        state.guestAcceptLobby("lobby-a", new CoopPlayerInfo("host-player", "Host"));
+
+        state.guestAcceptHandshake("campaign-session", "peer-lease-guest-a");
+
+        assertEquals("campaign-session", state.sessionId());
+        assertEquals("peer-lease-guest-a", state.peerSessionId());
+        assertTrue(state.handshakeValidated());
+        assertTrue(state.onChannelDisconnected());
+        assertNull(state.peerSessionId(), "old peer lease must not survive a disconnected guest session");
     }
 
     @Test

@@ -62,7 +62,7 @@ class CoopMissionClaimTriggerTest {
         replicator.missionBoard().applySnapshot(List.of(barEntry("smuggling")));
 
         replicator.handle(CoopMessages.missionClaimRequest(
-                "session-a", 3L, 900L, "smuggling", "guest-player"));
+                "session-a", 3L, 900L, "smuggling", "guest-player").withSenderId("guest-player"));
         service.sent.clear();
 
         assertFalse(replicator.hostClaimMissionLocally("smuggling"),
@@ -73,15 +73,20 @@ class CoopMissionClaimTriggerTest {
 
     @Test
     void hostAcceptsTheFirstRemoteClaimAndRejectsTheSecond() {
-        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST, 2);
+        var session = activeHostSession();
+        session.hostAcceptGuest(new coop.session.CoopPlayerInfo("guest-two", "Guest two"), 3);
+        session.hostAcceptHandshakeForPeer("guest-two");
+        session.recordHostSeedLockOfferForPeer("guest-two", 123L, "seed-a", "fingerprint-a");
+        assertTrue(session.confirmPeerSeedLock("guest-two"));
         CoopCampaignReplicator replicator = new CoopCampaignReplicator(
-                service, activeHostSession(), () -> 1000L);
+                service, session, () -> 1000L);
         replicator.missionBoard().applySnapshot(List.of(barEntry("smuggling")));
 
         replicator.handle(CoopMessages.missionClaimRequest(
-                "session-a", 3L, 900L, "smuggling", "guest-player"));
+                "session-a", 3L, 900L, "smuggling", "guest-player").withSenderId("guest-player"));
         replicator.handle(CoopMessages.missionClaimRequest(
-                "session-a", 4L, 950L, "smuggling", "host-player"));
+                "session-a", 4L, 950L, "smuggling", "guest-two").withSenderId("guest-two"));
 
         assertEquals(2, service.sent.size());
         assertEquals(CoopMessages.Type.MISSION_CLAIM_ACCEPT, service.sent.get(0).type());

@@ -1,5 +1,7 @@
 package coop.campaign;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -8,9 +10,12 @@ import java.util.Map;
 import java.util.Set;
 
 import com.fs.starfarer.api.Global;
+import com.fs.starfarer.api.campaign.InteractionDialogAPI;
 import com.fs.starfarer.api.impl.campaign.intel.bar.PortsideBarData;
 import com.fs.starfarer.api.impl.campaign.intel.bar.PortsideBarEvent;
 import com.fs.starfarer.api.impl.campaign.intel.bar.events.BarEventManager;
+import com.fs.starfarer.api.impl.campaign.missions.cb.BaseCustomBounty;
+import com.fs.starfarer.api.impl.campaign.missions.hub.HubMission;
 import com.fs.starfarer.api.util.TimeoutTracker;
 
 import coop.util.CoopLog;
@@ -301,6 +306,8 @@ public final class CoopBarAcceptanceWatcher {
 
         private boolean decide(PortsideBarEvent event, Boolean managerOwned) {
             try {
+                if (event instanceof com.fs.starfarer.api.impl.campaign.missions.hub.HubMissionBarEventWrapper wrapper
+                        && !nativeBountyEnrolled(wrapper.getMission())) return false;
                 BarEventManager manager = BarEventManager.getInstance();
                 if (manager != null && manager.getCreatorFor(event) != null) {
                     // Still registered after leaving the pool: notifyWasInteractedWith, i.e. accepted.
@@ -314,6 +321,32 @@ public final class CoopBarAcceptanceWatcher {
                         "Failed to classify a vanished portside bar offer; treating it as expired", ex);
                 return false;
             }
+        }
+
+        /** Native BarCMD removes an offer before calling accept. For the audited native bounty
+         * implementation, success reaches both Intel and the exact sector script only afterwards.
+         * A mod that replaces accept owns a different contract; keep its original disappearance rule. */
+        private boolean nativeBountyEnrolled(HubMission mission) {
+            if (!(mission instanceof BaseCustomBounty bounty)) return true;
+            try {
+                // Resolve the public accept implementation without linking java.lang.reflect.Method,
+                // which is rejected by the campaign script loader. The receiver can be a
+                // non-public mod subclass even though accept itself is public.
+                var type = bounty.getClass();
+                var lookup = MethodHandles.privateLookupIn(type, MethodHandles.lookup());
+                var accept = lookup.findVirtual(type, "accept",
+                        MethodType.methodType(void.class, InteractionDialogAPI.class, Map.class));
+                if (lookup.revealDirect(accept).getDeclaringClass() != BaseCustomBounty.class) return true;
+            } catch (NoSuchMethodException | IllegalAccessException ex) {
+                throw new IllegalStateException("Cannot establish the bounty acceptance contract", ex);
+            }
+            var sector = Global.getSector();
+            var intel = sector == null ? null : sector.getIntelManager();
+            if (intel == null || !intel.hasIntel(bounty)) return false;
+            var scripts = sector.getScripts();
+            if (scripts == null) return false;
+            for (var script : scripts) if (script == bounty) return true;
+            return false;
         }
 
         @Override

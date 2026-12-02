@@ -32,6 +32,23 @@ class CoopSectorFingerprintTest {
                 CoopSectorFingerprint.fingerprintFromEntries(secondOrder));
     }
 
+
+    @Test
+    void snapshotPairsTheDigestWithTheExactCanonicalInputAndEntryCount() {
+        List<CoopSectorFingerprint.Entry> entries = List.of(
+                CoopSectorFingerprint.entry("beta", "market-b", 4, "independent", 10.2f, 20.4f),
+                CoopSectorFingerprint.entry("alpha", "market-a", 3, "tritachyon", -2.6f, 7.6f));
+
+        CoopSectorFingerprint.Snapshot snapshot = CoopSectorFingerprint.snapshotFromEntries(entries);
+
+        assertEquals(CoopSectorFingerprint.canonicalFromEntries(entries), snapshot.canonical());
+        assertEquals(CoopSectorFingerprint.fingerprintFromEntries(entries), snapshot.fingerprint());
+        assertEquals(2, snapshot.entryCount());
+        assertEquals(snapshot.fingerprint(),
+                coop.handshake.CoopChecksum.sha256Text(snapshot.canonical()));
+        org.junit.jupiter.api.Assertions.assertTrue(snapshot.isAvailable());
+    }
+
     @Test
     void emptyMarketIdRecordsSystemRoundedAnchorAndZeroSizeEmptyFaction() {
         List<CoopSectorFingerprint.Entry> entries = List.of(

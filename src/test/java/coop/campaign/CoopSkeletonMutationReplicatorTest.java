@@ -967,6 +967,7 @@ class CoopSkeletonMutationReplicatorTest {
 
     /** One location holding tagged objectives and gates, plus sector memory and a listener manager. */
     private static final class FakeSector {
+        private final Map<String, Object> persistentData = new LinkedHashMap<>();
         private final Map<String, FakeEntity> objectives = new LinkedHashMap<>();
         private final Map<String, FakeEntity> gates = new LinkedHashMap<>();
         private final Map<String, FakePlanet> planets = new LinkedHashMap<>();
@@ -1085,6 +1086,7 @@ class CoopSkeletonMutationReplicatorTest {
                     SectorAPI.class.getClassLoader(),
                     new Class<?>[]{SectorAPI.class},
                     (proxy, method, args) -> switch (method.getName()) {
+                        case "getPersistentData" -> persistentData;
                         case "getAllLocations" -> List.of(location);
                         case "getHyperspace" -> location;
                         case "getClock" -> clock;

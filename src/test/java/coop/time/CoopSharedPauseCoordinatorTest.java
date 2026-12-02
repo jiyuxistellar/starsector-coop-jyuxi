@@ -171,6 +171,65 @@ class CoopSharedPauseCoordinatorTest {
     }
 
     @Test
+    void pauseIntentsAndSequenceWatermarksAreIndependentPerPlayer() {
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+
+        // Guest A has a high sequence number; that must not make Guest B's fresh sequence look stale.
+        assertTrue(coordinator.applyGuestKeyPauseIntent("guest-a", true, 900L));
+        assertTrue(coordinator.applyGuestScreenPauseIntent("guest-b", true, 1L));
+        assertTrue(coordinator.effectivePaused());
+        assertTrue(coordinator.guestKeyPauseIntent("guest-a"));
+        assertFalse(coordinator.guestKeyPauseIntent("guest-b"));
+        assertTrue(coordinator.guestScreenPauseIntent("guest-b"));
+        assertFalse(coordinator.guestScreenPauseIntent("guest-a"));
+
+        // Releasing Guest B's screen cannot release Guest A's manual pause.
+        assertTrue(coordinator.applyGuestScreenPauseIntent("guest-b", false, 2L));
+        assertTrue(coordinator.effectivePaused());
+        assertFalse(coordinator.applyGuestKeyPauseIntent("guest-b", false, 1L),
+                "equal/stale sequence is rejected for that sender only");
+        assertTrue(coordinator.guestKeyPauseIntent("guest-a"));
+
+        // Guest B's low sequence is independent from Guest A's high watermark.
+        assertTrue(coordinator.applyGuestKeyPauseIntent("guest-b", true, 3L));
+        assertTrue(coordinator.guestKeyPauseIntent("guest-b"));
+    }
+
+    @Test
+    void hostPauseOverrideClearsAllManualIntentsButLeavesEveryScreenPause() {
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+        coordinator.applyGuestKeyPauseIntent("guest-a", true, 1L);
+        coordinator.applyGuestKeyPauseIntent("guest-b", true, 1L);
+        coordinator.applyGuestScreenPauseIntent("guest-b", true, 2L);
+        coordinator.setObservedPaused(true);
+
+        coordinator.onHostPauseKey();
+
+        assertFalse(coordinator.guestKeyPauseIntent("guest-a"));
+        assertFalse(coordinator.guestKeyPauseIntent("guest-b"));
+        assertTrue(coordinator.guestScreenPauseIntent("guest-b"));
+        assertTrue(coordinator.effectivePaused(), "Guest B's blocking screen still holds the world");
+    }
+
+    @Test
+    void resettingOrRemovingOnePeerDoesNotChangeOtherPeerPauseState() {
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+        coordinator.applyGuestKeyPauseIntent("guest-a", true, 40L);
+        coordinator.applyGuestKeyPauseIntent("guest-b", true, 2L);
+
+        coordinator.resetGuestIntentWatermark("guest-b");
+        assertTrue(coordinator.applyGuestScreenPauseIntent("guest-b", false, 1L));
+        assertTrue(coordinator.guestKeyPauseIntent("guest-a"));
+        assertTrue(coordinator.effectivePaused());
+
+        assertTrue(coordinator.removeGuestIntent("guest-b"));
+        assertFalse(coordinator.removeGuestIntent("guest-b"));
+        assertFalse(coordinator.guestKeyPauseIntent("guest-b"));
+        assertTrue(coordinator.guestKeyPauseIntent("guest-a"));
+        assertTrue(coordinator.effectivePaused());
+    }
+
+    @Test
     void pauseIntentMessageRoundTrips() {
         CoopMessages.Message message = CoopMessages.pauseIntent(
                 "session-z", 4L, 7000L, CoopMessages.PauseSource.KEY, true, 11L);
@@ -217,4 +276,87 @@ class CoopSharedPauseCoordinatorTest {
         assertFalse(coordinator.reconnectHold());
         assertFalse(coordinator.effectivePaused());
     }
+    @Test
+    void encounterHandoffHoldTransfersToGuestScreenAndDoesNotLeaveAStickyPause() {
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+        coordinator.setEncounterHandoffHold(true, 1_000L);
+
+        assertTrue(coordinator.encounterHandoffHold());
+        assertTrue(coordinator.effectivePaused(), "host should hold the clock before the guest screen packet arrives");
+        assertEquals(CoopSharedPauseCoordinator.EncounterHandoffRelease.NONE,
+                coordinator.advanceEncounterHandoffHold(1_100L,
+                        CoopSharedPauseCoordinator.ENCOUNTER_HANDOFF_HOLD_TIMEOUT_MILLIS));
+
+        assertTrue(coordinator.applyGuestScreenPauseIntent("guest-a", true, 1L));
+        assertEquals(CoopSharedPauseCoordinator.EncounterHandoffRelease.GUEST_SCREEN_OBSERVED,
+                coordinator.advanceEncounterHandoffHold(1_200L,
+                        CoopSharedPauseCoordinator.ENCOUNTER_HANDOFF_HOLD_TIMEOUT_MILLIS));
+        assertFalse(coordinator.encounterHandoffHold());
+        assertTrue(coordinator.effectivePaused(), "the guest screen intent takes over the pause without a gap");
+
+        assertTrue(coordinator.applyGuestScreenPauseIntent("guest-a", false, 2L));
+        assertFalse(coordinator.effectivePaused(), "closing the guest dialog releases the shared clock");
+        assertFalse(coordinator.hostPauseIntent(), "the safety hold must not become a sticky host pause");
+    }
+
+    @Test
+    void beginningHandoffPreservesAnAlreadyPausedCampaignNotRepresentedByAnyIntent() {
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+
+        boolean captured = coordinator.beginEncounterHandoffHold(true, 10_000L);
+
+        assertTrue(captured, "an external/vanilla pause must be captured before installing the safety hold");
+        assertTrue(coordinator.hostPauseIntent());
+        assertTrue(coordinator.encounterHandoffHold());
+        assertEquals(CoopSharedPauseCoordinator.EncounterHandoffRelease.TIMEOUT,
+                coordinator.advanceEncounterHandoffHold(40_000L,
+                        CoopSharedPauseCoordinator.ENCOUNTER_HANDOFF_HOLD_TIMEOUT_MILLIS));
+        assertTrue(coordinator.effectivePaused(), "timeout must not resume over the pre-existing pause");
+        assertTrue(coordinator.hostPauseIntent());
+    }
+
+    @Test
+    void beginningHandoffDoesNotCreateStickyHostPauseWhenCampaignWasRunning() {
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+
+        boolean captured = coordinator.beginEncounterHandoffHold(false, 10_000L);
+
+        assertFalse(captured);
+        assertFalse(coordinator.hostPauseIntent());
+        assertTrue(coordinator.encounterHandoffHold());
+        assertEquals(CoopSharedPauseCoordinator.EncounterHandoffRelease.TIMEOUT,
+                coordinator.advanceEncounterHandoffHold(40_000L,
+                        CoopSharedPauseCoordinator.ENCOUNTER_HANDOFF_HOLD_TIMEOUT_MILLIS));
+        assertFalse(coordinator.effectivePaused(), "an expired temporary hold must not remain sticky");
+    }
+
+    @Test
+    void encounterHandoffHoldHasADeadlineWhenTheGuestNeverOpensADialog() {
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+        coordinator.setEncounterHandoffHold(true, 10_000L);
+
+        assertEquals(CoopSharedPauseCoordinator.EncounterHandoffRelease.NONE,
+                coordinator.advanceEncounterHandoffHold(39_999L,
+                        CoopSharedPauseCoordinator.ENCOUNTER_HANDOFF_HOLD_TIMEOUT_MILLIS));
+        assertEquals(CoopSharedPauseCoordinator.EncounterHandoffRelease.TIMEOUT,
+                coordinator.advanceEncounterHandoffHold(40_000L,
+                        CoopSharedPauseCoordinator.ENCOUNTER_HANDOFF_HOLD_TIMEOUT_MILLIS));
+        assertFalse(coordinator.effectivePaused(), "a lost handoff must not pause the campaign forever");
+    }
+
+    @Test
+    void encounterHandoffHoldTransfersToBattleIntent() {
+        CoopSharedPauseCoordinator coordinator = new CoopSharedPauseCoordinator();
+        coordinator.setEncounterHandoffHold(true, 10_000L);
+        coordinator.setEitherInCombat(true);
+
+        assertEquals(CoopSharedPauseCoordinator.EncounterHandoffRelease.BATTLE_STARTED,
+                coordinator.advanceEncounterHandoffHold(10_100L,
+                        CoopSharedPauseCoordinator.ENCOUNTER_HANDOFF_HOLD_TIMEOUT_MILLIS));
+        assertTrue(coordinator.effectivePaused(), "combat intent remains after the handoff hold releases");
+
+        coordinator.setEitherInCombat(false);
+        assertFalse(coordinator.effectivePaused());
+    }
+
 }

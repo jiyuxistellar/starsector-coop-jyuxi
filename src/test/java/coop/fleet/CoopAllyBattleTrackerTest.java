@@ -3,6 +3,7 @@ package coop.fleet;
 import com.fs.starfarer.api.campaign.BattleAPI;
 import com.fs.starfarer.api.campaign.CampaignFleetAPI;
 import com.fs.starfarer.api.campaign.FleetDataAPI;
+import com.fs.starfarer.api.campaign.rules.MemoryAPI;
 import com.fs.starfarer.api.fleet.FleetMemberAPI;
 import com.fs.starfarer.api.fleet.FleetMemberStatusAPI;
 import com.fs.starfarer.api.fleet.RepairTrackerAPI;
@@ -48,6 +49,25 @@ class CoopAllyBattleTrackerTest {
         assertEquals(OWNER, join.ownerPlayerId());
         assertEquals("Hegemony Patrol", join.enemySummary());
         assertNull(tracker.takeJoin(), "one join per battle, however many frames it lasts");
+    }
+
+    @Test
+    void aNonConsentingMirrorPulledIntoAProvisionalBattleDoesNotEmitAnAllyJoinOrResult() {
+        FakeMirror mirror = new FakeMirror("a", "b");
+        mirror.allyAllowed = false;
+        CoopAllyBattleTracker tracker = new CoopAllyBattleTracker();
+        mirror.battle = battleNamed("Tartessus Station");
+
+        tracker.poll(mirror.fleet(), OWNER, mirror.senderIds);
+
+        assertTrue(tracker.frozen(), "brief BattleAPI membership still blocks roster writes until detachment");
+        assertNull(tracker.takeJoin(), "the owner did not consent to AI ally combat");
+
+        mirror.battle = null; // The threat watcher ejects the mirror before the real combat scene.
+        tracker.poll(mirror.fleet(), OWNER, mirror.senderIds);
+
+        assertFalse(tracker.frozen());
+        assertNull(tracker.takeOutcome(), "an ejected provisional member must not be billed for combat");
     }
 
     @Test
@@ -172,6 +192,160 @@ class CoopAllyBattleTrackerTest {
         assertFalse(tracker.frozen());
     }
 
+    @Test
+    void drainingFirstOutcomeCannotUnfreezeOrEraseTheNextBattlesRoster() {
+        FakeMirror mirror = new FakeMirror("a", "b", "c");
+        CoopAllyBattleTracker tracker = new CoopAllyBattleTracker();
+        mirror.battle = battleNamed("First");
+        tracker.poll(mirror.fleet(), OWNER, mirror.senderIds);
+        mirror.destroy("a");
+        mirror.battle = battleNamed("Pursuit"); // No intervening null poll.
+        tracker.poll(mirror.fleet(), OWNER, mirror.senderIds);
+
+        assertEquals(List.of("owner-a"), tracker.takeOutcome().destroyedMemberIds());
+        assertTrue(tracker.frozen(), "receiving the first result cannot reopen snapshot writes mid-pursuit");
+        mirror.destroy("b");
+        mirror.battle = null;
+        tracker.poll(mirror.fleet(), OWNER, mirror.senderIds);
+        assertEquals(List.of("owner-b"), tracker.takeOutcome().destroyedMemberIds());
+        assertFalse(tracker.frozen());
+        assertNull(tracker.takeOutcome());
+    }
+
+    @Test
+    void separateBattleEdgesAlsoKeepTheNewRosterWhenAnOlderOutcomeIsDrained() {
+        FakeMirror mirror = new FakeMirror("a", "b");
+        CoopAllyBattleTracker tracker = new CoopAllyBattleTracker();
+        mirror.battle = battleNamed("First");
+        tracker.poll(mirror.fleet(), OWNER, mirror.senderIds);
+        mirror.battle = null;
+        tracker.poll(mirror.fleet(), OWNER, mirror.senderIds);
+        mirror.battle = battleNamed("Second");
+        tracker.poll(mirror.fleet(), OWNER, mirror.senderIds);
+        assertNotNull(tracker.takeOutcome());
+        assertTrue(tracker.frozen());
+        mirror.destroy("b");
+        mirror.battle = null;
+        tracker.poll(mirror.fleet(), OWNER, mirror.senderIds);
+        assertEquals(List.of("owner-b"), tracker.takeOutcome().destroyedMemberIds());
+        assertFalse(tracker.frozen());
+    }
+
+    @Test
+    void delayedConsumptionPreservesEveryResultInBattleOrder() {
+        FakeMirror mirror = new FakeMirror("a", "b", "c");
+        CoopAllyBattleTracker tracker = new CoopAllyBattleTracker();
+        for (String ship : List.of("a", "b", "c")) {
+            mirror.battle = battleNamed("Fight " + ship);
+            tracker.poll(mirror.fleet(), OWNER, mirror.senderIds);
+            mirror.destroy(ship);
+            mirror.battle = null;
+            tracker.poll(mirror.fleet(), OWNER, mirror.senderIds);
+        }
+        for (String ship : List.of("a", "b", "c")) {
+            assertTrue(tracker.frozen(), "all queued results must be collected before snapshot writes resume");
+            CoopAllyBattleOutcome outcome = tracker.takeOutcome();
+            assertNotNull(outcome);
+            assertEquals(OWNER, outcome.ownerPlayerId());
+            assertEquals(List.of("owner-" + ship), outcome.destroyedMemberIds());
+        }
+        assertFalse(tracker.frozen());
+        assertNull(tracker.takeOutcome());
+    }
+
+    @Test
+    void aNonConsentingBattleDoesNotReleaseTheFreezeOnAnOlderQueuedOutcome() {
+        FakeMirror mirror = new FakeMirror("a", "b");
+        CoopAllyBattleTracker tracker = new CoopAllyBattleTracker();
+        mirror.battle = battleNamed("Allowed");
+        tracker.poll(mirror.fleet(), OWNER, mirror.senderIds);
+        mirror.destroy("a");
+        tracker.takeJoin();
+        mirror.allyAllowed = false;
+        mirror.battle = battleNamed("Provisional");
+        tracker.poll(mirror.fleet(), OWNER, mirror.senderIds);
+        assertNull(tracker.takeJoin());
+        mirror.battle = null;
+        tracker.poll(mirror.fleet(), OWNER, mirror.senderIds);
+        assertTrue(tracker.frozen());
+        assertEquals(List.of("owner-a"), tracker.takeOutcome().destroyedMemberIds());
+        assertNull(tracker.takeOutcome(), "no result may be produced for the non-consenting battle");
+        assertFalse(tracker.frozen());
+    }
+
+    @Test
+    void unreadableLaterBattleCannotDropAnOlderOutcomeOrReleaseItsFreeze() {
+        FakeMirror mirror = new FakeMirror("a", "b");
+        CoopAllyBattleTracker tracker = new CoopAllyBattleTracker();
+        mirror.battle = battleNamed("First");
+        tracker.poll(mirror.fleet(), OWNER, mirror.senderIds);
+        mirror.destroy("a");
+        mirror.battle = battleNamed("Second");
+        tracker.poll(mirror.fleet(), OWNER, mirror.senderIds);
+        mirror.rosterUnreadable = true;
+        mirror.battle = null;
+        tracker.poll(mirror.fleet(), OWNER, mirror.senderIds);
+        assertTrue(tracker.frozen());
+        assertEquals(List.of("owner-a"), tracker.takeOutcome().destroyedMemberIds());
+        assertNull(tracker.takeOutcome(), "an unreadable roster must not manufacture a total loss");
+        assertFalse(tracker.frozen());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void sharedTacticalBattleCannotDeleteAnOlderAllyOutcomeOrCreateDuplicateLosses() throws Exception {
+        // Keep the production authority guard intact; only the tracker owns this regression fix.
+        var active = coop.combat.CoopBattleBridge.class.getDeclaredField("activeBridge");
+        active.setAccessible(true);
+        Object previous = active.get(null);
+        try {
+            var bridge = new coop.combat.CoopBattleBridge(
+                    new coop.testing.RecordingNetService(coop.net.CoopConnectionRole.HOST),
+                    new coop.session.CoopSessionState(), () -> 0L,
+                    new coop.time.CoopSharedPauseCoordinator());
+            var known = coop.combat.CoopBattleBridge.class.getDeclaredField("sharedCampaignBattles");
+            known.setAccessible(true);
+            BattleAPI shared = battleNamed("Shared authority");
+            ((java.util.Deque<BattleAPI>) known.get(bridge)).add(shared);
+            FakeMirror mirror = new FakeMirror("a", "b");
+            CoopAllyBattleTracker tracker = new CoopAllyBattleTracker();
+            mirror.battle = battleNamed("AI ally");
+            tracker.poll(mirror.fleet(), OWNER, mirror.senderIds);
+            mirror.destroy("a");
+            mirror.battle = shared;
+            tracker.poll(mirror.fleet(), OWNER, mirror.senderIds);
+            mirror.destroy("b");
+            mirror.battle = null;
+            tracker.poll(mirror.fleet(), OWNER, mirror.senderIds);
+            assertTrue(tracker.frozen());
+            assertEquals(List.of("owner-a"), tracker.takeOutcome().destroyedMemberIds());
+            assertNull(tracker.takeOutcome(), "the tactical journal remains the sole owner of shared losses");
+            assertFalse(tracker.frozen());
+        } finally {
+            active.set(null, previous);
+        }
+    }
+
+    @Test
+    void resetDiscardsAllQueuedOutcomesAndTheActiveBattleBaseline() {
+        FakeMirror mirror = new FakeMirror("a", "b", "c");
+        CoopAllyBattleTracker tracker = new CoopAllyBattleTracker();
+        for (String ship : List.of("a", "b")) {
+            mirror.battle = battleNamed(ship);
+            tracker.poll(mirror.fleet(), OWNER, mirror.senderIds);
+            mirror.destroy(ship);
+        }
+        mirror.battle = battleNamed("Third");
+        tracker.poll(mirror.fleet(), OWNER, mirror.senderIds);
+        tracker.reset();
+        assertNull(tracker.takeJoin());
+        assertNull(tracker.takeOutcome());
+        assertFalse(tracker.frozen());
+        mirror.battle = null;
+        tracker.poll(mirror.fleet(), OWNER, mirror.senderIds);
+        assertNull(tracker.takeOutcome(), "reset cannot later resurrect a discarded battle");
+    }
+
     // ---- fakes -----------------------------------------------------------------------------------
 
     /** One engine ship, with the two numbers a battle changes. */
@@ -227,6 +401,8 @@ class CoopAllyBattleTrackerTest {
         final List<FakeMember> members = new ArrayList<>();
         final Map<String, String> senderIds = new LinkedHashMap<>();
         BattleAPI battle;
+        boolean allyAllowed = true;
+        boolean rosterUnreadable;
 
         FakeMirror(String... engineIds) {
             for (String engineId : engineIds) {
@@ -254,6 +430,7 @@ class CoopAllyBattleTrackerTest {
                     new Class<?>[] {FleetDataAPI.class},
                     (proxy, method, args) -> switch (method.getName()) {
                         case "getMembersListCopy" -> {
+                            if (rosterUnreadable) throw new IllegalStateException("simulated roster read failure");
                             List<FleetMemberAPI> copy = new ArrayList<>();
                             for (FakeMember member : members) {
                                 copy.add(member.proxy());
@@ -265,12 +442,25 @@ class CoopAllyBattleTrackerTest {
                         case "equals" -> proxy == args[0];
                         default -> defaultValue(method.getReturnType());
                     });
+            MemoryAPI memory = (MemoryAPI) Proxy.newProxyInstance(
+                    MemoryAPI.class.getClassLoader(), new Class<?>[] {MemoryAPI.class},
+                    (proxy, method, args) -> switch (method.getName()) {
+                        case "getBoolean" -> CoopMirrorTags.ALLY_ALLOWED_FLAG.equals(args[0]) && allyAllowed;
+                        case "contains" -> CoopMirrorTags.ALLY_ALLOWED_FLAG.equals(args[0]) && allyAllowed;
+                        case "get" -> CoopMirrorTags.ALLY_ALLOWED_FLAG.equals(args[0]) && allyAllowed
+                                ? Boolean.TRUE : null;
+                        case "toString" -> "MirrorMemory";
+                        case "hashCode" -> System.identityHashCode(proxy);
+                        case "equals" -> proxy == args[0];
+                        default -> defaultValue(method.getReturnType());
+                    });
             return (CampaignFleetAPI) Proxy.newProxyInstance(
                     CampaignFleetAPI.class.getClassLoader(),
                     new Class<?>[] {CampaignFleetAPI.class},
                     (proxy, method, args) -> switch (method.getName()) {
                         case "getBattle" -> battle;
                         case "getFleetData" -> data;
+                        case "getMemoryWithoutUpdate" -> memory;
                         case "getName" -> "partner Ayo";
                         case "toString" -> "Mirror";
                         case "hashCode" -> System.identityHashCode(proxy);

@@ -10,6 +10,7 @@ import coop.util.CoopLog;
 
 import java.util.Map;
 import java.util.function.IntSupplier;
+import java.util.function.BooleanSupplier;
 
 /**
  * Shared body of the two Phase 20.2 reconnect dialogs: a headline, a live countdown, an option that
@@ -49,9 +50,10 @@ public abstract class CoopReconnectDialogPlugin
      * two are stated in different modules on purpose (the dialogs must not depend on the net layer)
      * so keep them in step by hand.
      */
-    static final String WAIT_MORE_OPTION_TEXT = "Wait 5 more minutes";
+    static final String WAIT_MORE_OPTION_TEXT = "再等待 5 分钟";
 
     private final IntSupplier remainingSeconds;
+    private final BooleanSupplier callbackAllowed;
     private final Runnable onWaitMore;
     private final Runnable onEndSession;
 
@@ -60,6 +62,12 @@ public abstract class CoopReconnectDialogPlugin
     private int lastRenderedSeconds = Integer.MIN_VALUE;
 
     CoopReconnectDialogPlugin(IntSupplier remainingSeconds, Runnable onWaitMore, Runnable onEndSession) {
+        this(remainingSeconds, onWaitMore, onEndSession, () -> true);
+    }
+
+    CoopReconnectDialogPlugin(IntSupplier remainingSeconds, Runnable onWaitMore, Runnable onEndSession,
+                              BooleanSupplier callbackAllowed) {
+        this.callbackAllowed = callbackAllowed == null ? () -> true : callbackAllowed;
         this.remainingSeconds = remainingSeconds == null ? () -> 0 : remainingSeconds;
         this.onWaitMore = onWaitMore == null ? () -> { } : onWaitMore;
         this.onEndSession = onEndSession == null ? () -> { } : onEndSession;
@@ -93,6 +101,7 @@ public abstract class CoopReconnectDialogPlugin
 
     @Override
     public void init(InteractionDialogAPI dialog) {
+        if (!callbackAllowed.getAsBoolean()) return;
         this.dialog = dialog;
         renderBody();
         lastRenderedSeconds = remainingSeconds.getAsInt();
@@ -111,6 +120,7 @@ public abstract class CoopReconnectDialogPlugin
 
     @Override
     public void advance(float amount) {
+        if (!callbackAllowed.getAsBoolean()) return;
         refreshCountdown();
     }
 
@@ -129,6 +139,7 @@ public abstract class CoopReconnectDialogPlugin
 
     @Override
     public void optionSelected(String optionText, Object optionData) {
+        if (!callbackAllowed.getAsBoolean()) return;
         if (optionData == OPTION_WAIT_MORE) {
             try {
                 onWaitMore.run();

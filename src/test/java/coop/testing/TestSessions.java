@@ -2,6 +2,7 @@ package coop.testing;
 
 import coop.session.CoopPlayerInfo;
 import coop.session.CoopSessionState;
+import coop.net.CoopMessages;
 
 import java.util.List;
 import java.util.NoSuchElementException;
@@ -50,6 +51,19 @@ public final class TestSessions {
         session.guestAcceptHandshake("session-a");
         session.recordSeedLock(SEED, "seed-a", "fingerprint-a");
         return session;
+    }
+
+    /** A fixture's genuine credential; negative lease tests use the raw wire factory. */
+    public static CoopMessages.Message sessionResumeRequest(CoopSessionState session, String sessionId,
+            long seq, long now, String playerId) {
+        return sessionResumeRequest(session, sessionId, seq, now, playerId, "");
+    }
+
+    public static CoopMessages.Message sessionResumeRequest(CoopSessionState session, String sessionId,
+            long seq, long now, String playerId, String passwordProof) {
+        var request = CoopMessages.sessionResumeRequest(sessionId, seq, now, playerId, passwordProof);
+        String lease = session.peerRegistry().peerSessionId(playerId);
+        return lease == null || lease.isBlank() ? request : CoopMessages.withResumePeerLease(request, lease);
     }
 
     /** Hands out {@code ids} in order, then repeats the last one for every further draw. */

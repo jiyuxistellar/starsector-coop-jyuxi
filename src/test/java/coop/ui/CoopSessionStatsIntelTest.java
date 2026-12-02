@@ -46,7 +46,7 @@ class CoopSessionStatsIntelTest {
 
     @Test
     void namedAndSortedAsTheSecondCoopEntry() {
-        assertEquals("Coop Stats", CoopSessionStatsIntel.NAME);
+        assertEquals("联机统计", CoopSessionStatsIntel.NAME);
         assertEquals(CoopSessionStatsIntel.NAME, intel.getName());
         assertEquals(CoopSessionStatsIntel.NAME, intel.getSortString());
         // Below CoopSessionIntel's TIER_0 so the diagnostics page stays on top.
@@ -156,7 +156,7 @@ class CoopSessionStatsIntelTest {
         stats.noteTogether(4_321.5f);
         CoopSessionStatsIntel.setSource(() -> stats);
 
-        assertEquals("Day 64.3, flown together 1h 12m", CoopSessionStatsIntel.listLine());
+        assertEquals("第 64.3 天，共同飞行 1小时12分", CoopSessionStatsIntel.listLine());
     }
 
     // ---- registration ----------------------------------------------------------------------------

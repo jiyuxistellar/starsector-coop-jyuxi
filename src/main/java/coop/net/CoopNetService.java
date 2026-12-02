@@ -1,5 +1,6 @@
 package coop.net;
 
+import coop.fleet.CoopPlayerFleetRelayCodec;
 import coop.util.CoopLog;
 
 import java.net.InetAddress;
@@ -30,18 +31,19 @@ import java.util.function.LongSupplier;
  *
  * <p><b>Peer table (Phase 20.5).</b> Per-peer state lives in {@link CoopPeerLink}; this class owns
  * the listening socket, the shared UDP channel, the session token, the local sender id, and the
- * counters. The table is sized by {@code coop.maxGuests}, which v1 clamps to 1 — the point of the
+ * counters. The table is sized by {@code coop.maxGuests}, which this four-player candidate supports up to 3 — the point of the
  * split is that {@link #send} is a <em>broadcast over a table</em> and {@link #sendTo} a unicast,
  * rather than both being "the peer". A guest's table is one slot holding the host.
  *
- * <p><b>UDP inbound filter (Phase 20.1), in order.</b> Every stage exists because the stage before it
- * is insufficient on a real network:
+ * <p><b>UDP inbound filter (Phase 20.1/27 groundwork), in order.</b> Every stage exists because the
+ * stage before it is insufficient on a real network:
  * <ol>
- *   <li><b>Pinned source address.</b> The peer's {@link InetAddress} is taken from the established TCP
- *       connection. Address alone is weak on loopback and behind a shared NAT, where every process
- *       looks like the same host.</li>
  *   <li><b>Envelope prefix parse.</b> {@link CoopMessages#parseDatagramHeader} reads token/sender/type
  *       and nothing more, so a crafted packet cannot make us do work proportional to its size.</li>
+ *   <li><b>Peer identity and pinned source address.</b> The short sender token must map uniquely to
+ *       the full player id learned over that peer's established TCP connection, and the source IP
+ *       must match that link's pinned address. This is necessary when multiple guests share one
+ *       public NAT address; source-IP-only lookup would misattribute packets to the first guest.</li>
  *   <li><b>Session token.</b> The datagram must carry this session's
  *       {@link CoopMessages#wireToken(String)}; with no expected token set (pre-handshake) everything
  *       is dropped. This is the bearer check that replaces "whatever spoke last is the peer".</li>
@@ -87,7 +89,7 @@ import java.util.function.LongSupplier;
  * both it and {@code PortUnreachableException} are counted as transient link events and the channel
  * stays open; a peer rebooting must not kill the socket loop.
  */
-public class CoopNetService {
+public class CoopNetService implements CoopMessageTransport {
     /**
      * TCP frame sanity cap. This is corruption protection, not a transport limit — TCP is a stream,
      * so any frame size survives the wire; a frame this large only ever means a corrupted length or a
@@ -113,7 +115,7 @@ public class CoopNetService {
      * backstop for a producer that grows a body without noticing, and the counter is how that shows
      * up as evidence rather than as a mirror that quietly stops moving.
      */
-    public static final int MAX_DATAGRAM_BYTES = 1200;
+    public static final int MAX_DATAGRAM_BYTES = CoopMessageTransport.MAX_DATAGRAM_BYTES;
     private static final long CONNECT_RETRY_DELAY_MILLIS = 500L;
     /**
      * Ceiling on the backoff between resolver calls for a host name that will not resolve. The JDK
@@ -280,11 +282,15 @@ public class CoopNetService {
      */
     static final int MAX_DISCARD_READS_PER_POLL = 64;
 
-    private final Queue<Inbound> inbound = new ConcurrentLinkedQueue<>();
+    private final CoopReconnectInbox<Inbound> inbound;
+    private coop.util.CoopNetworkDiagnostics networkDiagnostics;
+    /** Proven host-peer drops, stamped before the link is detached; consumed by the campaign pump. */
+    private final Queue<PeerDisconnectEvent> peerDisconnectEvents = new ConcurrentLinkedQueue<>();
+    private static final int MAX_PENDING_PEER_DISCONNECT_EVENTS = 64;
     // High-frequency state datagrams (UDP). Kept separate from the reliable TCP control queues.
     // Netty is deliberately avoided here: Starsector's script sandbox blocks Netty's reflection
     // (see CoopNetServiceSandboxCompatibilityTest), so coop networking uses java.nio throughout.
-    private final Queue<String> inboundDatagrams = new ConcurrentLinkedQueue<>();
+    private final CoopFairDatagramQueue inboundDatagrams = new CoopFairDatagramQueue();
     // One warning per message type per service lifetime; guarded by lifecycleLock (flush path).
     private final java.util.Set<CoopMessages.Type> largeFrameWarned =
             java.util.EnumSet.noneOf(CoopMessages.Type.class);
@@ -414,6 +420,7 @@ public class CoopNetService {
     private boolean guestConnectStopped;
     /** Frames ingested so far in the current campaign frame; see {@link #MAX_FRAMES_PER_POLL}. */
     private int framesThisPoll;
+    private final CoopPeerReadSchedule readSchedule = new CoopPeerReadSchedule();
     /**
      * Bytes read off TCP sockets so far in the current campaign frame; see
      * {@link #MAX_INBOUND_BYTES_PER_FRAME}.
@@ -431,10 +438,13 @@ public class CoopNetService {
 
     /** Test seam: a fake clock drives the keepalive and challenge timers without real waiting. */
     CoopNetService(LongSupplier clockMillis) {
-        this(clockMillis, CoopNetStartupConfig.maxGuestsFromSystemProperties());
+        this(clockMillis, 1);
     }
 
-    /** Test seam: an explicit peer capacity, for the routing tests Phase 27 will grow into. */
+    /** Explicit production capacity; the game entry point applies the supported startup policy. */
+    public CoopNetService(int peerCapacity){this(System::currentTimeMillis,peerCapacity);}
+
+    /** Test seam: an explicit peer capacity. */
     CoopNetService(LongSupplier clockMillis, int peerCapacity) {
         this.clockMillis = clockMillis == null ? System::currentTimeMillis : clockMillis;
         int capacity = Math.max(1, peerCapacity);
@@ -443,6 +453,7 @@ public class CoopNetService {
             table.add(new CoopPeerLink(slot, MAX_FRAME_BYTES));
         }
         this.peers = List.copyOf(table);
+        this.inbound = new CoopReconnectInbox<>(capacity);
     }
 
     /** How many peers this transport will hold at once; 1 in v1 (see {@code coop.maxGuests}). */
@@ -491,6 +502,7 @@ public class CoopNetService {
         synchronized (lifecycleLock) {
             framesThisPoll = 0;
             inboundBytesThisFrame = 0L;
+            readSchedule.beginFrame(peers.size());
         }
     }
 
@@ -552,21 +564,22 @@ public class CoopNetService {
      * a session exists there is nothing legitimate to receive, and accepting anything then is exactly
      * the hole the token closes.
      *
-     * <p><b>A non-null token also marks the attached peer proven</b> (see {@link CoopPeerLink#proven}).
-     * Every call site that passes one is an instant at which the peer on the current connection has
-     * just been accepted — the host's handshake accept, the guest's handshake result, and the resume
-     * on both roles — so this is the one seam where "the socket in the slot has authenticated" is
-     * known, and the abuse gates below read that flag instead of the service-wide token. Slot capacity
-     * is 1, so "the attached peer" is unambiguous; when Phase 27 raises it this needs the accepting
-     * peer's id passed in rather than marking the table.
+     * <p>For compatibility, a guest connection (one host peer) and a host with a single provisioned
+     * peer still mark their attached socket as proven here. On a multi-slot host, the token belongs to
+     * the shared campaign but proof belongs to an individual TCP connection, so this method deliberately
+     * does <em>not</em> prove every occupied slot. The host must call {@link #markPeerProven(String)}
+     * only after accepting that specific peer's handshake or resume. Otherwise one guest's successful
+     * handshake would let every other unverified socket bypass the handshake deadline and session-traffic
+     * write gate.
      */
     public void setExpectedSessionToken(String token) {
         synchronized (lifecycleLock) {
             boolean changed = !java.util.Objects.equals(expectedSessionToken, token);
             expectedSessionToken = token;
             long now = clockMillis.getAsLong();
+            boolean legacySinglePeerProof = role == CoopConnectionRole.GUEST || peers.size() == 1;
             for (CoopPeerLink peer : peers) {
-                if (token != null && peer.occupied()) {
+                if (token != null && legacySinglePeerProof && peer.channelLive()) {
                     peer.markProven();
                 }
                 // A fresh token means a fresh session: an address validated for the previous one proves
@@ -588,6 +601,29 @@ public class CoopNetService {
     }
 
     /**
+     * Marks only the authenticated peer's current socket as proven after that peer's handshake or
+     * reconnect-resume has been accepted. This is mandatory on multi-slot hosts, where the campaign
+     * datagram token is shared but TCP proof is per connection.
+     *
+     * @param playerId full identity learned from the TCP connection being accepted
+     * @return true only when a live, identity-bound peer slot was marked; false for unknown or detached
+     *         identities so stale session rows cannot authenticate a replacement socket
+     */
+    public boolean markPeerProven(String playerId) {
+        if (playerId == null || playerId.trim().isEmpty()) {
+            return false;
+        }
+        synchronized (lifecycleLock) {
+            CoopPeerLink peer = peerBySenderIdLocked(playerId.trim());
+            if (peer == null || !peer.channelLive()) {
+                return false;
+            }
+            peer.markProven();
+            return true;
+        }
+    }
+
+    /**
      * Channels attached over this service's life; see {@link #connectionGeneration}. A change between
      * two frames means the slot is held by a different socket than it was, whether or not the
      * transport ever reported a disconnect in between.
@@ -595,6 +631,99 @@ public class CoopNetService {
     public long connectionGeneration() {
         synchronized (lifecycleLock) {
             return connectionGeneration;
+        }
+    }
+
+    /** Authenticates only the socket which supplied a proof, never another same-ID connection. */
+    public boolean markPeerProven(long generation, String playerId) {
+        if (playerId == null || playerId.isBlank()) return false;
+        synchronized (lifecycleLock) {
+            CoopPeerLink peer = peerByConnectionLocked(generation, playerId);
+            if (peer == null || peer.peerAnnouncedLeave()) return false;
+            peer.markProven();
+            return true;
+        }
+    }
+
+    /** Proof is a property of this live socket, not of another slot with the same player ID. */
+    public boolean isPeerConnectionProven(long generation, String playerId) {
+        if (playerId == null || playerId.isBlank()) return false;
+        synchronized (lifecycleLock) {
+            CoopPeerLink peer = peerByConnectionLocked(generation, playerId);
+            return peer != null && peer.proven() && !peer.peerAnnouncedLeave();
+        }
+    }
+
+    /** Address of the exact proof-carrying socket; an unknown generation has no fallback. */
+    public InetAddress pinnedPeerAddress(long generation, String senderId) {
+        synchronized (lifecycleLock) {
+            CoopPeerLink peer = peerByConnectionLocked(generation, senderId);
+            return peer == null ? null : peer.pinnedPeerAddress();
+        }
+    }
+
+    /** Replies to the exact inbound socket, even while an older socket still claims its ID. */
+    public boolean sendToConnection(long generation, String senderId, CoopMessages.Message message) {
+        if (message == null) return false;
+        synchronized (lifecycleLock) {
+            CoopPeerLink peer = peerByConnectionLocked(generation, senderId);
+            if (peer == null) return false;
+            queueLocked(peer, message.withSenderId(localSenderId));
+            return true;
+        }
+    }
+
+    private CoopPeerLink peerByConnectionLocked(long generation, String senderId) {
+        if (generation <= 0L) return null;
+        for (CoopPeerLink peer : peers) {
+            if (peer.channelLive() && peer.attachGeneration() == generation
+                    && java.util.Objects.equals(senderId, peer.senderId())) return peer;
+        }
+        return null;
+    }
+
+    /** Whether a resume landed in a spare seat while the old named seat still exists. */
+    public boolean hasOtherPeerConnection(long generation, String senderId) {
+        if (senderId == null || senderId.isBlank()) return false;
+        synchronized (lifecycleLock) {
+            if (peerByConnectionLocked(generation, senderId) == null) return false;
+            for (CoopPeerLink peer : peers) {
+                if (peer.attachGeneration() != generation && senderId.equals(peer.senderId())) return true;
+            }
+            return false;
+        }
+    }
+
+    /**
+     * Retires duplicate old sockets after the pump verified session, password and nonblank peer
+     * lease. The candidate keeps its framer and deferred input. A leave remains terminal.
+     */
+    public boolean promoteResumeConnection(long generation, String senderId, String sessionId) {
+        if (senderId == null || senderId.isBlank() || sessionId == null || sessionId.isBlank()) return false;
+        synchronized (lifecycleLock) {
+            CoopPeerLink candidate = peerByConnectionLocked(generation, senderId);
+            if (role != CoopConnectionRole.HOST || candidate == null || candidate.peerAnnouncedLeave()
+                    || hasPendingSessionLeave(senderId, sessionId)) return false;
+            for (CoopPeerLink peer : peers) {
+                if (peer != candidate && senderId.equals(peer.senderId()) && peer.peerAnnouncedLeave()) return false;
+            }
+            for (CoopPeerLink peer : peers) {
+                if (peer == candidate || !senderId.equals(peer.senderId())) continue;
+                closeLinkLocked(peer);
+                candidate.inheritResumeDelivery(peer);
+                peer.reset();
+            }
+            enforceQueueCapLocked(candidate);
+            refreshConnectedLocked();
+            return candidate.channelLive();
+        }
+    }
+
+    /** The named connection's provenance; adding another guest does not change it. */
+    public long peerConnectionGeneration(String playerId) {
+        synchronized (lifecycleLock) {
+            CoopPeerLink peer = peerBySenderIdLocked(playerId);
+            return peer == null ? 0L : peer.attachGeneration();
         }
     }
 
@@ -733,6 +862,7 @@ public class CoopNetService {
             // to set the id on either side of this call. See connect() for the case that was broken.
             applyLocalSenderIdLocked(senderId);
             role = CoopConnectionRole.HOST;
+            startNetworkDiagnostics();
             try {
                 ServerSocketChannel channel = ServerSocketChannel.open();
                 channel.configureBlocking(false);
@@ -759,6 +889,7 @@ public class CoopNetService {
             shutdownLocked();
             applyLocalSenderIdLocked(senderId);
             role = CoopConnectionRole.GUEST;
+            startNetworkDiagnostics();
             connectHost = host;
             connectPort = port;
             nextConnectAttemptAtMillis = 0L;
@@ -770,6 +901,27 @@ public class CoopNetService {
             openUdpLocked(new InetSocketAddress(0),
                     resolveConnectAddressLocked(System.currentTimeMillis()));
             pollNetworkLocked();
+        }
+    }
+
+    record GuestTarget(String host, int port) {
+        String display() {
+            return host.contains(":") && !host.startsWith("[")
+                    ? "[" + host + "]:" + port : host + ":" + port;
+        }
+    }
+
+    GuestTarget guestTarget() {
+        synchronized (lifecycleLock) {
+            return role == CoopConnectionRole.GUEST && connectHost != null
+                    ? new GuestTarget(connectHost, connectPort) : null;
+        }
+    }
+
+    public boolean matchesSakuraGuestRoute(String launchedEndpoint) {
+        synchronized (lifecycleLock) {
+            return launchedEndpoint != null && role == CoopConnectionRole.GUEST && connectHost != null
+                    && coop.config.CoopSakuraGuestRoute.endpoint(connectHost, connectPort).equals(launchedEndpoint);
         }
     }
 
@@ -825,9 +977,21 @@ public class CoopNetService {
         synchronized (lifecycleLock) {
             CoopMessages.Message stamped = message.withSenderId(localSenderId);
             for (CoopPeerLink peer : peers) {
-                queueLocked(peer, stamped);
+                if (broadcastRecipientLocked(peer)) {
+                    queueLocked(peer, stamped);
+                }
             }
         }
+    }
+
+    private boolean broadcastRecipientLocked(CoopPeerLink peer) {
+        if (role == CoopConnectionRole.GUEST) {
+            return peer.slot() == 0;
+        }
+        // Keep known detached identities for reconnect replay, but never queue room traffic in
+        // empty future seats. Those queues have no socket that could drain them.
+        return role != CoopConnectionRole.HOST || peers.size() == 1
+                || peer.occupied() || peer.senderId() != null;
     }
 
     /**
@@ -856,6 +1020,29 @@ public class CoopNetService {
         send(message);
     }
 
+    /**
+     * Unicasts only to an already learned, live peer; unlike {@link #sendTo}, an unknown identity
+     * never falls back to broadcast. Used by host-to-peer relay paths, where a fallback could leak
+     * one player's private state or duplicate a message back to its origin.
+     */
+    public boolean isPeerConnected(String playerId) {
+        synchronized(lifecycleLock){var peer=peerBySenderIdLocked(playerId);return peer!=null && peer.channelLive();}
+    }
+
+    public boolean sendToPeerIfConnected(String recipientPlayerId, CoopMessages.Message message) {
+        if (recipientPlayerId == null || recipientPlayerId.isEmpty() || message == null) {
+            return false;
+        }
+        synchronized (lifecycleLock) {
+            CoopPeerLink target = peerBySenderIdLocked(recipientPlayerId);
+            if (target == null || !target.channelLive()) {
+                return false;
+            }
+            queueLocked(target, message.withSenderId(localSenderId));
+            return true;
+        }
+    }
+
     private void queueLocked(CoopPeerLink peer, CoopMessages.Message stamped) {
         if (!peer.backlogged(COALESCE_BACKLOG_MESSAGES)
                 || !peer.replaceQueued(stamped, coalesceKey(stamped))) {
@@ -869,7 +1056,7 @@ public class CoopNetService {
             CoopLog.warn(CoopNetService.class, "Coop TCP outbound queue for peer slot " + peer.slot()
                     + " is " + peer.outboundDepth() + " messages deep (warn threshold "
                     + QUEUE_DEPTH_WARN_MESSAGES
-                    + "); the peer's socket is not draining. Superseded snapshots coalesce and, past "
+                    + "); estimatedQueuedBytes="+peer.queuedEstimatedBytes()+" oldestQueuedMs="+peer.oldestQueuedAge(clockMillis.getAsLong())+" queuedTypes="+peer.queuedTypeCounts()+"; the peer's socket is not draining. Superseded snapshots coalesce and, past "
                     + QUEUE_HARD_CAP_MESSAGES + ", are dropped oldest-first.");
         }
         enforceQueueCapLocked(peer);
@@ -899,9 +1086,10 @@ public class CoopNetService {
             return;
         }
         CoopLog.warn(CoopNetService.class, "Coop TCP dropping peer slot " + peer.slot()
-                + ": its outbound queue reached " + peer.outboundDepth() + " undroppable messages (cap "
+                + ": queuedTypes="+peer.queuedTypeCounts()+" estimatedQueuedBytes="+peer.queuedEstimatedBytes()+" oldestQueuedMs="+peer.oldestQueuedAge(clockMillis.getAsLong())+"; its outbound queue reached " + peer.outboundDepth() + " undroppable messages (cap "
                 + QUEUE_DROP_LINK_MESSAGES + "). The socket has not drained for a long time; treating"
                 + " the peer as gone so the reconnect path can run.");
+        diagnosticEvent(peer, coop.util.CoopNetworkDiagnostics.Event.OUTBOUND_QUEUE_CAP, null);
         closeLinkLocked(peer);
         queueOverflowDrops += peer.discardOutbound("queue-cap");
     }
@@ -951,25 +1139,32 @@ public class CoopNetService {
     // are how the pump acknowledges, replays and finally writes them off. See
     // CoopMessages#isReliableOneShot.
 
-    /**
-     * The peer named by {@code senderId} has applied these envelope seqs, so stop owing them a
-     * resend. Routed like {@link #sendTo}: an unknown or null id means every peer, which with the v1
-     * capacity of 1 is the same link and, at higher capacities, is still safe — a seq the peer never
-     * sent is simply not in that peer's history.
-     */
+    /** Applies a local receipt to the named delivery ledger, or to an unambiguous legacy link. */
     public void acknowledgeReliable(String senderId, java.util.Collection<Long> seqs) {
-        if (seqs == null || seqs.isEmpty()) {
-            return;
-        }
+        if (seqs == null || seqs.isEmpty()) return;
         synchronized (lifecycleLock) {
-            CoopPeerLink target = peerBySenderIdLocked(senderId);
-            if (target != null) {
-                target.acknowledgeReliable(seqs);
-                return;
-            }
-            for (CoopPeerLink peer : peers) {
-                peer.acknowledgeReliable(seqs);
-            }
+            var target = reliableRecipientLocked(senderId);
+            if (target != null) target.acknowledgeReliable(seqs);
+        }
+    }
+
+    /** Receipts from the wire settle only the proven connection that produced them. */
+    void acknowledgeReliableFrom(long generation, String senderId, java.util.Collection<Long> seqs) {
+        if (senderId == null || seqs == null || seqs.isEmpty()) return;
+        synchronized (lifecycleLock) {
+            var target = latestProvenAttachmentLocked(senderId);
+            if (target != null && target.attachGeneration() == generation) target.acknowledgeReliable(seqs);
+        }
+    }
+
+    /** A missing recipient keeps the sender's retry outstanding. Receipt traffic is never broadcast. */
+    public boolean sendReliableAckTo(String recipient, CoopMessages.Message acknowledgement) {
+        if (recipient == null || recipient.isBlank() || acknowledgement == null) return false;
+        synchronized (lifecycleLock) {
+            var target = latestProvenAttachmentLocked(recipient);
+            if (target == null) return false;
+            queueLocked(target, acknowledgement.withSenderId(localSenderId));
+            return true;
         }
     }
 
@@ -983,16 +1178,15 @@ public class CoopNetService {
      */
     public java.util.Map<CoopMessages.Type, Integer> requeueUnackedReliable(String senderId) {
         synchronized (lifecycleLock) {
-            CoopPeerLink target = peerBySenderIdLocked(senderId);
-            if (target != null) {
-                return countByType(target.requeueUnackedForResend());
-            }
-            java.util.Map<CoopMessages.Type, Integer> counts = new java.util.LinkedHashMap<>();
-            for (CoopPeerLink peer : peers) {
-                mergeCounts(counts, peer.requeueUnackedForResend());
-            }
-            return counts;
+            var target = reliableRecipientLocked(senderId);
+            return target == null ? java.util.Map.of() : countByType(target.requeueUnackedForResend());
         }
+    }
+
+    private CoopPeerLink reliableRecipientLocked(String senderId) {
+        if (senderId == null || senderId.isBlank()) return peers.size() == 1 ? peers.get(0) : null;
+        var proven = latestProvenAttachmentLocked(senderId);
+        return proven == null ? peerBySenderIdLocked(senderId) : proven;
     }
 
     /**
@@ -1119,7 +1313,7 @@ public class CoopNetService {
     public boolean outboundIdle() {
         synchronized (lifecycleLock) {
             for (CoopPeerLink peer : peers) {
-                if (peer.outboundDepth() > 0 || peer.pendingWrite() != null) {
+                if (peer.outboundDepth() > 0 || peer.pendingWrite() != null || peer.rosterStream.busy()) {
                     return false;
                 }
             }
@@ -1137,6 +1331,9 @@ public class CoopNetService {
      * the arrears worse rather than the game smoother. Derived from {@link #outboundQueueDepth()} so
      * a test's fake service only has to override the one method.
      */
+    public record PeerPressure(int messages,long bytes,long oldestMillis,int datagrams,long datagramBytes,long oldestDatagramMillis){}
+    public PeerPressure peerPressure(String playerId){synchronized(lifecycleLock){var peer=peerBySenderIdLocked(playerId);if(peer==null&&role==CoopConnectionRole.GUEST&&!peers.isEmpty())peer=peers.get(0);if(peer==null)return new PeerPressure(0,0,0,0,0,0);var q=peer.outboundDatagrams();return new PeerPressure(peer.outboundDepth(),peer.queuedEstimatedBytes(),peer.oldestQueuedAge(clockMillis.getAsLong()),q.size(),q.bytes,q.oldestNs()/1_000_000);}}
+    public boolean outboundBacklogged(String playerId){return peerPressure(playerId).messages()>=COALESCE_BACKLOG_MESSAGES;}
     public boolean outboundBacklogged() {
         return outboundQueueDepth() >= COALESCE_BACKLOG_MESSAGES;
     }
@@ -1157,7 +1354,16 @@ public class CoopNetService {
      */
     static String coalesceKey(CoopMessages.Message message) {
         switch (message.type()) {
-            case TIME_SNAPSHOT, NPC_FLEET_SET, PLAYER_REP_SNAPSHOT, MISSION_POOL_SNAPSHOT, LINK_STATUS -> {
+            case COMBAT_ENTITY_ACK -> {try{var p=CoopMessages.payload(message);return "COMBAT_ENTITY_ACK|"+p.requiredString("battleId")+'|'+p.requiredString("entityId");}catch(RuntimeException ex){return null;}}
+            case COMBAT_ENTITY_REQUEST -> {try{var p=CoopMessages.payload(message);return "COMBAT_ENTITY_REQUEST|"+p.requiredString("battleId");}catch(RuntimeException ex){return null;}}
+            case BATTLE_STATUS -> {try{return "BATTLE_STATUS|"+CoopMessages.payload(message).requiredString("battleId");}catch(RuntimeException ex){return null;}}
+            case STATION_STATE -> {
+                try{String market=new org.json.JSONObject(message.payloadJson()).getString("market");return market.isBlank()||market.length()>256?null:"STATION_STATE|"+market;}
+                catch(org.json.JSONException|RuntimeException ex){return null;}
+            }
+            case HYPERSPACE_WEATHER, TIME_SNAPSHOT, NPC_FLEET_SET, PLAYER_REP_SNAPSHOT, NEX_DIPLOMACY_SNAPSHOT,
+                 NEX_OPERATION_INTEL_SNAPSHOT, NEX_GROUND_BATTLE_SNAPSHOT, NEX_COVERT_ACTION_SNAPSHOT,
+                 MISSION_POOL_SNAPSHOT, LINK_STATUS, COMBAT_VIDEO_FRAME -> {
                 return message.type().name();
             }
             case STATE_DATAGRAM -> {
@@ -1167,7 +1373,17 @@ public class CoopNetService {
                     // Red-team C2: the chunk belongs in the key. Without it, a backlogged TCP
                     // fallback superseded chunk 0..n-1 of a tick with chunk n and delivered a batch
                     // missing most of its fleets, which reads as fleets that simply stopped moving.
-                    return "STATE_DATAGRAM|" + header.type().name() + '|' + header.senderId()
+                    String streamSender = header.senderId();
+                    if (header.type() == CoopMessages.Type.PLAYER_FLEET_RELAY) {
+                        CoopMessages.Datagram datagram = CoopMessages.parseDatagram(
+                                CoopMessages.parseStateDatagram(message));
+                        if (datagram.sections().isEmpty()) {
+                            return null;
+                        }
+                        streamSender = CoopPlayerFleetRelayCodec.decode(
+                                datagram.sections().get(0).body()).playerId();
+                    }
+                    return "STATE_DATAGRAM|" + header.type().name() + '|' + streamSender
                             + '|' + header.chunk();
                 } catch (RuntimeException ex) {
                     return null;
@@ -1204,7 +1420,10 @@ public class CoopNetService {
                  // stopped existing (in which case the partner saw a drop and needs no help) or
                  // come back - and delivering "I left" over the socket they came back on would end
                  // the session they just resumed.
-                 SESSION_LEAVE -> true;
+                 SESSION_LEAVE, STATION_STATE, BATTLE_TRANSITION, BATTLE_ENTRY, ENCOUNTER_CONTINUATION, DELEGATED_BATTLE,
+                 // Tactical pilot intent and snapshots are scoped to the active battle/socket; neither is replayed after reconnect.
+                 COMBAT_INPUT, COMBAT_AUTHORITY_FRAME,
+                 FLEET_COMMAND_REQUEST, FLEET_COMMAND_RESULT, BATTLE_INVITE_REQUEST, BATTLE_INVITE_DECLINE, COMBAT_ENTITY_ACK, COMBAT_ENTITY_REQUEST, COMBAT_SYNC, DEPLOYMENT_POOL, COMBAT_PAUSE, COMBAT_VIDEO_CONTROL, COMBAT_VIDEO_FRAME -> true;
             default -> false;
         };
     }
@@ -1238,7 +1457,7 @@ public class CoopNetService {
      * socket is fresh the instant it attaches, so the rule lives here too.
      */
     static boolean allowedBeforeProof(CoopMessages.Type type) {
-        return isConnectionScopedControl(type)
+        return (type != CoopMessages.Type.BATTLE_ENTRY && isConnectionScopedControl(type))
                 || type == CoopMessages.Type.PING
                 || type == CoopMessages.Type.PONG;
     }
@@ -1249,15 +1468,20 @@ public class CoopNetService {
      * is already queued by the time the drains below run.
      */
     public void flushOutbound() {
-        synchronized (lifecycleLock) {
+        long diagnosticStarted=coop.util.CoopPerformanceDiagnostics.start();
+        try { synchronized (lifecycleLock) {
             pollNetworkLocked();
             for (CoopPeerLink peer : peers) {
                 flushOutboundLocked(peer);
                 maybeChallengeCandidateLocked(peer);
                 maybeQueueKeepaliveLocked(peer);
                 flushDatagramsLocked(peer);
+                var q=peer.outboundDatagrams();
+                if(peer.occupied()||q.peakBytes>0||peer.diagnosticUdpZero>0||peer.diagnosticUdpErrors>0)coop.util.CoopPerformanceDiagnostics.udp(peer.slot(),q.bytes,q.peakBytes,q.oldestNs(),peer.diagnosticUdpSent,peer.diagnosticUdpZero,peer.diagnosticUdpErrors);
+                diagnosticQueue(peer);
+                q.sampled();peer.diagnosticUdpSent=peer.diagnosticUdpZero=peer.diagnosticUdpErrors=0;
             }
-        }
+        }} finally {coop.util.CoopPerformanceDiagnostics.elapsed(coop.util.CoopPerformanceDiagnostics.Stage.NET_FLUSH,diagnosticStarted);}
     }
 
     /**
@@ -1281,7 +1505,123 @@ public class CoopNetService {
      * the short version is that "which socket said this" is not recoverable from the order messages
      * come out of the queue, because one poll can close a link and accept its replacement.
      */
-    public record Inbound(CoopMessages.Message message, long connectionGeneration) {
+    // These scalar receipts live only as long as accepted, unconsumed terminal messages. They are
+    // not a new inbound-memory limit. Counts retain duplicate leaves until each original is consumed.
+    private record LeaveMember(String sender, String session) {}
+    private record LeaveReceipt(LeaveMember member, long generation) {}
+    private final java.util.Map<LeaveReceipt, Integer> pendingSessionLeaveReceipts = new java.util.HashMap<>();
+    private final java.util.Map<LeaveReceipt, Integer> unprovenSessionLeaveReceipts = new java.util.HashMap<>();
+    private final java.util.Map<LeaveMember, Integer> pendingSessionLeaveMembers = new java.util.HashMap<>();
+
+    private void retainProvenSessionLeave(CoopMessages.Message message, long generation) {
+        LeaveMember member = new LeaveMember(message.senderId(), message.sessionId() == null ? "" : message.sessionId());
+        pendingSessionLeaveReceipts.merge(new LeaveReceipt(member, generation), 1, Integer::sum);
+        pendingSessionLeaveMembers.merge(member, 1, Integer::sum);
+    }
+
+    /** A previously proven member's terminal message must reach the pump before another proof for
+     * that membership. The receipt survives socket replacement and transport-to-deferred transfer. */
+    public boolean hasPendingSessionLeave(String sender, String session) {
+        synchronized (lifecycleLock) {
+            return pendingSessionLeaveMembers.containsKey(new LeaveMember(sender, session == null ? "" : session))
+                    || pendingSessionLeaveMembers.containsKey(new LeaveMember(sender, ""));
+        }
+    }
+
+    /** Proof belongs to this terminal message even if later replacement sockets also disconnect. */
+    public boolean sessionLeaveWasProven(CoopMessages.Message message, long generation) {
+        synchronized (lifecycleLock) {
+            return pendingSessionLeaveReceipts.containsKey(new LeaveReceipt(
+                    new LeaveMember(message.senderId(), message.sessionId() == null ? "" : message.sessionId()), generation));
+        }
+    }
+
+    /** Transport-delivered leaves preserve the proof state of the socket when they were framed. */
+    public boolean sessionLeaveWasUnproven(CoopMessages.Message message, long generation) {
+        synchronized (lifecycleLock) {
+            return unprovenSessionLeaveReceipts.containsKey(new LeaveReceipt(
+                    new LeaveMember(message.senderId(), message.sessionId() == null ? "" : message.sessionId()), generation));
+        }
+    }
+
+    /** Acknowledge the exact consumed message's provenance; another generation cannot clear it. */
+    public void consumedSessionLeave(CoopMessages.Message message, long generation) {
+        synchronized (lifecycleLock) {
+            LeaveMember member = new LeaveMember(message.senderId(), message.sessionId() == null ? "" : message.sessionId());
+            LeaveReceipt receipt = new LeaveReceipt(member, generation);
+            Integer unproven = unprovenSessionLeaveReceipts.get(receipt);
+            if (unproven != null) {
+                if (unproven == 1) unprovenSessionLeaveReceipts.remove(receipt);
+                else unprovenSessionLeaveReceipts.put(receipt, unproven - 1);
+                return;
+            }
+            Integer count = pendingSessionLeaveReceipts.get(receipt);
+            if (count == null) return;
+            if (count == 1) pendingSessionLeaveReceipts.remove(receipt);
+            else pendingSessionLeaveReceipts.put(receipt, count - 1);
+            int total = pendingSessionLeaveMembers.get(member);
+            if (total == 1) pendingSessionLeaveMembers.remove(member);
+            else pendingSessionLeaveMembers.put(member, total - 1);
+        }
+    }
+
+    /** Per-receipt connection proof; null is reserved for the original two-argument API. */
+    public record Inbound(CoopMessages.Message message, long connectionGeneration, Boolean connectionProvenAtRead) {
+        public Inbound(CoopMessages.Message message, long connectionGeneration) {
+            this(message, connectionGeneration, null);
+        }
+        // Proof metadata follows this receipt but does not change its existing message identity.
+        @Override public final boolean equals(Object value) {
+            return value instanceof Inbound other && connectionGeneration == other.connectionGeneration
+                    && java.util.Objects.equals(message, other.message);
+        }
+        @Override public final int hashCode() {
+            return 31 * java.util.Objects.hashCode(message) + Long.hashCode(connectionGeneration);
+        }
+        @Override public final String toString() {
+            return "Inbound[message=" + message + ", connectionGeneration=" + connectionGeneration + "]";
+        }
+    }
+
+    /** A previously authenticated host-side peer link was closed by the transport. */
+    public record PeerDisconnectEvent(String playerId, long attachGeneration, long disconnectedAtMillis) {
+        public PeerDisconnectEvent {
+            playerId = playerId == null ? "" : playerId.trim();
+        }
+    }
+
+    /**
+     * Drains bounded, per-peer drop edges. This is distinct from {@link #isConnected()}, which is an
+     * aggregate compatibility API and cannot detect one peer leaving while another stays connected.
+     */
+    public List<PeerDisconnectEvent> drainPeerDisconnectEvents() {
+        synchronized (lifecycleLock) {
+            List<PeerDisconnectEvent> drained = new ArrayList<>();
+            PeerDisconnectEvent event;
+            while (drained.size() < MAX_PENDING_PEER_DISCONNECT_EVENTS
+                    && (event = peerDisconnectEvents.poll()) != null) {
+                drained.add(event);
+            }
+            return java.util.Collections.unmodifiableList(drained);
+        }
+    }
+
+    /** A queued drop for an older attachment must not disconnect its authenticated replacement. */
+    boolean hasLaterProvenAttachment(PeerDisconnectEvent event) {
+        synchronized (lifecycleLock) {
+            var latest = latestProvenAttachmentLocked(event.playerId());
+            return latest != null && latest.attachGeneration() > event.attachGeneration();
+        }
+    }
+
+    private CoopPeerLink latestProvenAttachmentLocked(String playerId) {
+        CoopPeerLink latest = null;
+        for (var peer : peers) {
+            if (playerId.equals(peer.senderId()) && peer.channelLive() && peer.proven()
+                    && !peer.peerAnnouncedLeave()
+                    && (latest == null || peer.attachGeneration() > latest.attachGeneration())) latest = peer;
+        }
+        return latest;
     }
 
     /**
@@ -1299,6 +1639,56 @@ public class CoopNetService {
         }
     }
 
+    /** Extract only connection-resume controls, without walking or discarding campaign traffic.
+     * The caller charges each returned entry against its existing frame dispatch budget. */
+    public Inbound pollReconnectControlInboundEntry() {
+        synchronized (lifecycleLock) {
+            // Extraction must not attach/replace sockets after the pump's drop-edge check.
+            // Existing flush/poll calls advance IO with their unchanged shared frame budgets.
+            return inbound.pollControl(slot -> !peers.get(slot).peerAnnouncedLeave());
+        }
+    }
+
+    /** True only for the exact live socket which framed this control, including its bound sender. */
+    public boolean isCurrentInboundConnection(long generation, String sender) {
+        synchronized (lifecycleLock) {
+            if (sender == null || sender.isEmpty()) return false;
+            for (CoopPeerLink peer : peers) {
+                if (peer.channelLive() && !peer.peerAnnouncedLeave() && peer.attachGeneration() == generation
+                        && sender.equals(peer.senderId())) return true;
+            }
+            return false;
+        }
+    }
+
+    private void startNetworkDiagnostics() {
+        if (!coop.util.CoopPerformanceDiagnostics.enabled()) { networkDiagnostics = null; return; }
+        networkDiagnostics = new coop.util.CoopNetworkDiagnostics(role.name(), peers.size());
+        coop.util.CoopPerformanceDiagnostics.network(networkDiagnostics);
+    }
+    private void diagnosticQueue(CoopPeerLink peer) {
+        if (networkDiagnostics == null) return;
+        networkDiagnostics.queue(peer.slot(), peer.attachGeneration(), peer.channelLive(), peer.proven(),
+                inbound.size(), inbound.controlSize(peer.slot()), peer.outboundDepth(), peer.queuedEstimatedBytes());
+    }
+    private void diagnosticEvent(CoopPeerLink peer, coop.util.CoopNetworkDiagnostics.Event event, Throwable error) {
+        if (networkDiagnostics == null) return;
+        diagnosticQueue(peer);
+        networkDiagnostics.event(peer.slot(), peer.attachGeneration(), event,
+                coop.util.CoopNetworkDiagnostics.failure(error));
+    }
+    void diagnosticReconnect(String sender, coop.util.CoopNetworkDiagnostics.Event event) {
+        synchronized (lifecycleLock) {
+            CoopPeerLink peer = role == CoopConnectionRole.GUEST ? peers.get(0) : peerBySenderIdLocked(sender);
+            if (peer != null) diagnosticEvent(peer, event, null);
+        }
+    }
+    void diagnosticDeferred(long count) {
+        synchronized (lifecycleLock) {
+            if (networkDiagnostics != null) networkDiagnostics.deferred(count);
+        }
+    }
+
     /** Queues a best-effort UDP datagram for every peer (high-frequency state). */
     public void sendDatagram(String payload) {
         if (payload == null) {
@@ -1306,7 +1696,9 @@ public class CoopNetService {
         }
         synchronized (lifecycleLock) {
             for (CoopPeerLink peer : peers) {
-                peer.enqueueDatagram(payload);
+                if (broadcastRecipientLocked(peer)) {
+                    peer.enqueueDatagram(payload);
+                }
             }
         }
     }
@@ -1326,8 +1718,29 @@ public class CoopNetService {
         sendDatagram(payload);
     }
 
+    /**
+     * Queues a datagram to one named live peer without the broadcast fallback in
+     * {@link #sendDatagramTo(String, String)}. A relay caller must never turn a stale peer id into a
+     * broadcast to every other client.
+     */
+    public boolean sendDatagramToPeerIfConnected(String recipientPlayerId, String payload) {
+        if (recipientPlayerId == null || recipientPlayerId.isEmpty() || payload == null) {
+            return false;
+        }
+        synchronized (lifecycleLock) {
+            CoopPeerLink target = peerBySenderIdLocked(recipientPlayerId);
+            if (target == null || !target.channelLive()) {
+                return false;
+            }
+            target.enqueueDatagram(payload);
+            return true;
+        }
+    }
+
     /** Returns the next received UDP datagram payload, or null. Drains first, polls dry — see
      * {@link #pollInbound()} for why that preserves what a frame ingests. */
+    public long inboundDatagramOverflows(){return inboundDatagrams.overflows();}
+    public long inboundDatagramOldestMillis(){return inboundDatagrams.oldestMillis();}
     public String pollDatagram() {
         synchronized (lifecycleLock) {
             String queued = inboundDatagrams.poll();
@@ -1362,11 +1775,113 @@ public class CoopNetService {
                 }
                 CoopLog.info(CoopNetService.class, "Coop TCP dropping the active connection as " + role
                         + ": " + (reason == null || reason.isEmpty() ? "no reason given" : reason));
+                diagnosticEvent(peer, coop.util.CoopNetworkDiagnostics.Event.EXPLICIT_DROP, null);
                 closeLinkLocked(peer);
                 dropped = true;
             }
             return dropped;
         }
+    }
+
+    @Override
+    public boolean hasPeerTcpActivitySince(String playerId, long cutoffMillis) {
+        if (playerId == null || playerId.isEmpty()) return false;
+        synchronized (lifecycleLock) {
+            var peer = peerBySenderIdLocked(playerId);
+            return peer != null && peer.channelLive() && peer.proven()
+                    && peer.lastInboundFrameAtMillis() >= cutoffMillis;
+        }
+    }
+
+    record PeerActivity(String playerId, long generation, long lastTcp, long lastUdp) {}
+
+    List<PeerActivity> provenPeerActivity() {
+        synchronized (lifecycleLock) {
+            List<PeerActivity> activity = new ArrayList<>();
+            for (CoopPeerLink peer : peers) {
+                if (peer.channelLive() && peer.proven() && peer.senderId() != null) {
+                    activity.add(new PeerActivity(peer.senderId(), peer.attachGeneration(),
+                            peer.lastInboundFrameAtMillis(), Math.max(peer.attachedAtMillis(), peer.lastInboundDatagramAtMillis())));
+                }
+            }
+            return activity;
+        }
+    }
+
+    /** Keep the detached peer's reliable queue and let the ordinary per-player grace edge run. */
+    boolean dropSilentPeer(PeerActivity observed, String reason) {
+        synchronized (lifecycleLock) {
+            var peer = peerByConnectionLocked(observed.generation(), observed.playerId());
+            if (peer == null || !peer.channelLive() || !peer.proven()
+                    || peer.lastInboundFrameAtMillis() != observed.lastTcp()) return false;
+            CoopLog.info(CoopNetService.class, "Coop TCP dropping silent guest " + observed.playerId() + ": " + reason);
+            diagnosticEvent(peer, coop.util.CoopNetworkDiagnostics.Event.EXPLICIT_DROP, null);
+            closeLinkLocked(peer);
+            return true;
+        }
+    }
+
+    /**
+     * Permanently removes one named peer connection after that player leaves the session.
+     *
+     * <p>Unlike {@link #dropActiveConnection(String)}, this method is strictly unicast and never
+     * falls back to closing every connection. It also forgets the peer slot after closing it: a clean
+     * {@code SESSION_LEAVE} is terminal for that membership, so its queued events, identity binding,
+     * UDP path validation and reliable-delivery history must not be replayed to a different player
+     * who later occupies the slot. Transient disconnects must continue using {@code closeLinkLocked}
+     * through the ordinary supervision path so reconnect can retain the slot.
+     *
+     * @param playerId authenticated sender ID for the peer being removed
+     * @param reason human-readable reason included in the log
+     * @return true when the named peer had an active socket and was removed
+     */
+    public boolean removePeerConnection(String playerId, String reason) {
+        if (playerId == null || playerId.trim().isEmpty()) {
+            return false;
+        }
+        synchronized (lifecycleLock) {
+            CoopPeerLink target = peerBySenderIdLocked(playerId.trim());
+            if (target == null) {
+                return false;
+            }
+            return removePeerConnectionLocked(target, reason);
+        }
+    }
+
+    /** Rejects only this proof attempt; a stale generation cannot remove its replacement. */
+    public boolean removePeerConnection(long generation, String playerId, String reason) {
+        synchronized (lifecycleLock) {
+            CoopPeerLink target = peerByConnectionLocked(generation, playerId);
+            return target != null && removePeerConnectionLocked(target, reason);
+        }
+    }
+
+    private boolean removePeerConnectionLocked(CoopPeerLink target, String reason) {
+        String playerId = target.senderId();
+        String detail = reason == null || reason.trim().isEmpty() ? "peer left" : reason.trim();
+        CoopLog.info(CoopNetService.class, "Coop TCP removing peer " + playerId
+                + " on slot " + target.slot() + ": " + detail);
+        // The socket may already have reached EOF after its final SESSION_LEAVE frame was read.
+        // In that case the transport slot is detached but still remembers senderId, and it still
+        // has to be forgotten here. Avoid closeLinkLocked: that path deliberately preserves a
+        // reconnect candidate's address, while a terminal leave is not entitled to reconnect grace.
+        java.nio.channels.SocketChannel channel = target.channel();
+        if (channel != null) {
+            diagnosticEvent(target, coop.util.CoopNetworkDiagnostics.Event.PEER_LEFT, null);
+            inbound.connection(target.slot(), 0L);
+            target.detach();
+            closeChannel(channel);
+        }
+        int queued = target.discardOutbound("peer-left");
+        java.util.List<CoopMessages.Message> unacked = target.drainUnacked("peer-left");
+        target.reset();
+        refreshConnectedLocked();
+        int unackedCount = unacked.size();
+        if (queued > 0 || unackedCount > 0) {
+            CoopLog.warn(CoopNetService.class, "Coop discarded " + queued + " queued and "
+                    + unackedCount + " unacknowledged message(s) for departed peer " + playerId);
+        }
+        return true;
     }
 
     /**
@@ -1599,13 +2114,15 @@ public class CoopNetService {
         expireNetFaultLocked(clockMillis.getAsLong());
         try {
             acceptHostConnectionLocked();
+            if(worldSetupSockets!=null)worldSetupSockets.poll();
             progressGuestConnectionLocked();
         } catch (Exception ex) {
             CoopLog.warn(CoopNetService.class, "Coop TCP polling failed", ex);
             closeChannel(pendingConnectChannel);
             pendingConnectChannel = null;
         }
-        for (CoopPeerLink peer : peers) {
+        for (int offset=0; offset<peers.size(); offset++) {
+            CoopPeerLink peer=peers.get(readSchedule.slot(offset,peers.size()));
             readAvailableLocked(peer);
             enforceHandshakeDeadlineLocked(peer);
         }
@@ -1633,6 +2150,7 @@ public class CoopNetService {
             return;
         }
         handshakeDeadlineDrops++;
+        diagnosticEvent(peer, coop.util.CoopNetworkDiagnostics.Event.HANDSHAKE_DEADLINE, null);
         CoopLog.warn(CoopNetService.class, "Coop TCP dropping peer slot " + peer.slot()
                 + ": it has held the slot for " + (now - peer.attachedAtMillis())
                 + " ms without a session (deadline " + HANDSHAKE_DEADLINE_MILLIS + " ms)");
@@ -1663,7 +2181,8 @@ public class CoopNetService {
             udpChannel = channel;
             long now = clockMillis.getAsLong();
             for (CoopPeerLink peer : peers) {
-                peer.setValidatedUdpAddress(remoteAddress);
+                peer.setValidatedUdpAddress(role == CoopConnectionRole.GUEST && peer.slot() != 0
+                        ? null : remoteAddress);
                 peer.noteDatagramSent(now);
             }
             CoopLog.info(CoopNetService.class, "Coop UDP datagram channel bound to " + bindAddress);
@@ -1737,17 +2256,12 @@ public class CoopNetService {
      * happens before all three stages pass.
      */
     private void acceptDatagramLocked(SocketAddress source, String payload) {
-        CoopPeerLink peer = peerForSourceLocked(source);
-        if (peer == null) {
-            droppedForeignSource++;
-            CoopPeerLink first = peers.get(0);
-            if (first.shouldWarnForeignSource()) {
-                CoopLog.warn(CoopNetService.class, "Coop UDP ignoring datagram from non-peer source "
-                        + source + " (no peer link is pinned to it)");
-            }
-            return;
-        }
-
+        // Parse the bounded envelope prefix before choosing a peer. On the Internet, several guests
+        // can share one public NAT address, so source-IP-only lookup is ambiguous; the sender token
+        // binds this datagram to the player identity learned over that peer's TCP connection. The
+        // selected link still has to accept the source address, and the session-token check below is
+        // still mandatory. Unknown/ambiguous sender tokens fail closed instead of being assigned to
+        // whichever peer happens to be first in the table.
         CoopMessages.DatagramHeader header;
         try {
             header = CoopMessages.parseDatagramHeader(payload);
@@ -1757,6 +2271,18 @@ public class CoopNetService {
                 malformedDatagramWarned = true;
                 CoopLog.warn(CoopNetService.class,
                         "Coop UDP dropping datagram with an unreadable envelope from " + source, ex);
+            }
+            return;
+        }
+
+        CoopPeerLink peer = peerForSourceLocked(source, header.senderId());
+        if (peer == null) {
+            droppedForeignSource++;
+            CoopPeerLink first = peers.get(0);
+            if (first.shouldWarnForeignSource()) {
+                CoopLog.warn(CoopNetService.class, "Coop UDP ignoring datagram from "
+                        + source + " (no unique TCP peer matches sender token "
+                        + header.senderId() + " and source address)");
             }
             return;
         }
@@ -1804,23 +2330,51 @@ public class CoopNetService {
     }
 
     /**
-     * The link a datagram belongs to: the one pinned to its source address, or failing that an
-     * unpinned link (no TCP connection yet, where the session token is the only proof available).
+     * Resolves a UDP datagram to the TCP-associated peer named by its wire sender token.
+     *
+     * <p>The previous source-only lookup was safe only while the peer table had one slot. With
+     * multiple guests behind the same router, all their UDP packets have the same public IP; walking
+     * the table then assigned every packet to the first peer with that IP. The token is the short
+     * form of the player ID already learned from that slot's TCP messages, so it gives us an
+     * unambiguous peer key while {@link CoopPeerLink#acceptsSource(SocketAddress)} still enforces the
+     * address pin. A missing, unknown, or colliding token is deliberately dropped when more than one
+     * peer slot exists: datagrams are state snapshots and losing one is safer than mutating the wrong
+     * player's mirror. The single-slot compatibility path retains the established v1 behavior, since
+     * older transport-level tests and pre-lobby traffic have no TCP-learned sender identity to match.
      */
-    private CoopPeerLink peerForSourceLocked(SocketAddress source) {
-        CoopPeerLink unpinned = null;
+    private CoopPeerLink peerForSourceLocked(SocketAddress source, String senderToken) {
+        if (peers.size() == 1) {
+            // Preserve the shipped single-guest contract while this multi-peer path is being brought
+            // online. The established session-token check still runs after the address check. In an
+            // N-peer table, never use this fallback: a shared NAT address would make attribution
+            // ambiguous and can cross-apply one guest's state to another.
+            CoopPeerLink only = peers.get(0);
+            return only.acceptsSource(source) ? only : null;
+        }
+        if (senderToken == null || senderToken.isEmpty()) {
+            return null;
+        }
+        CoopPeerLink match = null;
         for (CoopPeerLink peer : peers) {
-            if (peer.pinnedPeerAddress() == null) {
-                if (unpinned == null) {
-                    unpinned = peer;
-                }
+            String playerId = peer.senderId();
+            if (playerId == null || playerId.isEmpty()
+                    || !CoopMessages.wireToken(playerId).equals(senderToken)) {
                 continue;
             }
-            if (peer.acceptsSource(source)) {
-                return peer;
+            // A truncated-token collision must not silently choose one player.
+            if (match != null) {
+                return null;
             }
+            match = peer;
         }
-        return unpinned;
+        return match != null && match.acceptsSource(source) ? match : null;
+    }
+
+    /** Narrow test seam for the multi-peer/NAT demultiplexer. */
+    CoopPeerLink peerForDatagramForTest(SocketAddress source, String senderToken) {
+        synchronized (lifecycleLock) {
+            return peerForSourceLocked(source, senderToken);
+        }
     }
 
     /**
@@ -1972,7 +2526,8 @@ public class CoopNetService {
         }
 
         String payload;
-        while ((payload = peer.outboundDatagrams().poll()) != null) {
+        int burst=0;
+        while (burst++<64 && (payload = peer.outboundDatagrams().poll()) != null) {
             byte[] bytes = payload.getBytes(StandardCharsets.UTF_8);
             if (bytes.length > MAX_DATAGRAM_BYTES) {
                 oversizedDatagrams++;
@@ -2005,9 +2560,11 @@ public class CoopNetService {
             return;
         }
         try {
-            channel.send(ByteBuffer.wrap(bytes), remote);
+            int diagnosticWritten=channel.send(ByteBuffer.wrap(bytes), remote);
+            if(diagnosticWritten==0)peer.diagnosticUdpZero++;else peer.diagnosticUdpSent++;
             peer.noteDatagramSent(clockMillis.getAsLong());
         } catch (Exception ex) {
+            peer.diagnosticUdpErrors++;
             if (isTransientLinkException(ex)) {
                 noteTransientLinkEventLocked("send", ex);
                 return;
@@ -2020,6 +2577,27 @@ public class CoopNetService {
 
     // ---- TCP accept / connect ----------------------------------------------------------------------
 
+    private coop.newgame.CoopWorldSetupExchange worldSetupExchange;
+    private CoopWorldSetupSockets worldSetupSockets;
+    public void setWorldSetupExchange(coop.newgame.CoopWorldSetupExchange exchange) {
+        synchronized(lifecycleLock){
+            if(worldSetupSockets!=null)worldSetupSockets.close();worldSetupSockets=null;
+            worldSetupExchange=exchange;
+        }
+    }
+    private void acceptPreparedGameConnection(SocketChannel channel,byte[] prefix) {
+        try{
+            handleAcceptedConnectionLocked(channel);
+            for(var peer:peers)if(peer.channel()==channel){
+                var buffer=ByteBuffer.wrap(prefix);
+                consumeInboundBytesLocked(peer,buffer,frame->handleFrame(peer,frame),()->noteOversizedFrameLocked(peer));
+                if(buffer.hasRemaining()) {
+                    peer.deferInbound(buffer);
+                }
+                return;
+            }
+        }catch(Exception e){closeChannel(channel);}
+    }
     private void acceptHostConnectionLocked() throws Exception {
         if (role != CoopConnectionRole.HOST || serverChannel == null) {
             return;
@@ -2029,7 +2607,10 @@ public class CoopNetService {
         // flood to wait than this method is, and the pump polls twice a frame.
         SocketChannel accepted = serverChannel.accept();
         if (accepted != null) {
-            handleAcceptedConnectionLocked(accepted);
+            if(worldSetupExchange!=null){
+                if(worldSetupSockets==null)worldSetupSockets=new CoopWorldSetupSockets(worldSetupExchange::respond,this::acceptPreparedGameConnection,clockMillis);
+                worldSetupSockets.accept(accepted);
+            }else handleAcceptedConnectionLocked(accepted);
         }
     }
 
@@ -2348,7 +2929,8 @@ public class CoopNetService {
     }
 
     private void progressGuestConnectionLocked() throws Exception {
-        if (role != CoopConnectionRole.GUEST || guestConnectStopped || freeSlotLocked() == null) {
+        if (role != CoopConnectionRole.GUEST || guestConnectStopped || connected
+                || freeSlotLocked() == null) {
             return;
         }
 
@@ -2448,7 +3030,7 @@ public class CoopNetService {
         // rather than leaving the state stream mute for the rest of the session.
         if (role == CoopConnectionRole.GUEST && udpChannel != null) {
             for (CoopPeerLink peer : peers) {
-                if (peer.validatedUdpAddress() == null) {
+                if (peer.slot() == 0 && peer.validatedUdpAddress() == null) {
                     peer.setValidatedUdpAddress(candidate);
                 }
             }
@@ -2488,11 +3070,13 @@ public class CoopNetService {
         // reports. Incrementing afterwards would have made every stamp one behind the value the pump
         // sees for the same socket, which is a provenance check that never matches.
         connectionGeneration++;
+        inbound.connection(peer.slot(), connectionGeneration);
         peer.attach(channel, pinned, clockMillis.getAsLong(), role == CoopConnectionRole.HOST,
                 connectionGeneration, grantsHeldForResumeLocked());
         // A fresh connection earns the fast retry back: only the connection that was rejected is slow.
         connectRetryDelayMillis = CONNECT_RETRY_DELAY_MILLIS;
         refreshConnectedLocked();
+        diagnosticEvent(peer, coop.util.CoopNetworkDiagnostics.Event.ATTACH, null);
         CoopLog.info(CoopNetService.class, "Coop TCP channel active as " + role
                 + " on peer slot " + peer.slot()
                 + (pinned == null ? "" : " (UDP pinned to " + pinned.getHostAddress() + ")"));
@@ -2520,7 +3104,7 @@ public class CoopNetService {
 
     private void readAvailableLocked(CoopPeerLink peer) {
         SocketChannel channel = peer.channel();
-        if (channel == null || !channel.isOpen() || !channel.isConnected()) {
+        if (!usableTcpChannel(channel)) {
             return;
         }
 
@@ -2536,15 +3120,10 @@ public class CoopNetService {
 
         try {
             // Bytes a previous poll could not frame within its ceiling come first, in stream order.
-            ByteBuffer deferred = peer.deferredInbound();
-            if (deferred != null) {
-                boolean drained = consumeInboundBytesLocked(peer, deferred, frameSink, oversized);
-                peer.deferInbound(drained ? null : deferred);
-                if (!drained || peer.channel() == null) {
-                    return;
-                }
+            if (!drainDeferredInboundLocked(peer, frameSink, oversized)) {
+                return;
             }
-            if (framesThisPoll >= MAX_FRAMES_PER_POLL || inboundBytesThisFrame >= MAX_INBOUND_BYTES_PER_FRAME) {
+            if (inboundReadBudgetSpent()) {
                 return;
             }
 
@@ -2568,13 +3147,8 @@ public class CoopNetService {
                     return;
                 }
                 readBuffer.clear();
-                if (framesThisPoll >= MAX_FRAMES_PER_POLL) {
-                    // The rest waits in the kernel buffer; a flood cannot make one frame unbounded.
-                    return;
-                }
-                if (inboundBytesThisFrame >= MAX_INBOUND_BYTES_PER_FRAME) {
-                    // Same rule for a stream that produces no frames at all (net-fix-3): a sender
-                    // that never writes a newline must still run out of budget.
+                if (inboundReadBudgetSpent()) {
+                    // Unread bytes wait in the kernel, including streams with no newline.
                     return;
                 }
                 read = channel.read(readBuffer);
@@ -2583,26 +3157,55 @@ public class CoopNetService {
                 }
             }
 
-            if (read < 0) {
-                closeLinkLocked(peer);
-            }
+            finishInboundReadLocked(peer, read);
         } catch (Exception ex) {
-            // 0.1.2: a partner that quit cleanly writes SESSION_LEAVE and then lets its process close
-            // the socket, which lands here as "Connection reset" in the same second. That reset is the
-            // announced end of the link, not a fault, and the WARN with a stack trace it used to print
-            // is what a player pastes into a bug report as "the crash". One info line, then the same
-            // close as before. A socket that dies without a leave keeps the WARN and the exception:
-            // there the stack trace is the only evidence of why the link went away.
-            if (peer.peerAnnouncedLeave()) {
-                String reason = ex.getMessage();
-                CoopLog.info(CoopNetService.class, "Coop TCP link closed by the partner after it left ("
-                        + (reason == null || reason.isEmpty() ? ex.getClass().getSimpleName() : reason)
-                        + ") on peer slot " + peer.slot());
-            } else {
-                CoopLog.warn(CoopNetService.class, "Coop TCP polling failed", ex);
-            }
-            closeLinkLocked(peer);
+            handleInboundReadFailureLocked(peer, ex);
         }
+    }
+
+
+    private static boolean usableTcpChannel(SocketChannel channel) {
+        return channel != null && channel.isOpen() && channel.isConnected();
+    }
+
+    private boolean inboundReadBudgetSpent() {
+        return framesThisPoll >= MAX_FRAMES_PER_POLL
+                || inboundBytesThisFrame >= MAX_INBOUND_BYTES_PER_FRAME;
+    }
+
+    private boolean drainDeferredInboundLocked(CoopPeerLink peer,
+            java.util.function.Consumer<String> frameSink, Runnable oversized) {
+        ByteBuffer deferred = peer.deferredInbound();
+        if (deferred == null) return true;
+        boolean drained = consumeInboundBytesLocked(peer, deferred, frameSink, oversized);
+        peer.deferInbound(drained ? null : deferred);
+        return drained && peer.channel() != null;
+    }
+
+    private void finishInboundReadLocked(CoopPeerLink peer, int read) {
+        if (read >= 0) return;
+        diagnosticEvent(peer, peer.peerAnnouncedLeave() ? coop.util.CoopNetworkDiagnostics.Event.PEER_LEFT
+                : coop.util.CoopNetworkDiagnostics.Event.TCP_EOF, null);
+        closeLinkLocked(peer);
+    }
+
+    private void handleInboundReadFailureLocked(CoopPeerLink peer, Exception ex) {
+        // 0.1.2: a partner that quit cleanly writes SESSION_LEAVE and then lets its process close
+        // the socket, which lands here as "Connection reset" in the same second. That reset is the
+        // announced end of the link, not a fault, and the WARN with a stack trace it used to print
+        // is what a player pastes into a bug report as "the crash". One info line, then the same
+        // close as before. A socket that dies without a leave keeps the WARN and the exception:
+        // there the stack trace is the only evidence of why the link went away.
+        if (peer.peerAnnouncedLeave()) {
+            String reason = ex.getMessage();
+            CoopLog.info(CoopNetService.class, "Coop TCP link closed by the partner after it left ("
+                    + (reason == null || reason.isEmpty() ? ex.getClass().getSimpleName() : reason)
+                    + ") on peer slot " + peer.slot());
+        } else {
+            diagnosticEvent(peer, coop.util.CoopNetworkDiagnostics.Event.TCP_READ_FAILURE, ex);
+            CoopLog.warn(CoopNetService.class, "Coop TCP polling failed", ex);
+        }
+        closeLinkLocked(peer);
     }
 
     /**
@@ -2636,9 +3239,7 @@ public class CoopNetService {
                 }
                 passes++;
             } while (read > 0 && passes < MAX_DISCARD_READS_PER_POLL);
-            if (read < 0) {
-                closeLinkLocked(peer);
-            }
+            finishInboundReadLocked(peer, read);
         } catch (Exception ex) {
             CoopLog.warn(CoopNetService.class, "Coop TCP polling failed", ex);
             closeLinkLocked(peer);
@@ -2679,21 +3280,91 @@ public class CoopNetService {
         }
         CoopMessages.Message message;
         try {
-            message = CoopMessages.decode(frame);
+            if (frame.startsWith(CoopTcpRosterStream.CREDIT)) {
+                if (role == CoopConnectionRole.HOST && peer.proven())
+                    peer.rosterStream.credit(frame, clockMillis.getAsLong());
+                return;
+            }
+            if (frame.startsWith(CoopTcpRosterStream.PART)) {
+                if (role != CoopConnectionRole.GUEST || !hasSenderId(peer.senderId()) || peer.peerAnnouncedLeave()) {
+                    noteBadFrameLocked(peer, "a roster fragment outside its host connection", null);
+                    return;
+                }
+                message = peer.rosterStream.accept(frame);
+                if (message == null) return;
+            } else if (CoopTcpSnapshotFrames.isPart(frame)) {
+                peer.rosterStream.clearReceiver();
+                // A resume/handshake verdict can be followed by snapshot bytes in the same poll.
+                // Keep the existing dispatch proof and session gates on the reconstructed message.
+                if (role != CoopConnectionRole.GUEST || !hasSenderId(peer.senderId())
+                        || peer.peerAnnouncedLeave()) {
+                    noteBadFrameLocked(peer, "a snapshot fragment outside its host connection", null);
+                    return;
+                }
+                message = peer.snapshotAssembly().accept(frame);
+                if (message == null) {
+                    return;
+                }
+            } else {
+                message = CoopMessages.decode(frame);
+                if (CoopTcpSnapshotFrames.supports(message.type())) {
+                    peer.snapshotAssembly().clear();
+                    peer.rosterStream.clearReceiver();
+                }
+            }
         } catch (RuntimeException ex) {
             noteBadFrameLocked(peer, "an invalid frame", ex);
             return;
         }
-        peer.learnSenderId(message.senderId());
+        String claimedSenderId = message.senderId();
+        String boundSenderId = peer.senderId();
+        if (hasSenderId(boundSenderId) && hasSenderId(claimedSenderId)
+                && !boundSenderId.equals(claimedSenderId)) {
+            // A socket may not change its claimed identity after learning a peer.
+            noteBadFrameLocked(peer, "a TCP message claiming a different sender identity", null);
+            return;
+        }
+        if (!hasSenderId(boundSenderId)) {
+            peer.learnSenderId(claimedSenderId);
+            boundSenderId = peer.senderId();
+        }
+        if (hasSenderId(boundSenderId)) {
+            // Missing stamps inherit this connection's identity, never another peer's.
+            message = new CoopMessages.Message(message.type(), message.sessionId(), message.seq(),
+                    message.sentAtMillis(), message.payloadJson(), boundSenderId);
+        }
+        if (role == CoopConnectionRole.HOST && (message.type() == CoopMessages.Type.LOBBY_HELLO
+                || message.type() == CoopMessages.Type.SESSION_RESUME_REQUEST)) {
+            try {
+                if ("2".equals(CoopMessages.optionalPayloadString(message, "rosterFlow", ""))) peer.rosterStream.enable();
+            } catch (RuntimeException invalid) {
+                noteBadFrameLocked(peer, "invalid roster capability", invalid);
+                return;
+            }
+        }
         if (message.type() == CoopMessages.Type.SESSION_LEAVE) {
-            // Remembered here rather than in the pump because the transport is what has to explain the
-            // socket reset that follows a clean quit, and this is the only place it sees a frame's
-            // type. See CoopPeerLink#peerAnnouncedLeave and the catch in readAvailableLocked.
-            peer.notePeerAnnouncedLeave();
+            retainInboundSessionLeaveLocked(peer, message);
         }
         // Stamped with the generation of the channel it came off, never with "the current" one: by the
         // time the pump reads this the slot may hold a different socket entirely (net-fix-5).
-        inbound.add(new Inbound(message, peer.attachGeneration()));
+        inbound.add(peer.slot(), new Inbound(message, peer.attachGeneration(),
+                peer.proven() && !peer.peerAnnouncedLeave()), CoopReconnectInbox.isControl(message.type()));
+    }
+
+    private static boolean hasSenderId(String senderId) {
+        return senderId != null && !senderId.isEmpty();
+    }
+
+    private void retainInboundSessionLeaveLocked(CoopPeerLink peer, CoopMessages.Message message) {
+        // Remembered here rather than in the pump because the transport is what has to explain the
+        // socket reset that follows a clean quit, and this is the only place it sees a frame's
+        // type. See CoopPeerLink#peerAnnouncedLeave and the catch in readAvailableLocked.
+        peer.notePeerAnnouncedLeave();
+        // A socket that has only claimed a sender is not entitled to terminate that player's
+        // held session. Freeze proof NOW, not when a later socket with that name becomes proven.
+        if (peer.proven()) retainProvenSessionLeave(message, peer.attachGeneration());
+        else unprovenSessionLeaveReceipts.merge(new LeaveReceipt(new LeaveMember(message.senderId(),
+                message.sessionId() == null ? "" : message.sessionId()), peer.attachGeneration()), 1, Integer::sum);
     }
 
     /**
@@ -2734,6 +3405,7 @@ public class CoopNetService {
         // handshake is accepted, which makes it the honest "this peer has proved itself" test.
         if (expectedSessionToken == null && strikes >= PRE_SESSION_INVALID_FRAME_LIMIT) {
             connectionsDroppedForGarbage++;
+            diagnosticEvent(peer, coop.util.CoopNetworkDiagnostics.Event.BAD_FRAMES, null);
             CoopLog.warn(CoopNetService.class, "Coop TCP dropping a pre-session connection after "
                     + strikes + " undecodable frames on peer slot " + peer.slot());
             closeLinkLocked(peer);
@@ -2742,7 +3414,7 @@ public class CoopNetService {
 
     private void flushOutboundLocked(CoopPeerLink peer) {
         SocketChannel channel = peer.channel();
-        if (channel == null || !channel.isOpen() || !channel.isConnected()) {
+        if (!usableTcpChannel(channel)) {
             return;
         }
 
@@ -2756,6 +3428,12 @@ public class CoopNetService {
                 return;
             }
             peer.clearPendingWrite();
+            long now = clockMillis.getAsLong();
+            var stalled = peer.rosterStream.fallbackIfStalled(now);
+            if (stalled != null) {
+                peer.requeueAtHeadForResend(stalled);
+                CoopLog.warn(CoopNetService.class, "Coop roster credits stalled, retrying the full snapshot on this socket");
+            }
 
             // A cursor, not poll(): a message the gate refuses stays exactly where it is, in order,
             // and the scan continues past it. Only whitelisted traffic overtakes it, which is the
@@ -2763,34 +3441,22 @@ public class CoopNetService {
             java.util.ListIterator<CoopMessages.Message> cursor = peer.outbound().listIterator();
             while (cursor.hasNext()) {
                 CoopMessages.Message message = cursor.next();
+                // Keep gameplay FIFO. Heartbeats and resume proofs must still reach their peer.
+                if (peer.rosterStream.sending() && message.type() != CoopMessages.Type.PING
+                        && message.type() != CoopMessages.Type.PONG && !CoopReconnectInbox.isControl(message.type())) continue;
                 if (gate != null && !gate.test(message.type())) {
                     continue;
                 }
                 if (holdSessionTraffic && !allowedBeforeProof(message.type())) {
-                    if (peer.notePreProofHold()) {
-                        CoopLog.info(CoopNetService.class, "Coop TCP holding session traffic (first "
-                                + message.type() + ") on peer slot " + peer.slot()
-                                + " until the new connection proves itself");
-                    }
+                    notePreProofHoldLocked(peer, message);
                     continue;
                 }
                 cursor.remove();
                 inFlight = message;
-                byte[] frame = (CoopMessages.encode(message) + "\n").getBytes(StandardCharsets.UTF_8);
-                if (frame.length > MAX_FRAME_BYTES) {
-                    // The receiver's inbound cap would discard it anyway; dropping here keeps the
-                    // failure on the sender's log where the message type is still known.
-                    CoopLog.warn(CoopNetService.class, "Coop TCP dropping oversized outbound "
-                            + message.type() + " frame (" + frame.length + " bytes, cap "
-                            + MAX_FRAME_BYTES + ")");
+                byte[] frame = encodeOutboundFrameLocked(peer, message);
+                if (frame == null) {
                     inFlight = null;
                     continue;
-                }
-                if (frame.length > WARN_FRAME_BYTES && largeFrameWarned.add(message.type())) {
-                    CoopLog.warn(CoopNetService.class, "Coop TCP outbound " + message.type()
-                            + " frame is " + frame.length + " bytes (soft threshold "
-                            + WARN_FRAME_BYTES + ", hard cap " + MAX_FRAME_BYTES
-                            + "); consider shrinking this message before it hits the cap");
                 }
                 peer.setPendingWrite(ByteBuffer.wrap(frame), message);
                 if (!writePendingLocked(peer, channel)) {
@@ -2801,7 +3467,14 @@ public class CoopNetService {
                 peer.clearPendingWrite();
                 inFlight = null;
             }
+            boolean allowRoster = !holdSessionTraffic && (gate == null || gate.test(CoopMessages.Type.NPC_FLEET_SET));
+            for (ByteBuffer part; (part = peer.rosterStream.takeNext(allowRoster, now)) != null;) {
+                peer.setPendingWrite(part, null);
+                if (!writePendingLocked(peer, channel)) return;
+                peer.clearPendingWrite();
+            }
         } catch (Exception ex) {
+            diagnosticEvent(peer, coop.util.CoopNetworkDiagnostics.Event.TCP_WRITE_FAILURE, ex);
             CoopLog.warn(CoopNetService.class, "Coop TCP failed to flush outbound messages", ex);
             // net-fix-1: the message was already off the queue when encode() or write() threw. If it
             // never reached pendingWrite, closeLinkLocked's detach has nothing to put back, so this
@@ -2811,6 +3484,60 @@ public class CoopNetService {
             }
             closeLinkLocked(peer);
         }
+    }
+
+    private void notePreProofHoldLocked(CoopPeerLink peer, CoopMessages.Message message) {
+        if (peer.notePreProofHold()) {
+            CoopLog.info(CoopNetService.class, "Coop TCP holding session traffic (first "
+                    + message.type() + ") on peer slot " + peer.slot()
+                    + " until the new connection proves itself");
+        }
+    }
+
+    private byte[] encodeOutboundFrameLocked(CoopPeerLink peer, CoopMessages.Message message) {
+        byte[] frame = (CoopMessages.encode(message) + "\n").getBytes(StandardCharsets.UTF_8);
+        if (role == CoopConnectionRole.HOST && peer.proven()
+                && peer.rosterStream.start(message, frame, clockMillis.getAsLong())) {
+            if (largeFrameWarned.add(message.type())) {
+                CoopLog.info(CoopNetService.class, "Coop TCP splitting large " + message.type()
+                        + " snapshot (" + frame.length + " bytes) into bounded frames with receiver credits");
+            }
+            return null;
+        }
+        if (frame.length > MAX_FRAME_BYTES) {
+            if (role == CoopConnectionRole.HOST && CoopTcpSnapshotFrames.supports(message.type())
+                    && frame.length <= CoopTcpSnapshotFrames.MAX_SNAPSHOT_BYTES) {
+                if (largeFrameWarned.add(message.type())) {
+                    CoopLog.info(CoopNetService.class, "Coop TCP splitting large " + message.type()
+                            + " snapshot (" + frame.length + " bytes) into bounded frames");
+                }
+                // One pending logical message: queue coalescing and a reconnect resend operate on
+                // the whole snapshot, even if the socket accepted only some of its physical frames.
+                try {
+                    return CoopTcpSnapshotFrames.split(message.seq(), frame);
+                } catch (RuntimeException encodingFailure) {
+                    // This snapshot has not reached the socket. Keep the peer connected so the
+                    // next snapshot and any queued control frames can still be sent.
+                    CoopLog.warn(CoopNetService.class, "Coop TCP dropping outbound " + message.type()
+                            + " snapshot (" + frame.length + " bytes, seq " + message.seq()
+                            + ") after local fragmentation failure", encodingFailure);
+                    return null;
+                }
+            }
+            // The receiver's inbound cap would discard it anyway; dropping here keeps the
+            // failure on the sender's log where the message type is still known.
+            CoopLog.warn(CoopNetService.class, "Coop TCP dropping oversized outbound "
+                    + message.type() + " frame (" + frame.length + " bytes, cap "
+                    + MAX_FRAME_BYTES + ")");
+            return null;
+        }
+        if (frame.length > WARN_FRAME_BYTES && largeFrameWarned.add(message.type())) {
+            CoopLog.warn(CoopNetService.class, "Coop TCP outbound " + message.type()
+                    + " frame is " + frame.length + " bytes (soft threshold "
+                    + WARN_FRAME_BYTES + ", hard cap " + MAX_FRAME_BYTES
+                    + "); consider shrinking this message before it hits the cap");
+        }
+        return frame;
     }
 
     private boolean writePendingLocked(CoopPeerLink peer, SocketChannel channel) throws Exception {
@@ -2828,6 +3555,19 @@ public class CoopNetService {
         if (channel == null) {
             return;
         }
+        // A multi-guest host cannot infer which participant dropped from the aggregate connected bit.
+        // Stamp a peer-local edge before detach(), but do not award grace to an explicit SESSION_LEAVE
+        // or to a socket that has not proved its own handshake.
+        String disconnectedPeerId = peer.senderId();
+        long disconnectedAt = clockMillis.getAsLong();
+        if (role == CoopConnectionRole.HOST && peer.proven() && !peer.peerAnnouncedLeave()
+                && disconnectedPeerId != null && !disconnectedPeerId.trim().isEmpty()) {
+            peerDisconnectEvents.add(new PeerDisconnectEvent(disconnectedPeerId,
+                    peer.attachGeneration(), disconnectedAt));
+            while (peerDisconnectEvents.size() > MAX_PENDING_PEER_DISCONNECT_EVENTS) {
+                peerDisconnectEvents.poll();
+            }
+        }
         if (peer.proven() && peer.pinnedPeerAddress() != null) {
             // A link that had proved a session is a peer worth letting back in; see isKnownPeerLocked.
             // The slot itself stays pinned to this address until the next attach() re-pins it —
@@ -2842,6 +3582,9 @@ public class CoopNetService {
             lastKnownPeerAddress = peer.pinnedPeerAddress();
             lastKnownPeerAtMillis = clockMillis.getAsLong();
         }
+        diagnosticEvent(peer, peer.peerAnnouncedLeave() ? coop.util.CoopNetworkDiagnostics.Event.PEER_LEFT
+                : coop.util.CoopNetworkDiagnostics.Event.CHANNEL_CLOSED, null);
+        inbound.connection(peer.slot(), 0L);
         peer.detach();
         closeChannel(channel);
         refreshConnectedLocked();
@@ -2853,9 +3596,15 @@ public class CoopNetService {
     }
 
     private void shutdownLocked() {
+        if(worldSetupSockets!=null){worldSetupSockets.close();worldSetupSockets=null;}
+        if (networkDiagnostics != null) {
+            for (CoopPeerLink peer : peers) diagnosticQueue(peer);
+        }
         closeChannel(serverChannel);
         for (CoopPeerLink peer : peers) {
+            diagnosticEvent(peer, coop.util.CoopNetworkDiagnostics.Event.LOCAL_SHUTDOWN, null);
             closeChannel(peer.channel());
+            diagnosticQueue(peer);
             peer.reset();
         }
         closeChannel(pendingConnectChannel);
@@ -2875,6 +3624,10 @@ public class CoopNetService {
         // TCP queues too: a session restarted inside the same game process would otherwise replay
         // leftovers (a stale HANDSHAKE_RESULT, say) into the fresh connection.
         inbound.clear();
+        pendingSessionLeaveReceipts.clear();
+        unprovenSessionLeaveReceipts.clear();
+        pendingSessionLeaveMembers.clear();
+        peerDisconnectEvents.clear();
         attemptsByAddress.clear();
         overflowDroppedSnapshotTypes.clear();
         lastKnownPeerAddress = null;
@@ -2894,7 +3647,9 @@ public class CoopNetService {
         guestConnectStopped = false;
         framesThisPoll = 0;
         inboundBytesThisFrame = 0L;
+        readSchedule.clear();
         role = CoopConnectionRole.NONE;
+        if (networkDiagnostics != null) networkDiagnostics.close();
     }
 
     private static void closeChannel(java.nio.channels.Channel channel) {

@@ -14,6 +14,8 @@ import com.fs.starfarer.api.characters.PersonAPI;
 import com.fs.starfarer.api.combat.EngagementResultAPI;
 
 import java.util.Objects;
+import java.util.List;
+import coop.util.CoopLog;
 
 /**
  * Bridges vanilla campaign events into {@link CoopCampaignReplicator} (Phase 12).
@@ -132,16 +134,41 @@ public final class CoopCampaignEventListener extends BaseCampaignEventListener
 
     @Override
     public void reportBattleOccurred(CampaignFleetAPI primaryWinner, BattleAPI battle) {
-        if (battle == null || !battle.isPlayerInvolved()) {
+        if (battle == null) {
             return;
         }
-        boolean playerWon;
+        final boolean playerInvolved;
         try {
-            playerWon = primaryWinner != null && battle.isPlayerSide(battle.getSideFor(primaryWinner));
+            playerInvolved = battle.isPlayerInvolved();
         } catch (RuntimeException | LinkageError ex) {
-            playerWon = false;
+            CoopLog.warn(CoopCampaignEventListener.class,
+                    "Could not determine whether the resolved battle involved the player; outcome left unknown", ex);
+            return;
         }
-        sink.onBattleOccurred(playerWon);
+        if (!playerInvolved) {
+            return;
+        }
+        if (primaryWinner == null) {
+            // Null/unknown winner is not evidence of a player loss. Keep the bridge's existing outcome
+            // (or UNKNOWN) rather than manufacturing LOSS and publishing a false result.
+            CoopLog.warn(CoopCampaignEventListener.class,
+                    "Resolved player battle had no primary winner; outcome left unknown");
+            return;
+        }
+        try {
+            List<CampaignFleetAPI> winnerSide = battle.getSideFor(primaryWinner);
+            if (winnerSide == null || winnerSide.isEmpty()) {
+                CoopLog.warn(CoopCampaignEventListener.class,
+                        "Could not resolve the primary winner's battle side; outcome left unknown");
+                return;
+            }
+            sink.onBattleOccurred(battle.isPlayerSide(winnerSide));
+        } catch (RuntimeException | LinkageError ex) {
+            // getSideFor can throw when the winner was removed from an encounter during teardown.
+            // A failed lookup is an unknown outcome, not a player defeat.
+            CoopLog.warn(CoopCampaignEventListener.class,
+                    "Could not classify the resolved battle winner side; outcome left unknown", ex);
+        }
     }
 
     @Override

@@ -102,15 +102,27 @@ public final class CoopSeedSync {
     }
 
     public static String currentSectorFingerprint() {
+        return currentSectorFingerprintSnapshot().fingerprint();
+    }
+
+    /**
+     * Reads current generated physical structure and its canonical SHA input together. Mutable
+     * market faction, population and colony existence are separate host-authoritative world state.
+     * Recompute for old saves instead of trusting an old cached market-bearing fingerprint.
+     */
+    public static CoopSectorFingerprint.Snapshot currentSectorFingerprintSnapshot() {
         try {
             SectorAPI sector = Global.getSector();
             if (sector == null) {
-                return "";
+                return new CoopSectorFingerprint.Snapshot("", "", 0);
             }
-            return CoopSectorFingerprint.fingerprint(sector);
+            var captured=CoopWorldIdentity.capture(sector);
+            CoopWorldIdentityRegistry.install(sector,captured);
+            return captured.snapshot();
         } catch (RuntimeException | LinkageError ex) {
-            CoopLog.warn(CoopSeedSync.class, "Unable to compute coop sector fingerprint", ex);
-            return "";
+            CoopWorldIdentityRegistry.invalidate(Global.getSector());
+            CoopLog.warn(CoopSeedSync.class, "Unable to compute coop sector fingerprint snapshot", ex);
+            return new CoopSectorFingerprint.Snapshot("", "", 0);
         }
     }
 
@@ -205,16 +217,7 @@ public final class CoopSeedSync {
      * logs can be diffed to find the diverged entry (Phase 6b).
      */
     public static String currentSectorFingerprintCanonical() {
-        try {
-            SectorAPI sector = Global.getSector();
-            if (sector == null) {
-                return "";
-            }
-            return CoopSectorFingerprint.canonical(sector);
-        } catch (RuntimeException | LinkageError ex) {
-            CoopLog.warn(CoopSeedSync.class, "Unable to compute coop canonical fingerprint", ex);
-            return "";
-        }
+        return currentSectorFingerprintSnapshot().canonical();
     }
 
     public static String currentSectorSeedString() {
@@ -232,6 +235,11 @@ public final class CoopSeedSync {
     }
 
     public static void storeCurrentSectorFingerprint() {
+        try {
+            CoopAlphaSite.applyNexType(Global.getSector());
+        } catch (RuntimeException | LinkageError unavailable) {
+            CoopLog.warn(CoopSeedSync.class, "Unable to align the Nexerelin Alpha Site; checking the live sector", unavailable);
+        }
         String fingerprint = currentSectorFingerprint();
         if (fingerprint.isEmpty()) {
             return;

@@ -40,6 +40,7 @@ public final class CoopRejectTracker {
     }
 
     private String entityId;
+    private String holderPlayerId;
     private boolean notified;
     private int dismissAttempts;
 
@@ -51,14 +52,21 @@ public final class CoopRejectTracker {
      *         host answers a burst of in-flight claims.
      */
     public boolean onRejected(String entityId) {
+        return onRejected(entityId, null);
+    }
+
+    /** The host's rejected-by identity is independent of the transport sender (the host). */
+    public boolean onRejected(String entityId, String holderPlayerId) {
         String normalized = normalize(entityId);
         if (normalized == null) {
             return false;
         }
         if (normalized.equals(this.entityId)) {
+            if (normalize(holderPlayerId) != null) this.holderPlayerId = normalize(holderPlayerId);
             return false;
         }
         this.entityId = normalized;
+        this.holderPlayerId = normalize(holderPlayerId);
         this.notified = false;
         this.dismissAttempts = 0;
         return true;
@@ -73,6 +81,10 @@ public final class CoopRejectTracker {
     /** The entity whose claim was rejected and whose dialog is still being closed, or null. */
     public String rejectedEntityId() {
         return entityId;
+    }
+
+    public String holderFor(String entityId) {
+        return isRejected(entityId) ? holderPlayerId : null;
     }
 
     /** How many dismissals have been issued for the current rejection (0 when none is tracked). */
@@ -130,6 +142,7 @@ public final class CoopRejectTracker {
     public boolean clear() {
         boolean tracked = entityId != null;
         entityId = null;
+        holderPlayerId = null;
         notified = false;
         dismissAttempts = 0;
         return tracked;

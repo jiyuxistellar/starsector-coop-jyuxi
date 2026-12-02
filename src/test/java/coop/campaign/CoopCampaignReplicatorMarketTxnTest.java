@@ -2,14 +2,18 @@ package coop.campaign;
 
 import com.fs.starfarer.api.FactoryAPI;
 import com.fs.starfarer.api.Global;
+import com.fs.starfarer.api.campaign.CampaignFleetAPI;
 import com.fs.starfarer.api.campaign.CampaignUIAPI.CoreUITradeMode;
 import com.fs.starfarer.api.campaign.CargoAPI;
 import com.fs.starfarer.api.campaign.CargoStackAPI;
+import com.fs.starfarer.api.campaign.FleetDataAPI;
 import com.fs.starfarer.api.campaign.PlayerMarketTransaction;
 import com.fs.starfarer.api.campaign.SectorAPI;
 import com.fs.starfarer.api.campaign.econ.EconomyAPI;
 import com.fs.starfarer.api.campaign.econ.MarketAPI;
 import com.fs.starfarer.api.campaign.econ.SubmarketAPI;
+import com.fs.starfarer.api.characters.OfficerDataAPI;
+import com.fs.starfarer.api.characters.PersonAPI;
 import com.fs.starfarer.api.impl.campaign.ids.Submarkets;
 import coop.net.CoopConnectionRole;
 import coop.net.CoopMessages;
@@ -101,14 +105,17 @@ class CoopCampaignReplicatorMarketTxnTest {
      */
     @Test
     void aHireMadeBeforeTheTradeUiOpensIsClaimedOnTheReopen() {
-        Global.setSector(sectorWithOpenMarketCargo(null));
+        var person = fake(PersonAPI.class, Map.of("getId", args -> "officer-1"));
+        var officer = fake(OfficerDataAPI.class, Map.of("getPerson", args -> person));
+        var fleetData = fake(FleetDataAPI.class, Map.of("getOfficersCopy", args -> List.of(officer)));
+        var fleet = fake(CampaignFleetAPI.class, Map.of("getFleetData", args -> fleetData));
+        Global.setSector(sectorWithOpenMarketCargo(null, fleet));
         RecordingNetService service = new RecordingNetService(CoopConnectionRole.GUEST);
         CoopCampaignReplicator replicator = new CoopCampaignReplicator(
                 service, activeGuestSession(), () -> 5678L);
         replicator.setHireBaselineForTest("sindria", Map.of("officer-1", CoopMarketSync.ItemKind.OFFICER));
 
-        // Second open of the same dock session; the market's comm directory no longer offers anyone,
-        // which is what "the local player hired them" looks like.
+        // The hired officer has left the comm directory and joined this player's fleet.
         replicator.onPlayerOpenedMarket(marketOf(Global.getSector()), true);
 
         List<CoopMessages.Message> hires = service.sent.stream()
@@ -133,6 +140,10 @@ class CoopCampaignReplicatorMarketTxnTest {
 
     /** Sector whose "sindria" open submarket reports the given cargo (null = never materialized). */
     private static SectorAPI sectorWithOpenMarketCargo(Object cargo) {
+        return sectorWithOpenMarketCargo(cargo, null);
+    }
+
+    private static SectorAPI sectorWithOpenMarketCargo(Object cargo, CampaignFleetAPI playerFleet) {
         SubmarketAPI submarket = (SubmarketAPI) Proxy.newProxyInstance(
                 SubmarketAPI.class.getClassLoader(),
                 new Class<?>[]{SubmarketAPI.class},
@@ -174,6 +185,7 @@ class CoopCampaignReplicatorMarketTxnTest {
                 new Class<?>[]{SectorAPI.class},
                 (proxy, method, args) -> switch (method.getName()) {
                     case "getEconomy" -> economy;
+                    case "getPlayerFleet" -> playerFleet;
                     case "toString" -> "FakeSector";
                     case "hashCode" -> System.identityHashCode(proxy);
                     case "equals" -> proxy == args[0];

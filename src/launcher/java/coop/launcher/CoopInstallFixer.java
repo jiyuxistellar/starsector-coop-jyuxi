@@ -161,7 +161,7 @@ public final class CoopInstallFixer {
 
     /**
      * {@code text} with {@code modId} added to {@code enabledMods}, or {@code null} when it is
-     * already there and nothing needs writing.
+     * already there and nothing needs writing. An existing UTF-8 BOM is removed for the game reader.
      *
      * <p>Order is preserved and no other mod is touched: the existing ids are read out of the array
      * in order, {@code modId} is appended, and the document is re-emitted in the two-space shape the
@@ -178,7 +178,7 @@ public final class CoopInstallFixer {
         }
         JSONObject json;
         try {
-            json = new JSONObject(text);
+            json = CoopLauncherJson.parse(text);
         } catch (Exception ex) {
             // org.json in the json.jar Starsector ships throws a checked JSONException.
             throw new IllegalArgumentException("enabled_mods.json is not valid JSON", ex);
@@ -192,14 +192,15 @@ public final class CoopInstallFixer {
                     throw new IllegalArgumentException(
                             "enabled_mods.json lists something that is not a mod id");
                 }
-                if (id.equals(modId)) {
-                    return null;
-                }
                 mods.add(id);
             }
         } else if (existing != null && existing != JSONObject.NULL) {
             throw new IllegalArgumentException("enabled_mods.json has an \"" + ENABLED_MODS_KEY
                     + "\" that is not a list");
+        }
+        if (mods.contains(modId)) {
+            // Keep all formatting and other mod entries when only the encoding marker needs repair.
+            return CoopLauncherJson.hasUtf8Bom(text) ? text.substring(1) : null;
         }
         mods.add(modId);
         return renderEnabledMods(json, mods);

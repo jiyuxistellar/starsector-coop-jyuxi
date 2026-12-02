@@ -58,13 +58,8 @@ class CoopReliableDeliveryTest {
         }
     }
 
-    /**
-     * The fallback {@link CoopNetService#sendTo} already relies on: before a peer has stamped a
-     * message we have seen it cannot be named, and an unaddressed ack must still be honoured. It is
-     * safe at any capacity because a seq a peer never sent is simply not in that peer's history.
-     */
     @Test
-    void anUnaddressedAcknowledgementReachesEveryPeer() {
+    void anUnaddressedAcknowledgementCannotSettleMultiplePeersWithTheSameSequence() {
         CoopNetService service = new CoopNetService(System::currentTimeMillis, 2);
         try {
             write(service.peerForTest(0), marketTxn(1L));
@@ -72,8 +67,8 @@ class CoopReliableDeliveryTest {
 
             service.acknowledgeReliable(null, List.of(1L));
 
-            assertEquals(0, service.peerForTest(0).unackedCount());
-            assertEquals(0, service.peerForTest(1).unackedCount());
+            assertEquals(1, service.peerForTest(0).unackedCount());
+            assertEquals(1, service.peerForTest(1).unackedCount());
         } finally {
             service.shutdown();
         }
@@ -102,7 +97,7 @@ class CoopReliableDeliveryTest {
     }
 
     @Test
-    void anUnaddressedReplayCoversEveryPeerAndReportsTheTotal() {
+    void aReplayCannotFallBackToAnotherPeerWhenARecipientIsUnknown() {
         CoopNetService service = new CoopNetService(System::currentTimeMillis, 2);
         try {
             write(service.peerForTest(0), marketTxn(1L));
@@ -110,10 +105,10 @@ class CoopReliableDeliveryTest {
 
             Map<CoopMessages.Type, Integer> replayed = service.requeueUnackedReliable("nobody");
 
-            assertEquals(2, CoopNetService.totalOf(replayed));
-            assertEquals(0, service.unackedReliableCount());
-            assertTrue(CoopNetService.describeTypeCounts(replayed).contains("MARKET_TXN×1"),
-                    CoopNetService.describeTypeCounts(replayed));
+            assertTrue(replayed.isEmpty());
+            assertEquals(2, service.unackedReliableCount());
+            assertEquals(0, service.peerForTest(0).outboundDepth());
+            assertEquals(0, service.peerForTest(1).outboundDepth());
         } finally {
             service.shutdown();
         }
@@ -396,7 +391,7 @@ class CoopReliableDeliveryTest {
     }
 
     private static long refundLines(FakeCreditEngine engine) {
-        return engine.feed.stream().filter(line -> line.contains("were returned")).count();
+        return engine.feed.stream().filter(line -> line.contains("已退回你的账户")).count();
     }
 
     /**

@@ -1,5 +1,6 @@
 package coop.newgame;
 
+import com.fs.starfarer.api.Global;
 import com.fs.starfarer.api.campaign.InteractionDialogAPI;
 import com.fs.starfarer.api.campaign.OptionPanelAPI;
 import com.fs.starfarer.api.campaign.SectorEntityToken;
@@ -7,6 +8,7 @@ import com.fs.starfarer.api.campaign.rules.MemoryAPI;
 import com.fs.starfarer.api.characters.CharacterCreationData;
 import com.fs.starfarer.api.impl.campaign.NewGameDialogPluginImpl;
 import com.fs.starfarer.api.impl.campaign.procgen.StarAge;
+import coop.compat.CoopNexWorldgenProfile;
 import coop.net.CoopConnectionRole;
 import coop.net.CoopNetStartupConfig;
 import coop.seed.CoopSectorProcGen;
@@ -33,8 +35,8 @@ import coop.util.CoopLog;
  *
  * <p><b>Where the join cue goes.</b> Not in the text panel: {@code super.init} hides it, and showing
  * it again (tried 2026-09-02) pushes the whole options panel to the right while the paragraph still
- * does not render. The cue is the Continue option itself: a short suffix in its label naming the host
- * and port, with the full explanation as the option's tooltip. Layout stays vanilla.
+ * does not render. The cue is the Continue option itself: it is relabelled as an explicit JOIN/START
+ * MULTIPLAYER action, and the tooltip displays the shared seed and world settings. Layout stays vanilla.
  */
 public class CoopNewGameDialogPlugin extends NewGameDialogPluginImpl {
 
@@ -53,13 +55,21 @@ public class CoopNewGameDialogPlugin extends NewGameDialogPluginImpl {
     private CoopNewGameChoices.Choices choices;
     private String lastPinLogLine = "";
     private boolean pinFailureLogged;
+    private InteractionDialogAPI activeDialog;
+    private boolean nexMenuVisible;
+    private String lastNexFailure="";
 
     @Override
     public void init(InteractionDialogAPI dialog) {
         resetCoopState();
+        activeDialog=dialog;
+        CoopNexWorldgenProfile.clearPublished();
 
         config = readStartupConfig();
         coopLaunch = CoopNewGameChoices.isCoopLaunch(config);
+        if (coopLaunch) {
+            CoopNexWorldgenProfile.prepareQuestSkipPreferences(Global.getSettings());
+        }
 
         super.init(dialog);
 
@@ -87,15 +97,56 @@ public class CoopNewGameDialogPlugin extends NewGameDialogPluginImpl {
         if (coopLaunch) {
             // Silent unless a value actually changed -- the panel can write back at any time.
             pin("advance", false);
+            boolean visible=nexRootVisible();
+            if(visible&&!nexMenuVisible)refreshNexInvitation();
+            nexMenuVisible=visible;
         }
     }
 
     @Override
     public void optionSelected(String text, Object optionData) {
+        boolean quick="nex_NGCDevStart".equals(optionData)||"nex_NGCDevStartFast".equals(optionData);
+        if(quick&&coopLaunch&&config.role()==CoopConnectionRole.GUEST
+                &&!CoopOptionsStore.system().rawOneShot(coop.config.CoopNexWorldgenData.OPTION).isBlank()){
+            super.fireAll("ExerelinNGCStep1");
+        }
+        if(("exerelinNGCOptionsDone".equals(optionData)||quick)&&!applyNexInvitation())return;
         if (coopLaunch && isContinueOption(optionData)) {
             pin("continue");
         }
         super.optionSelected(text, optionData);
+        if(nexRootVisible())refreshNexInvitation();
+        nexMenuVisible=nexRootVisible();
+    }
+
+    private boolean nexRootVisible(){
+        return coopLaunch&&config.role()==CoopConnectionRole.GUEST&&activeDialog!=null
+                &&activeDialog.getOptionPanel().hasOption("exerelinNGCOptionsDone");
+    }
+
+    private boolean applyNexInvitation(){
+        if(!coopLaunch||config.role()!=CoopConnectionRole.GUEST)return true;
+        try{
+            coop.compat.CoopNexSetupImport.applyInvitation(activeDialog,getMemoryMap().get(com.fs.starfarer.api.campaign.rules.MemKeys.LOCAL));
+            lastNexFailure="";
+            return true;
+        }catch(Exception|LinkageError ex){
+            String detail=ex.getMessage()==null?ex.getClass().getSimpleName():ex.getMessage();
+            if(!detail.equals(lastNexFailure)){
+                activeDialog.getTextPanel().addPara("无法应用房主的势力争霸开局设置："+detail+"。请核对邀请与模组配置后重试。");
+                CoopLog.warn(CoopNewGameDialogPlugin.class,"Nex invitation refused before world generation",ex);
+                lastNexFailure=detail;
+            }
+            return false;
+        }
+    }
+
+    private void refreshNexInvitation(){
+        if(CoopOptionsStore.system().rawOneShot(coop.config.CoopNexWorldgenData.OPTION).isBlank())return;
+        if(applyNexInvitation()){
+            super.fireAll("ExerelinNGCOptions");
+            activeDialog.getOptionPanel().setTooltip("exerelinNGCOptionsDone","共享星域和剧情设置使用房主邀请中的记录；舰队与出生待遇等个人选项可自行选择。");
+        }
     }
 
     private void resetCoopState() {
@@ -108,6 +159,9 @@ public class CoopNewGameDialogPlugin extends NewGameDialogPluginImpl {
         choices = null;
         lastPinLogLine = "";
         pinFailureLogged = false;
+        activeDialog=null;
+        nexMenuVisible=false;
+        lastNexFailure="";
     }
 
     private static boolean isContinueOption(Object optionData) {
@@ -215,7 +269,10 @@ public class CoopNewGameDialogPlugin extends NewGameDialogPluginImpl {
                 role(),
                 config == null ? "" : config.host(),
                 config == null ? 0 : config.port(),
-                seedStringOf(data));
+                seedStringOf(data),
+                choices == null ? "normal" : choices.sectorSize(),
+                choices == null || choices.sectorAge() == null
+                        ? "mixed" : choices.sectorAge().name().toLowerCase(java.util.Locale.ROOT));
         if (banner.isEmpty()) {
             return;
         }
@@ -239,11 +296,10 @@ public class CoopNewGameDialogPlugin extends NewGameDialogPluginImpl {
     }
 
     private String continueLabel() {
-        String host = config == null ? "" : config.host();
-        int port = config == null ? 0 : config.port();
-        return role() == CoopConnectionRole.GUEST
-                ? "Continue (join coop host " + host + ":" + port + ")"
-                : "Continue (host coop game on port " + port + ")";
+        // Make the role impossible to miss on the actual in-game action. The old label looked like
+        // an ordinary Continue button, which made players reasonably expect a later invite popup.
+        return CoopNewGameChoices.continueLabel(role(), config == null ? "" : config.host(),
+                config == null ? 0 : config.port());
     }
 
     @SuppressWarnings({"unchecked", "rawtypes"})

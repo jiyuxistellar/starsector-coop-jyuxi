@@ -12,3 +12,9 @@
 *.zip binary
 *.wav binary
 *.ogg binary
+
+# Preserve resource and launch-script bytes used in the forum release checksum inventory.
+/data/** -text
+/graphics/** -text
+*.cmd -text
+*.ps1 -text

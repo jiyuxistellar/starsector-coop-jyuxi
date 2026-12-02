@@ -46,7 +46,6 @@ import com.fs.starfarer.api.impl.campaign.ids.Tags;
 import com.fs.starfarer.api.impl.campaign.ids.Terrain;
 import com.fs.starfarer.api.impl.campaign.intel.events.BaseEventIntel;
 import com.fs.starfarer.api.impl.campaign.intel.events.EventFactor;
-import com.fs.starfarer.api.impl.campaign.intel.events.HostileActivityEventIntel;
 import com.fs.starfarer.api.impl.campaign.intel.punitive.PunitiveExpeditionIntel;
 import com.fs.starfarer.api.impl.campaign.intel.punitive.PunitiveExpeditionManager;
 import com.fs.starfarer.api.impl.campaign.intel.punitive.PunitiveExpeditionManager.PunExData;
@@ -3356,9 +3355,9 @@ public final class CoopAgentCommands {
      * <p><b>The check this exists for.</b> Colony crises are host-authoritative; a Hostile Activity
      * entry on the guest means a suppressed manager ran anyway, and the smoke has to be able to say
      * so after a reload as well as during play. The {@code hostileActivity} block answers that
-     * directly off {@code HostileActivityEventIntel.get()} — present or not, and if present its
-     * progress out of {@link com.fs.starfarer.api.impl.campaign.intel.events.HostileActivityEventIntel#MAX_PROGRESS}
-     * and the factors driving it — rather than leaving the caller to infer absence from a missing row,
+     * directly from the event's documented sector-memory slot — present or not, and if present its
+     * progress, maximum progress, and the factors driving it — rather than leaving the caller to infer
+     * absence from a missing row,
      * which would also be what a mis-spelled filter produced.
      *
      * <p>Every row carries the flags an entry's visibility turns on ({@code isNew}, {@code isEnding},
@@ -3524,29 +3523,44 @@ public final class CoopAgentCommands {
     /**
      * Whether this engine has a Hostile Activity event at all, and where it stands.
      *
-     * <p>Read off the vanilla static handle rather than by scanning the intel list, so "no entry" is
-     * a positive answer instead of the absence of a row: the entry can be present and hidden, and a
-     * scan would report that as absent, which is precisely backwards for a check whose finding is
-     * "the guest has one and should not".
+     * <p>Read the vanilla event's sector-memory slot rather than scanning the intel list, so "no
+     * entry" is a positive answer instead of the absence of a row: the entry can be present and
+     * hidden, and a scan would report that as absent, which is precisely backwards for a check whose
+     * finding is "the guest has one and should not". Reading the slot also avoids eagerly linking the
+     * concrete event class and every factor type it references when the slot is empty.
      *
-     * <p>Totally wrapped, including {@code LinkageError}: touching the class runs its static
-     * initialiser, which reads a settings key, and an instance with no settings loaded must report
-     * {@code present:false} rather than take the verb down.
+     * <p>Totally wrapped, including {@code LinkageError}: if the API's concrete event/factor graph is
+     * unreadable, the diagnostic returns that failure instead of taking the whole verb down. A value
+     * of the wrong type under the vanilla key preserves the static getter's cast failure as data.
      */
+    private static final String HOSTILE_ACTIVITY_MEMORY_KEY = "$hae_ref";
+
     static JSONObject hostileActivityBlock() throws JSONException {
         JSONObject out = new JSONObject();
-        HostileActivityEventIntel event;
+        BaseEventIntel event;
         try {
-            event = HostileActivityEventIntel.get();
+            // HostileActivityEventIntel.get() forces the VM to verify and initialize the concrete
+            // class (including every type referenced by its factor graph) even when no event exists.
+            // Read its documented sector-memory slot first, then use the shared BaseEventIntel API;
+            // an absent entry can now be answered without eagerly loading that whole graph.
+            Object value = Global.getSector().getMemoryWithoutUpdate().get(HOSTILE_ACTIVITY_MEMORY_KEY);
+            if (value == null) {
+                out.put("present", false);
+                return out;
+            }
+            if (!(value instanceof BaseEventIntel baseEvent)) {
+                // Preserve the meaning of the vanilla getter's cast, but keep the command itself alive.
+                out.put("present", false);
+                out.put("unreadable", "ClassCastException");
+                return out;
+            }
+            event = baseEvent;
         } catch (RuntimeException | LinkageError ex) {
             out.put("present", false);
             out.put("unreadable", ex.getClass().getSimpleName());
             return out;
         }
-        out.put("present", event != null);
-        if (event == null) {
-            return out;
-        }
+        out.put("present", true);
         out.put("progress", safeInt(event::getProgress));
         out.put("maxProgress", safeInt(event::getMaxProgress));
         out.put("factors", new JSONArray(eventFactors(event)));
@@ -4113,11 +4127,7 @@ public final class CoopAgentCommands {
         if (!args.has(key)) {
             return fallback;
         }
-        Object raw = args.opt(key);
-        if (raw instanceof Boolean flag) {
-            return flag;
-        }
-        return parseOnOff(String.valueOf(raw), key);
+        return booleanValue(args.opt(key), key);
     }
 
     private static double requiredDouble(JSONObject args, String key) {
@@ -4130,11 +4140,7 @@ public final class CoopAgentCommands {
 
     private static boolean requiredPauseState(JSONObject args) {
         if (args.has("on")) {
-            Object raw = args.opt("on");
-            if (raw instanceof Boolean flag) {
-                return flag;
-            }
-            return parseOnOff(String.valueOf(raw), "pause");
+            return booleanValue(args.opt("on"), "pause");
         }
         if (args.has("state")) {
             return parseOnOff(args.optString("state", ""), "pause");
@@ -4147,11 +4153,11 @@ public final class CoopAgentCommands {
         if (!args.has("on")) {
             return null;
         }
-        Object raw = args.opt("on");
-        if (raw instanceof Boolean flag) {
-            return flag;
-        }
-        return parseOnOff(String.valueOf(raw), "ability");
+        return booleanValue(args.opt("on"), "ability");
+    }
+
+    private static boolean booleanValue(Object raw, String verb) {
+        return raw instanceof Boolean flag ? flag : parseOnOff(String.valueOf(raw), verb);
     }
 
     private static boolean parseOnOff(String word, String verb) {

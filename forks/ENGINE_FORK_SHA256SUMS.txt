@@ -1,0 +1,36 @@
+# Expected SHA-256 hashes for the 32 source-compiled Starsector 0.98a-RC8 EngineFork class outputs.
+# Baseline extracted from the user-provided 0.1.26 real-game candidate; reproduced byte-for-byte by the original Java sources from the 0.1.25 source archive.
+# Keep this inventory in sync only after an explicit source and behavior review.
+# Format: <sha256>  <relative class path>
+6bb6f47f8c5c0c814e5a09cf478357524781669170d7efa03439593165b2883c  com/fs/starfarer/api/impl/campaign/enc/AbyssalRogueStellarObjectEPEC$1.class
+bc52ef1e42a8ec38392ade582054818ba339ee4133c3a1c628d23099e2983ede  com/fs/starfarer/api/impl/campaign/enc/AbyssalRogueStellarObjectEPEC$RogueStellarObjectType.class
+ecda8c3a2520ee6d6d1ffa7685d92c68be1da5fc749feb2d65ece770433b9c16  com/fs/starfarer/api/impl/campaign/enc/AbyssalRogueStellarObjectEPEC.class
+77fe56cbbd46292d5353c7e49fef4f20dba8efe5061ba5d8127479f90dd93fea  com/fs/starfarer/api/impl/campaign/fleets/DisposableFleetManager.class
+aac5a2a98fd805597e6ae601e82601bd732d083482d03db9c109f31fc13fcdc2  com/fs/starfarer/api/impl/campaign/fleets/PlayerVisibleFleetManager.class
+b4148b27ad9771c730c3b31b1385e2ce16d27f172971c99a6608ecbbd0adb0b8  com/fs/starfarer/api/impl/campaign/fleets/RouteManager$OptionalFleetData.class
+659db79627d7086419e72e140df322e39ee324c3e7518d99f29d5aee51625497  com/fs/starfarer/api/impl/campaign/fleets/RouteManager$RouteData.class
+3278d51d26ea55367044fed72fb73c2b409609b64deb874f8ce06069ccb5eaa4  com/fs/starfarer/api/impl/campaign/fleets/RouteManager$RouteFleetSpawner.class
+3abf8504a8ed93c73bbf873c45608558abf9a27656cdbd21554d4a3d56a5294e  com/fs/starfarer/api/impl/campaign/fleets/RouteManager$RouteSegment.class
+a5b72a2b9d65f857ab8c85847b3b279781412e002504bc262365ce1c5130b293  com/fs/starfarer/api/impl/campaign/fleets/RouteManager.class
+fadb4fb125e6dd44f01af9a8a0121d7dca9223d8423ba7adb4f1a553bb85ccd6  com/fs/starfarer/api/impl/campaign/fleets/SourceBasedFleetManager.class
+819588c2c5a4df5c0ce3add6a4bee0bcac403e434d970a03a23cb503d4a66c68  com/fs/starfarer/api/impl/campaign/intel/events/DisposableHostileActivityFleetManager.class
+8076fcc08517880a7bf92849d2b790e79f5d62cd87b2f77ed6fbdfaf7304930f  com/fs/starfarer/api/impl/campaign/world/GateHaulerLocation.class
+a14e157f2b75a42865fc97fda961ef7c4295c7a4d70b9b3d7c03b43855451b92  com/fs/starfarer/api/impl/campaign/world/NamelessRock.class
+5aa55b2bb525608f7e2a36dc71192f9d87c74235b86749d115d4aa2e80649366  com/fs/starfarer/api/impl/combat/threat/DisposableThreatFleetManager$FabricatorEscortStrength.class
+00d5858afc03c7de0486dc1651227646ed9facff1f6b97a7d30f679f08b87ba3  com/fs/starfarer/api/impl/combat/threat/DisposableThreatFleetManager$ThreatFleetCreationParams.class
+9bbce696646ffee8565958e829dba4953803689cbe75d014cee40b39ffef8537  com/fs/starfarer/api/impl/combat/threat/DisposableThreatFleetManager.class
+a3d6030dc6e87d0fdc14899fb253674af92b72abc96cb4cbbd2657ede9746ccd  com/fs/starfarer/api/util/Misc$1.class
+3dd44f55d18df9dadb2019bcf658ceed7a25945c354769083a46d2a6d3e09c58  com/fs/starfarer/api/util/Misc$2.class
+75a83bb5c36eed3ca2bffdd736335c3c3e18fa994494712ef35ed1b3f85a7660  com/fs/starfarer/api/util/Misc$3.class
+02b90266d66ce3a0304723bfe2845a47777ea88b3afcfc857593dc88f38de75c  com/fs/starfarer/api/util/Misc$4.class
+442c729fb15fc2c826429c2a74cdfadf78f56ddea20599509778acb083651184  com/fs/starfarer/api/util/Misc$5.class
+b4c094238005bc87d7ebb9c7e48c7c5a7bdb5616d92024f7efdd837bc79c6a72  com/fs/starfarer/api/util/Misc$6.class
+7e9aed551411e0f795c7d442fab25b5a4231e42e01d1dda8777af1e645b16fad  com/fs/starfarer/api/util/Misc$CatalogEntryType.class
+f94fce5697a3e8bada4c234dead51e55191f912ecdbb57feddc84752b96aef4b  com/fs/starfarer/api/util/Misc$FindShipFilter.class
+034749f84415777a4ed2bdf143238ae995e79dffd17e5ec39619d2696771ed9e  com/fs/starfarer/api/util/Misc$FleetFilter.class
+a9efa5bf1e4948ef5175f6b3b3488fa1a9fa629fc9988452a52b8a6c6bc65453  com/fs/starfarer/api/util/Misc$FleetMemberDamageLevel.class
+3042bbac64c95fe252ec8fb47942da3f2625ec678b57f33d4c4e874caa003b3c  com/fs/starfarer/api/util/Misc$Token.class
+9429eb03954ef8ec95b3210a453101af136641e20436254f0638011bffe8f5e7  com/fs/starfarer/api/util/Misc$TokenType.class
+71e4a1d89cc531085050125e1d96e230610aabe72cab066b4b7adfc4d9dd538a  com/fs/starfarer/api/util/Misc$VarAndMemory.class
+d767eae5bc78b59126c70f9aa0009b413bee7439df39d7e88266d6ca548714aa  com/fs/starfarer/api/util/Misc$WeaponSkinType.class
+f3346e98811fb35b33a9a0d58ab8c369703fdc1a44fd4e02a292e60e9de18bbb  com/fs/starfarer/api/util/Misc.class

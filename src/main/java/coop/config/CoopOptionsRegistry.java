@@ -236,6 +236,10 @@ public final class CoopOptionsRegistry {
 
     // ---- launch / connection -----------------------------------------------------------------
 
+    public static final String ACCURATE_BALLISTICS="coop.combat.accurateBallistics";
+    public static final String ACCURATE_MISSILES="coop.combat.accurateMissiles";
+    public static final String ACCURATE_FIGHTERS="coop.combat.accurateFighters";
+
     public static final String HOST_PORT = "coop.hostPort";
     public static final String CONNECT_HOST = "coop.connectHost";
     public static final String CONNECT_PORT = "coop.connectPort";
@@ -261,6 +265,8 @@ public final class CoopOptionsRegistry {
     public static final String FEED_VERBOSITY = "coop.feedVerbosity";
     public static final String PARTNER_COLOR = "coop.partnerColor";
     public static final String MARK_KEY = "coop.markKey";
+    /** Phase 34D11-H: optional low-rate native battle video for spectator fallback; disabled by default. */
+    public static final String VIDEO_FALLBACK_ENABLED = "coop.videoFallback.enabled";
 
     // ---- -D only, forever --------------------------------------------------------------------
 
@@ -270,6 +276,8 @@ public final class CoopOptionsRegistry {
     // CoopRandom (coop-forks.jar, a separate compilation with its own classpath) carries its own
     // copy of this literal rather than depending on this class.
     public static final String NEW_GAME_SEED = "coop.newGameSeed";
+    public static final String NEX_WORLDGEN = CoopNexWorldgenData.OPTION;
+    public static final String NEX_WORLDGEN_IDENTITY = CoopNexWorldgenData.IDENTITY_OPTION;
     public static final String SECTOR_SIZE = "coop.sectorSize";
     public static final String SECTOR_AGE = "coop.sectorAge";
     public static final String FULL_FIDELITY_GUEST_SYSTEM = "coop.fullFidelityGuestSystem";
@@ -279,6 +287,7 @@ public final class CoopOptionsRegistry {
     public static final String DEBUG_BRIDGE = "coop.debug.bridge";
     public static final String DEBUG_WIRETAP = "coop.debug.wiretap";
     public static final String DEBUG_WIRETAP_SAMPLE = "coop.debug.wiretapSample";
+    public static final String COMBAT_SYNC_WORKERS = "coop.combat.syncWorkers";
     public static final String DEBUG_FRAME_PROFILE = "coop.debug.frameProfile";
     public static final String DEBUG_INTERACTION_DELAY_MS = "coop.debug.interactionDelayMs";
     /**
@@ -324,11 +333,11 @@ public final class CoopOptionsRegistry {
                 "Name shown to your partner. Empty falls back to the local character's own name."));
 
         // -- Tier 2: host gameplay policy ------------------------------------------------------
-        options.add(intOption(MAX_GUESTS, Tier.POLICY, "1", false, 1, 1, "Phase 20.5 / 27",
+        options.add(intOption(MAX_GUESTS, Tier.POLICY, "3", false, 1, 3, "Phase 20.5 / 27",
                 "next connection attempt", ApplyBoundary.NEXT_CONNECTION,
-                "Peer-table capacity. v1 supports exactly one guest: the transport is N-ready, the"
-                        + " gameplay arbitration is not, so anything else is clamped with a warning."
-                        + " Phase 27 raises the bound."));
+                "Peer-table capacity. Four-player candidate supports three guests. The"
+                        + " battle handshake uses participant identities and per-player admission."
+                        + " Values outside 1..3 are clamped."));
         options.add(intOption(RECONNECT_GRACE_SECONDS, Tier.POLICY, "60", false, 0, 3600,
                 "Phase 20.2", "next drop", ApplyBoundary.NEXT_DROP,
                 "How long a dropped socket keeps the session alive before it really ends. 0 restores"
@@ -341,12 +350,9 @@ public final class CoopOptionsRegistry {
                         + " silently."));
         options.add(boolOption(PAUSE_ON_GUEST_SCREENS, Tier.POLICY, "true",
                 "Phase 28 (Phase 11 lever)", "next screen open/close", ApplyBoundary.NEXT_SCREEN_TOGGLE,
-                "true is exact Phase 11 behaviour: the world stops while a guest browses the vanilla"
-                        + " auto-pause screens (map/fleet/character/refit/cargo/intel). false lets"
-                        + " the world keep running - your partner reads while time passes. Does NOT"
-                        + " touch the two hardwired pause intents: interaction dialogs (the market"
-                        + " open-snapshot model trades against open-time state, so that pause is"
-                        + " correctness) and combat auto-pause. Wired in milestone 2."));
+                "Compatibility value retained in saves and policy snapshots; no longer controls page pause."
+                        + " Character, fleet, refit, cargo and management pages do not pause the shared world;"
+                        + " intel and map still pause. Other existing pause owners are preserved."));
         options.add(boolOption(ALLOW_MID_SESSION_JOIN, Tier.POLICY, "true", "Phase 27",
                 "next connection attempt", ApplyBoundary.NEXT_CONNECTION,
                 "Whether a guest may join a campaign already in progress. INERT until Phase 27"
@@ -386,6 +392,17 @@ public final class CoopOptionsRegistry {
         options.add(stringOption(PARTNER_COLOR, Tier.CLIENT, "", true, "Phase 8", "immediately", ApplyBoundary.IMMEDIATE,
                 "Not consulted in this build: your partner's presence marker colour is unused,"
                         + " and there is no named vocabulary to set it to."));
+        options.add(boolOption(VIDEO_FALLBACK_ENABLED, Tier.CLIENT, "false", "Phase 34D11-H",
+                "immediately", ApplyBoundary.IMMEDIATE,
+                "Optional native combat video thumbnail when the other player is fighting. Must be enabled on both"
+                        + " clients; sends at most 3 low-resolution JPEG frames/second and uses a latest-frame-wins queue."
+                        + " Disabled by default. This is spectator fallback only and never replaces combat-state sync."));
+        options.add(boolOption(ACCURATE_BALLISTICS,Tier.LAUNCH,"false","Phase 34D11-BE",
+                "next launch",ApplyBoundary.NEXT_CONNECTION,"实弹逐采样精确位置校正；关闭时降低为150毫秒校正，保留本地表现和主机伤害。"));
+        options.add(boolOption(ACCURATE_MISSILES,Tier.LAUNCH,"false","Phase 34D11-BE",
+                "next launch",ApplyBoundary.NEXT_CONNECTION,"导弹逐采样精确轨迹校正；关闭时降低为100毫秒校正，保留生成、命中与销毁。"));
+        options.add(boolOption(ACCURATE_FIGHTERS,Tier.LAUNCH,"false","Phase 34D11-BE",
+                "next launch",ApplyBoundary.NEXT_CONNECTION,"战机逐采样精确位置同步；关闭时降低为100毫秒同步，仍由战斗权威控制AI与伤害。"));
         // Read once when the marker listener is installed, which is why this is not IMMEDIATE:
         // resolving it means an option read plus an LWJGL key lookup, and neither belongs on a
         // per-frame path for a key that gets pressed a handful of times a session.
@@ -426,6 +443,12 @@ public final class CoopOptionsRegistry {
         options.add(dOnly(NEW_GAME_SEED, Type.STRING, "", "Phase 6",
                 "next new game", ApplyBoundary.NEXT_CONNECTION,
                 "Pins the sector seed so both installs generate the same sector. One-shot."));
+        options.add(dOnly(NEX_WORLDGEN, Type.STRING, "", "0.2.100",
+                "next new game", ApplyBoundary.NEXT_CONNECTION,
+                "Recorded shared Nex creation settings from the host invitation. Applied only before a guest generates a new world."));
+        options.add(dOnly(NEX_WORLDGEN_IDENTITY, Type.STRING, "", "0.2.100",
+                "next new game", ApplyBoundary.NEXT_CONNECTION,
+                "Binds imported Nex settings to the invitation seed and campaign."));
         options.add(dOnly(SECTOR_SIZE, Type.STRING, "", "Phase 21",
                 "next new game", ApplyBoundary.NEXT_CONNECTION,
                 "small|normal - pins the new-game sector size on both installs. One-shot."));
@@ -468,6 +491,7 @@ public final class CoopOptionsRegistry {
         options.add(dOnly(DEBUG_WIRETAP_SAMPLE, Type.INT, "10", 1, Integer.MAX_VALUE, "Phase 20.1",
                 "immediately", ApplyBoundary.IMMEDIATE,
                 "Wiretap sampling interval: log every Nth datagram per (direction, type)."));
+        options.add(dOnly(COMBAT_SYNC_WORKERS,Type.BOOL,"false","D11DY","next game launch",ApplyBoundary.IMMEDIATE,"Local bounded combat codec workers, automatically budgeted for this CPU and work size; does not alter the shared protocol or simulation."));
         options.add(dOnly(DEBUG_FRAME_PROFILE, Type.BOOL, "false", "Phase 29",
                 "immediately", ApplyBoundary.IMMEDIATE,
                 "Per-frame pump profiler."));

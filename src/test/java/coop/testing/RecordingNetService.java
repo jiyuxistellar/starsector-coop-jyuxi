@@ -46,6 +46,8 @@ import java.util.Queue;
 public class RecordingNetService extends CoopNetService {
 
     private final CoopConnectionRole role;
+    /** Explicit socket binding for connection-control tests; unrelated payloads do not change it. */
+    public String remoteSenderId;
 
     /** Everything handed to {@link #send} or {@link #sendTo}, in order. */
     public final List<CoopMessages.Message> sent = new ArrayList<>();
@@ -79,6 +81,9 @@ public class RecordingNetService extends CoopNetService {
 
     /** Every setExpectedSessionToken call, nulls included - the clear is as load-bearing as the set. */
     public final List<String> expectedTokens = new ArrayList<>();
+
+    /** Peer identities the test pump explicitly asked to authenticate. */
+    public final List<String> provenPeers = new ArrayList<>();
 
     /** Datagrams that went out over the real UDP path (Phase 20.1 M2 fallback tests). */
     public final List<String> datagrams = new ArrayList<>();
@@ -118,8 +123,25 @@ public class RecordingNetService extends CoopNetService {
 
     private long seq;
 
-    public RecordingNetService(CoopConnectionRole role) {
-        this.role = role;
+    public RecordingNetService(CoopConnectionRole role){this(role,1);}
+    public RecordingNetService(CoopConnectionRole role,int capacity){super(capacity);this.role=role;
+        this.remoteSenderId=role==CoopConnectionRole.HOST?"guest-player":"host-player";}
+    public final java.util.Set<String> connectedPeerIds=new java.util.HashSet<>();
+    public final java.util.Map<String,java.util.List<CoopMessages.Message>> strictRoutes=new java.util.HashMap<>();
+    @Override public boolean isPeerConnected(String id){return connected && connectedPeerIds.contains(id);}
+    @Override public boolean sendToPeerIfConnected(String id,CoopMessages.Message message){
+        if(!isPeerConnected(id))return false;
+        strictRoutes.computeIfAbsent(id,k->new java.util.ArrayList<>()).add(message);send(message);return true;
+    }
+
+    // The same fixture also compiles against archived builds before the dedicated receipt route.
+    public boolean sendReliableAckTo(String id, CoopMessages.Message message) {
+        boolean expected = connectedPeerIds.isEmpty() ? java.util.Objects.equals(remoteSenderId, id)
+                : connectedPeerIds.contains(id);
+        if (!connected || !expected) return false;
+        strictRoutes.computeIfAbsent(id, ignored -> new ArrayList<>()).add(message);
+        send(message);
+        return true;
     }
 
     /**
@@ -164,6 +186,23 @@ public class RecordingNetService extends CoopNetService {
         pendingOutbound.add(message);
     }
 
+    @Override
+    public boolean sendToConnection(long generation, String senderId, CoopMessages.Message message) {
+        if (!connected || generation != connectionGeneration()) return false;
+        sendTo(senderId, message);
+        return true;
+    }
+
+    @Override
+    public java.net.InetAddress pinnedPeerAddress(long generation, String senderId) {
+        return connected && generation == connectionGeneration() ? activePeerAddress() : null;
+    }
+
+    @Override
+    public boolean removePeerConnection(long generation, String senderId, String reason) {
+        return connected && generation == connectionGeneration() && dropActiveConnection(reason);
+    }
+
     /**
      * The primitive the real service polls through, so overriding this one covers
      * {@link #pollInbound()} as well.
@@ -178,7 +217,15 @@ public class RecordingNetService extends CoopNetService {
             connected = false;
         }
         Long stamped = inboundGenerations.poll();
-        return new Inbound(next, stamped == null ? connectionGeneration : stamped);
+        if ((next.type()==CoopMessages.Type.SESSION_RESUME_REQUEST || next.type()==CoopMessages.Type.SESSION_RESUME_ACCEPT
+                || next.type()==CoopMessages.Type.SESSION_RESUME_REJECT || next.type()==CoopMessages.Type.LOBBY_CHALLENGE)
+                && (next.senderId()==null || next.senderId().isEmpty())) next=next.withSenderId(remoteSenderId);
+        return new Inbound(next, stamped == null ? connectionGeneration() : stamped);
+    }
+
+    @Override
+    public boolean isCurrentInboundConnection(long generation, String sender) {
+        return connected && generation==connectionGeneration() && java.util.Objects.equals(remoteSenderId,sender);
     }
 
     @Override
@@ -212,6 +259,32 @@ public class RecordingNetService extends CoopNetService {
     @Override
     public void setExpectedSessionToken(String token) {
         expectedTokens.add(token);
+    }
+
+    /**
+     * This fake stands in for an already-attached TCP peer; transport identity/liveness is tested
+     * against the real service in CoopNetServiceTest. Accept a nonblank identity here so pump tests
+     * can focus on session-state transitions without having to open real sockets.
+     */
+    @Override
+    public boolean markPeerProven(String playerId) {
+        if (playerId == null || playerId.trim().isEmpty()) {
+            return false;
+        }
+        provenPeers.add(playerId.trim());
+        return true;
+    }
+
+    @Override
+    public boolean markPeerProven(long generation, String playerId) {
+        return connected && generation == connectionGeneration() && markPeerProven(playerId);
+    }
+
+    @Override
+    public boolean isPeerConnectionProven(long generation, String playerId) {
+        return connected && generation == connectionGeneration() && playerId != null
+                && (playerId.equals(remoteSenderId) || connectedPeerIds.contains(playerId)
+                    || provenPeers.contains(playerId));
     }
 
     @Override

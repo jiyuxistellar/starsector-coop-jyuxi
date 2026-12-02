@@ -9,6 +9,7 @@ import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.net.StandardProtocolFamily;
 import java.nio.ByteBuffer;
+import java.util.concurrent.TimeUnit;
 import java.nio.channels.DatagramChannel;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
@@ -89,10 +90,20 @@ class CoopDualStackBindSpikeTest {
             sender.send(ByteBuffer.wrap(new byte[]{1, 2, 3}), new InetSocketAddress(loopback6, port));
 
             ByteBuffer buffer = ByteBuffer.allocate(16);
-            receiver.configureBlocking(true);
-            receiver.socket().setSoTimeout(2000);
-            SocketAddress from = receiver.receive(buffer);
-            assertNotNull(from, "wildcard UDP bind did not receive the IPv6 datagram");
+            // DatagramChannel.receive() does not honour DatagramSocket#setSoTimeout on the
+            // channel's blocking read path. Use non-blocking polling with an explicit deadline so
+            // an unsupported dual-stack bind becomes a bounded test failure instead of hanging
+            // Gradle's entire test worker indefinitely.
+            receiver.configureBlocking(false);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2);
+            SocketAddress from = null;
+            while (from == null && System.nanoTime() < deadline) {
+                from = receiver.receive(buffer);
+                if (from == null) {
+                    Thread.sleep(2L);
+                }
+            }
+            assertNotNull(from, "wildcard UDP bind did not receive the IPv6 datagram within 2 seconds");
             InetAddress fromAddress = ((InetSocketAddress) from).getAddress();
 
             System.out.println("=== Phase 20.3 dual-stack spike (UDP) ===");

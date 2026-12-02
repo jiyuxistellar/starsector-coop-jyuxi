@@ -57,7 +57,7 @@ class CoopSessionIntelTest {
 
     @Test
     void namedAndSortedAsTheCoopSessionEntry() {
-        assertEquals("Coop Session", CoopSessionIntel.NAME);
+        assertEquals("联机会话", CoopSessionIntel.NAME);
         assertEquals(CoopSessionIntel.NAME, intel.getName());
         assertEquals(CoopSessionIntel.NAME, intel.getSortString());
         assertEquals(IntelInfoPlugin.IntelSortTier.TIER_0, intel.getSortTier());
@@ -74,7 +74,7 @@ class CoopSessionIntelTest {
         Set<String> tags = intel.getIntelTags(null);
 
         assertTrue(tags.contains(CoopSessionIntel.TAG_COOP));
-        assertEquals("Coop", CoopSessionIntel.TAG_COOP);
+        assertEquals("联机", CoopSessionIntel.TAG_COOP);
     }
 
     @Test
@@ -94,7 +94,7 @@ class CoopSessionIntelTest {
     void visibleOnceARoleIsPublishedAndHiddenAgainWhenTheSessionEnds() {
         CoopSessionIntelFeed feed = new CoopSessionIntelFeed(() -> 0L);
         CoopSessionIntelFeed.install(feed);
-        feed.publishSession(CoopConnectionRole.GUEST, "session active", "Ayo");
+        feed.publishSession(CoopConnectionRole.GUEST, "联机中", "Ayo");
 
         assertFalse(intel.isHidden());
 

@@ -28,15 +28,32 @@ public final class CoopSectorFingerprint {
         }
     }
 
+    /**
+     * A fingerprint and the exact canonical text it was computed from. Use this rather than
+     * independently enumerating the live sector twice when a mismatch needs to be diagnosed:
+     * campaign entities can change between two separate reads.
+     */
+    public record Snapshot(String fingerprint, String canonical, int entryCount) {
+        public Snapshot {
+            fingerprint = fingerprint == null ? "" : fingerprint.trim();
+            canonical = canonical == null ? "" : canonical;
+            entryCount = Math.max(0, entryCount);
+        }
+
+        public boolean isAvailable() {
+            return !fingerprint.isEmpty() && !canonical.isEmpty();
+        }
+    }
+
     /** System-only or test entry with no market: size 0 and empty faction. */
     public static Entry entry(String systemId, String marketId, float anchorX, float anchorY) {
         return entry(systemId, marketId, 0, null, anchorX, anchorY);
     }
 
     /**
-     * Market-bearing entry. {@code marketSize} and {@code factionId} are seed-deterministic and add
-     * structural signal (catches a market-population/ownership divergence the id/anchor alone would
-     * miss) without the false-reject fragility of non-deterministic fields like fleets or conditions.
+     * Market-bearing entry in the legacy live-world diagnostic summary. Population, ownership and
+     * market registration change during normal play and must not identify generated terrain.
+     * Seed-lock callers use {@link #structureSnapshot(SectorAPI)} instead.
      */
     public static Entry entry(String systemId, String marketId, int marketSize, String factionId,
                               float anchorX, float anchorY) {
@@ -44,15 +61,27 @@ public final class CoopSectorFingerprint {
     }
 
     public static String fingerprint(SectorAPI sector) {
-        return fingerprintFromEntries(entriesFromSector(sector));
+        return snapshot(sector).fingerprint();
     }
 
     public static String canonical(SectorAPI sector) {
-        return canonicalFromEntries(entriesFromSector(sector));
+        return snapshot(sector).canonical();
+    }
+
+    /** Reads the sector entries once, then derives both values from that same immutable snapshot. */
+    public static Snapshot snapshot(SectorAPI sector) {
+        return snapshotFromEntries(entriesFromSector(sector));
+    }
+
+    /** Testable snapshot builder; the canonical text and digest cannot diverge within this result. */
+    public static Snapshot snapshotFromEntries(List<Entry> entries) {
+        Objects.requireNonNull(entries, "entries");
+        String canonical = canonicalFromEntries(entries);
+        return new Snapshot(CoopChecksum.sha256Text(canonical), canonical, entries.size());
     }
 
     public static String fingerprintFromEntries(List<Entry> entries) {
-        return CoopChecksum.sha256Text(canonicalFromEntries(entries));
+        return snapshotFromEntries(entries).fingerprint();
     }
 
     public static String canonicalFromEntries(List<Entry> entries) {
@@ -176,5 +205,66 @@ public final class CoopSectorFingerprint {
 
     private static String normalize(String value) {
         return value == null ? "" : value.trim();
+    }
+
+    /** Seed-lock identity of physical generated structure, separate from the live market summary.
+     * Market registration, colony population/faction and discovery/clock state are dynamic.
+     * Systems remain separate blocks: vanilla has two legitimate systems named "deep space".
+     * Their anchors and body lists, not a unique-id map, establish their physical scope.
+     */
+    public static Snapshot structureSnapshot(SectorAPI sector) {
+        Objects.requireNonNull(sector, "sector");
+        var systems=Objects.requireNonNull(sector.getStarSystems(),"star systems");
+        if(systems.isEmpty())throw new IllegalStateException("No generated star systems available");
+        var blocks=new ArrayList<String>();int entries=0;
+        for(var system:systems){
+            Objects.requireNonNull(system,"star system");
+            String systemId=structureText(system.getId(),"system id");
+            var anchor=structureAnchor(system);
+            var planets=Objects.requireNonNull(system.getPlanets(),"system planets");
+            var bodies=new ArrayList<String>();
+            for(var planet:planets){
+                Objects.requireNonNull(planet,"planet");
+                String bodyId=structureText(planet.getId(),"planet id");
+                String type=structureText(planet.getTypeId(),"planet type");
+                var orbit=planet.getOrbit();
+                String orbitFields="N";
+                if(orbit!=null){
+                    var focus=Objects.requireNonNull(orbit.getFocus(),"orbit focus");
+                    orbitFields="O|"+structureField(structureText(focus.getId(),"focus id"))+"|"
+                            +structureFloat(planet.getCircularOrbitRadius())+"|"+structureFloat(planet.getCircularOrbitPeriod());
+                }
+                bodies.add("P|"+structureField(bodyId)+"|"+structureField(type)+"|"
+                        +structureFloat(planet.getRadius())+"|"+orbitFields);
+            }
+            bodies.sort(Comparator.naturalOrder());
+            String kind=system.getType()==null?"":system.getType().name();
+            String block="S|"+structureField(systemId)+"|"+Math.round(anchor.x)+"|"+Math.round(anchor.y)
+                    +"|"+structureField(kind)+"|"+bodies.size();
+            if(!bodies.isEmpty())block+="\n"+String.join("\n",bodies);
+            blocks.add(block);entries+=1+bodies.size();
+        }
+        blocks.sort(Comparator.naturalOrder());
+        String canonical="coop-structure-v2\n"+String.join("\n",blocks);
+        return new Snapshot(CoopChecksum.sha256Text(canonical),canonical,entries);
+    }
+    private static String structureText(String value,String field){
+        String checked=normalize(value);
+        if(checked.isEmpty())throw new IllegalStateException("Missing "+field);
+        return checked;
+    }
+    private static String structureField(String value){return value.length()+":"+value;}
+    private static String structureFloat(float value){
+        if(!Float.isFinite(value))throw new IllegalStateException("Nonfinite structure scalar");
+        return Integer.toHexString(Float.floatToIntBits(value==0f?0f:value));
+    }
+    private static Vector2f structureAnchor(StarSystemAPI system){
+        var anchor=system.getHyperspaceAnchor();
+        Vector2f point=anchor==null?null:anchor.getLocationInHyperspace();
+        if(point==null&&anchor!=null)point=anchor.getLocation();
+        if(point==null)point=system.getLocation();
+        if(point==null||!Float.isFinite(point.x)||!Float.isFinite(point.y))
+            throw new IllegalStateException("Missing/nonfinite system anchor");
+        return point;
     }
 }

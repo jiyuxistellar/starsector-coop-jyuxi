@@ -23,6 +23,11 @@ public final class CoopLog {
         getLogger(source).info(message);
     }
 
+    /** Kept as a named call-site for the connection diagnostic; the message is emitted verbatim. */
+    public static void infoNetworkReport(Class<?> source, String message) {
+        getLogger(source).info(message);
+    }
+
     public static void warn(Class<?> source, String message) {
         getLogger(source).warn(message);
     }

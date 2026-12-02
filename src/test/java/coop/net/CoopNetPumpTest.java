@@ -9,6 +9,7 @@ import com.fs.starfarer.api.campaign.rules.MemoryAPI;
 import coop.config.CoopOptionsRegistry;
 import coop.handshake.CoopHandshakeManifest;
 import coop.seed.CoopSeedSync;
+import coop.seed.CoopSectorFingerprint;
 import coop.session.CoopLobbyState;
 import coop.session.CoopPlayerInfo;
 import coop.session.CoopSessionState;
@@ -67,6 +68,7 @@ class CoopNetPumpTest {
         // The resume-presence test below drives coop.fleet.CoopGuestPresence's static slot for real,
         // so it must not leak into a later test.
         coop.presence.CoopPresenceRegistry.clear();
+        coop.save.CoopGuestSnapshotStore.clear();
         coop.fleet.CoopGuestMirrorHandle.clear();
         coop.fleet.CoopGuestPresence.frameBoundary();
         coop.fleet.CoopGuestPresence.frameBoundary();
@@ -151,6 +153,41 @@ class CoopNetPumpTest {
         assertEquals(CoopMessages.Type.LOBBY_ACCEPT, accept.type());
         assertEquals("{\"provisionalLobbyId\":\"lobby-a\",\"hostPlayerId\":\"host-player\",\"hostName\":\"Host\"}",
                 accept.payloadJson());
+    }
+
+    @Test
+    void hostRejectsLobbyHelloWhoseBodyIdentityDiffersFromConnectionIdentity() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        CoopSessionState session = new CoopSessionState(new SequencedIds("lobby-a", "host-player"));
+        session.startHost("Host");
+        service.inbound.add(CoopMessages.lobbyHello(1L, 7000L,
+                new CoopPlayerInfo("guest-player", "Guest")).withSenderId("impostor-player"));
+        CoopNetPump pump = new CoopNetPump(service, session, () -> 8000L);
+
+        pump.advance(0f);
+
+        assertEquals(CoopLobbyState.HOST_WAITING, session.connectionState());
+        assertNull(session.remotePlayerId());
+        assertTrue(service.sent.stream().anyMatch(m -> m.type() == CoopMessages.Type.LOBBY_REJECT));
+        assertFalse(service.sent.stream().anyMatch(m -> m.type() == CoopMessages.Type.LOBBY_ACCEPT));
+    }
+
+    @Test
+    void hostResolvesValidatedExtraGuestTokensWithoutEarlyReturningTheSingleton() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        CoopSessionState session = new CoopSessionState(new SequencedIds("lobby-a", "host-player", "session-a"));
+        session.startHost("Host");
+        session.hostAcceptGuest(new CoopPlayerInfo("guest-one", "Guest One"));
+        session.hostAcceptHandshake();
+        session.recordSeedLock(123L, "seed", "fingerprint");
+        session.peerRegistry().register(new CoopPlayerInfo("guest-two", "Guest Two"));
+        session.peerRegistry().markHandshakeValidated("guest-two", "session-two");
+        session.peerRegistry().recordSeedLock("guest-two", 123L, "seed", "fingerprint");
+        CoopNetPump pump = new CoopNetPump(service, session, () -> 8000L);
+
+        assertEquals("guest-one", pump.playerIdForSenderTokenForTest(CoopMessages.wireToken("guest-one")));
+        assertEquals("guest-two", pump.playerIdForSenderTokenForTest(CoopMessages.wireToken("guest-two")));
+        assertNull(pump.playerIdForSenderTokenForTest("unknown-token"));
     }
 
     @Test
@@ -648,7 +685,7 @@ class CoopNetPumpTest {
         pump.advance(0f);
 
         assertEquals(2, ui.disallowInteractionCount);
-        assertEquals(List.of("Remote player is interacting: Jangala"), ui.messages);
+        assertEquals(List.of("Host正在与此地点交互：Jangala"), ui.messages);
         assertEquals(List.of(true, true), timeLock.interactionBlocks);
 
         service.inbound.add(CoopMessages.interactionRelease(
@@ -680,7 +717,7 @@ class CoopNetPumpTest {
         pump.advance(0f);
 
         assertEquals(1, ui.dismissCount, "the losing dialog must be dismissed");
-        assertTrue(ui.messages.stream().anyMatch(m -> m.contains("Host is using Jangala")),
+        assertTrue(ui.messages.stream().anyMatch(m -> m.contains("Host正在使用“Jangala”")),
                 "the guest must be told why its dialog vanished: " + ui.messages);
     }
 
@@ -707,7 +744,7 @@ class CoopNetPumpTest {
         assertEquals(1, countOfType(service, CoopMessages.Type.INTERACTION_CLAIM),
                 "exactly one claim per lost race");
         assertEquals(3, ui.dismissCount, "the dismissal is re-asserted until the dialog is gone");
-        assertEquals(1, ui.messages.stream().filter(m -> m.contains("Host is using")).count(),
+        assertEquals(1, ui.messages.stream().filter(m -> m.contains("Host正在使用")).count(),
                 "the in-use message is shown once, not once per frame: " + ui.messages);
     }
 
@@ -777,7 +814,7 @@ class CoopNetPumpTest {
         service.inbound.add(CoopMessages.interactionClaim(
                 "session-a", 7L, 1000L, "market-1", "Jangala", "guest-player"));
         pump.advance(0f);
-        assertTrue(ui.messages.stream().anyMatch(m -> m.contains("Remote player is interacting")),
+        assertTrue(ui.messages.stream().anyMatch(m -> m.contains("正在与此地点交互")),
                 "the guest holds the market: " + ui.messages);
         ui.messages.clear();
         int blockedFrames = ui.disallowInteractionCount;
@@ -789,7 +826,7 @@ class CoopNetPumpTest {
 
         assertEquals(blockedFrames, ui.disallowInteractionCount,
                 "the claim died with the socket that made it; the host is free to interact");
-        assertTrue(ui.messages.stream().noneMatch(m -> m.contains("Remote player is interacting")),
+        assertTrue(ui.messages.stream().noneMatch(m -> m.contains("正在与此地点交互")),
                 "no lockout banner after the replacement: " + ui.messages);
         assertEquals(false,
                 timeLock.interactionBlocks.get(timeLock.interactionBlocks.size() - 1));
@@ -829,7 +866,7 @@ class CoopNetPumpTest {
 
         assertEquals(blockedFrames, ui.disallowInteractionCount,
                 "a claim from the dead connection must not lock the host out of the resumed session");
-        assertTrue(ui.messages.stream().noneMatch(m -> m.contains("Remote player is interacting")),
+        assertTrue(ui.messages.stream().noneMatch(m -> m.contains("正在与此地点交互")),
                 "no lockout banner after the resume: " + ui.messages);
     }
 
@@ -859,7 +896,7 @@ class CoopNetPumpTest {
         pump.advance(0f);
 
         assertEquals(1, ui.dismissCount, "the host's losing dialog must be dismissed too");
-        assertTrue(ui.messages.stream().anyMatch(m -> m.contains("Guest is using Jangala")),
+        assertTrue(ui.messages.stream().anyMatch(m -> m.contains("Guest正在使用“Jangala”")),
                 "and the host told why: " + ui.messages);
         assertEquals("guest-player", CoopMessages.requiredPayloadString(
                         lastOfType(service, CoopMessages.Type.INTERACTION_ACCEPT), "playerId"),
@@ -918,7 +955,7 @@ class CoopNetPumpTest {
 
         assertEquals(List.of(com.fs.starfarer.api.campaign.CoreUITabId.INTEL), ui.coreTabSwitches,
                 "there is no dialog to dismiss, so the editor is taken away by leaving the tab");
-        assertTrue(ui.messages.stream().anyMatch(m -> m.contains("Guest is using colony management")),
+        assertTrue(ui.messages.stream().anyMatch(m -> m.contains("Guest正在使用“colony management”")),
                 "and the player is told why: " + ui.messages);
     }
 
@@ -1542,10 +1579,22 @@ class CoopNetPumpTest {
         RecordingNetService mismatch = new RecordingNetService(CoopConnectionRole.GUEST);
         mismatch.inbound.add(CoopMessages.seedLockRequest(
                 "session-a", 4L, 13000L, 123456789L, "coop-seed", "fingerprint-host", "campaign-host", true));
-        pumpForGuestSeedLock(mismatch, guestSessionReadyForSeedLock(),
-                new java.util.concurrent.atomic.AtomicReference<>(""), false, false, "fingerprint-guest", canonical)
-                .advance(0f);
-        assertEquals(1L, canonicalReads.get(), "a fingerprint mismatch must dump the canonical text");
+        LogCapture diagnosticLog = LogCapture.attach(CoopNetPump.class);
+        try {
+            pumpForGuestSeedLock(mismatch, guestSessionReadyForSeedLock(),
+                    new java.util.concurrent.atomic.AtomicReference<>(""), false, false,
+                    "fingerprint-guest", canonical).advance(0f);
+            assertEquals(1L, canonicalReads.get(), "a fingerprint mismatch must dump the canonical text");
+            String expectedDigest = coop.handshake.CoopChecksum.sha256Text("entry-1\nentry-2");
+            assertTrue(diagnosticLog.messages.stream().anyMatch(message ->
+                            message.contains("canonicalSha256=" + expectedDigest)
+                                    && message.contains("comparedFingerprint=fingerprint-guest")
+                                    && message.contains("canonicalMatchesComparedFingerprint=false")),
+                    "mismatch diagnostics must show whether the dumped canonical still matches the compared digest: "
+                            + diagnosticLog.messages);
+        } finally {
+            diagnosticLog.detach();
+        }
 
         // Matching fingerprints: no dump.
         canonicalReads.set(0L);
@@ -1556,6 +1605,51 @@ class CoopNetPumpTest {
                 new java.util.concurrent.atomic.AtomicReference<>(""), false, false, "fingerprint-host", canonical)
                 .advance(0f);
         assertEquals(0L, canonicalReads.get(), "a clean seed lock must not spam the canonical text");
+    }
+
+    @Test
+    void productionFingerprintSnapshotFeedsBothComparisonAndMismatchDump() {
+        String canonical = "system-a|market-a|3|hegemony|1|2\nsystem-b|market-b|4|independent|3|4";
+        String snapshotDigest = coop.handshake.CoopChecksum.sha256Text(canonical);
+        CoopSectorFingerprint.Snapshot snapshot = new CoopSectorFingerprint.Snapshot(
+                snapshotDigest, canonical, 2);
+        java.util.concurrent.atomic.AtomicLong legacyFingerprintReads = new java.util.concurrent.atomic.AtomicLong();
+        java.util.concurrent.atomic.AtomicLong canonicalSupplierReads = new java.util.concurrent.atomic.AtomicLong();
+        Supplier<String> canonicalSupplier = () -> {
+            canonicalSupplierReads.incrementAndGet();
+            return "stale-canonical-from-a-later-sector-read";
+        };
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.GUEST);
+        service.inbound.add(CoopMessages.seedLockRequest(
+                "session-a", 4L, 13000L, 123456789L, "coop-seed", "fingerprint-host", "campaign-host", true));
+        java.util.concurrent.atomic.AtomicReference<String> storedCampaignId =
+                new java.util.concurrent.atomic.AtomicReference<>("");
+        CoopNetPump pump = new CoopNetPump(service, guestSessionReadyForSeedLock(), () -> 14000L,
+                () -> emptyManifest("0.98a-RC8", "commit-a"), () -> false,
+                () -> new CoopSeedSync.SeedData(1L, "unused", "unused"),
+                () -> {
+                    legacyFingerprintReads.incrementAndGet();
+                    return "legacy-fingerprint-must-not-be-used";
+                },
+                () -> "coop-seed", new CoopTimeLock(), storedCampaignId::get, storedCampaignId::set,
+                () -> false, canonicalSupplier, () -> false, () -> { }, () -> snapshot);
+        LogCapture diagnosticLog = LogCapture.attach(CoopNetPump.class);
+        try {
+            pump.advance(0f);
+            assertEquals(0L, legacyFingerprintReads.get(),
+                    "the production path must compare the paired snapshot, not independently rescan the sector");
+            assertEquals(0L, canonicalSupplierReads.get(),
+                    "mismatch diagnostics must use the canonical text paired with the compared fingerprint");
+            assertTrue(service.sent.stream().anyMatch(message -> message.type() == CoopMessages.Type.SEED_LOCK_REJECT));
+            assertTrue(diagnosticLog.messages.stream().anyMatch(message ->
+                            message.contains("canonicalSha256=" + snapshotDigest)
+                                    && message.contains("comparedFingerprint=" + snapshotDigest)
+                                    && message.contains("canonicalMatchesComparedFingerprint=true")),
+                    "the diagnostic must be based on the exact fingerprint snapshot used for comparison: "
+                            + diagnosticLog.messages);
+        } finally {
+            diagnosticLog.detach();
+        }
     }
 
     // ---- Phase 20.1 M2: link supervision, TCP fallback, HUD link fields -------------------------
@@ -1597,7 +1691,7 @@ class CoopNetPumpTest {
         assertEquals(0, hud.lossPercent());
         assertEquals(CoopHudState.TRANSPORT_UDP, hud.transport());
         String line = CoopHudState.formatLine(hud, CoopHudState.SEPARATOR_PIPE);
-        assertTrue(line.endsWith("120 ms | loss 0% | udp"), line);
+        assertTrue(line.endsWith("120 毫秒 | 丢包 0% | UDP"), line);
     }
 
     /** A PONG that answers no PING we sent must not become a fabricated RTT sample. */
@@ -2031,11 +2125,11 @@ class CoopNetPumpTest {
         assertEquals(CoopCadenceTier.DEFAULT, pump.stateStreamTier());
         List<String> cadenceEvents = coop.ui.CoopSessionIntelFeed.currentModel().events().stream()
                 .map(coop.ui.CoopSessionIntelModel.Event::line)
-                .filter(line -> line.contains("state stream"))
+                .filter(line -> line.contains("状态同步频率"))
                 .toList();
         assertEquals(List.of(
-                "Co-op: state stream 10 Hz - " + CoopCadenceController.REASON_CLEAN,
-                "Co-op: state stream 5 Hz - " + CoopCadenceController.REASON_BACKLOG),
+                "联机：状态同步频率已调整为 10 Hz。原因：连接持续稳定 30 秒",
+                "联机：状态同步频率已调整为 5 Hz。原因：发送队列积压"),
                 cadenceEvents, "newest first: one line per tier change, with its reason");
     }
 
@@ -2423,7 +2517,7 @@ class CoopNetPumpTest {
         assertEquals(0, service.lobbyRejectBackoffs, "a terminal reject schedules no retry at all");
         assertEquals(CoopLobbyState.REJECTED, session.connectionState());
         assertTrue(session.rejectTerminal());
-        assertEquals(CoopHudState.STATUS_REJECTED_PREFIX + CoopNetPump.LOBBY_REJECT_PASSWORD_HELP,
+        assertEquals("拒绝原因：大厅密码不正确",
                 pump.hudState(false).status());
     }
 
@@ -2441,7 +2535,7 @@ class CoopNetPumpTest {
         pump.advance(0f);
         pump.advance(0f);
         assertEquals(CoopLobbyState.REJECTED, session.connectionState());
-        assertEquals(CoopHudState.STATUS_REJECTED_PREFIX + CoopNetPump.LOBBY_REJECT_PASSWORD_HELP,
+        assertEquals("拒绝原因：大厅密码不正确",
                 pump.hudState(false).status());
 
         // And a socket that somehow came back is not a second chance: no rearm, no hello.
@@ -2466,7 +2560,7 @@ class CoopNetPumpTest {
                 "the host's answer can change without a relaunch, so the loop must survive");
         assertEquals(CoopLobbyState.REJECTED, session.connectionState());
         assertFalse(session.rejectTerminal());
-        assertEquals(CoopHudState.STATUS_REJECTED_PREFIX + RETRYABLE_REJECT,
+        assertEquals("拒绝原因：联机大厅已有一名加入者",
                 pump.hudState(false).status());
     }
 
@@ -2640,7 +2734,7 @@ class CoopNetPumpTest {
 
         List<coop.ui.CoopSessionIntelModel.Event> events =
                 coop.ui.CoopSessionIntelFeed.currentModel().events();
-        assertTrue(events.stream().anyMatch(e -> e.line().contains("UDP blocked")),
+        assertTrue(events.stream().anyMatch(e -> e.line().contains("UDP 不可用")),
                 "the transition posted a banner, so it must also be in the event log: " + events);
     }
 
@@ -3367,7 +3461,7 @@ class CoopNetPumpTest {
 
         pump.pauseCoordinatorForBridge().setHostPauseIntent(true);
         // The host reading its own intent sees "you", not "host".
-        assertEquals("you", pump.hudState(true).pauseHolder());
+        assertEquals("你", pump.hudState(true).pauseHolder());
     }
 
     @Test
@@ -3376,16 +3470,16 @@ class CoopNetPumpTest {
         CoopNetPump pump = activeHostPump(service, () -> 1000L);
 
         pump.pauseCoordinatorForBridge().setEitherInCombat(true);
-        assertEquals("combat", pump.hudState(true).pauseHolder());
+        assertEquals("战斗中", pump.hudState(true).pauseHolder());
 
         pump.pauseCoordinatorForBridge().applyGuestScreenPauseIntent(true, 1L);
-        assertEquals("guest's screen", pump.hudState(true).pauseHolder());
+        assertEquals("加入者界面", pump.hudState(true).pauseHolder());
 
         pump.pauseCoordinatorForBridge().applyGuestKeyPauseIntent(true, 2L);
-        assertEquals("guest", pump.hudState(true).pauseHolder());
+        assertEquals("加入者", pump.hudState(true).pauseHolder());
 
         pump.pauseCoordinatorForBridge().setHostPauseIntent(true);
-        assertEquals("you", pump.hudState(true).pauseHolder());
+        assertEquals("你", pump.hudState(true).pauseHolder());
     }
 
     @Test
@@ -3396,7 +3490,7 @@ class CoopNetPumpTest {
         assertNull(pump.hudState(false).pauseHolder());
 
         pump.pauseCoordinatorForBridge().setObservedPaused(true);
-        assertEquals("host", pump.hudState(true).pauseHolder());
+        assertEquals("房主", pump.hudState(true).pauseHolder());
     }
 
     @Test
@@ -3411,7 +3505,7 @@ class CoopNetPumpTest {
                 true, false, 222333444L, 17L, 900L, "guest"));
         pump.advance(0f);
 
-        assertEquals("you", pump.hudState(true).pauseHolder());
+        assertEquals("你", pump.hudState(true).pauseHolder());
     }
 
     @Test
@@ -3423,7 +3517,7 @@ class CoopNetPumpTest {
                 true, false, 222333444L, 17L, 900L, "guest screen"));
         pump.advance(0f);
 
-        assertEquals("your screen", pump.hudState(true).pauseHolder());
+        assertEquals("你的界面", pump.hudState(true).pauseHolder());
     }
 
     @Test
@@ -3488,7 +3582,7 @@ class CoopNetPumpTest {
         // Phase 20.2: the drop opens a grace window rather than ending the session, and the HUD says
         // so with the same wording the 12b hold used.
         assertEquals(CoopHudState.STATUS_GUEST_DISCONNECTED_HOLDING, pump.hudState(true).status());
-        assertEquals("reconnect", pump.hudState(true).pauseHolder(),
+        assertEquals("等待重连", pump.hudState(true).pauseHolder(),
                 "the session, not a player, is what is holding the clock");
 
         // Past the grace, the pre-20.2 teardown runs and the lobby rewinds to HOST_WAITING.
@@ -3525,7 +3619,7 @@ class CoopNetPumpTest {
         // Phase 21: a handshake reject stores its reason in handshakeRejectReason, not rejectReason,
         // so the HUD used to fall back to a bare "connection rejected" for exactly the failures that
         // need explaining. It now names the support code the dialog and the feed banner also carry.
-        assertEquals(CoopHudState.STATUS_REJECTED_PREFIX + "COOP-MODS, mod mismatch",
+        assertEquals("拒绝原因：COOP-MODS, 模组配置不一致",
                 pump.hudState(false).status());
     }
 
@@ -3609,7 +3703,7 @@ class CoopNetPumpTest {
 
         service.connected = true;
         now.addAndGet(4_000L);
-        service.inbound.add(CoopMessages.sessionResumeRequest("session-a", 9L, now.get(), "guest-player"));
+        service.inbound.add(coop.testing.TestSessions.sessionResumeRequest(pump.sessionStateForBridge(), "session-a", 9L, now.get(), "guest-player"));
         pump.advance(0f);
 
         assertFalse(pump.reconnectCoordinatorForTest().active());
@@ -3656,7 +3750,7 @@ class CoopNetPumpTest {
 
         service.connected = true;
         now.addAndGet(4_000L);
-        service.inbound.add(CoopMessages.sessionResumeRequest("session-a", 9L, now.get(), "guest-player"));
+        service.inbound.add(coop.testing.TestSessions.sessionResumeRequest(pump.sessionStateForBridge(), "session-a", 9L, now.get(), "guest-player"));
         pump.advance(0f);
 
         assertFalse(pump.reconnectCoordinatorForTest().active(), "the request resumed the session");
@@ -3740,7 +3834,7 @@ class CoopNetPumpTest {
 
         service.connected = true;
         now.addAndGet(4_000L);
-        service.inbound.add(CoopMessages.sessionResumeRequest("session-a", 9L, now.get(), "guest-player"));
+        service.inbound.add(coop.testing.TestSessions.sessionResumeRequest(pump.sessionStateForBridge(), "session-a", 9L, now.get(), "guest-player"));
         pump.advance(0f);
         now.addAndGet(2_000L);
         pump.advance(0f);
@@ -3770,8 +3864,12 @@ class CoopNetPumpTest {
         service.sent.clear();
 
         service.connected = true;
-        service.inbound.add(CoopMessages.sessionResumeRequest("session-b", 9L, 2000L, "guest-player"));
-        service.inbound.add(CoopMessages.sessionResumeRequest("session-a", 10L, 2000L, "someone-else"));
+        service.inbound.add(coop.testing.TestSessions.sessionResumeRequest(pump.sessionStateForBridge(), "session-b", 9L, 2000L, "guest-player"));
+        pump.advance(0f);
+        // A different claimed sender needs its own physical binding, as the real transport enforces.
+        service.remoteSenderId = "someone-else";
+        service.connectionGeneration++;
+        service.inbound.add(coop.testing.TestSessions.sessionResumeRequest(pump.sessionStateForBridge(), "session-a", 10L, 2000L, "someone-else"));
         pump.advance(0f);
 
         assertTrue(pump.reconnectCoordinatorForTest().hostWaiting(),
@@ -3816,7 +3914,7 @@ class CoopNetPumpTest {
         assertEquals(1, pump.graceBufferedPendingForTest());
 
         // After a matching resume the same message is ordinary session traffic again.
-        service.inbound.add(CoopMessages.sessionResumeRequest("session-a", 6L, 2000L, "guest-player"));
+        service.inbound.add(coop.testing.TestSessions.sessionResumeRequest(pump.sessionStateForBridge(), "session-a", 6L, 2000L, "guest-player"));
         pump.advance(0f);
 
         assertEquals(0, pump.graceBufferedPendingForTest(), "the resume released what was held");
@@ -3960,7 +4058,7 @@ class CoopNetPumpTest {
 
         // A different socket takes the slot and it is that one that resumes.
         service.connectionGeneration++;
-        service.inbound.add(CoopMessages.sessionResumeRequest("session-a", 6L, now.get(),
+        service.inbound.add(coop.testing.TestSessions.sessionResumeRequest(pump.sessionStateForBridge(), "session-a", 6L, now.get(),
                 "guest-player"));
         pump.advance(0f);
 
@@ -3994,7 +4092,7 @@ class CoopNetPumpTest {
         assertEquals(cap, pump.graceBufferedPendingForTest());
         assertEquals(3, pump.graceBufferedDiscardedForTest());
 
-        service.inbound.add(CoopMessages.sessionResumeRequest("session-a", 9L, now.get(),
+        service.inbound.add(coop.testing.TestSessions.sessionResumeRequest(pump.sessionStateForBridge(), "session-a", 9L, now.get(),
                 "guest-player"));
         pump.advance(0f);
 
@@ -4277,7 +4375,7 @@ class CoopNetPumpTest {
         AtomicLong now = new AtomicLong(1000L);
         CoopNetPump pump = hostInGraceWindow(service, session, now);
 
-        service.inbound.add(CoopMessages.sessionResumeRequest("session-a", 9L, now.get(),
+        service.inbound.add(coop.testing.TestSessions.sessionResumeRequest(pump.sessionStateForBridge(), "session-a", 9L, now.get(),
                 "guest-player"));
         pump.advance(0f);
 
@@ -4370,7 +4468,7 @@ class CoopNetPumpTest {
         assertEquals("session-a", CoopMessages.parseResumeSessionId(request));
         assertEquals("guest-player", CoopMessages.parseResumePlayerId(request));
         assertEquals(CoopHudState.STATUS_RECONNECTING, pump.hudState(false).status());
-        assertEquals("reconnect", pump.hudState(false).pauseHolder());
+        assertEquals("等待重连", pump.hudState(false).pauseHolder());
     }
 
     @Test
@@ -5468,7 +5566,13 @@ class CoopNetPumpTest {
                             }
                             // Phase 21 red-team item 13 re-registers the intel pages off the stats
                             // tick; no manager is the headless answer and the pump has to take it.
-                            case "getIntelManager", "getClock" -> {
+                            case "getIntelManager", "getClock", "getListenerManager" -> {
+                                return null;
+                            }
+                            // Native jump interception now registers before interaction detection.
+                            // This fixture has no plugin dispatcher/listeners, so accept lifecycle
+                            // registration without throwing out of the whole interaction tick.
+                            case "registerPlugin", "unregisterPlugin", "addTransientListener", "removeListener" -> {
                                 return null;
                             }
                             // The guest spawner suppressor's once-per-session pass walks both script
@@ -5618,6 +5722,7 @@ class CoopNetPumpTest {
                         return switch (method.getName()) {
                             case "getId" -> id;
                             case "getName" -> name;
+                            case "getMarket" -> null; // This fixture is an ordinary entity, not a market alias.
                             default -> throw new UnsupportedOperationException(method.getName());
                         };
                     });
@@ -5643,6 +5748,7 @@ class CoopNetPumpTest {
         CoopSessionState session = activeHostSession();
         Global.setSector(new RecordingSector(false).proxy());
         coop.save.CoopGuestSnapshot snapshot = new coop.save.CoopGuestSnapshot();
+        snapshot.setSessionId("session-a");
         snapshot.setPlayerId("guest-player");
         snapshot.setCredits(4242d);
         service.inbound.add(CoopMessages.guestSnapshot("session-a", 9L, 1000L, snapshot.encodeBody()));
@@ -5658,6 +5764,82 @@ class CoopNetPumpTest {
         } finally {
             coop.save.CoopGuestSnapshotStore.clear();
         }
+    }
+
+    @Test
+    void hostStoresGuestSnapshotsIndependentlyByAuthenticatedPeer() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        CoopSessionState session = activeHostSession();
+        session.hostAcceptGuest(new CoopPlayerInfo("guest-two", "Guest Two"), 4);
+        session.hostAcceptHandshakeForPeer("guest-two");
+        session.recordHostSeedLockOfferForPeer("guest-two", 123456789L,
+                "coop-seed", "fingerprint-host");
+        assertTrue(session.confirmPeerSeedLock("guest-two"));
+        CoopNetPump pump = livePump(service, session, () -> 1000L);
+
+        coop.save.CoopGuestSnapshot first = new coop.save.CoopGuestSnapshot();
+        first.setSessionId("session-a");
+        first.setPlayerId("guest-player");
+        first.setPlayerName("Guest");
+        first.setCredits(1111d);
+        coop.save.CoopGuestSnapshot second = new coop.save.CoopGuestSnapshot();
+        second.setSessionId("session-a");
+        second.setPlayerId("guest-two");
+        second.setPlayerName("Guest Two");
+        second.setCredits(2222d);
+        service.inbound.add(CoopMessages.guestSnapshot("session-a", 9L, 1000L, first.encodeBody())
+                .withSenderId("guest-player"));
+        service.inbound.add(CoopMessages.guestSnapshot("session-a", 10L, 1000L, second.encodeBody())
+                .withSenderId("guest-two"));
+
+        pump.advance(0f);
+
+        assertEquals(2, coop.save.CoopGuestSnapshotStore.snapshots().size());
+        assertEquals(1111d, coop.save.CoopGuestSnapshotStore.latest("guest-player").getCredits(), 0.0001d);
+        assertEquals(2222d, coop.save.CoopGuestSnapshotStore.latest("guest-two").getCredits(), 0.0001d);
+        assertEquals(1111L, pump.sessionStatsForTest().player("guest-player").netWorthCredits());
+        assertEquals(2222L, pump.sessionStatsForTest().player("guest-two").netWorthCredits());
+    }
+
+    @Test
+    void hostRejectsGuestSnapshotWhoseBodyNamesAnotherPlayer() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        CoopSessionState session = activeHostSession();
+        CoopNetPump pump = livePump(service, session, () -> 1000L);
+        coop.save.CoopGuestSnapshot snapshot = new coop.save.CoopGuestSnapshot();
+        snapshot.setSessionId("session-a");
+        snapshot.setPlayerId("some-other-player");
+        snapshot.setPlayerName("Forged");
+        snapshot.setCredits(9999d);
+        service.inbound.add(CoopMessages.guestSnapshot("session-a", 9L, 1000L, snapshot.encodeBody())
+                .withSenderId("guest-player"));
+
+        pump.advance(0f);
+
+        assertNull(coop.save.CoopGuestSnapshotStore.latest());
+        assertNull(coop.save.CoopGuestSnapshotStore.latest("guest-player"));
+        assertEquals(0L, pump.sessionStatsForTest().player("guest-player").netWorthCredits());
+        coop.save.CoopGuestSnapshotStore.clear();
+    }
+
+    @Test
+    void hostRejectsGuestSnapshotFromMismatchedSession() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        CoopSessionState session = activeHostSession();
+        CoopNetPump pump = livePump(service, session, () -> 1000L);
+        coop.save.CoopGuestSnapshot snapshot = new coop.save.CoopGuestSnapshot();
+        snapshot.setSessionId("stale-session");
+        snapshot.setPlayerId("guest-player");
+        snapshot.setPlayerName("Guest");
+        snapshot.setCredits(9999d);
+        service.inbound.add(CoopMessages.guestSnapshot("session-a", 9L, 1000L, snapshot.encodeBody())
+                .withSenderId("guest-player"));
+
+        pump.advance(0f);
+
+        assertNull(coop.save.CoopGuestSnapshotStore.latest());
+        assertEquals(0L, pump.sessionStatsForTest().player("guest-player").netWorthCredits());
+        coop.save.CoopGuestSnapshotStore.clear();
     }
 
     @Test
@@ -5809,7 +5991,7 @@ class CoopNetPumpTest {
     }
 
     private static long waitingNotices(RecordingCampaignUi ui) {
-        return ui.messages.stream().filter(m -> m.startsWith("Waiting for the host")).count();
+        return ui.messages.stream().filter(m -> m.startsWith("正在等待房主确认本次交互")).count();
     }
 
     // ---- Phase 20 M6: PAUSE_INTENT under a delayed, never-reordered link ------------------------
@@ -6062,15 +6244,15 @@ class CoopNetPumpTest {
         coop.session.CoopLobbyRoster.Row row = roster.row("guest-player");
         int remaining = pump.reconnectCoordinatorForTest().remainingSeconds(now.get());
         assertEquals(CoopNetStartupConfig.DEFAULT_RECONNECT_GRACE_SECONDS - 20, remaining);
-        assertEquals("Reconnecting " + coop.session.CoopLobbyRoster.formatClock(remaining * 1000L),
+        assertEquals("正在重连 " + coop.session.CoopLobbyRoster.formatClock(remaining * 1000L),
                 roster.stateWord(row, now.get()),
                 "the row shows what the coordinator has left, not how long the player has been gone");
-        assertEquals("Reconnecting 0:40", roster.stateWord(row, now.get()));
+        assertEquals("正在重连 0:40", roster.stateWord(row, now.get()));
 
         // The wire carries the same remaining, so the guest's mirrored row counts down with it.
         pump.extendReconnectWaitForTest();
         pump.advance(0f);
-        assertEquals("Reconnecting 5:40", roster.stateWord(roster.row("guest-player"), now.get()),
+        assertEquals("正在重连 5:40", roster.stateWord(roster.row("guest-player"), now.get()),
                 "and an extension is visible on the next frame, not latched at the drop");
     }
 
@@ -6215,7 +6397,7 @@ class CoopNetPumpTest {
 
         // Exactly what a passive listener could replay off the wire: session id and player id, both
         // of which travelled in cleartext before the drop. Pre-fix this was ACCEPTED outright.
-        service.inbound.add(CoopMessages.sessionResumeRequest("session-a", 9L, now.get(),
+        service.inbound.add(coop.testing.TestSessions.sessionResumeRequest(pump.sessionStateForBridge(), "session-a", 9L, now.get(),
                 "guest-player"));
         pump.advance(0f);
 
@@ -6227,7 +6409,7 @@ class CoopNetPumpTest {
 
         String nonce = CoopMessages.parseLobbyChallengeNonce(challenge);
         service.sent.clear();
-        service.inbound.add(CoopMessages.sessionResumeRequest("session-a", 10L, now.get(),
+        service.inbound.add(coop.testing.TestSessions.sessionResumeRequest(pump.sessionStateForBridge(), "session-a", 10L, now.get(),
                 "guest-player", CoopMessages.passwordProof(PASSWORD, nonce)));
         pump.advance(0f);
 
@@ -6300,6 +6482,8 @@ class CoopNetPumpTest {
     @Test
     void a4_pingAndResumeFromAPeerWithNoSessionAndNoGraceWindowAreNotAnswered() {
         RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        // All requests are from one socket bound to this stranger, including its resume payload.
+        service.remoteSenderId = "stranger";
         CoopSessionState session = new CoopSessionState(new SequencedIds("lobby-a", "host-player"));
         session.startHost("Host");
         CoopNetPump pump = new CoopNetPump(service, session, () -> 1_000L);
@@ -6307,7 +6491,7 @@ class CoopNetPumpTest {
         for (int i = 0; i < 20; i++) {
             service.inbound.add(CoopMessages.ping("session-a", i, 1_000L));
         }
-        service.inbound.add(CoopMessages.sessionResumeRequest("session-a", 99L, 1_000L, "stranger"));
+        service.inbound.add(coop.testing.TestSessions.sessionResumeRequest(pump.sessionStateForBridge(), "session-a", 99L, 1_000L, "stranger"));
         pump.advance(0f);
 
         assertEquals(0, countOfType(service, CoopMessages.Type.PONG),
@@ -6462,7 +6646,7 @@ class CoopNetPumpTest {
         service.connected = true;
         service.sent.clear();
         now.addAndGet(1_000L);
-        service.inbound.add(CoopMessages.sessionResumeRequest("session-a", 20L, now.get(),
+        service.inbound.add(coop.testing.TestSessions.sessionResumeRequest(pump.sessionStateForBridge(), "session-a", 20L, now.get(),
                 "guest-player"));
         pump.advance(0f);
 
@@ -6483,7 +6667,7 @@ class CoopNetPumpTest {
         session.onChannelDisconnected();
         assertNull(session.sessionId());
 
-        service.inbound.add(CoopMessages.sessionResumeRequest("session-a", 21L, now.get(),
+        service.inbound.add(coop.testing.TestSessions.sessionResumeRequest(pump.sessionStateForBridge(), "session-a", 21L, now.get(),
                 "guest-player"));
         pump.advance(0f);
 
@@ -6505,7 +6689,7 @@ class CoopNetPumpTest {
         // HOST_CONNECTED, answered the resume "not waiting", and the guest was locked out for good.
         service.generation++;
         now.addAndGet(1_000L);
-        service.inbound.add(CoopMessages.sessionResumeRequest("session-a", 30L, now.get(),
+        service.inbound.add(coop.testing.TestSessions.sessionResumeRequest(pump.sessionStateForBridge(), "session-a", 30L, now.get(),
                 "guest-player"));
         pump.advance(0f);
 
@@ -6581,7 +6765,7 @@ class CoopNetPumpTest {
 
     @Test
     void c6_aStuckRosterMismatchAsksThePeerToResendAndTheRequestForcesOne() {
-        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        RecordingNetService service = new RosterRoutingService(CoopConnectionRole.HOST);
         AtomicLong now = new AtomicLong(1_000L);
         CoopNetPump pump = livePump(service, activeHostSession(), now::get);
         pump.advance(0f);
@@ -6627,6 +6811,251 @@ class CoopNetPumpTest {
         peer.inbound.add(CoopMessages.fleetRosterRequest("session-a", 5L, 1_000L));
         peerPump.advance(0f);
         assertEquals("", peerPump.lastSentRosterHash());
+    }
+
+    // D11-N: production handlers and send paths, with a transport that records exact recipients.
+    private static final class RosterRoutingService extends RecordingNetService {
+        final java.util.List<String> rosterRecipients = new java.util.ArrayList<>();
+        boolean rejectTarget;
+        RosterRoutingService(CoopConnectionRole role) { super(role); }
+        @Override public boolean sendToPeerIfConnected(String playerId, CoopMessages.Message message) {
+            if (rejectTarget) return false;
+            if (message.type() == CoopMessages.Type.FLEET_ROSTER
+                    || message.type() == CoopMessages.Type.FLEET_ROSTER_REQUEST) rosterRecipients.add(playerId);
+            send(message);
+            return true;
+        }
+    }
+
+    private static void acceptRosterPeer(CoopSessionState session, String id) {
+        session.hostAcceptGuest(new CoopPlayerInfo(id, id), 4);
+        session.hostAcceptHandshakeForPeer(id);
+        session.recordHostSeedLockOfferForPeer(id, 123456789L, "coop-seed", "fingerprint-host");
+        assertTrue(session.confirmPeerSeedLock(id));
+    }
+
+    @Test
+    void d11n_secondaryRosterRepairTargetsOnlyItsRequesterWithoutInvalidatingBroadcastCache() {
+        RosterRoutingService service = new RosterRoutingService(CoopConnectionRole.HOST);
+        CoopSessionState session = activeHostSession();
+        acceptRosterPeer(session, "guest-two");
+        CoopNetPump pump = livePump(service, session, () -> 1000L);
+        pump.advance(0f);
+        var snapshot = playerSnapshot("host-player", 2);
+        pump.maybeSendFleetRoster(snapshot);
+        String hash = pump.lastSentRosterHash();
+        service.sent.clear();
+        service.inbound.add(CoopMessages.fleetRosterRequest("session-a", 10L, 1000L).withSenderId("guest-two"));
+        pump.advance(0f);
+        assertEquals(hash, pump.lastSentRosterHash());
+        assertTrue(pump.maybeSendFleetRoster(snapshot));
+        assertEquals(List.of("guest-two"), service.rosterRecipients);
+        assertEquals(1, countOfType(service, CoopMessages.Type.FLEET_ROSTER));
+        assertFalse(pump.maybeSendFleetRoster(snapshot), "successful repair must not repeat");
+    }
+
+    @Test
+    void d11n_duplicateRosterRequestsCoalesceForOneRecipient() {
+        RosterRoutingService service = new RosterRoutingService(CoopConnectionRole.HOST);
+        CoopNetPump pump = livePump(service, activeHostSession(), () -> 1000L);
+        pump.advance(0f);
+        var snapshot = playerSnapshot("host-player", 2);
+        pump.maybeSendFleetRoster(snapshot);
+        for (int i = 0; i < 3; i++) service.inbound.add(
+                CoopMessages.fleetRosterRequest("session-a", 20L+i, 1000L).withSenderId("guest-player"));
+        pump.advance(0f);
+        pump.maybeSendFleetRoster(snapshot);
+        assertEquals(List.of("guest-player"), service.rosterRecipients);
+    }
+
+    @Test
+    void d11n_failedDirectedSendRetriesWithoutBroadcastFallback() {
+        RosterRoutingService service = new RosterRoutingService(CoopConnectionRole.HOST);
+        CoopNetPump pump = livePump(service, activeHostSession(), () -> 1000L);
+        pump.advance(0f);
+        var snapshot = playerSnapshot("host-player", 2);
+        pump.maybeSendFleetRoster(snapshot);
+        service.sent.clear();
+        service.inbound.add(CoopMessages.fleetRosterRequest("session-a", 30L, 1000L).withSenderId("guest-player"));
+        pump.advance(0f);
+        service.rejectTarget = true;
+        assertFalse(pump.maybeSendFleetRoster(snapshot));
+        assertEquals(0, countOfType(service, CoopMessages.Type.FLEET_ROSTER));
+        service.rejectTarget = false;
+        assertTrue(pump.maybeSendFleetRoster(snapshot));
+        assertEquals(List.of("guest-player"), service.rosterRecipients);
+    }
+
+    @Test
+    void d11n_departedRecipientDoesNotReceiveQueuedRepair() {
+        RosterRoutingService service = new RosterRoutingService(CoopConnectionRole.HOST);
+        CoopSessionState session = activeHostSession();
+        acceptRosterPeer(session, "guest-two");
+        CoopNetPump pump = livePump(service, session, () -> 1000L);
+        pump.advance(0f);
+        var snapshot = playerSnapshot("host-player", 2);
+        pump.maybeSendFleetRoster(snapshot);
+        service.inbound.add(CoopMessages.fleetRosterRequest("session-a", 40L, 1000L).withSenderId("guest-two"));
+        pump.advance(0f);
+        session.removePeer("guest-two");
+        assertFalse(pump.maybeSendFleetRoster(snapshot));
+        assertTrue(service.rosterRecipients.isEmpty());
+    }
+
+    @Test
+    void d11n_unprovenWrongSessionAndAmbiguousRosterRequestsAreRejected() {
+        for (String scenario : List.of("unknown", "wrong-session", "unproven", "disconnected", "ambiguous")) {
+            RosterRoutingService service = new RosterRoutingService(CoopConnectionRole.HOST);
+            CoopSessionState session = activeHostSession();
+            if (scenario.equals("unproven")) session.hostAcceptGuest(new CoopPlayerInfo("guest-two", "Two"), 4);
+            if (scenario.equals("ambiguous")) acceptRosterPeer(session, "guest-two");
+            CoopNetPump pump = livePump(service, session, () -> 1000L);
+            pump.advance(0f);
+            var snapshot = playerSnapshot("host-player", 2);
+            pump.maybeSendFleetRoster(snapshot);
+            if (scenario.equals("disconnected")) session.peerRegistry().markDisconnected("guest-player");
+            String sender = switch (scenario) {
+                case "unknown" -> "stranger";
+                case "unproven" -> "guest-two";
+                case "ambiguous" -> "";
+                default -> "guest-player";
+            };
+            service.inbound.add(CoopMessages.fleetRosterRequest(
+                    scenario.equals("wrong-session") ? "other-session" : "session-a", 50L, 1000L).withSenderId(sender));
+            pump.advance(0f);
+            assertFalse(pump.maybeSendFleetRoster(snapshot), scenario);
+            assertTrue(service.rosterRecipients.isEmpty(), scenario);
+        }
+    }
+
+    @Test
+    void d11n_senderlessSingleGuestRequestRetainsCompatibility() {
+        RosterRoutingService service = new RosterRoutingService(CoopConnectionRole.HOST);
+        CoopNetPump pump = livePump(service, activeHostSession(), () -> 1000L);
+        pump.advance(0f);
+        var snapshot = playerSnapshot("host-player", 2);
+        pump.maybeSendFleetRoster(snapshot);
+        service.inbound.add(CoopMessages.fleetRosterRequest("session-a", 60L, 1000L));
+        pump.advance(0f);
+        assertTrue(pump.maybeSendFleetRoster(snapshot));
+        assertEquals(List.of("guest-player"), service.rosterRecipients);
+    }
+
+    @Test
+    void d11n_guestRejectsRosterRepairFromOtherSenderOrCampaign() {
+        for (boolean wrongSession : List.of(false, true)) {
+            RecordingNetService service = new RecordingNetService(CoopConnectionRole.GUEST);
+            CoopNetPump pump = activeGuestPump(service, () -> 1000L);
+            pump.advance(0f);
+            var snapshot = playerSnapshot("guest-player", 2);
+            pump.maybeSendFleetRoster(snapshot);
+            service.inbound.add(CoopMessages.fleetRosterRequest(wrongSession ? "other-session" : "session-a",
+                    70L, 1000L).withSenderId(wrongSession ? "host-player" : "stranger"));
+            pump.advance(0f);
+            assertEquals(snapshot.fleetHash16(), pump.lastSentRosterHash());
+        }
+    }
+
+    @Test
+    void d11n_rosterIdentityAndLifecycleAreCheckedForPrimaryAndSecondaryPeers() {
+        for (String scenario : List.of("primary-valid", "secondary-valid", "forged", "unknown", "unproven", "wrong-session", "disconnected", "ambiguous")) {
+            RosterRoutingService service = new RosterRoutingService(CoopConnectionRole.HOST);
+            CoopSessionState session = activeHostSession();
+            if (scenario.equals("unproven")) session.hostAcceptGuest(new CoopPlayerInfo("guest-two", "Two"), 4);
+            if (List.of("secondary-valid", "forged", "ambiguous").contains(scenario)) acceptRosterPeer(session, "guest-two");
+            CoopNetPump pump = livePump(service, session, () -> 1000L);
+            pump.advance(0f);
+            if (scenario.equals("disconnected")) session.peerRegistry().markDisconnected("guest-player");
+            String owner = List.of("secondary-valid", "forged", "unproven").contains(scenario) ? "guest-two" : "guest-player";
+            String sender = switch (scenario) {
+                case "forged" -> "guest-player";
+                case "unknown" -> "stranger";
+                case "ambiguous" -> "";
+                default -> owner;
+            };
+            service.inbound.add(CoopMessages.fleetRoster(scenario.equals("wrong-session") ? "other-session" : "session-a",
+                    80L, 1000L, coop.fleet.CoopFleetRoster.of(playerSnapshot(owner, 2)).encode()).withSenderId(sender));
+            pump.advance(0f);
+            assertEquals(scenario.endsWith("-valid"), pump.playerFleetMirrorRegistryForTest().playerIds().contains(owner), scenario);
+        }
+    }
+
+    @Test
+    void d11n_guestAcceptsHostRelayButRejectsForeignRosterSession() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.GUEST);
+        CoopNetPump pump = activeGuestPump(service, () -> 1000L);
+        pump.advance(0f);
+        String body = coop.fleet.CoopFleetRoster.of(playerSnapshot("guest-two", 2)).encode();
+        service.inbound.add(CoopMessages.fleetRoster("other-session", 90L, 1000L, body).withSenderId("host-player"));
+        pump.advance(0f);
+        assertFalse(pump.playerFleetMirrorRegistryForTest().playerIds().contains("guest-two"));
+        service.inbound.add(CoopMessages.fleetRoster("session-a", 91L, 1000L, body).withSenderId("host-player"));
+        pump.advance(0f);
+        assertTrue(pump.playerFleetMirrorRegistryForTest().playerIds().contains("guest-two"));
+    }
+
+    @Test
+    void d11n_twoRosterRepairRequestsKeepSeparateRecipients() {
+        RosterRoutingService service = new RosterRoutingService(CoopConnectionRole.HOST);
+        CoopSessionState session = activeHostSession();
+        acceptRosterPeer(session, "guest-two");
+        CoopNetPump pump = livePump(service, session, () -> 1000L);
+        pump.advance(0f);
+        var snapshot = playerSnapshot("host-player", 2);
+        pump.maybeSendFleetRoster(snapshot);
+        service.sent.clear();
+        service.inbound.add(CoopMessages.fleetRosterRequest("session-a", 100L, 1000L).withSenderId("guest-player"));
+        service.inbound.add(CoopMessages.fleetRosterRequest("session-a", 101L, 1000L).withSenderId("guest-two"));
+        pump.advance(0f);
+        assertTrue(pump.maybeSendFleetRoster(snapshot));
+        assertEquals(List.of("guest-player", "guest-two"), service.rosterRecipients);
+        assertEquals(2, countOfType(service, CoopMessages.Type.FLEET_ROSTER));
+    }
+
+    @Test
+    void d11n_cachedGuestRosterRepairIsSentOnlyToTheRequestingPeer() {
+        RosterRoutingService service = new RosterRoutingService(CoopConnectionRole.HOST);
+        CoopSessionState session = activeHostSession();
+        acceptRosterPeer(session, "guest-two");
+        CoopNetPump pump = livePump(service, session, () -> 1000L);
+        pump.advance(0f);
+        service.inbound.add(CoopMessages.fleetRoster("session-a", 110L, 1000L,
+                coop.fleet.CoopFleetRoster.of(playerSnapshot("guest-player", 2)).encode()).withSenderId("guest-player"));
+        pump.advance(0f);
+        pump.maybeSendFleetRoster(playerSnapshot("host-player", 2));
+        service.sent.clear();
+        service.rosterRecipients.clear();
+        service.inbound.add(CoopMessages.fleetRosterRequest("session-a", 111L, 1000L).withSenderId("guest-two"));
+        pump.advance(0f);
+        assertEquals(List.of("guest-two"), service.rosterRecipients);
+        var response = service.lastOfType(CoopMessages.Type.FLEET_ROSTER);
+        assertEquals("guest-player", coop.fleet.CoopFleetRoster.decode(CoopMessages.parseFleetRoster(response)).playerId());
+    }
+
+    @Test
+    void d11n_secondaryRosterMismatchRequestsOnlyThatPeersRoster() {
+        RosterRoutingService service = new RosterRoutingService(CoopConnectionRole.HOST);
+        CoopSessionState session = activeHostSession();
+        acceptRosterPeer(session, "guest-two");
+        AtomicLong now = new AtomicLong(1000L);
+        CoopNetPump pump = livePump(service, session, now::get);
+        pump.advance(0f);
+        service.inbound.add(CoopMessages.fleetRoster("session-a", 120L, 1000L,
+                coop.fleet.CoopFleetRoster.of(playerSnapshot("guest-two", 2)).encode()).withSenderId("guest-two"));
+        pump.advance(0f);
+        service.rosterRecipients.clear();
+        service.sent.clear();
+        long epoch = 10L;
+        for (long at : new long[] {2000L, 3000L, 20000L}) {
+            now.set(at);
+            service.inboundDatagrams.add(CoopMessages.datagram(CoopMessages.wireToken("session-a"),
+                    CoopMessages.wireToken("guest-two"), CoopMessages.Type.FLEET_SNAPSHOT, epoch++, at,
+                    coop.fleet.CoopFleetSnapshot.Tick.of(playerSnapshot("guest-two", 7)).encode()));
+            pump.advance(0f);
+        }
+        pump.advance(0f);
+        assertEquals(List.of("guest-two"), service.rosterRecipients);
+        assertEquals(1, countOfType(service, CoopMessages.Type.FLEET_ROSTER_REQUEST));
     }
 
     @Test
@@ -6893,11 +7322,12 @@ class CoopNetPumpTest {
         // applied-battle ledger, and in play that edge is long past by the time a battle happens.
         pump.advance(0f);
 
-        CoopBattleResult result = new CoopBattleResult("battle-1", "guest-player", "WIN", 5,
-                List.of("npc-1", "npc-2"), List.of());
+        CoopBattleResult result = new CoopBattleResult(
+                coop.combat.CoopBattleIdentity.createId("session-a", "guest-player", 1L),
+                "guest-player", "WIN", 5, List.of("npc-1", "npc-2"), List.of());
         service.inbound.add(CoopMessages.battleResult("session-a", 7L, 1000L, result.battleId(),
                 result.engagingPlayerId(), result.outcome(), result.engagingFleetSize(),
-                result.encodeBody()));
+                result.encodeBody()).withSenderId("guest-player"));
         pump.advance(0f);
 
         CoopSessionStats stats = pump.sessionStatsForTest();
@@ -6908,10 +7338,48 @@ class CoopNetPumpTest {
         // The reconciler's battle-id ledger is the dedup: a resend must not count twice.
         service.inbound.add(CoopMessages.battleResult("session-a", 8L, 1000L, result.battleId(),
                 result.engagingPlayerId(), result.outcome(), result.engagingFleetSize(),
-                result.encodeBody()));
+                result.encodeBody()).withSenderId("guest-player"));
         pump.advance(0f);
         assertEquals(1L, stats.player("guest-player").battlesFought());
         assertEquals(2L, stats.fleetsDestroyedTeam());
+    }
+
+    @Test
+    void theHostRejectsABattleResultWhoseBattleIdBelongsToAnotherPlayer() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        CoopSessionState session = activeHostSession();
+        CoopNetPump pump = livePump(service, session, () -> 1000L);
+        pump.advance(0f);
+
+        CoopBattleResult forged = new CoopBattleResult(
+                coop.combat.CoopBattleIdentity.createId("session-a", "attacker", 17L),
+                "guest-player", "WIN", 5, List.of("npc-forged"), List.of());
+        service.inbound.add(CoopMessages.battleResult("session-a", 77L, 1000L, forged.battleId(),
+                forged.engagingPlayerId(), forged.outcome(), forged.engagingFleetSize(),
+                forged.encodeBody()).withSenderId("guest-player"));
+        pump.advance(0f);
+
+        assertEquals(0L, pump.sessionStatsForTest().player("guest-player").battlesFought());
+        assertEquals(0L, pump.sessionStatsForTest().fleetsDestroyedTeam());
+    }
+
+    @Test
+    void theHostRejectsABattleResultWhoseClaimedPlayerDiffersFromTheTcpSender() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        CoopSessionState session = activeHostSession();
+        CoopNetPump pump = livePump(service, session, () -> 1000L);
+        pump.advance(0f);
+
+        CoopBattleResult forged = new CoopBattleResult(
+                coop.combat.CoopBattleIdentity.createId("session-a", "guest-player", 18L),
+                "guest-player", "WIN", 5, List.of("npc-forged"), List.of());
+        service.inbound.add(CoopMessages.battleResult("session-a", 78L, 1000L, forged.battleId(),
+                forged.engagingPlayerId(), forged.outcome(), forged.engagingFleetSize(),
+                forged.encodeBody()).withSenderId("attacker"));
+        pump.advance(0f);
+
+        assertEquals(0L, pump.sessionStatsForTest().player("guest-player").battlesFought());
+        assertEquals(0L, pump.sessionStatsForTest().fleetsDestroyedTeam());
     }
 
     @Test
@@ -6936,14 +7404,14 @@ class CoopNetPumpTest {
         CoopNetPump pump = livePump(service, session, () -> 1000L);
 
         service.inbound.add(CoopMessages.missionClaimRequest("session-a", 10L, 1000L, "mission-1",
-                "guest-player"));
+                "guest-player").withSenderId("guest-player"));
         pump.advance(0f);
         assertEquals(1L, pump.sessionStatsForTest().player("guest-player").missionsClaimed());
 
         // First-come arbitration is the dedup: the second claim on the same mission is rejected, so
         // nothing behind it counts.
         service.inbound.add(CoopMessages.missionClaimRequest("session-a", 11L, 1000L, "mission-1",
-                "guest-player"));
+                "guest-player").withSenderId("guest-player"));
         pump.advance(0f);
         assertEquals(1L, pump.sessionStatsForTest().player("guest-player").missionsClaimed());
     }
@@ -7062,7 +7530,7 @@ class CoopNetPumpTest {
         // The guest comes back inside the window.
         service.connected = true;
         service.sent.clear();
-        service.inbound.add(CoopMessages.sessionResumeRequest("session-a", 9L, now.get(), "guest-player"));
+        service.inbound.add(coop.testing.TestSessions.sessionResumeRequest(pump.sessionStateForBridge(), "session-a", 9L, now.get(), "guest-player"));
         pump.advance(0f);
 
         assertFalse(pump.reconnectCoordinatorForTest().active());
@@ -7470,7 +7938,7 @@ class CoopNetPumpTest {
     }
 
     @Test
-    void aPolicyFlipNeverYanksThePauseOutFromUnderAnOpenScreen() {
+    void legacyPolicyBoundaryAndAckRemainButCannotDisableMapPause() {
         RecordingNetService service = new RecordingNetService(CoopConnectionRole.GUEST);
         RecordingCampaignUi ui = new RecordingCampaignUi(null);
         Global.setSector(new RecordingSector(false, ui).proxy());
@@ -7501,12 +7969,14 @@ class CoopNetPumpTest {
         assertFalse(pump.optionsPolicy().hasPendingChange(
                 coop.config.CoopOptionsRegistry.PAUSE_ON_GUEST_SCREENS));
 
-        // And the next open does not pause at all.
+        // The stored compatibility value changes, but MAP still has the fixed pause rule.
         ui.coreTab = CORE_TAB;
         pump.advance(0f);
         pump.advance(0f);
-        assertEquals(2, countOfType(service, CoopMessages.Type.PAUSE_INTENT),
-                "with the option off a core tab is a local view, not a reason to stop the world");
+        assertEquals(3, countOfType(service, CoopMessages.Type.PAUSE_INTENT));
+        assertEquals("true", CoopMessages.requiredPayloadString(lastPauseIntent(service), "paused"));
+        assertEquals("false", pump.optionsPolicy().applied(
+                coop.config.CoopOptionsRegistry.PAUSE_ON_GUEST_SCREENS));
     }
 
     @Test
@@ -7814,6 +8284,68 @@ class CoopNetPumpTest {
         assertTrue(pump.sessionStatsForTest().shipLossLedger().isEmpty());
     }
 
+    @Test
+    void shipLostFromSecondaryGuestIsAttributedToThatAuthenticatedGuest() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        CoopSessionState session = activeHostSession();
+        session.hostAcceptGuest(new CoopPlayerInfo("guest-two", "Guest Two"), 4);
+        session.hostAcceptHandshakeForPeer("guest-two");
+        session.recordHostSeedLockOfferForPeer("guest-two", 123456789L,
+                "coop-seed", "fingerprint-host");
+        assertTrue(session.confirmPeerSeedLock("guest-two"));
+        CoopNetPump pump = livePump(service, session, () -> 1000L);
+
+        service.inbound.add(CoopMessages.shipLost("session-a", 14L, 1000L, "guest-two",
+                "ISS Secondary", "Wolf", "Corvus", 42.5f, "battle").withSenderId("guest-two"));
+        pump.advance(0f);
+
+        assertTrue(pump.sessionStatsForTest().playerIds().contains("guest-two"));
+        assertEquals(1, pump.sessionStatsForTest().shipLossLedger().size());
+    }
+
+    @Test
+    void shipLostCannotAttributeOneGuestsMessageToAnotherGuest() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        CoopSessionState session = activeHostSession();
+        session.hostAcceptGuest(new CoopPlayerInfo("guest-two", "Guest Two"), 4);
+        session.hostAcceptHandshakeForPeer("guest-two");
+        session.recordHostSeedLockOfferForPeer("guest-two", 123456789L,
+                "coop-seed", "fingerprint-host");
+        assertTrue(session.confirmPeerSeedLock("guest-two"));
+        CoopNetPump pump = livePump(service, session, () -> 1000L);
+
+        service.inbound.add(CoopMessages.shipLost("session-a", 15L, 1000L, "guest-two",
+                "ISS Forged", "Wolf", "Corvus", 42.5f, "battle").withSenderId("guest-player"));
+        pump.advance(0f);
+
+        assertFalse(pump.sessionStatsForTest().playerIds().contains("guest-two"));
+        assertTrue(pump.sessionStatsForTest().shipLossLedger().isEmpty(),
+                "a peer may report only losses attributed to its own player id");
+    }
+
+    @Test
+    void shipLostWithWrongCampaignSessionIsIgnoredEvenForARegisteredPeer() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        CoopNetPump pump = livePump(service, activeHostSession(), () -> 1000L);
+        service.inbound.add(CoopMessages.shipLost("other-campaign", 16L, 1000L, "guest-player",
+                "ISS Wrong Session", "Wolf", "Corvus", 42.5f, "battle").withSenderId("guest-player"));
+
+        pump.advance(0f);
+
+        assertTrue(pump.sessionStatsForTest().shipLossLedger().isEmpty(),
+                "player identity alone does not authorize an event from another campaign session");
+    }
+
+    @Test
+    void secondaryGuestDisplayNameComesFromItsOwnPeerRegistryRow() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        CoopSessionState session = activeHostSession();
+        session.hostAcceptGuest(new CoopPlayerInfo("guest-two", "Guest Two"), 4);
+        CoopNetPump pump = livePump(service, session, () -> 1000L);
+
+        assertEquals("Guest Two", pump.displayNameFor("guest-two"));
+    }
+
     // ---- net-fix-10: the adopt-campaign gesture is one-shot --------------------------------------
 
     @Test
@@ -7913,7 +8445,7 @@ class CoopNetPumpTest {
         }
 
         @Override
-        public void acknowledgeReliable(String senderId, java.util.Collection<Long> seqs) {
+        void acknowledgeReliableFrom(long generation, String senderId, java.util.Collection<Long> seqs) {
             acknowledged.add(new ArrayList<>(seqs));
         }
 
@@ -7932,7 +8464,7 @@ class CoopNetPumpTest {
 
     private static CoopMessages.Message reliableFrom(String senderId, long seq) {
         return CoopMessages.marketTxn("session-a", seq, 1000L, "market-a", "open_market", "buy",
-                "fuel", 10, 5f, "guest-player").withSenderId(senderId);
+                "fuel", 10, 5f, senderId).withSenderId(senderId);
     }
 
     private static List<Long> ackedSeqs(RecordingNetService service) {
@@ -7996,7 +8528,14 @@ class CoopNetPumpTest {
     void theDedupIsPerSender() {
         ReliableNetService service = new ReliableNetService(CoopConnectionRole.HOST);
         AtomicLong now = new AtomicLong(1000L);
-        CoopNetPump pump = livePump(service, activeHostSession(), now::get);
+        CoopSessionState session = activeHostSession();
+        for (String sender : List.of("guest-a", "guest-b")) {
+            session.hostAcceptGuest(new CoopPlayerInfo(sender, sender), 3);
+            session.hostAcceptHandshakeForPeer(sender);
+            session.peerRegistry().recordSeedLock(sender, 123456789L, "coop-seed", "fingerprint-host");
+            service.connectedPeerIds.add(sender);
+        }
+        CoopNetPump pump = livePump(service, session, now::get);
 
         service.inbound.add(reliableFrom("guest-a", 11L));
         service.inbound.add(reliableFrom("guest-b", 11L));
@@ -8053,7 +8592,7 @@ class CoopNetPumpTest {
 
         service.connected = true;
         now.addAndGet(4_000L);
-        service.inbound.add(CoopMessages.sessionResumeRequest("session-a", 9L, now.get(),
+        service.inbound.add(coop.testing.TestSessions.sessionResumeRequest(pump.sessionStateForBridge(), "session-a", 9L, now.get(),
                 "guest-player").withSenderId("guest-player"));
         pump.advance(0f);
 
@@ -8094,7 +8633,7 @@ class CoopNetPumpTest {
         pump.advance(0f);
 
         service.connected = true;
-        service.inbound.add(CoopMessages.sessionResumeRequest("session-a", 9L, 2000L, "someone-else")
+        service.inbound.add(coop.testing.TestSessions.sessionResumeRequest(pump.sessionStateForBridge(), "session-a", 9L, 2000L, "someone-else")
                 .withSenderId("someone-else"));
         pump.advance(0f);
 
@@ -8122,7 +8661,7 @@ class CoopNetPumpTest {
         pump.advance(0f);
 
         assertEquals(List.of("session-end"), service.drainCauses);
-        assertTrue(intelEventContaining("never reached"),
+        assertTrue(intelEventContaining("有 2 项操作未能获得"),
                 "the player is owed the count: " + intelEvents());
     }
 
@@ -8147,7 +8686,7 @@ class CoopNetPumpTest {
                 "a grace window is not a session end");
         service.connected = true;
         now.addAndGet(4_000L);
-        service.inbound.add(CoopMessages.sessionResumeRequest("session-a", 9L, now.get(),
+        service.inbound.add(coop.testing.TestSessions.sessionResumeRequest(pump.sessionStateForBridge(), "session-a", 9L, now.get(),
                 "guest-player").withSenderId("guest-player"));
         pump.advance(0f);
 
@@ -8214,20 +8753,20 @@ class CoopNetPumpTest {
                 CoopMessages.CHECKPOINT_RESULT_DEFERRED, 5_000L));
         pump.advance(0f);
         assertTrue(intelEvents().contains(
-                "Co-op: Guest A has a screen open; their save will run when it closes."),
+                "联机：Guest A 当前打开了会阻塞保存的界面，关闭界面后将继续保存。"),
                 intelEvents().toString());
 
         service.inbound.add(CoopMessages.saveCheckpointResult("session-a", 5L, now.get(), 3L,
                 CoopMessages.CHECKPOINT_RESULT_SAVED, 42_000L));
         pump.advance(0f);
-        assertTrue(intelEvents().contains("Co-op: Guest A's save caught up."),
+        assertTrue(intelEvents().contains("联机：Guest A 的存档已完成补存。"),
                 intelEvents().toString());
 
         service.inbound.add(CoopMessages.saveCheckpointResult("session-a", 6L, now.get(), 4L,
                 CoopMessages.CHECKPOINT_RESULT_ABANDONED, 600_000L));
         pump.advance(0f);
         assertTrue(intelEvents().contains(
-                "Co-op: Guest A never saved for checkpoint 4; the two saves are out of step."),
+                "联机：Guest A 未能完成第 4 次存档检查点，双方存档可能不同步。"),
                 intelEvents().toString());
     }
 
@@ -8268,7 +8807,7 @@ class CoopNetPumpTest {
         assertFalse(pump.gameplaySessionActiveForBridge(), "the session is over on the same frame");
         assertFalse(pump.reconnectCoordinatorForTest().active(),
                 "no window: the partner is at their title screen and is not coming back");
-        assertTrue(intelEvents().contains("Co-op: Guest A left the game."), intelEvents().toString());
+        assertTrue(intelEvents().contains("联机：Guest A 已退出游戏。"), intelEvents().toString());
 
         // And the socket closing behind the departing process must not open one either.
         service.connected = false;
@@ -8299,9 +8838,25 @@ class CoopNetPumpTest {
         assertFalse(pump.reconnectCoordinatorForTest().active(),
                 "the window opened on the drop edge and the leave closed it on the same frame");
         assertFalse(pump.gameplaySessionActiveForBridge());
-        assertTrue(intelEvents().contains("Co-op: Guest A left the game."), intelEvents().toString());
+        assertTrue(intelEvents().contains("联机：Guest A 的游戏进程已结束。"), intelEvents().toString());
         assertFalse(intelEventContaining("session ended - the partner left the game"),
                 "one banner per event: the grace-expiry line would say the same thing twice");
+    }
+
+    @Test
+    void aGuestRecognizesHostProcessExitWithoutAssumingThatItWasDeliberate() {
+        var service = new RecordingNetService(CoopConnectionRole.GUEST);
+        var pump = activeGuestPump(service, () -> 1_000L);
+        pump.advance(0f);
+        assertTrue(pump.gameplaySessionActiveForBridge());
+
+        service.inbound.add(CoopMessages.sessionLeave("session-a", 9L, 1_000L,
+                CoopMessages.LEAVE_REASON_EXIT).withSenderId("host-player"));
+        pump.advance(0f);
+
+        assertFalse(pump.gameplaySessionActiveForBridge());
+        assertFalse(pump.reconnectCoordinatorForTest().active());
+        assertTrue(intelEvents().contains("联机：Host 的游戏进程已结束。"), intelEvents().toString());
     }
 
     /** A stranger who dialled the freed slot mid-grace must not be able to end a held session. */
@@ -8654,5 +9209,82 @@ class CoopNetPumpTest {
 
     private static boolean intelEventContaining(String fragment) {
         return intelEvents().stream().anyMatch(line -> line.contains(fragment));
+    }
+
+    @Test
+    void d11de_firstAckDoesNotCloseFreshThreeOrFourPlayerLobbyBirth() throws Exception {
+        var stored = new java.util.concurrent.atomic.AtomicReference<String>("");
+        var service = new RosterRoutingService(CoopConnectionRole.HOST);
+        var session = hostSessionReadyForSeedLock("session-a");
+        var pump = pumpForHostSeedLock(service, session, stored);
+        pump.advance(0f);
+        var first = seedLockRequestIn(service);
+        service.inbound.add(CoopMessages.seedLockAck("session-a", 9, 14100, "fingerprint-host"));
+        pump.advance(0f);
+        for (String peer : List.of("second-guest", "third-guest")) {
+            var value = coop.testing.OwnedState.invokeChecked(pump,"resolveHostCampaignId",new Class<?>[0]);
+            var minted = value.getClass().getDeclaredMethod("minted"); minted.setAccessible(true);
+            var id = value.getClass().getDeclaredMethod("id"); id.setAccessible(true);
+            assertEquals(true, minted.invoke(value), peer + " is still joining the same new lobby");
+            assertEquals(CoopMessages.requiredPayloadString(first,"campaignId"), id.invoke(value));
+            session.hostAcceptGuest(new CoopPlayerInfo(peer,peer),3);
+            session.hostAcceptHandshakeForPeer(peer);
+            coop.testing.OwnedState.invokeChecked(pump,"sendExistingSeedLockOfferToPeer",new Class<?>[]{String.class},peer);
+            var request=service.sent.stream().filter(m->m.type()==CoopMessages.Type.SEED_LOCK_REQUEST).reduce((a,b)->b).orElseThrow();
+            assertEquals("true",CoopMessages.requiredPayloadString(request,"campaignIdMinted"));
+            var guestNet=new RecordingNetService(CoopConnectionRole.GUEST);
+            var guest=guestSessionReadyForSeedLock();
+            var guestStore=new java.util.concurrent.atomic.AtomicReference<String>("");
+            var guestPump=pumpForGuestSeedLock(guestNet,guest,guestStore,false,false,"fingerprint-host",()->"");
+            guestNet.inbound.add(request.withSenderId("host-player"));guestPump.advance(0f);
+            assertNotNull(guest.seedLong());
+            assertEquals(stored.get(),guestStore.get());
+            service.inbound.add(CoopMessages.seedLockAck("session-a",20,14100,"fingerprint-host").withSenderId(peer));
+            pump.advance(0f);
+            assertTrue(session.peerRegistry().find(peer).orElseThrow().seedLocked());
+        }
+        session.releaseLobby();
+        var value = coop.testing.OwnedState.invokeChecked(pump,"resolveHostCampaignId",new Class<?>[0]);
+        var minted = value.getClass().getDeclaredMethod("minted"); minted.setAccessible(true);
+        assertEquals(false, minted.invoke(value), "released campaign must retain adoption protection");
+    }
+
+    @org.junit.jupiter.api.TestFactory
+    java.util.stream.Stream<org.junit.jupiter.api.DynamicTest> d11df_fourthPlayerHandshakeAcrossJoinOrdersAndReadyStates() {
+        var tests=new java.util.ArrayList<org.junit.jupiter.api.DynamicTest>();
+        var orders=List.of(List.of("A","B","C"),List.of("A","C","B"),List.of("B","A","C"),List.of("B","C","A"),List.of("C","A","B"),List.of("C","B","A"));
+        for(var order:orders)for(boolean readyBeforeLast:List.of(false,true))for(boolean releasedBeforeLast:List.of(false,true)) {
+            tests.add(org.junit.jupiter.api.DynamicTest.dynamicTest("order="+order+" ready="+readyBeforeLast+" released="+releasedBeforeLast,()->{
+                var stored=new java.util.concurrent.atomic.AtomicReference<String>("");
+                var session=new CoopSessionState(new SequencedIds("lobby-a","host-player","session-a"));session.startHost("Host");
+                var net=new RosterRoutingService(CoopConnectionRole.HOST);
+                var pump=pumpForHostSeedLock(net,session,stored);
+                for(int n=0;n<3;n++) {
+                    String peer=order.get(n);
+                    if(n==2&&releasedBeforeLast)session.releaseLobby();
+                    session.hostAcceptGuest(new CoopPlayerInfo(peer,"玩家"+peer),3);
+                    String sid=session.hostAcceptHandshakeForPeer(peer);
+                    if(n==0)pump.advance(0f);else coop.testing.OwnedState.invokeChecked(pump,"sendExistingSeedLockOfferToPeer",new Class<?>[]{String.class},peer);
+                    var request=net.sent.stream().filter(m->m.type()==CoopMessages.Type.SEED_LOCK_REQUEST).reduce((a,b)->b).orElseThrow();
+                    var local=new CoopSessionState(()->peer);local.startGuest(peer);local.guestAcceptLobby(session.provisionalLobbyId(),new CoopPlayerInfo(session.localPlayerId(),"Host"));local.guestAcceptHandshake(sid);
+                    // A late join into a released world uses its matching campaign save, not an unapproved fresh roll.
+                    var guestStore=new java.util.concurrent.atomic.AtomicReference<String>(releasedBeforeLast&&n==2?stored.get():"");
+                    var gn=new RecordingNetService(CoopConnectionRole.GUEST);var gp=pumpForGuestSeedLock(gn,local,guestStore,false,false,"fingerprint-host",()->"");
+                    gn.inbound.add(request.withSenderId(session.localPlayerId()));gp.advance(0f);
+                    assertNotNull(local.seedLong());assertEquals(CoopMessages.requiredPayloadString(request,"campaignId"),guestStore.get());
+                    net.inbound.add(CoopMessages.seedLockAck(sid,100+n,14100,"fingerprint-host").withSenderId(peer));pump.advance(0f);
+                    assertTrue(session.peerRegistry().find(peer).orElseThrow().seedLocked());
+                    if(n==1&&readyBeforeLast){
+                        var roster=pump.lobbyRosterForTest();
+                        for(String id:order.subList(0,2)){roster.admit(id,id,14000);roster.setPhase(id,coop.session.CoopJoinPhase.SNAPSHOT_APPLIED,14000);roster.setReady(id,true,14000);}
+                    }
+                }
+                assertEquals(3,session.peerRegistry().snapshot().size(),"four players means H plus three independent guest rows");
+                assertEquals(3,session.peerRegistry().snapshot().stream().map(p->p.peerSessionId()).distinct().count());
+                assertTrue(session.peerRegistry().snapshot().stream().allMatch(p->p.handshakeValidated()&&p.seedLocked()));
+                org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,()->session.hostAcceptGuest(new CoopPlayerInfo("fifth","Fifth"),3));
+            }));
+        }
+        return tests.stream();
     }
 }

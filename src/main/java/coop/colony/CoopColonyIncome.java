@@ -130,21 +130,18 @@ public final class CoopColonyIncome {
     }
 
     /**
-     * The campaign banner both clients post. ASCII only: the campaign message font is not a place to
-     * discover an encoding problem.
-     *
-     * <p>Worded from the local player's point of view, because that is what the number means — the
-     * peer's engine is doing the identical arithmetic on its identical colonies at the same moment.
+     * The campaign banner both clients post, worded from the local player's point of view.
+     * The peer's engine performs the same arithmetic on its corresponding colonies.
      */
     public static String splitBanner(CoopRewardSplitter.Split split) {
         Objects.requireNonNull(split, "split");
         long total = split.total();
         if (total >= 0) {
-            return "Coop: colony income split - kept " + credits(split.localShare())
-                    + " of " + credits(total) + " credits.";
+            return "联机：殖民地收入分摊，你保留 " + credits(split.localShare())
+                    + " / " + credits(total) + " 信用点。";
         }
-        return "Coop: colony losses split - paid " + credits(-split.localShare())
-                + " of " + credits(-total) + " credits.";
+        return "联机：殖民地亏损分摊，你承担 " + credits(-split.localShare())
+                + " / " + credits(-total) + " 信用点。";
     }
 
     /** Grouping in the ROOT locale, so the separator is always an ASCII comma. */

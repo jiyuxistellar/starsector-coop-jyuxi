@@ -91,14 +91,8 @@ import static coop.util.CoopText.requireText;
  * finishes, because a finished industry in the report forces the other side to finish too. Accepted
  * divergence, documented in {@code docs/starsector-runtime-limitations.md}.
  *
- * <p><b>Not captured: the admin.</b> {@code Market.getAdmin()} is not a pure read — it fabricates a
- * default governor when there is none and swaps in the player person on a player-owned market, so a
- * snapshot pass would itself mutate the market. Writing it back is worse: {@code setAdmin} needs a
- * live {@code PersonAPI} <em>instance</em> (ids are not accepted and {@code AdminData} compares by
- * reference), plus a matching entry in {@code CharacterDataAPI.getAdmins()} with its market
- * back-pointer set, or the admin-assignment UI desyncs and the same governor can be assigned twice.
- * This mod does not replicate the person graph, so half-replicating the admin would be worse than not
- * replicating it. Each player assigns their own governors; the market's own state is what converges.
+ * <p>Human governors use the separate COLONY_GOVERNANCE channel. That channel owns the roster
+ * back-pointer, ownership checks, and native application independently of construction edits.
  *
  * <p><b>Not captured: the tariff.</b> It is faction level — the player's setting lives on
  * {@code FactionSpecAPI.setTariffFraction} and every market seeds a {@code MutableStat} from it — so

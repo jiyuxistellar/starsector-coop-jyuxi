@@ -4,10 +4,14 @@ import com.fs.starfarer.api.campaign.BattleAPI;
 import com.fs.starfarer.api.campaign.CampaignFleetAPI;
 import com.fs.starfarer.api.fleet.FleetMemberAPI;
 import coop.combat.CoopAllyBattleJoin;
+import com.fs.starfarer.api.Global;
+import com.fs.starfarer.api.campaign.rules.MemoryAPI;
 import coop.combat.CoopAllyBattleOutcome;
 import coop.util.CoopLog;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -47,9 +51,10 @@ final class CoopAllyBattleTracker {
     /** Sender-side ids of the ships the mirror took into the battle, for the destroyed diff. */
     private List<String> preBattleSenderIds = List.of();
     private CoopAllyBattleJoin pendingJoin;
-    private CoopAllyBattleOutcome pendingOutcome;
-    /** True from the frame the battle is seen until the outcome is taken. */
-    private boolean frozen;
+    /** Completed battles waiting for the pump, independent of the currently observed battle. */
+    private final Deque<CoopAllyBattleOutcome> pendingOutcomes = new ArrayDeque<>();
+    /** A non-consenting mirror may be momentarily pulled into BattleAPI by a fleet-dialog plugin. */
+    private boolean ignoredNonConsentingBattle;
 
     /**
      * Polls the mirror's battle. Idempotent and safe to call more than once per frame: it acts only
@@ -84,7 +89,7 @@ final class CoopAllyBattleTracker {
             // A new battle object before this poll ever saw the old one go null: the engine can chain
             // an encounter straight into the next (a pursuit that catches its target, a second fleet
             // engaging on the same frame). Close the first one out first, so its result is not lost
-            // under the second join; the pump takes the pending outcome before the next poll.
+            // under the second join. The pump may consume it after the next battle has already begun.
             noteBattleEnded(mirror, ownerPlayerId, senderIdsByEngineId);
         }
         noteBattleJoined(mirror, battle, ownerPlayerId, senderIdsByEngineId);
@@ -95,7 +100,7 @@ final class CoopAllyBattleTracker {
      * battle itself and the window between the battle ending and the outcome being taken.
      */
     boolean frozen() {
-        return frozen;
+        return observedBattle != null || !pendingOutcomes.isEmpty();
     }
 
     /** The join to send, or null. Returned once. */
@@ -106,18 +111,12 @@ final class CoopAllyBattleTracker {
     }
 
     /**
-     * The outcome to send, or null. Returned once, and taking it releases {@link #frozen()} — the
-     * caller has the numbers, so the owner's snapshots may drive the mirror again.
+     * The oldest completed outcome to send, or null. Returned once. Snapshot writes resume only
+     * after all results are collected and no battle is active; taking an earlier result must never
+     * clear the next battle's starting roster.
      */
     CoopAllyBattleOutcome takeOutcome() {
-        CoopAllyBattleOutcome outcome = pendingOutcome;
-        if (outcome == null) {
-            return null;
-        }
-        pendingOutcome = null;
-        frozen = false;
-        preBattleSenderIds = List.of();
-        return outcome;
+        return pendingOutcomes.pollFirst();
     }
 
     /**
@@ -128,15 +127,29 @@ final class CoopAllyBattleTracker {
         observedBattle = null;
         preBattleSenderIds = List.of();
         pendingJoin = null;
-        pendingOutcome = null;
-        frozen = false;
+        pendingOutcomes.clear();
+        ignoredNonConsentingBattle = false;
     }
 
     private void noteBattleJoined(CampaignFleetAPI mirror, BattleAPI battle, String ownerPlayerId,
                                   Map<String, String> senderIdsByEngineId) {
         observedBattle = battle;
-        frozen = true;
         preBattleSenderIds = new ArrayList<>(liveSenderIds(mirror, senderIdsByEngineId));
+        if (!allyAllowed(mirror)) {
+            // Nexerelin and vanilla fleet dialogs can attach nearby fleets to BattleAPI while the
+            // player is still looking at the encounter options. CoopNpcThreatWatcher ejects a
+            // non-consenting player mirror from that provisional group. Do not tell its owner that
+            // it is fighting as an AI ally, and do not bill the owner for a result from a battle the
+            // mirror was never allowed to join. Keep the snapshot freeze only while it is attached.
+            ignoredNonConsentingBattle = true;
+            CoopLog.info(CoopAllyBattleTracker.class,
+                    "Coop observed non-consenting mirror pulled into provisional BattleAPI; suppressing"
+                            + " ALLY_BATTLE_JOIN/RESULT and holding roster writes only until detachment"
+                            + " owner=" + ownerPlayerId + " battle=" + battleSummary(battle)
+                            + " localGameState=" + currentGameState());
+            return;
+        }
+        ignoredNonConsentingBattle = false;
         pendingJoin = new CoopAllyBattleJoin(ownerPlayerId, enemySummary(mirror, battle));
         CoopLog.info(CoopAllyBattleTracker.class, "Coop ally mirror pulled into a battle owner="
                 + ownerPlayerId + " against='" + pendingJoin.enemySummary() + "' ships="
@@ -155,7 +168,23 @@ final class CoopAllyBattleTracker {
      */
     private void noteBattleEnded(CampaignFleetAPI mirror, String ownerPlayerId,
                                  Map<String, String> senderIdsByEngineId) {
+        boolean sharedAuthority=coop.combat.CoopBattleBridge.active()!=null
+            && coop.combat.CoopBattleBridge.active().ownsSharedCampaignBattle(observedBattle);
         observedBattle = null;
+        if(sharedAuthority) {
+            ignoredNonConsentingBattle = false;
+            preBattleSenderIds = List.of();
+            CoopLog.info(CoopAllyBattleTracker.class,"Coop shared battle mirror result suppressed; tactical authority journal owns losses");
+            return;
+        }
+        if (ignoredNonConsentingBattle) {
+            ignoredNonConsentingBattle = false;
+            preBattleSenderIds = List.of();
+            CoopLog.info(CoopAllyBattleTracker.class,
+                    "Coop non-consenting mirror detached from provisional BattleAPI; no AI-ally result"
+                            + " applied owner=" + ownerPlayerId + " localGameState=" + currentGameState());
+            return;
+        }
         List<CoopAllyBattleOutcome.Survivor> survivors = new ArrayList<>();
         Set<String> survived = new HashSet<>();
         try {
@@ -169,10 +198,10 @@ final class CoopAllyBattleTracker {
             }
         } catch (RuntimeException | LinkageError ex) {
             // Half a survivor list would read as "everything unnamed is destroyed" on the owner, so
-            // an unreadable roster produces no outcome at all and the freeze lifts on the next reset.
+            // an unreadable roster produces no outcome for this battle. Earlier results remain
+            // queued, and keep their snapshot freeze until collected.
             CoopLog.warn(CoopAllyBattleTracker.class, "Coop could not read the ally mirror's roster"
                     + " after the battle; no loss result goes to " + ownerPlayerId, ex);
-            frozen = false;
             preBattleSenderIds = List.of();
             return;
         }
@@ -182,10 +211,48 @@ final class CoopAllyBattleTracker {
                 destroyed.add(senderId);
             }
         }
-        pendingOutcome = new CoopAllyBattleOutcome(ownerPlayerId, destroyed, survivors);
+        pendingOutcomes.addLast(new CoopAllyBattleOutcome(ownerPlayerId, destroyed, survivors));
+        preBattleSenderIds = List.of();
         CoopLog.info(CoopAllyBattleTracker.class, "Coop ally mirror left its battle owner="
                 + ownerPlayerId + " destroyed=" + destroyed.size() + " survivors=" + survivors.size()
                 + "; the mirror stays frozen until the result is taken");
+    }
+
+    private static boolean allyAllowed(CampaignFleetAPI mirror) {
+        try {
+            MemoryAPI memory = mirror == null ? null : mirror.getMemoryWithoutUpdate();
+            return memory != null && memory.getBoolean(CoopMirrorTags.ALLY_ALLOWED_FLAG);
+        } catch (RuntimeException | LinkageError ignored) {
+            return false;
+        }
+    }
+
+    private static String battleSummary(BattleAPI battle) {
+        if (battle == null) {
+            return "none";
+        }
+        try {
+            return "ref=" + Integer.toHexString(System.identityHashCode(battle))
+                    + ",snapshots=" + battle.hasSnapshots()
+                    + ",playerInvolved=" + battle.isPlayerInvolved()
+                    + ",done=" + battle.isDone()
+                    + ",side1=" + safeSideSize(battle.getSideOne())
+                    + ",side2=" + safeSideSize(battle.getSideTwo());
+        } catch (RuntimeException | LinkageError ex) {
+            return "ref=" + Integer.toHexString(System.identityHashCode(battle)) + ",unreadable";
+        }
+    }
+
+    private static int safeSideSize(List<CampaignFleetAPI> side) {
+        return side == null ? -1 : side.size();
+    }
+
+    private static String currentGameState() {
+        try {
+            return String.valueOf(Global.getCurrentState());
+        } catch (RuntimeException | LinkageError ignored) {
+            return "unknown";
+        }
     }
 
     /** One surviving ship, or null when the engine will not name it or the mapping does not know it. */

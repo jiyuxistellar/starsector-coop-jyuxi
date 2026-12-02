@@ -45,8 +45,8 @@ public final class CoopMarkDialog implements InteractionDialogPlugin, CoopDismis
     private static final Object OPTION_OK = new Object();
     private static final Object OPTION_CANCEL = new Object();
 
-    static final String TEXT_OK = "OK";
-    static final String TEXT_CANCEL = "Cancel";
+    static final String TEXT_OK = "确定";
+    static final String TEXT_CANCEL = "取消";
 
     /** Panel handed to {@code showCustomPanel}; one field with room around it. */
     static final float PANEL_WIDTH = 400f;
@@ -73,7 +73,7 @@ public final class CoopMarkDialog implements InteractionDialogPlugin, CoopDismis
 
     @Override
     public String bridgeTitle() {
-        return "Log marker " + markerId;
+        return "日志标记 " + markerId;
     }
 
     @Override
@@ -81,8 +81,8 @@ public final class CoopMarkDialog implements InteractionDialogPlugin, CoopDismis
         this.dialog = dialog;
         reported = false;
         try {
-            dialog.getTextPanel().addParagraph("Log marker " + markerId
-                    + " is written. Add a note for both logs, or cancel.");
+            dialog.getTextPanel().addParagraph("日志标记 " + markerId
+                    + " 已写入。你可以添加一条会同时写入双方日志的备注，或点击取消。");
         } catch (Throwable ex) {
             logOnce("could not write its headline", ex);
         }
@@ -220,7 +220,7 @@ public final class CoopMarkDialog implements InteractionDialogPlugin, CoopDismis
             if (element == null) {
                 return false;
             }
-            element.addPara("Note (optional):", 0f);
+            element.addPara("备注（可选）：", 0f);
             TextFieldAPI made = element.addTextField(PANEL_WIDTH - 20f, 4f);
             if (made == null) {
                 return false;

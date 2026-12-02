@@ -1,0 +1,21 @@
+package coop.combat;
+import com.fs.starfarer.api.combat.*;
+import com.fs.starfarer.api.graphics.SpriteAPI;
+import org.junit.jupiter.api.Test;
+import java.awt.Color;
+import java.nio.ByteBuffer;
+import java.util.*;
+import java.util.concurrent.atomic.AtomicReference;
+import static org.junit.jupiter.api.Assertions.*;
+import static coop.combat.CoopCombatEngineReplicaTest.api;
+class CoopD11ABPerformanceTest {
+ static String encoded(float... values){var b=ByteBuffer.allocate(values.length*4);for(float v:values)b.putFloat(v);return Base64.getEncoder().encodeToString(b.array());}
+ @Test void unchangedPayloadReusesDecodedGrid(){var c=new CoopCombatArmorCache();String s=encoded(1,2,3,4);var a=c.decode(2,2,s);assertSame(a,c.decode(2,2,new String(s)));assertArrayEquals(new float[]{1,2,3,4},a);}
+ @Test void damageRepairAndDimensionsInvalidateCache(){var c=new CoopCombatArmorCache();var a=c.decode(2,1,encoded(100,90));var b=c.decode(2,1,encoded(100,40));assertNotSame(a,b);assertArrayEquals(new float[]{100,40},b);assertArrayEquals(new float[]{100,90},c.decode(2,1,encoded(100,90)));assertNotSame(c.decode(2,1,encoded(100,90)),c.decode(1,2,encoded(100,90)));}
+ @Test void invalidUpdateCannotPoisonGoodCache(){var c=new CoopCombatArmorCache();String s=encoded(100);var a=c.decode(1,1,s);assertThrows(IllegalArgumentException.class,()->c.decode(1,1,encoded(Float.NaN)));assertThrows(IllegalArgumentException.class,()->c.decode(1,1,encoded(-1)));assertThrows(IllegalArgumentException.class,()->c.decode(1,1,encoded(1,2)));assertThrows(IllegalArgumentException.class,()->c.decode(65,1,s));assertSame(a,c.decode(1,1,s));}
+ @Test void unchangedHostArmorStillCorrectsLocalChanges(){var f=new CoopCombatEngineReplicaTest.Fixture();f.ships.add(f.ship);var r=new CoopCombatEngineReplica(f.engine,"guest",x->{});var a=CoopCombatEngineReplicaTest.frame();r.offer(a);r.advance(0);f.armor[0][0]=7;r.offer(new CoopCombatAuthorityFrame("s","b","host",8,800,a.entities(),a.weapons(),a.hitEvents(),a.shipStates(),List.of()));r.advance(100);assertEquals(100,f.armor[0][0]);r.cleanup();}
+ @Test void reverseBindingAndCleanup(){var f=new CoopCombatEngineReplicaTest.Fixture();f.ships.add(f.ship);var r=new CoopCombatEngineReplica(f.engine,"guest",x->{});var a=CoopCombatEngineReplicaTest.frame();r.offer(a);r.advance(0);assertEquals(a.entities().get(0).entityId(),r.entityId(f.ship));assertEquals("",r.entityId(api(ShipAPI.class,(m,v)->null)));r.cleanup();assertEquals("",r.entityId(f.ship));}
+ @Test void colorsReusedReappliedUpdatedAndRestored(){var color=new AtomicReference<>(Color.WHITE);SpriteAPI sprite=api(SpriteAPI.class,(m,a)->switch(m){case "getColor"->color.get();case "setColor"->{color.set((Color)a[0]);yield null;}default->null;});ShipAPI ship=api(ShipAPI.class,(m,a)->m.equals("getSpriteAPI")?sprite:null);var v=new CoopCombatShipVisuals();var old=CoopCombatEngineReplicaTest.frame().shipStates().get(0);var state=CoopD11YVisualStateTest.withVisual(old,false);v.apply(ship,state);var first=color.get();color.set(Color.RED);v.apply(ship,state);assertSame(first,color.get());v.apply(ship,old);assertNotEquals(first,color.get());v.cleanup();assertSame(Color.WHITE,color.get());v.apply(ship,state);assertNotSame(first,color.get());v.cleanup();}
+ private static volatile Object sink;
+ @Test void allocationEvidenceForUnchangedArmor(){var mx=java.lang.management.ManagementFactory.getThreadMXBean();org.junit.jupiter.api.Assumptions.assumeTrue(mx instanceof com.sun.management.ThreadMXBean);var bean=(com.sun.management.ThreadMXBean)mx;org.junit.jupiter.api.Assumptions.assumeTrue(bean.isThreadAllocatedMemorySupported());bean.setThreadAllocatedMemoryEnabled(true);float[] cells=new float[4096];Arrays.fill(cells,100);String text=encoded(cells);var cache=new CoopCombatArmorCache();cache.decode(64,64,text);for(int n=0;n<2000;n++)sink=cache.decode(64,64,text);long tid=Thread.currentThread().getId(),before=bean.getThreadAllocatedBytes(tid);for(int n=0;n<10000;n++)sink=cache.decode(64,64,text);long cached=bean.getThreadAllocatedBytes(tid)-before;before=bean.getThreadAllocatedBytes(tid);for(int n=0;n<10000;n++)sink=Base64.getDecoder().decode(text);long previous=bean.getThreadAllocatedBytes(tid)-before;System.out.println("D11AB_ARMOR_ALLOCATION iterations=10000 cells=4096 cachedBytes="+cached+" previousBase64Bytes="+previous);assertTrue(cached<previous/10);}
+}
