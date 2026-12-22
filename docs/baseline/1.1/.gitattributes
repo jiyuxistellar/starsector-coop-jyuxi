@@ -1,0 +1,5 @@
+# These frozen files must keep the exact bytes used in the signed-off 1.1 manifest.
+06_CORE_SMOKE_MATRIX.tsv -text !eol
+07_ACCEPTANCE_TEMPLATE.tsv -text !eol
+08_PERFORMANCE_TEMPLATE.tsv -text !eol
+09_REVIEW_CASES.tsv -text !eol
