@@ -60,13 +60,12 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.awt.Color;
-import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.function.BiFunction;
+import static coop.testing.ApiProxies.proxy;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -87,7 +86,16 @@ class NativePlanetkillerHegemonyTest {
         var f = new Fixture();
         assertEquals("APPLIED", f.receive());
         assertEquals(1f, f.cargo.quantity);
-        assertTrue(f.select());
+        assertFalse(f.selectCurrentOffer());
+        f.channel.tick();
+        var offer = f.wire("PK_DELIVERY_REQUEST");
+        assertEquals("HEGEMONY", offer.get("branch"));
+        f.patherMessage("B", "session|lease", "PK_DELIVERY_ALLOWED", offer);
+        f.patherMessage("host", "session|other", "PK_DELIVERY_ALLOWED", offer);
+        assertFalse(f.selectCurrentOffer());
+        assertEquals(0, f.nativeRuns);
+        f.patherMessage("host", "session|lease", "PK_DELIVERY_ALLOWED", offer);
+        assertTrue(f.selectCurrentOffer());
         assertEquals(501_000f, f.cargo.credits.get());
         assertEquals(0f, f.cargo.quantity);
         assertTrue(f.playerMemory.getBoolean("$turnedInPlanetkiller"));
@@ -103,7 +111,7 @@ class NativePlanetkillerHegemonyTest {
     @Test void previouslyPresentOrSubstitutedArtifactWrongPlayerAndNoncanonicalContactsCannotTurnIn() {
         var existing = new Fixture();
         existing.cargo.install();
-        assertEquals("APPLIED", existing.receive());
+        assertEquals("REFUSED", existing.receive());
         assertFalse(existing.select());
         assertEquals(0, existing.nativeRuns);
 
@@ -400,9 +408,41 @@ class NativePlanetkillerHegemonyTest {
         f.sent.clear();
         f.channel.tick();
         assertNull(f.wire("PATHER_PK_PROOF"));
+        var seal=(Map<?,?>)CareerAssetCheckpoint.portable(f.sector,"A").get("planetkiller");
+        assertEquals("yes",seal.get("patherApplied"));
+        assertEquals(proof.get("target"),CoopJson.parseObject((String)seal.get("pather")).get("target"));
         f.rearm();
         assertFalse(f.select());
         assertEquals(1, f.nativeRuns);
+    }
+
+    @Test void cancellingAnUnusedOfferIgnoresOldPermissionsAndResendsTheSameRequestAfterRebinding() {
+        var f=new Fixture();
+        assertEquals("APPLIED",f.receive());
+        assertFalse(f.selectCurrentOffer());
+        f.channel.tick();
+        var permission=f.wire("PK_DELIVERY_REQUEST");
+        assertNotNull(permission);
+        f.patherMessage("host","session|lease","PK_DELIVERY_ALLOWED",permission);
+        var card=f.channel.cards().stream().filter(row->NativePlanetkillerUse.CANCEL_CARD.equals(row.id())).findFirst().orElseThrow();
+        f.channel.request(card,card.choices().get(0));
+        f.patherMessage("host","session|lease","PK_DELIVERY_ALLOWED",permission);
+        assertFalse(f.selectCurrentOffer());
+        assertEquals(0,f.nativeRuns);
+        f.channel.tick();
+        var first=f.wire("PK_CANCEL_REQUEST");
+        assertNotNull(first);
+        f.attach("A");
+        f.sent.clear();
+        f.channel.tick();
+        assertEquals(first.get("request"),f.wire("PK_CANCEL_REQUEST").get("request"));
+        var result=new LinkedHashMap<>(first);
+        result.put("result","CANCELED");
+        f.patherMessage("B","session|lease","PK_CANCEL_RESULT",result);
+        assertFalse(f.selectCurrentOffer());
+        f.patherMessage("host","session|lease","PK_CANCEL_RESULT",result);
+        assertTrue(f.select());
+        assertEquals(1,f.nativeRuns);
     }
 
     @Test void executorNegotiationUsesTheOriginalBranchAndRetainsTheExactArtifactUntilFulfillment() {
@@ -435,10 +475,20 @@ class NativePlanetkillerHegemonyTest {
             assertEquals(1234L, ((Number) proof.get("time")).longValue());
             assertEquals(request.get("effect"), proof.get("effect"));
             f.patherMessage("host", "session|lease", "EXECUTOR_TRUCE_RECEIVED", proof);
+            var archive=CareerAssetCheckpoint.validate(CareerAssetCheckpoint.portable(f.sector,"A"),"A");
+            ((Map<?,?>)archive.get("executor")).keySet().forEach(f.saved::remove);
+            CareerAssetCheckpoint.prepareRestore(f.sector,"A",archive).run();
+            f.scopes.get(MemKeys.GLOBAL).unset("$preparingExecutor");
+            f.scopes.get(MemKeys.LOCAL).unset("$demandedExecutor");
+            f.scopes.get(MemKeys.LOCAL).unset("$removeSpecialModifications");
+            f.elapsed=2f;
             f.sent.clear();
             f.attach("A");
             f.channel.tick();
             assertNull(f.wire("EXECUTOR_TRUCE_PROOF"));
+            assertEquals(5f,f.scopes.get(MemKeys.GLOBAL).getExpire("$preparingExecutor"));
+            assertEquals(stripped,f.scopes.get(MemKeys.LOCAL).getBoolean("$removeSpecialModifications"));
+            assertSame(original,f.cargo.stack);
         }
     }
 
@@ -456,6 +506,7 @@ class NativePlanetkillerHegemonyTest {
         final List<CoopMessages.Message> sent = new ArrayList<>();
         final List<FleetMemberAPI> members = new ArrayList<>();
         CareerChannel channel;
+        float elapsed;
         String shipHull = "executor";
         String post = Ranks.POST_BASE_COMMANDER;
         String personId = "canonical-officer";
@@ -506,12 +557,12 @@ class NativePlanetkillerHegemonyTest {
             });
             var people = proxy(ImportantPeopleAPI.class, (m, a) -> m.equals("getPerson")
                     && canonicalContact && personId.equals(a[0]) ? person : null);
-            var directory = proxy(CommDirectoryAPI.class, (m, a) -> m.equals("getEntryForPerson")
-                    ? proxy(CommDirectoryEntryAPI.class, (name, args) -> switch (name) {
-                        case "getEntryData" -> person;
-                        case "isHidden" -> false;
-                        default -> null;
-                    }) : null);
+            var entry=proxy(CommDirectoryEntryAPI.class,(name,args)->"getEntryData".equals(name)?person:null);
+            var directory = proxy(CommDirectoryAPI.class, (m, a) -> switch(m) {
+                case "getEntryForPerson" -> entry;
+                case "getEntriesCopy" -> List.of(entry);
+                default -> null;
+            });
             var market = proxy(MarketAPI.class, (m, a) -> switch (m) {
                 case "getId" -> marketId;
                 case "isInEconomy" -> true;
@@ -612,7 +663,11 @@ class NativePlanetkillerHegemonyTest {
                         : operation.execute(rule, dialog, Misc.tokenize("enter"), scopes));
                 return nativeRule;
             });
-            var clock = proxy(CampaignClockAPI.class, (m, a) -> m.equals("getTimestamp") ? 1234L : null);
+            var clock = proxy(CampaignClockAPI.class, (m, a) -> switch(m) {
+                case "getTimestamp" -> 1234L;
+                case "getElapsedDaysSince" -> elapsed;
+                default -> null;
+            });
             sector = proxy(SectorAPI.class, (m, a) -> switch (m) {
                 case "getPersistentData" -> saved;
                 case "getClock" -> clock;
@@ -623,7 +678,9 @@ class NativePlanetkillerHegemonyTest {
                 case "getPlayerMemoryWithoutUpdate" -> playerMemory;
                 case "getCampaignUI" -> ui;
                 case "getEconomy" -> economy;
+                case "getEntityById" -> "canonical-market-target".equals(a[0])?target:null;
                 case "getIntelManager" -> intelManager;
+                case "getScripts", "getTransientScripts" -> List.of();
                 case "getRules" -> rules;
                 default -> null;
             });
@@ -641,7 +698,7 @@ class NativePlanetkillerHegemonyTest {
             session.releaseLobby();
             var transport = proxy(CoopMessageTransport.class, (m, a) -> switch (m) {
                 case "role" -> CoopConnectionRole.GUEST;
-                case "isPeerConnected" -> true;
+                case "isConnected", "isPeerConnected" -> true;
                 case "nextSeq" -> (long) sent.size() + 1L;
                 case "sendToPeerIfConnected" -> { sent.add((CoopMessages.Message) a[1]); yield true; }
                 default -> null;
@@ -668,6 +725,17 @@ class NativePlanetkillerHegemonyTest {
             return transfer.apply("A", new CareerTransfers.Effect("personal.cache", "A", "SPECIAL", Items.PLANETKILLER, "", 1), fleet);
         }
         boolean select() {
+            if (executorNegotiation || PATHER_RULE.equals(rule)) return selectCurrentOffer();
+            sent.removeIf(packet -> "PK_DELIVERY_REQUEST".equals(CoopJson.parseObject(packet.payloadJson()).get("kind")));
+            if (selectCurrentOffer()) return true;
+            channel.tick();
+            var request = wire("PK_DELIVERY_REQUEST");
+            if (request == null) return false;
+            patherMessage("host", "session|lease", "PK_DELIVERY_ALLOWED", request);
+            return selectCurrentOffer();
+        }
+
+        boolean selectCurrentOffer() {
             return executorNegotiation ? truceOperation.execute(rule, dialog, Misc.tokenize("negotiate"), scopes)
                     : operation.execute(rule, dialog, Misc.tokenize("execute"), scopes);
         }
@@ -789,12 +857,4 @@ class NativePlanetkillerHegemonyTest {
         });
     }
 
-    private static <T> T proxy(Class<T> type, BiFunction<String, Object[], Object> answer) {
-        return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type},
-                (proxy, method, args) -> switch (method.getName()) {
-                    case "equals" -> args[0] == proxy;
-                    case "hashCode" -> System.identityHashCode(proxy);
-                    default -> answer.apply(method.getName(), args);
-                }));
-    }
 }

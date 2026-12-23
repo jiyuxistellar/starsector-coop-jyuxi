@@ -7,6 +7,7 @@ import com.fs.starfarer.api.SettingsAPI;
 import com.fs.starfarer.api.campaign.CampaignUIAPI;
 import com.fs.starfarer.api.campaign.CampaignClockAPI;
 import com.fs.starfarer.api.campaign.FactionAPI;
+import com.fs.starfarer.api.campaign.econ.MarketAPI;
 import com.fs.starfarer.api.campaign.RepLevel;
 import com.fs.starfarer.api.campaign.SectorAPI;
 import com.fs.starfarer.api.campaign.comm.IntelManagerAPI;
@@ -22,6 +23,7 @@ import coop.net.CoopMessages;
 import coop.session.CoopPlayerInfo;
 import coop.session.CoopSessionState;
 import exerelin.campaign.AllianceManager;
+import exerelin.campaign.CovertOpsManager;
 import exerelin.campaign.DiplomacyManager;
 import exerelin.campaign.ExerelinReputationAdjustmentResult;
 import exerelin.campaign.intel.diplomacy.DiplomacyIntel;
@@ -268,6 +270,33 @@ class NexCollectivePeaceTest {
         assertEquals("表决已结束", reload.act("H", approval, "APPROVE"));
         assertEquals("联盟提议条件已变化", reload.act("A", offer, "PROPOSE"));
         assertEquals(1, f.notifications.size());
+    }
+
+    @Test
+    void oppositeCommissionsShareOnlyTheDelegatedBattleAfterARealCounterVote() throws Exception {
+        var f = new Fixture();
+        f.atPeaceWithAlliance();
+        assertEquals("宣战提议已保存，发起势力投赞成", f.ballots.act("A", f.card("A", "PROPOSE"), "PROPOSE"));
+        f.ballots.act("B", f.card("B", "ABSTAIN"), "ABSTAIN");
+        f.ballots.act("C", f.card("C", "NO"), "NO");
+        f.ballots.act("H", f.card("H", "YES"), "YES");
+        var approval = f.card("H", "APPROVE");
+        assertEquals("宣战提议部分通过", f.ballots.act("H", approval, "APPROVE"));
+        var contested = proxy(MarketAPI.class, (method, args) ->
+                "getFaction".equals(method) ? f.factions.get("rival") : null);
+        var votedRelations = Map.copyOf(f.relations);
+        var nativeVotes = List.copyOf(f.eventVotes);
+        coop.combat.CoopDelegatedBattleCoordinatorTest.verifyCrossCommissionBattle(f.sector, "member-a", "rival", () -> {
+            assertEquals(votedRelations, f.relations);
+            assertTrue(contested.getFaction().isHostileTo(PersonalCommissions.forPlayer(f.sector, "A")));
+            assertFalse(contested.getFaction().isHostileTo(PersonalCommissions.forPlayer(f.sector, "C")));
+            assertTrue(f.diplomacy.getDiplomacyBrain("third-party").hasCeasefireWith("member-a"));
+            assertFalse(f.diplomacy.getDiplomacyBrain("rival").hasCeasefireWith("member-a"));
+            assertEquals(nativeVotes, f.eventVotes);
+        });
+        var reopened = new NexAllianceBallots(f.save, "H", () -> Fixture.ROOM, f.nativeDiplomacy);
+        assertEquals("表决已结束", reopened.act("H", approval, "APPROVE"));
+        assertEquals(nativeVotes, f.eventVotes);
     }
 
     @Test
@@ -597,7 +626,8 @@ class NexCollectivePeaceTest {
                     {
                       "namesByAlignment": {}, "prefixes": {"common": []}, "staticNames": {},
                       "builtInFactions": ["neutral"], "factionRuler": true, "enableAlliances": true,
-                      "enableVictory": false, "events": [], "milestones": {}
+                      "enableVictory": false, "events": [], "milestones": {}, "actions": {},
+                      "industrySuccessMods": {}, "industryDetectionMods": {}
                     }
                     """);
             var mods = proxy(ModManagerAPI.class, (name, args) -> switch (name) {
@@ -608,7 +638,7 @@ class NexCollectivePeaceTest {
                 default -> null;
             });
             Global.setSettings(proxy(SettingsAPI.class, (name, args) -> switch (name) {
-                case "getMergedJSONForMod" -> config;
+                case "getMergedJSONForMod", "loadJSON" -> config;
                 case "getMergedSpreadsheetDataForMod" -> new JSONArray();
                 case "getScriptClassLoader" -> getClass().getClassLoader();
                 case "getModManager" -> mods;
@@ -635,18 +665,27 @@ class NexCollectivePeaceTest {
             var ui = proxy(CampaignUIAPI.class, (name, args) -> null);
             var economy = proxy(com.fs.starfarer.api.campaign.econ.EconomyAPI.class,
                     (name, args) -> "getMarketsCopy".equals(name) ? List.of() : null);
+            var stats = proxy(com.fs.starfarer.api.characters.MutableCharacterStatsAPI.class, (name, args) ->
+                    "getDynamic".equals(name) ? proxy(com.fs.starfarer.api.util.DynamicStatsAPI.class,
+                            (key, values) -> "getStat".equals(key) ? new com.fs.starfarer.api.combat.MutableStat(3f) : null) : null);
             var clock = proxy(CampaignClockAPI.class, (name, args) -> "getTimestamp".equals(name) ? NOW : null);
+            var scripts = new ArrayList<com.fs.starfarer.api.EveryFrameScript>();
             sector = proxy(SectorAPI.class, (name, args) -> switch (name) {
                 case "getPersistentData" -> save;
                 case "getFaction" -> factions.get(args[0]);
                 case "getAllFactions" -> new ArrayList<>(factions.values());
+                case "getPlayerFaction" -> factions.get("player");
                 case "getCharacterData" -> character;
+                case "getPlayerStats" -> stats;
                 case "getMemoryWithoutUpdate" -> memory;
                 case "getIntelManager" -> intel;
                 case "getListenerManager" -> listeners;
                 case "getCampaignUI" -> ui;
                 case "getEconomy" -> economy;
                 case "getClock" -> clock;
+                case "getScripts" -> scripts;
+                case "addScript" -> { scripts.add((com.fs.starfarer.api.EveryFrameScript)args[0]); yield null; }
+                case "removeScript" -> { scripts.remove(args[0]); yield null; }
                 default -> null;
             });
             Global.setSector(sector);
@@ -660,6 +699,7 @@ class NexCollectivePeaceTest {
             new CampaignFactions().install(save, factions.keySet());
             diplomacy = new CampaignDiplomacy(save);
             VassalManager.create();
+            CovertOpsManager.create();
             set("member-a", "rival", -0.8f);
             set("member-b", "rival", -0.9f);
             set("player", "rival", -0.95f);

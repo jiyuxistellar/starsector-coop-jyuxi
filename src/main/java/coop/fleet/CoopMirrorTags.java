@@ -25,6 +25,9 @@ public final class CoopMirrorTags {
      */
     public static final String ALLY_ALLOWED_FLAG = "$coopAllyAllowed";
 
+    /** Keeps a just-returned player mirror out of native nearby-fleet pull-in while the two fleets overlap. */
+    public static final String POST_BATTLE_OVERLAP = "$coopPostBattleOverlap";
+
     private CoopMirrorTags() {
     }
 }

@@ -7,7 +7,7 @@ import java.util.Objects;
 /**
  * The immutable half of a player fleet snapshot (Phase 20 M4 roster split): who the player is, and
  * exactly which ships they have. Sent over reliable TCP as {@code FLEET_ROSTER} whenever
- * {@link #fleetHash16()} changes, at the start of a gameplay session, and on an accepted resume — the
+ * the ship hash or the owner's commander changes, at the start of a gameplay session, and on an accepted resume — the
  * same "datablock" shape the 1 Hz {@code NPC_FLEET_SET} already uses for NPC fleets.
  *
  * <p>Why it left the 10 Hz datagram: the receiving mirror reads a member's hull, variant, names and
@@ -56,9 +56,8 @@ public record CoopFleetRoster(String playerId, String username, String factionId
     /**
      * Header line then one member record per line, in the {@link CoopFleetCodec} member encoding.
      *
-     * <p>The commander fields ride here rather than on the 10 Hz tick because they are exactly as
-     * structural as the officers beside them: the mirror seats them on its placeholder commander at
-     * roster-build time and never again, and they move only when the owner spends a skill point.
+     * <p>Level and skills travel reliably even if the ship hash stays the same. The mirror can apply
+     * a commander update without replacing any ship.
      * They sit after the member count so the count keeps its index (see {@link CoopFleetSnapshot}).
      */
     public String encode() {

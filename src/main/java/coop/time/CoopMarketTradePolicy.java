@@ -2,7 +2,9 @@ package coop.time;
 
 import com.fs.starfarer.api.campaign.*;
 import com.fs.starfarer.api.campaign.rules.MemoryAPI;
+import com.fs.starfarer.api.impl.campaign.ids.Entities;
 import com.fs.starfarer.api.impl.campaign.rulecmd.missions.BarCMD;
+import coop.campaign.CoopWorldEntitySpawn;
 
 /** Shared-clock and docked-fleet policy for audited market screens. Unknown dialogs fail closed. */
 public final class CoopMarketTradePolicy {
@@ -100,6 +102,11 @@ public final class CoopMarketTradePolicy {
     public static String interactionEntityId(SectorEntityToken target) {
         if (target == null) return null;
         if (isMarket(target)) return marketInteractionId(target.getMarket());
+        if (Entities.CARGO_PODS.equals(target.getCustomEntityType())) {
+            var memory = target.getMemoryWithoutUpdate();
+            if (memory != null && memory.get(CoopWorldEntitySpawn.COOP_ENTITY_TAG) instanceof String id
+                    && !id.isBlank()) return id;
+        }
         return coop.seed.CoopWorldIdentityRegistry.entityKey(target);
     }
 

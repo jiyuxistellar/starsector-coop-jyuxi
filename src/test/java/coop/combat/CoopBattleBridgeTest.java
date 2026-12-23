@@ -294,6 +294,36 @@ class CoopBattleBridgeTest {
     }
 
     @Test
+    void f43OnlySceneReadyRepeatsWhileExactSceneAwaitsCommit() {
+        Fixture fixture = Fixture.guest();
+        setField(fixture.session,"peerSessionId","lease-before");
+        String hostBattleId = CoopBattleIdentity.createId("session-a", "guest-player", 46L);
+        String transitionId = "st1." + hostBattleId;
+        fixture.bridge.handle(CoopMessages.battleTransition("session-a", 7L, 1000L,
+                transitionId, hostBattleId, CoopMessages.BattleTransitionAction.OFFER,
+                "host battle scene started", "Pirate Raiders", "Corvus", "npc-7")
+                .withSenderId("guest-player"));
+        guestAcceptAndReceiveStart(fixture, hostBattleId, transitionId);
+        setField(fixture.bridge, "localBattleActive", true);
+        setField(fixture.bridge, "sawCombatFrame", true);
+        setField(fixture.bridge, "localBattleSharesTransition", true);
+        setField(fixture.bridge, "localBattleLocationName", "Corvus");
+        setField(fixture.bridge, "localBattleNpcFleetIds", new ArrayList<>(List.of("npc-7")));
+        fixture.now.set(1100L);
+        fixture.bridge.tryCompleteGuestTransitionScene(1100L);
+        assertEquals(CoopBattleTransition.Phase.SCENE_READY, fixture.bridge.sharedTransitionPhase());
+
+        setField(fixture.session,"peerSessionId","lease-renewed");
+        fixture.now.set(5100L);
+        fixture.bridge.tryCompleteGuestTransitionScene(5100L);
+        fixture.bridge.tryCompleteGuestTransitionScene(5101L);
+        assertEquals(List.of("ACCEPT","SCENE_READY","SCENE_READY"),transitionActions(fixture.service.sent));
+        setField(fixture.bridge,"localBattleLocationName","Other");
+        fixture.bridge.tryCompleteGuestTransitionScene(9000L);
+        assertEquals(3,transitionActions(fixture.service.sent).size());
+    }
+
+    @Test
     void delayedHostCommitCannotResurrectAGuestSceneThatAlreadyLeftCombat() {
         Fixture fixture = Fixture.guest();
         String hostBattleId = CoopBattleIdentity.createId("session-a", "guest-player", 46L);
@@ -398,14 +428,14 @@ class CoopBattleBridgeTest {
         Fixture fixture = Fixture.host();
 
         fixture.bridge.handle(CoopMessages.battleBegin("session-a", 1L, 0L,
-                "battle-g", "guest-player", "Corvus", "Pirate Raiders", "", CoopMessages.BattleKind.PLAYER));
+                "battle-g", "guest-player", "Corvus", "Pirate Raiders", "", CoopMessages.BattleKind.PLAYER).withSenderId("guest-player"));
         fixture.bridge.tickCampaign(null, true, 1000L);
 
         assertTrue(fixture.bridge.isRemoteBattleActive());
         assertFalse(fixture.pause.eitherInCombat());
 
         fixture.bridge.handle(CoopMessages.battleEnd("session-a", 2L, 0L,
-                "battle-g", "guest-player", "WIN"));
+                "battle-g", "guest-player", "WIN").withSenderId("guest-player"));
         fixture.bridge.tickCampaign(null, true, 2000L);
 
         assertFalse(fixture.pause.eitherInCombat());
@@ -415,13 +445,13 @@ class CoopBattleBridgeTest {
     void lateBattleEndForDifferentBattleIdCannotReleaseCurrentRemoteBattle() {
         Fixture fixture = Fixture.host();
         fixture.bridge.handle(CoopMessages.battleBegin("session-a", 1L, 0L,
-                "battle-old", "guest-player", "Corvus", "Old Raiders", "", CoopMessages.BattleKind.PLAYER));
+                "battle-old", "guest-player", "Corvus", "Old Raiders", "", CoopMessages.BattleKind.PLAYER).withSenderId("guest-player"));
         fixture.bridge.handle(CoopMessages.battleBegin("session-a", 2L, 0L,
-                "battle-current", "guest-player", "Corvus", "Current Raiders", "", CoopMessages.BattleKind.PLAYER));
+                "battle-current", "guest-player", "Corvus", "Current Raiders", "", CoopMessages.BattleKind.PLAYER).withSenderId("guest-player"));
         fixture.bridge.tickCampaign(null, true, 1000L);
 
         fixture.bridge.handle(CoopMessages.battleEnd("session-a", 3L, 0L,
-                "battle-old", "guest-player", "WIN"));
+                "battle-old", "guest-player", "WIN").withSenderId("guest-player"));
         fixture.bridge.tickCampaign(null, true, 1100L);
 
         assertTrue(fixture.bridge.isRemoteBattleActive(),
@@ -432,7 +462,7 @@ class CoopBattleBridgeTest {
                 "a stale end edge must not announce the wrong battle outcome");
 
         fixture.bridge.handle(CoopMessages.battleEnd("session-a", 4L, 0L,
-                "battle-current", "guest-player", "WIN"));
+                "battle-current", "guest-player", "WIN").withSenderId("guest-player"));
         fixture.bridge.tickCampaign(null, true, 1200L);
 
         assertFalse(fixture.bridge.isRemoteBattleActive());
@@ -607,12 +637,12 @@ class CoopBattleBridgeTest {
         Fixture fixture = Fixture.host();
 
         fixture.bridge.handle(CoopMessages.battleBegin("session-a", 1L, 0L,
-                "battle-g", "guest-player", "Corvus", "Pirate Raiders", "", CoopMessages.BattleKind.PLAYER));
+                "battle-g", "guest-player", "Corvus", "Pirate Raiders", "", CoopMessages.BattleKind.PLAYER).withSenderId("guest-player"));
 
         assertEquals(List.of("联机：Guest 加入了战斗，地点：Corvus，敌方：Pirate Raiders。"),
                 pendingBannersOf(fixture.bridge));
 
-        fixture.bridge.handle(CoopMessages.battleEnd("session-a", 2L, 0L, "battle-g", "guest-player", "WIN"));
+        fixture.bridge.handle(CoopMessages.battleEnd("session-a", 2L, 0L, "battle-g", "guest-player", "WIN").withSenderId("guest-player"));
 
         assertEquals(List.of("联机：Guest 加入了战斗，地点：Corvus，敌方：Pirate Raiders。",
                         "联机：Guest 结束了战斗，赢得了战斗。"),
@@ -623,16 +653,16 @@ class CoopBattleBridgeTest {
     void duplicateBattleBeginDoesNotResetTheLatestStatusOrDuplicateTheBanner() {
         Fixture fixture = Fixture.host();
         fixture.bridge.handle(CoopMessages.battleBegin("session-a", 1L, 0L,
-                "battle-repeat", "guest-player", "Corvus", "Raiders", "", CoopMessages.BattleKind.PLAYER));
+                "battle-repeat", "guest-player", "Corvus", "Raiders", "", CoopMessages.BattleKind.PLAYER).withSenderId("guest-player"));
         fixture.bridge.handle(statusMessage(new CoopBattleStatus("battle-repeat", 1L, 1000L, List.of(
                 new CoopBattleStatus.ShipRecord("s1", "wolf", "Wolf", false, 1f, 0f,
-                        CoopBattleStatus.ShipState.ALIVE)), List.of("latest status"))));
+                        CoopBattleStatus.ShipState.ALIVE)), List.of("latest status"))).withSenderId("guest-player"));
 
         // A duplicate begin for one active battle must not clear the status or enqueue another banner.
         fixture.bridge.handle(CoopMessages.battleBegin("session-a", 2L, 0L,
-                "battle-repeat", "guest-player", "Corvus", "Raiders", "", CoopMessages.BattleKind.PLAYER));
+                "battle-repeat", "guest-player", "Corvus", "Raiders", "", CoopMessages.BattleKind.PLAYER).withSenderId("guest-player"));
         fixture.bridge.handle(CoopMessages.battleEnd("session-a", 3L, 0L,
-                "battle-repeat", "guest-player", "WIN"));
+                "battle-repeat", "guest-player", "WIN").withSenderId("guest-player"));
 
         assertEquals(2, pendingBannersOf(fixture.bridge).size());
         assertTrue(pendingBannersOf(fixture.bridge).get(1).contains("1 / 1 艘舰船存活"),
@@ -643,14 +673,14 @@ class CoopBattleBridgeTest {
     void duplicateBattleEndDoesNotQueueDuplicateOutcomeOrReleaseAnythingTwice() {
         Fixture fixture = Fixture.host();
         fixture.bridge.handle(CoopMessages.battleBegin("session-a", 1L, 0L,
-                "battle-repeat-end", "guest-player", "Corvus", "Raiders", "", CoopMessages.BattleKind.PLAYER));
+                "battle-repeat-end", "guest-player", "Corvus", "Raiders", "", CoopMessages.BattleKind.PLAYER).withSenderId("guest-player"));
         fixture.bridge.handle(CoopMessages.battleEnd("session-a", 2L, 0L,
-                "battle-repeat-end", "guest-player", "WIN"));
+                "battle-repeat-end", "guest-player", "WIN").withSenderId("guest-player"));
         int bannersAfterFirstEnd = pendingBannersOf(fixture.bridge).size();
         assertEquals(2, bannersAfterFirstEnd);
 
         fixture.bridge.handle(CoopMessages.battleEnd("session-a", 3L, 0L,
-                "battle-repeat-end", "guest-player", "WIN"));
+                "battle-repeat-end", "guest-player", "WIN").withSenderId("guest-player"));
 
         assertFalse(fixture.bridge.isRemoteBattleActive());
         assertEquals(bannersAfterFirstEnd, pendingBannersOf(fixture.bridge).size(),
@@ -661,12 +691,12 @@ class CoopBattleBridgeTest {
     void lateStatusAfterBattleEndCannotResurrectTheRemoteBattle() {
         Fixture fixture = Fixture.host();
         fixture.bridge.handle(CoopMessages.battleBegin("session-a", 1L, 0L,
-                "battle-late-status", "guest-player", "Corvus", "Raiders", "", CoopMessages.BattleKind.PLAYER));
+                "battle-late-status", "guest-player", "Corvus", "Raiders", "", CoopMessages.BattleKind.PLAYER).withSenderId("guest-player"));
         fixture.bridge.handle(CoopMessages.battleEnd("session-a", 2L, 0L,
-                "battle-late-status", "guest-player", "WIN"));
+                "battle-late-status", "guest-player", "WIN").withSenderId("guest-player"));
 
         fixture.bridge.handle(statusMessage(new CoopBattleStatus("battle-late-status", 99L, 99999L,
-                List.of(), List.of("late frame"))));
+                List.of(), List.of("late frame"))).withSenderId("guest-player"));
         fixture.bridge.tickCampaign(null, true, 1000L);
 
         assertFalse(fixture.bridge.isRemoteBattleActive(),
@@ -681,7 +711,7 @@ class CoopBattleBridgeTest {
         Fixture fixture = Fixture.host();
 
         fixture.bridge.handle(CoopMessages.battleEnd("session-a", 1L, 0L,
-                "battle-never-began", "guest-player", "WIN"));
+                "battle-never-began", "guest-player", "WIN").withSenderId("guest-player"));
         fixture.bridge.tickCampaign(null, true, 1000L);
 
         assertFalse(fixture.bridge.isRemoteBattleActive());
@@ -706,12 +736,12 @@ class CoopBattleBridgeTest {
 
         fixture.bridge.handle(CoopMessages.battleBegin("session-a", 1L, 0L,
                 "battle-old", "guest-player", "Corvus", "Old Raiders", "npc-old",
-                CoopMessages.BattleKind.PLAYER));
+                CoopMessages.BattleKind.PLAYER).withSenderId("guest-player"));
         fixture.bridge.handle(CoopMessages.battleBegin("session-a", 2L, 0L,
                 "battle-current", "guest-player", "Corvus", "Current Raiders", "npc-current",
-                CoopMessages.BattleKind.PLAYER));
+                CoopMessages.BattleKind.PLAYER).withSenderId("guest-player"));
         fixture.bridge.handle(CoopMessages.battleEnd("session-a", 3L, 0L,
-                "battle-current", "guest-player", "WIN"));
+                "battle-current", "guest-player", "WIN").withSenderId("guest-player"));
 
         assertEquals(List.of(List.of("npc-old"), List.of("npc-current")), concluded,
                 "both superseded and normally concluded battles must release their own fleet bookkeeping");
@@ -721,14 +751,14 @@ class CoopBattleBridgeTest {
     void staleStatusFromSupersededBattleCannotReactivateAfterNewBattleEnds() {
         Fixture fixture = Fixture.host();
         fixture.bridge.handle(CoopMessages.battleBegin("session-a", 1L, 0L,
-                "battle-old", "guest-player", "Corvus", "Old Raiders", "npc-old", CoopMessages.BattleKind.PLAYER));
+                "battle-old", "guest-player", "Corvus", "Old Raiders", "npc-old", CoopMessages.BattleKind.PLAYER).withSenderId("guest-player"));
         fixture.bridge.handle(CoopMessages.battleBegin("session-a", 2L, 0L,
-                "battle-current", "guest-player", "Corvus", "Current Raiders", "npc-current", CoopMessages.BattleKind.PLAYER));
+                "battle-current", "guest-player", "Corvus", "Current Raiders", "npc-current", CoopMessages.BattleKind.PLAYER).withSenderId("guest-player"));
         fixture.bridge.handle(CoopMessages.battleEnd("session-a", 3L, 0L,
-                "battle-current", "guest-player", "WIN"));
+                "battle-current", "guest-player", "WIN").withSenderId("guest-player"));
 
         fixture.bridge.handle(statusMessage(new CoopBattleStatus("battle-old", 100L, 100000L,
-                List.of(), List.of("old status after replacement"))));
+                List.of(), List.of("old status after replacement"))).withSenderId("guest-player"));
         fixture.bridge.tickCampaign(null, true, 1000L);
 
         assertFalse(fixture.bridge.isRemoteBattleActive(),
@@ -740,12 +770,12 @@ class CoopBattleBridgeTest {
     void statusAfterSilenceTimeoutCannotReopenTheExpiredBattle() {
         Fixture fixture = Fixture.host();
         fixture.bridge.handle(CoopMessages.battleBegin("session-a", 1L, 0L,
-                "battle-timeout", "guest-player", "Corvus", "Raiders", "", CoopMessages.BattleKind.PLAYER));
+                "battle-timeout", "guest-player", "Corvus", "Raiders", "", CoopMessages.BattleKind.PLAYER).withSenderId("guest-player"));
         fixture.bridge.tickCampaign(null, true, CoopBattleBridge.REMOTE_BATTLE_SILENCE_TIMEOUT_MILLIS);
         assertFalse(fixture.bridge.isRemoteBattleActive());
 
         fixture.bridge.handle(statusMessage(new CoopBattleStatus("battle-timeout", 100L, 99999L,
-                List.of(), List.of("status after timeout"))));
+                List.of(), List.of("status after timeout"))).withSenderId("guest-player"));
 
         assertFalse(fixture.bridge.isRemoteBattleActive(),
                 "the silence timeout retires the battle identity so delayed traffic cannot revive it");
@@ -755,7 +785,7 @@ class CoopBattleBridgeTest {
     void theOutcomeBannerCarriesTheSurvivorsFromTheLastStatusReceived() {
         Fixture fixture = Fixture.host();
         fixture.bridge.handle(CoopMessages.battleBegin("session-a", 1L, 0L,
-                "battle-g", "guest-player", "", "Raiders", "", CoopMessages.BattleKind.PLAYER));
+                "battle-g", "guest-player", "", "Raiders", "", CoopMessages.BattleKind.PLAYER).withSenderId("guest-player"));
         fixture.bridge.handle(statusMessage(new CoopBattleStatus("battle-g", 1L, 1000L, List.of(
                 new CoopBattleStatus.ShipRecord("s1", "wolf", "Wolf", false, 1f, 0f,
                         CoopBattleStatus.ShipState.ALIVE),
@@ -763,10 +793,10 @@ class CoopBattleBridgeTest {
                         CoopBattleStatus.ShipState.DISABLED),
                 new CoopBattleStatus.ShipRecord("e1", "lasher", "Lasher", true, 0.5f, 0f,
                         CoopBattleStatus.ShipState.ALIVE)),
-                List.of())));
+                List.of())).withSenderId("guest-player"));
 
         fixture.bridge.handle(CoopMessages.battleEnd("session-a", 3L, 0L, "battle-g", "guest-player",
-                "DISENGAGED"));
+                "DISENGAGED").withSenderId("guest-player"));
 
         assertEquals("联机：Guest 结束了战斗，已脱离战斗（最近报告：1 / 2 艘舰船存活）。",
                 pendingBannersOf(fixture.bridge).get(1));
@@ -776,13 +806,13 @@ class CoopBattleBridgeTest {
     void statusFromAnotherBattleCannotContaminateTheActiveBattleSummary() {
         Fixture fixture = Fixture.host();
         fixture.bridge.handle(CoopMessages.battleBegin("session-a", 1L, 0L,
-                "battle-current", "guest-player", "Corvus", "Current Raiders", "", CoopMessages.BattleKind.PLAYER));
+                "battle-current", "guest-player", "Corvus", "Current Raiders", "", CoopMessages.BattleKind.PLAYER).withSenderId("guest-player"));
         fixture.bridge.handle(statusMessage(new CoopBattleStatus("battle-stale", 99L, 9000L, List.of(
                 new CoopBattleStatus.ShipRecord("stale-ship", "wolf", "Stale Wolf", false, 1f, 0f,
-                        CoopBattleStatus.ShipState.ALIVE)), List.of("stale kill feed"))));
+                        CoopBattleStatus.ShipState.ALIVE)), List.of("stale kill feed"))).withSenderId("guest-player"));
 
         fixture.bridge.handle(CoopMessages.battleEnd("session-a", 3L, 0L,
-                "battle-current", "guest-player", "WIN"));
+                "battle-current", "guest-player", "WIN").withSenderId("guest-player"));
 
         List<String> banners = pendingBannersOf(fixture.bridge);
         assertEquals(2, banners.size());
@@ -794,7 +824,7 @@ class CoopBattleBridgeTest {
     void aDisconnectMidSpectateStillQueuesTheConnectionLostBanner() {
         Fixture fixture = Fixture.host();
         fixture.bridge.handle(CoopMessages.battleBegin("session-a", 1L, 0L,
-                "battle-g", "guest-player", "Corvus", "Raiders", "", CoopMessages.BattleKind.PLAYER));
+                "battle-g", "guest-player", "Corvus", "Raiders", "", CoopMessages.BattleKind.PLAYER).withSenderId("guest-player"));
 
         fixture.bridge.tickCampaign(null, false, 1000L);
 
@@ -810,7 +840,7 @@ class CoopBattleBridgeTest {
         for (int i = 0; i < CoopBattleBridge.MAX_PENDING_BANNERS + 4; i++) {
             fixture.bridge.handle(CoopMessages.battleBegin("session-a", i + 1, 0L,
                     "battle-" + i, "guest-player", "Corvus", "Raiders " + i, "",
-                    CoopMessages.BattleKind.PLAYER));
+                    CoopMessages.BattleKind.PLAYER).withSenderId("guest-player"));
             // A sector-less frame cannot post them; they must stay queued rather than be dropped.
             fixture.bridge.tickCampaign(null, true, 1000L + i);
         }
@@ -933,8 +963,8 @@ class CoopBattleBridgeTest {
     }
 
     @Test
-    void aShipThatVanishesBetweenCapturesBecomesAKillFeedEntry() {
-        // Destroyed ships leave engine.getShips() entirely, so the feed is a set difference.
+    void aVanishedShipNeedsTheNativeDestructionRecordBeforePublishingAKill() {
+        // A retreat can also remove a ship. Only the native destroyed journal proves a kill.
         Fixture fixture = Fixture.host();
         Object survivor = ship("s1", "onslaught", "ISS Hammer", 0, 0.8f, 0.2f, true, false, false);
         Object doomed = ship("s2", "lasher", "Pirate Lasher", 1, 0.1f, 0.9f, true, false, false);
@@ -944,8 +974,20 @@ class CoopBattleBridgeTest {
                 1000L + CoopBattleBridge.STATUS_INTERVAL_MILLIS);
 
         CoopBattleStatus status = decodeLastStatus(fixture.service.sent);
-        assertEquals(List.of("Enemy Pirate Lasher destroyed"), status.killFeed());
+        assertEquals(List.of(), status.killFeed());
         assertEquals(2L, status.statusSeq());
+        var lost=CoopCombatEngineReplicaTest.api(com.fs.starfarer.api.fleet.FleetMemberAPI.class,(m,a)->switch(m){
+            case "getId"->"s2"; case "getShipName"->"Pirate Lasher"; default->null;});
+        var manager=CoopCombatEngineReplicaTest.api(com.fs.starfarer.api.combat.CombatFleetManagerAPI.class,
+                (m,a)->m.equals("getDestroyedCopy")?List.of(lost):null);
+        var actual=fixture.engine(List.of(survivor));
+        var verified=(CombatEngineAPI)Proxy.newProxyInstance(CombatEngineAPI.class.getClassLoader(),
+                new Class<?>[]{CombatEngineAPI.class},(p,m,a)->m.getName().equals("getFleetManager")?
+                        (a[0].equals(1)?manager:null):m.invoke(actual,a));
+        for(int i=2;i<=3;i++){
+            fixture.bridge.onCombatFrame(verified,1000L+i*CoopBattleBridge.STATUS_INTERVAL_MILLIS);
+            assertEquals(List.of("敌方 Pirate Lasher [s2] 被毁"),decodeLastStatus(fixture.service.sent).killFeed());
+        }
     }
 
     @Test
@@ -975,12 +1017,12 @@ class CoopBattleBridgeTest {
     void aStaleStatusNeverOverwritesANewerOne() {
         Fixture fixture = Fixture.host();
         fixture.bridge.handle(CoopMessages.battleBegin("session-a", 1L, 0L,
-                "battle-g", "guest-player", "Corvus", "Raiders", "", CoopMessages.BattleKind.PLAYER));
+                "battle-g", "guest-player", "Corvus", "Raiders", "", CoopMessages.BattleKind.PLAYER).withSenderId("guest-player"));
         CoopBattleStatus newer = new CoopBattleStatus("battle-g", 5L, 5000L, List.of(), List.of("newer"));
         CoopBattleStatus older = new CoopBattleStatus("battle-g", 4L, 4000L, List.of(), List.of("older"));
 
-        fixture.bridge.handle(statusMessage(newer));
-        fixture.bridge.handle(statusMessage(older));
+        fixture.bridge.handle(statusMessage(newer).withSenderId("guest-player"));
+        fixture.bridge.handle(statusMessage(older).withSenderId("guest-player"));
 
         assertTrue(fixture.bridge.isAnyCoopBattleActive());
         // The panel reads the bridge's stored snapshot; assert via the re-encoded body of the newest.
@@ -1922,7 +1964,7 @@ class CoopBattleBridgeTest {
     @Test void hostStayingInCampaignIssuesSoloPermitBeforeReleaseWithoutJoiningRewardSet() throws Exception {
         Fixture f=Fixture.host();var old=com.fs.starfarer.api.Global.getSector();var data=new LinkedHashMap<String,Object>();
         try{com.fs.starfarer.api.Global.setSector(CoopCombatEngineReplicaTest.api(SectorAPI.class,(m,a)->m.equals("getPersistentData")?data:null));
-            f.service.connectedPeerIds.add(f.session.remotePlayerId());setField(f.bridge,"requestedHostFleetId","npc-7");setField(f.bridge,"requestedHostInvitePlayerId",f.session.remotePlayerId());setField(f.bridge,"requestedHostInviteSeq",9L);
+            f.service.connectedPeerIds.add(f.session.remotePlayerId());f.bridge.handle(CoopMessages.battleInvite("session-a",9,0,false,"npc-7",9).withSenderId("guest-player"));
             var decline=CoopBattleBridge.class.getDeclaredMethod("declineHostInvitation");decline.setAccessible(true);decline.invoke(f.bridge);
             assertEquals(CoopMessages.Type.REWARD_POOL,f.service.sent.get(0).type());assertEquals(CoopMessages.Type.BATTLE_INVITE_DECLINE,f.service.sent.get(1).type());
             var permits=(Map<?,?>)data.get("coop.rewardBattlePermits.v1");String raw=(String)permits.values().iterator().next();var json=new org.json.JSONObject(raw);assertEquals(1,json.getJSONArray("players").length());assertEquals(f.session.remotePlayerId(),json.getJSONArray("players").getString(0));assertFalse(f.bridge.isAnyCoopBattleActive());
@@ -1937,12 +1979,19 @@ class CoopBattleBridgeTest {
         assertEquals(coop.compat.CoopFleetInteractionDialogWrapper.DeferredEngageState.WAITING,f.bridge.nativeEngageGateState(dialogFor(target)));
     }
     @Test void guestInvitationOpensHostChoiceOnceAndDoesNotStartBattle()throws Exception{
-        Fixture f=Fixture.host();Engine e=new Engine("npc-7");
+        Fixture f=Fixture.host();Engine e=new Engine("npc-7",List.of(CoopD11CEDeploymentTest.member("escort")));
+        var old=com.fs.starfarer.api.Global.getSector();var oldSettings=com.fs.starfarer.api.Global.getSettings();
+        try{
+        com.fs.starfarer.api.Global.setSector(null);
+        com.fs.starfarer.api.Global.setSettings(CoopCombatEngineReplicaTest.api(com.fs.starfarer.api.SettingsAPI.class,
+                (m,a)->m.equals("getCurrentState")?com.fs.starfarer.api.GameState.CAMPAIGN:null));
         f.service.connectedPeerIds.add("guest-player");f.session.peerRegistry().recordSeedLock("guest-player",1234,"seed","fingerprint");
         f.bridge.handle(CoopMessages.battleInvite("session-a",1,0,false,"npc-7",1).withSenderId("guest-player"));
         assertEquals("npc-7",fieldValue(f.bridge,"requestedHostFleetId"));
+        com.fs.starfarer.api.Global.setSector(e.sector);
         var drive=CoopBattleBridge.class.getDeclaredMethod("driveHostJoinConsent",SectorAPI.class);drive.setAccessible(true);drive.invoke(f.bridge,e.sector);drive.invoke(f.bridge,e.sector);
         assertEquals(1,e.fallbackPlugins.size());assertTrue(e.fallbackPlugins.get(0) instanceof CoopBattleJoinDialog);assertEquals(0,e.battlesStarted);
+        }finally{com.fs.starfarer.api.Global.setSector(old);com.fs.starfarer.api.Global.setSettings(oldSettings);}
     }
 
     private static Map<String,Object> soloRewardData(Fixture f){
@@ -2001,6 +2050,8 @@ class CoopBattleBridgeTest {
             session.hostAcceptGuest(new CoopPlayerInfo("guest-player", "Guest"));
             session.hostAcceptHandshake();
             session.recordSeedLock(1234L, "seed", "fingerprint");
+            session.peerRegistry().recordSeedLock("guest-player",1234L,"seed","fingerprint");
+            service.connectedPeerIds.add("guest-player");
             bridge = new CoopBattleBridge(service, session, now::get, pause);
         }
 
@@ -2190,6 +2241,7 @@ class CoopBattleBridgeTest {
      */
     private static final class Engine {
         private final Object mirror;
+        private final java.util.Map<String,Object> saved=new java.util.HashMap<>();
         private final Object playerFleet;
         private final SectorAPI sector;
         private final List<String> dialogsOpened = new ArrayList<>();
@@ -2264,6 +2316,8 @@ class CoopBattleBridgeTest {
                 (proxy, method, args) -> switch (method.getName()) {
                     case "getCampaignUI" -> ui;
                     case "getPlayerFleet" -> engine.playerFleet;
+                    case "getPersistentData" -> engine.saved;
+                    case "getMemoryWithoutUpdate","getPlayerMemoryWithoutUpdate","getListenerManager" -> null;
                     case "getAllLocations" -> List.of(location);
                     case "isPaused" -> engine.paused;
                     case "hashCode" -> System.identityHashCode(proxy);
@@ -2318,6 +2372,9 @@ class CoopBattleBridgeTest {
                 (proxy, method, args) -> switch (method.getName()) {
                     case "getMemoryWithoutUpdate" -> mem;
                     case "getContainingLocation" -> locationSupplier.get();
+                    case "isAlive" -> true;
+                    case "isDespawning", "isPlayerFleet" -> false;
+                    case "getId" -> name;
                     case "isInHyperspaceTransition" -> false;
                     case "getBattle" -> null;
                     case "getFleetData" -> roster == null ? throwUnreadable() : fleetData(roster);
@@ -2363,6 +2420,7 @@ class CoopBattleBridgeTest {
                     case "isInCampaign" -> !simulation;
                     case "isInCampaignSim", "isSimulation" -> simulation;
                     case "getShips" -> ships;
+                    case "getFleetManager" -> null;
                     case "getContext" -> null;
                     case "getTotalElapsedTime" -> 12.5f;
                     case "hashCode" -> System.identityHashCode(proxy);
@@ -2388,7 +2446,7 @@ class CoopBattleBridgeTest {
                 ShipAPI.class.getClassLoader(),
                 new Class<?>[]{ShipAPI.class},
                 (proxy, method, args) -> switch (method.getName()) {
-                    case "getId" -> id;
+                    case "getId", "getFleetMemberId" -> id;
                     case "getName" -> name;
                     case "getHullSpec" -> hullSpec;
                     case "getOwner" -> owner;
@@ -2409,7 +2467,7 @@ class CoopBattleBridgeTest {
     void b3_aRemoteBattleWithNoStatusForThirtySecondsIsAgedOut() {
         Fixture fixture = Fixture.host();
         fixture.bridge.handle(CoopMessages.battleBegin("session-a", 1L, 0L, "battle-1",
-                "guest-player", "Corvus", "a pirate armada", "", CoopMessages.BattleKind.PLAYER));
+                "guest-player", "Corvus", "a pirate armada", "", CoopMessages.BattleKind.PLAYER).withSenderId("guest-player"));
 
         assertTrue(fixture.bridge.isRemoteBattleActive());
         fixture.bridge.tickCampaign(null, true, CoopBattleBridge.STATUS_INTERVAL_MILLIS * 10L);
@@ -2430,7 +2488,7 @@ class CoopBattleBridgeTest {
     void b3_anOngoingStatusStreamKeepsTheRemoteBattleAlive() {
         Fixture fixture = Fixture.host();
         fixture.bridge.handle(CoopMessages.battleBegin("session-a", 1L, 0L, "battle-1",
-                "guest-player", "Corvus", "a pirate armada", "", CoopMessages.BattleKind.PLAYER));
+                "guest-player", "Corvus", "a pirate armada", "", CoopMessages.BattleKind.PLAYER).withSenderId("guest-player"));
 
         // The clock the bridge stamps with is fixed at 0 in this fixture, so a status arriving at any
         // point re-stamps to 0 - which is what the timeout measures against. Well past the timeout in
@@ -2438,7 +2496,7 @@ class CoopBattleBridgeTest {
         for (long t = 0; t <= CoopBattleBridge.REMOTE_BATTLE_SILENCE_TIMEOUT_MILLIS * 2;
                 t += CoopBattleBridge.STATUS_INTERVAL_MILLIS) {
             fixture.bridge.handle(CoopMessages.battleStatus("session-a", 2L + t, t, "battle-1",
-                    t / CoopBattleBridge.STATUS_INTERVAL_MILLIS, t, ""));
+                    t / CoopBattleBridge.STATUS_INTERVAL_MILLIS, t, "").withSenderId("guest-player"));
             fixture.bridge.tickCampaign(null, true, 1L);
         }
 

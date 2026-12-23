@@ -35,12 +35,16 @@ public final class CareerEngineFixture {
                     default -> ProxyDefaults.defaultValue(method.getReturnType());
                 });
         MemoryAPI memory = ApiProxies.memory(new HashMap<>());
+        var ui=ApiProxies.proxy(com.fs.starfarer.api.campaign.CampaignUIAPI.class,(name,args)->null);
+        var listeners=ApiProxies.listenerManager(new java.util.ArrayList<>());
         return (SectorAPI) Proxy.newProxyInstance(
                 SectorAPI.class.getClassLoader(), new Class<?>[]{SectorAPI.class},
                 (proxy, method, args) -> switch (method.getName()) {
                     case "getPersistentData" -> save;
                     case "getMemoryWithoutUpdate", "getMemory" -> memory;
                     case "getIntelManager" -> manager;
+                    case "getCampaignUI" -> ui;
+                    case "getListenerManager" -> listeners;
                     default -> ProxyDefaults.defaultValue(method.getReturnType());
                 });
     }

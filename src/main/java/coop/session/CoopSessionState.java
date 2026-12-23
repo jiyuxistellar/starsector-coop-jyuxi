@@ -13,9 +13,9 @@ public class CoopSessionState {
     public synchronized long lifecycleEpoch(){return lifecycleEpoch;}
     private final Supplier<String> idSupplier;
     /**
-     * Per-peer lifecycle table introduced as the first Phase 27 migration step. The existing V1
-     * pump still uses the compatibility single-remote getters; this table must be made authoritative
-     * for dispatch, mirrors and pause arbitration before multi-guest mode is enabled.
+     * Per-peer lifecycle table used by the V1 multi-guest runtime. Legacy single-remote getters remain
+     * as compatibility shortcuts for older call sites; dispatch, mirrors and pause arbitration must
+     * use the authenticated per-player rows whenever more than one guest is connected.
      */
     private final CoopPeerSessionRegistry peerRegistry = new CoopPeerSessionRegistry();
 
@@ -109,20 +109,20 @@ public class CoopSessionState {
     }
 
     /**
-     * Legacy single-guest admission guard. Kept for callers that have not yet migrated to the
-     * capacity-aware path; the running client still clamps its configured capacity to one.
+     * Legacy no-argument admission guard. It intentionally answers only whether an empty
+     * single-guest lobby can accept its first peer; multi-guest callers must use the
+     * capacity-aware overload below.
      */
     public synchronized boolean canAcceptGuest() {
         return canAcceptGuest(null, 1);
     }
 
     /**
-     * Capacity-aware admission check for the host lobby. A host can accept a first peer while
-     * waiting and additional peers while already connected, but only into an explicitly provisioned
-     * transport capacity. Existing IDs can reclaim their reserved slot only if their row is not
-     * currently connected. This method does not itself enable multi-guest runtime mode: callers must
-     * pass the actual {@link coop.net.CoopNetService#peerCapacity()} and the shipped config still
-     * provisions one slot until the end-to-end gameplay work is validated.
+     * Capacity-aware admission check for the host lobby. A host can accept a first peer while waiting
+     * and additional peers while already connected, up to the explicitly provisioned transport
+     * capacity (V1: at most three guests). Existing IDs can reclaim their reserved slot only if their
+     * row is not currently connected. Callers must pass the actual
+     * {@link coop.net.CoopNetService#peerCapacity()}.
      */
     public synchronized boolean canAcceptGuest(String playerId, int maximumGuests) {
         if (role != CoopConnectionRole.HOST
@@ -148,6 +148,14 @@ public class CoopSessionState {
             return existing.status() != CoopPeerSessionRegistry.Status.CONNECTED;
         }
         return peerRegistry.size() < effectiveCapacity;
+    }
+
+    /** A lobby hello has no proof of the old lease. Only authenticated recovery may reclaim a reservation. */
+    public synchronized boolean canAcceptLobbyHello(String playerId, int maximumGuests) {
+        if (playerId == null || playerId.isBlank() || !canAcceptGuest(playerId, maximumGuests)) return false;
+        return peerRegistry.find(playerId.trim())
+                .map(peer -> peer.status() != CoopPeerSessionRegistry.Status.RECONNECTING)
+                .orElse(true);
     }
 
     /** Legacy single-guest admission API. */
@@ -199,6 +207,9 @@ public class CoopSessionState {
             return HOST_ID_CONFLICT;
         }
         CoopPeerSessionRegistry.PeerSnapshot existing = peerRegistry.find(guest.playerId()).orElse(null);
+        if (existing != null && existing.status() == CoopPeerSessionRegistry.Status.RECONNECTING) {
+            return "Player seat reserved for authenticated session resume";
+        }
         if (existing != null && existing.status() == CoopPeerSessionRegistry.Status.CONNECTED) {
             return maximumGuests <= 1 ? "Lobby already has a guest"
                     : "Player is already connected to this lobby";
@@ -354,8 +365,7 @@ public class CoopSessionState {
      * campaign: the first peer creates it, while a later peer joining an existing campaign reuses it.
      * Per-peer handshake status is recorded independently in {@link #peerRegistry()}.
      *
-     * <p>This is groundwork only while the host admission guard and startup capacity remain at one;
-     * it deliberately does not make a second peer admissible by itself.
+     * A provisional lobby admission never transfers a previous occupant's connection credentials.
      */
     public synchronized String hostAcceptHandshakeForPeer(String playerId) {
         if (role != CoopConnectionRole.HOST || connectionState != CoopLobbyState.HOST_CONNECTED) {

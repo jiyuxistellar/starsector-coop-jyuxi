@@ -19,7 +19,7 @@ class CoopNativeOptionConfirmation290Test {
     }
     static void field(Object object, String fieldName, Object value) {
         try {
-            Field field = object.getClass().getDeclaredField(fieldName);
+            Field field = object.getClass().getDeclaredField(coop.Rc8Fixture.field(fieldName));
             field.setAccessible(true);
             field.set(object, value);
         } catch (ReflectiveOperationException error) { throw new AssertionError(error); }
@@ -31,7 +31,7 @@ class CoopNativeOptionConfirmation290Test {
         } catch (ReflectiveOperationException error) { throw new AssertionError(error); }
     }
     static Object metadata(Object record, String fieldName) {
-        try { return record.getClass().getField(fieldName).get(record); }
+        try { return record.getClass().getField(coop.Rc8Fixture.field(fieldName)).get(record); }
         catch (ReflectiveOperationException error) { throw new AssertionError(error); }
     }
     static OptionPanelAPI panel(Map<Object, Object> values) throws Exception {

@@ -17,6 +17,7 @@ import coop.util.CoopLog;
 import org.lwjgl.util.vector.Vector2f;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
@@ -62,6 +63,7 @@ public final class CoopFleetSnapshotFactory {
         String locationId = locationId(fleet.getContainingLocation());
         String factionId = factionId(fleet);
         boolean transponderOn = transponderOn(fleet);
+        CoopOfficerSkills.Commander commander = captureCommander(fleet);
 
         return CoopFleetSnapshot.create(
                 playerId,
@@ -81,8 +83,7 @@ public final class CoopFleetSnapshotFactory {
                 // writes FLEET_IGNORES_OTHER_FLEETS from it on every apply, so the consent and the
                 // posture can never be more than one snapshot apart.
                 allyAllowed(fleet),
-                captureCommanderSkills(fleet),
-                captureCommanderLevel(fleet));
+                commander.skills(), commander.level());
     }
 
     /**
@@ -105,24 +106,16 @@ public final class CoopFleetSnapshotFactory {
      * skills — Coordinated Maneuvers, Fighter Uplink and the rest — that the spike's ally fought
      * without.
      *
-     * <p>Best-effort like every other read here: a commander that cannot report its stats streams as
-     * no skills, and the mirror keeps the unskilled placeholder it has always had.
+     * An unreadable skill list must not look like an intentional respec to zero skills.
      */
-    static String captureCommanderSkills(CampaignFleetAPI fleet) {
+    static CoopOfficerSkills.Commander captureCommander(CampaignFleetAPI fleet) {
         try {
-            return captureSkills(fleet.getCommander());
+            MutableCharacterStatsAPI stats = fleet.getCommander().getStats();
+            List<CoopOfficerSkills.Entry> skills = readSkillEntries(stats);
+            skills.sort(Comparator.comparing(CoopOfficerSkills.Entry::skillId));
+            return new CoopOfficerSkills.Commander(CoopOfficerSkills.encode(skills), Math.max(0, stats.getLevel()));
         } catch (RuntimeException | LinkageError ignored) {
-            return "";
-        }
-    }
-
-    /** The commander's character level, for {@code MutableCharacterStatsAPI#setLevel} on the mirror. */
-    static int captureCommanderLevel(CampaignFleetAPI fleet) {
-        try {
-            PersonAPI commander = fleet.getCommander();
-            return commander == null ? 0 : Math.max(0, commander.getStats().getLevel());
-        } catch (RuntimeException | LinkageError ignored) {
-            return 0;
+            return CoopOfficerSkills.Commander.UNKNOWN;
         }
     }
 
@@ -135,23 +128,21 @@ public final class CoopFleetSnapshotFactory {
         if (person == null) {
             return "";
         }
-        List<CoopOfficerSkills.Entry> entries = new ArrayList<>();
         try {
-            List<MutableCharacterStatsAPI.SkillLevelAPI> skills = person.getStats().getSkillsCopy();
-            if (skills == null) {
-                return "";
-            }
-            for (MutableCharacterStatsAPI.SkillLevelAPI skill : skills) {
-                if (skill == null || skill.getSkill() == null) {
-                    continue;
-                }
-                entries.add(new CoopOfficerSkills.Entry(skill.getSkill().getId(),
-                        CoopOfficerSkills.levelOf(skill.getLevel())));
-            }
+            return CoopOfficerSkills.encode(readSkillEntries(person.getStats()));
         } catch (RuntimeException | LinkageError ignored) {
             return "";
         }
-        return CoopOfficerSkills.encode(entries);
+    }
+
+    private static List<CoopOfficerSkills.Entry> readSkillEntries(MutableCharacterStatsAPI stats) {
+        List<CoopOfficerSkills.Entry> entries = new ArrayList<>();
+        for (MutableCharacterStatsAPI.SkillLevelAPI skill : stats.getSkillsCopy()) {
+            if (skill == null || skill.getSkill() == null) continue;
+            int level = CoopOfficerSkills.levelOf(skill.getLevel());
+            if (level > 0) entries.add(new CoopOfficerSkills.Entry(skill.getSkill().getId(), level));
+        }
+        return entries;
     }
 
     /**

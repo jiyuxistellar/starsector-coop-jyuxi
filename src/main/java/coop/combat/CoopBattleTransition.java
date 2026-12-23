@@ -5,6 +5,8 @@ import java.util.EnumMap;
 import java.util.Map;
 import java.util.Objects;
 
+import coop.net.CoopNetStartupConfig;
+
 import static coop.util.CoopText.requireText;
 
 /**
@@ -16,6 +18,11 @@ import static coop.util.CoopText.requireText;
  * Engage callbacks; only after the participant reports that scene's first frame does the authority
  * commit the logical shared transition. Return is a second
  * handshake so the campaign does not resume on one side while the other is still resolving combat.
+ *
+ * <p>The {@code participantIds} collection contains remote guest seats and excludes the authority.
+ * V1 permits up to three such guests, so a host-authority transition represents four players
+ * (host + three guests). In delegated mode the authority is itself a guest and the room host remains
+ * outside this battle transition while it stays on the campaign map.
  *
  * <p>This class is a pure protocol state machine. It deliberately does not call Starsector's
  * {@code startBattle}, change a {@code CombatEngineAPI}, or write campaign results. Those operations
@@ -119,14 +126,22 @@ public final class CoopBattleTransition {
         this.participantPlayerId=participantIds.isEmpty()?"":requireText(participantIds.iterator().next(),"participant");
         for(String id:participantIds) {
             id=requireText(id,"participant");
-            if(id.equals(authorityPlayerId))throw new IllegalArgumentException("authority cannot be a guest");
-            participants.add(id);
+            if(id.equals(this.authorityPlayerId))throw new IllegalArgumentException("authority cannot be a guest");
+            if(!participants.add(id))throw new IllegalArgumentException("duplicate battle guest");
         }
-        if(participants.size()>3)throw new IllegalArgumentException("at most three battle guests");
+        if(participants.size()>CoopNetStartupConfig.MAX_GUESTS_V1
+                || 1+participants.size()>CoopNetStartupConfig.MAX_BATTLE_PARTICIPANTS)
+            throw new IllegalArgumentException("at most " + CoopNetStartupConfig.MAX_GUESTS_V1 + " battle guests");
     }
+    // A transport omission during return cannot reopen the old scene. Keep its
+    // provenance separate from combat expiry, non-deployment and an explicit decline.
+    private final java.util.Set<String> removedDuringReturn=new java.util.LinkedHashSet<>();
+    synchronized boolean leftDuringReturn(String id) {return removedDuringReturn.contains(id);}
+
     /** A disconnected guest is excluded for this battle; reconnect cannot reuse its old scene/control lease. */
     public synchronized boolean withdrawParticipant(String id,long now) {
         if(phase.terminal() || !participants.remove(id))return false;
+        if(phase.returnPending() && committedParticipants.contains(id))removedDuringReturn.add(id);
         lastProgressAtMillis=Math.max(now,lastProgressAtMillis);
         if(phase==Phase.OFFERED || phase==Phase.ACCEPTED) {
             if(participants.isEmpty()){phase=Phase.ABORTED;abortReason="all invited guests disconnected";}
@@ -167,9 +182,16 @@ public final class CoopBattleTransition {
 
     record CommittedRound(String id, String authority, java.util.Set<String> rewardPlayers, Phase phase) {}
 
+    private final java.util.Set<String> unusedDepartures=new java.util.LinkedHashSet<>();
+    synchronized boolean expireActiveParticipant(String id,long now,boolean unused) {
+        if (phase!=Phase.ACTIVE || !committedParticipants.contains(id) || !withdrawParticipant(id,now)) return false;
+        if (unused) unusedDepartures.add(id);
+        return true;
+    }
     synchronized CommittedRound committedRound() {
         if (!acceptedActions.containsKey(Action.COMMIT)) return null;
         var roster = new java.util.LinkedHashSet<>(committedParticipants);
+        roster.removeAll(unusedDepartures);
         roster.add(authorityPlayerId);
         return new CommittedRound(battleId, authorityPlayerId, java.util.Set.copyOf(roster), phase);
     }

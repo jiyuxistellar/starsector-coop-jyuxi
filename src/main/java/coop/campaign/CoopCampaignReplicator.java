@@ -42,6 +42,7 @@ import com.fs.starfarer.api.campaign.CampaignUIAPI;
 import com.fs.starfarer.api.campaign.comm.IntelInfoPlugin;
 import com.fs.starfarer.api.campaign.comm.IntelManagerAPI;
 import coop.colony.CoopColonyIncome;
+import coop.colony.CoopColonyEarnings;
 import coop.colony.CoopColonyManagement;
 import coop.colony.CoopColonySync;
 import coop.colony.CoopExpeditionWarning;
@@ -144,6 +145,11 @@ public final class CoopCampaignReplicator
     // snapshot must not undo a newer standing, and one faction must not block another.
     private final Map<String, Long> repRevisions = new HashMap<>();
     private final CoopFactionRelations factionRelations = new CoopFactionRelations();
+    private final CoopRelationRecovery relationRecovery = new CoopRelationRecovery();
+    private final Map<String,CoopMarketGovernment.Authority> observedMarketGovernments = new HashMap<>();
+    private final Map<String,Long> marketGovernmentRevisions = new HashMap<>();
+    private final Map<String,CoopMessages.Message> pendingMarketGovernments = new LinkedHashMap<>();
+    private boolean marketGovernmentBaseline = true;
     private final CoopCommissionFactionReplay commissionFactionReplay = new CoopCommissionFactionReplay();
     private final CoopBarMissionSession barSession = new CoopBarMissionSession();
     private final CoopWorldDelta.Ledger worldLedger = new CoopWorldDelta.Ledger();
@@ -163,6 +169,7 @@ public final class CoopCampaignReplicator
     // Orbit-angle sync: host re-broadcasts orbiting-body angles ~1Hz so the guest can snap out the
     // small clock-drift offset that makes shared systems' planets/jumps appear at different angles.
     static final long ORBIT_SYNC_INTERVAL_MILLIS = 1000L;
+    private final CoopDebrisOrbits debrisOrbits = new CoopDebrisOrbits();
     private long lastOrbitSyncMillis;
     private int lastOrbitBodyCount = -1;
 
@@ -196,6 +203,9 @@ public final class CoopCampaignReplicator
     // planet list per location, every few seconds.
     static final long SKELETON_POLL_INTERVAL_MILLIS = 5000L;
     private final CoopSkeletonMutationWatcher skeletonWatcher = new CoopSkeletonMutationWatcher();
+    private final java.util.LinkedHashSet<String> savedSurveyReplay = new java.util.LinkedHashSet<>();
+    private final java.util.LinkedHashSet<String> savedRuinsReplay = new java.util.LinkedHashSet<>();
+    private boolean savedExplorationReplayArmed = true;
     private long lastSkeletonPollMillis;
     private DecivCapture decivCapture;
 
@@ -276,6 +286,7 @@ public final class CoopCampaignReplicator
     // rebroadcasts, and the ledger absorbs the echo on the originator.
     private final CoopRaidOutcomeSync.Ledger raidLedger = new CoopRaidOutcomeSync.Ledger();
     private CoopRaidOutcomeSync.HostileActCapture raidCapture;
+    private long nextRaidReceiptReplay;
 
     // Phase 24 milestone 2: colony lifecycle. Same bidirectional shape as the raid channel -- the
     // colonizing player captures the finished colony, the host canonicalizes and rebroadcasts, the
@@ -285,11 +296,7 @@ public final class CoopCampaignReplicator
     }
 
 
-    // Phase 24 milestone 3: colony management. Bidirectional like the two channels above -- whoever
-    // edited the colony ships the resulting absolute state, the host canonicalizes and rebroadcasts,
-    // the ledger absorbs the echo. The Phase 10 interaction gate is a global first-come lockout on
-    // dialogs, so the two players are never in colony screens at once and there is no conflict to
-    // resolve.
+    // The host merges each guest's edit and publishes the committed colony state.
     //
     // Two capture routes into one send helper: the content poll is the primary one (it is the only
     // route that sees a colony managed remotely from the command UI, which docks nowhere and fires no
@@ -308,14 +315,12 @@ public final class CoopCampaignReplicator
      */
     static final long COLONY_MGMT_POLL_INTERVAL_MILLIS = 2000L;
 
-    // Phase 24 milestone 3: colony income. No money crosses the wire -- both engines pay their own
-    // player the full local colony net at month end, and each deducts its own half. COLONY_INCOME
-    // carries the host's figure for drift logging only. See CoopColonyIncome.
     /** Month-end banners, queued because a month can end on a frame with no campaign UI yet. */
     static final int MAX_PENDING_INCOME_BANNERS = 8;
     private final CoopCampaignColonySession colonySession = new CoopCampaignColonySession(MAX_PENDING_INCOME_BANNERS);
     private final CoopCampaignColonyGovernance colonyGovernance;
-    /** Guest side of the income drift line: the two halves arrive in either order. */
+    private long nextColonyIncomeReplay;
+    private int colonyIncomeReplayOffset;
 
     // Phase 24 milestone 3: NPC threats against player colonies. Host-only simulation, so the host
     // scans its intel manager on a low-rate tick and broadcasts the whole set on hash change; the
@@ -445,6 +450,7 @@ public final class CoopCampaignReplicator
         // management poll re-arms too: a hash from the last session says nothing about what the peer
         // on the other end of this connection holds, and the host's first tick after the edge
         // re-sends every colony to heal whatever diverged while the channel was down.
+        lastColonyRecipients=Map.of();
         colonySession.resetManagementForRegistration();
         resetExpeditionWarningStreams();
         // S4-F: a session start is a new sector as far as the sweep is concerned (a fresh save, or a
@@ -507,6 +513,8 @@ public final class CoopCampaignReplicator
             }
         }
         colonySession.clearIncomeCapture();
+        nextColonyIncomeReplay=0;
+        colonyIncomeReplayOffset=0;
         colonySession.resetManagementForTeardown();
         colonySession.clearIncomeState();
         // The mirrored warnings are coop-owned intel with no meaning outside a session, and leaving
@@ -520,6 +528,7 @@ public final class CoopCampaignReplicator
         }
         raidCapture = null;
         raidLedger.clear();
+        nextRaidReceiptReplay = 0;
         colonySession.clearLifecycleState();
         decivCapture = null;
         listener = null;
@@ -541,9 +550,17 @@ public final class CoopCampaignReplicator
         marketRuntime.clearCommissionMirror();
         barSession.resetPoolForTeardown();
         skeletonWatcher.clear();
+        savedSurveyReplay.clear();
+        savedRuinsReplay.clear();
+        savedExplorationReplayArmed = true;
         repTable.clear();
         repRevisions.clear();
         factionRelations.clear();
+        relationRecovery.clear();
+        observedMarketGovernments.clear();
+        marketGovernmentRevisions.clear();
+        pendingMarketGovernments.clear();
+        marketGovernmentBaseline = true;
         commissionFactionReplay.clear();
         barSession.clearClaimsForSessionEnd();
         marketRuntime.resetMarketState();
@@ -571,6 +588,10 @@ public final class CoopCampaignReplicator
     /** Routes a campaign-replication message. Returns true if it was a Phase 12 message type. */
     public boolean handle(CoopMessages.Message message) {
         Objects.requireNonNull(message, "message");
+        if (message.type() == CoopMessages.Type.MARKET_TXN) {
+            message = marketRuntime.assembleMarketTransaction(message);
+            if (message == null) return true;
+        }
         var addressIndex=coop.seed.CoopWorldIdentityRegistry.wireIndexOrNull();
         if(addressIndex!=null && isActive() && CoopWorldWire299.supports(message.type())) {
             try { message=CoopWorldWire299.inbound(message,addressIndex); }
@@ -808,9 +829,13 @@ public final class CoopCampaignReplicator
     /** Host: broadcast the full set of player faction standings on a slow cadence (drift safety net). */
     public void tickPlayerRepSync() {
         tickDeferredPersonReputation();
+        if (isGuest() && isActive() && !replayGuard.isReplaying() && Global.getSector()!=null)
+            relationRecovery.poll(service,session,now());
         if (!isHost() || replayGuard.isReplaying() || !isActive()) {
             return;
         }
+        // A paused fresh campaign can save before the first economy tick.
+        if (!factionRelationsSeeded) captureFactionRelationChanges();
         long nowMillis = now();
         try {
             commissionFactionReplay.tick(Global.getSector(), service, session, nowMillis);
@@ -823,6 +848,11 @@ public final class CoopCampaignReplicator
         lastPlayerRepSyncMillis = nowMillis;
         try {
             SectorAPI sector = Global.getSector();
+            if (marketGovernmentBaseline && sector != null && sector.getPersistentData() != null) {
+                marketGovernmentBaseline = false;
+                captureMarketGovernments(sector);
+                resendMarketGovernments(sector);
+            }
             FactionAPI player = sector == null ? null : sector.getPlayerFaction();
             if (player == null) {
                 return;
@@ -943,6 +973,41 @@ public final class CoopCampaignReplicator
             return;
         }
         captureFactionRelationChanges();
+        captureMarketGovernments(Global.getSector());
+    }
+
+    private void captureMarketGovernments(SectorAPI sector) {
+        if (sector == null || sector.getPersistentData() == null || sector.getEconomy() == null) return;
+        var markets = sector.getEconomy().getMarketsCopy();
+        if (markets == null) return;
+        var saved = CoopMarketGovernment.saved(sector);
+        for (var market : markets) {
+            var current = CoopMarketGovernment.authority(market);
+            if (current == null || market.getId() == null || market.getId().isBlank()) continue;
+            String id = market.getId();
+            var previous = observedMarketGovernments.get(id);
+            if (previous == null && saved.containsKey(id)) previous = CoopMarketGovernment.State.decode(saved.get(id)).authority();
+            if (previous != null && !previous.equals(current)) {
+                String state = CoopMarketGovernment.capture(current,market,session.localPlayerId())
+                        .withChange(java.util.UUID.randomUUID().toString()).encode();
+                saved.put(id,state);
+                emitWorldDelta(CoopWorldDelta.Kind.MARKET_GOVERNMENT,id,state);
+            }
+            observedMarketGovernments.put(id,current);
+        }
+    }
+
+    private void resendMarketGovernments(SectorAPI sector) {
+        var saved = CoopMarketGovernment.saved(sector);
+        for (var row : saved.entrySet()) {
+            var market = marketRuntime.inventory().findMarket(row.getKey());
+            var current = CoopMarketGovernment.authority(market);
+            if (current == null || !CoopMarketGovernment.State.decode(row.getValue()).authority().equals(current)) continue;
+            String baseline = CoopMarketGovernment.capture(current,market,session.localPlayerId())
+                    .withChange(CoopMarketGovernment.State.decode(row.getValue()).change()).encode();
+            row.setValue(baseline);
+            emitWorldDeltaBaseline(CoopWorldDelta.Kind.MARKET_GOVERNMENT,row.getKey(),baseline);
+        }
     }
 
     // ---- Phase 14 battle-outcome enrichment ----------------------------------------------------
@@ -1021,6 +1086,46 @@ public final class CoopCampaignReplicator
                 playerOutBeforeEnd ? "DISENGAGED" : (playerWon ? "WIN" : "LOSS"));
     }
 
+    /** Availability only. The world digest is still read and compared at the native write. */
+    public boolean readyToRecheckGuestCut() {
+        return relationRecovery.appliedOn(session.peerSessionId()) && !replayGuard.isReplaying()
+                && pendingMarketGovernments.isEmpty() && pendingDefenderMarkers.isEmpty();
+    }
+    String relationCut() {
+        if (isHost() && !factionRelationsSeeded) throw new IllegalStateException("外交事件尚未取得房主基线");
+        return relationRecovery.confirmedCut(isHost(),session.peerSessionId());
+    }
+    // Publish pending native ownership and standing changes in the same ordered channel
+    // as the subsequent cut probe. This never advances the guest's applied watermark.
+    public void publishRelationsBeforeCut(){
+        if(!isHost() || !isActive() || replayGuard.isReplaying())return;
+        captureFactionRelationChanges();
+        captureMarketGovernments(Global.getSector());
+    }
+    public java.util.List<java.util.List<String>> saveCommissions(SectorAPI sector) {
+        if(!isHost() || !isActive() || sector==null)return java.util.List.of();
+        return CoopSiteBaseline.commissions(sector,coop.seed.CoopWorldIdentityRegistry.currentOrNull(sector));
+    }
+    public int applySaveCommissions(SectorAPI sector,String cursor,long seq,java.util.List<?> rows) {
+        if(!isGuest() || !isActive() || sector==null || cursor.isBlank())return 0;
+        return relationRecovery.applyCutSites(seq,cursor,session.peerSessionId(),sector,rows,replayGuard,localWorld);
+    }
+    public int verifyRelationsBeforeReply(SectorAPI sector,String digest,String cursor){
+        if(!isGuest() || !isActive() || sector==null || digest.isBlank())return 0;
+        return relationRecovery.checkCut(digest,cursor,session.peerSessionId(),sector,replayGuard,factionRelations);
+    }
+    public String worldSaveCut(SectorAPI sector) {return worldSaveCut(sector,null);}
+    public String worldSaveCut(SectorAPI sector,String request) {
+        if(!pendingMarketGovernments.isEmpty()||!pendingDefenderMarkers.isEmpty())
+            throw new IllegalStateException("仍有未应用的世界事件，稍后再保存");
+        return CoopAppliedWorld.capture(sector,this::relationCut,true,coop.seed.CoopWorldIdentityRegistry.currentOrNull(sector),request);
+    }
+
+    // The cold loader verifies the original sector before a network address index exists.
+    public String localWorldCut(SectorAPI sector) {
+        return CoopAppliedWorld.capture(sector,this::relationCut);
+    }
+
     private void captureFactionRelationChanges() {
         try {
             SectorAPI sector = Global.getSector();
@@ -1044,10 +1149,9 @@ public final class CoopCampaignReplicator
                     boolean known = factionRelations.isKnown(a.getId(), b.getId());
                     if (!known || factionRelations.relationship(a.getId(), b.getId()) != current) {
                         factionRelations.applyResult(a.getId(), b.getId(), current);
-                        if (factionRelationsSeeded) {
-                            send(CoopMessages.factionRelDelta(session.sessionId(), service.nextSeq(), now(),
-                                    a.getId(), b.getId(), current));
-                        }
+                        var update=relationRecovery.record(a.getId(),b.getId(),current,factionRelationsSeeded,
+                                session.sessionId(),factionRelationsSeeded?service.nextSeq():0,now());
+                        if (update!=null) send(update);
                     }
                 }
             }
@@ -1058,6 +1162,17 @@ public final class CoopCampaignReplicator
     }
 
     private void applyFactionRelDelta(CoopMessages.Message message) {
+        if (CoopRelationRecovery.tagged(message)) {
+            if (!isActive() || !session.sessionId().equals(message.sessionId())) return;
+            try {
+                if (isHost() && !factionRelationsSeeded && !replayGuard.isReplaying()) captureFactionRelationChanges();
+                if (isHost() && factionRelationsSeeded) relationRecovery.reply(message,service,session,now());
+                if (isGuest()) relationRecovery.receive(message,session,Global.getSector(),replayGuard,factionRelations,now(),localWorld);
+            } catch (RuntimeException|LinkageError e) {
+                CoopLog.warn(CoopCampaignReplicator.class,"Diplomatic catch-up deferred",e);
+            }
+            return;
+        }
         if (!isGuest() || !isActive() || message.senderId() == null
                 || !Objects.equals(session.remotePlayerId(), message.senderId())
                 || !Objects.equals(session.sessionId(), message.sessionId())) return;
@@ -1119,6 +1234,12 @@ public final class CoopCampaignReplicator
 
 
     public void setMarketAccessCheck(java.util.function.Predicate<MarketAPI> check) { marketRuntime.setMarketAccessCheck(check); }
+
+    private java.util.function.BiPredicate<String, String> cargoPodClaim = (player, pod) -> false;
+
+    public void setCargoPodClaim(java.util.function.BiPredicate<String, String> claim) {
+        cargoPodClaim = Objects.requireNonNull(claim);
+    }
 
 
     public void tickMarketSyncGate() { marketRuntime.tickMarketSyncGate(); }
@@ -1220,19 +1341,37 @@ public final class CoopCampaignReplicator
                 + entries.size() + " barSeed=" + (barSeed == null ? "unreadable" : barSeed));
     }
 
-    public void tickHostBountySync(){if(!isHost()||!isActive())return;var sector=Global.getSector();if(sector==null||sector.getIntelManager()==null)return;long now=now();if(!barSession.bountyPollDue(now))return;
-        try{var descriptions=CoopHostBountySync.capture(sector);
-            CoopHostBountySync.reconcileHost(sector,descriptions);
-            String rows=CoopHostBountySync.encode(descriptions);var body=new org.json.JSONObject().put("hostBounties",rows).toString();send(new CoopMessages.Message(CoopMessages.Type.MISSION_POOL_SNAPSHOT,session.sessionId(),service.nextSeq(),now,body));}
-        catch(Exception|LinkageError ex){CoopLog.warn(CoopCampaignReplicator.class,"Coop host bounty snapshot failed",ex);}
+    public void tickHostBountySync() {
+        if (!isHost() || !isActive()) return;
+        var sector = Global.getSector();
+        if (sector == null || sector.getIntelManager() == null) return;
+        long now = now();
+        if (!barSession.bountyPollDue(now)) return;
+        try {
+            var descriptions = CoopHostBountySync.capture(sector);
+            CoopHostBountySync.reconcileHost(sector, descriptions);
+            var payload = new org.json.JSONObject().put("hostBounties", CoopHostBountySync.encode(descriptions))
+                    .put("regionalBounties", coop.career.CoopRegionalBountyIntel.snapshot(sector));
+            send(new CoopMessages.Message(CoopMessages.Type.MISSION_POOL_SNAPSHOT, session.sessionId(),
+                    service.nextSeq(), now, payload.toString()));
+        } catch (Exception | LinkageError ex) {
+            CoopLog.warn(CoopCampaignReplicator.class, "Coop host bounty snapshot failed", ex);
+        }
     }
     private void applyMissionPool(CoopMessages.Message message) {
         if (!isGuest()) {
             return;
         }
         CoopMessages.Payload payload = CoopMessages.payload(message);
-        String hostBounties=payload.optionalString("hostBounties","");
-        if(!hostBounties.isEmpty()){if(!message.senderId().equals(session.remotePlayerId()))return;CoopHostBountySync.reconcile(Global.getSector(),CoopHostBountySync.decode(hostBounties));return;}
+        String hostBounties = payload.optionalString("hostBounties", "");
+        if (!hostBounties.isEmpty()) {
+            if (isActive() && Objects.equals(session.sessionId(), message.sessionId())
+                    && Objects.equals(session.remotePlayerId(), message.senderId())) {
+                barSession.applyBountySnapshot(Global.getSector(), message.seq(), hostBounties,
+                        payload.optionalString("regionalBounties", ""));
+            }
+            return;
+        }
         List<CoopMissionBoardSync.Entry> entries = CoopMissionBoardSync.decodePool(
                 payload.requiredString("pool"));
         barSession.board().applySnapshot(entries);
@@ -1269,6 +1408,7 @@ public final class CoopCampaignReplicator
         if (!isActive()) {
             return;
         }
+        CoopRejectedBarLoan.recover(Global.getSector(),session.localPlayerId());
         List<String> accepted = barSession.acceptance().poll();
         for (String missionId : accepted) {
             if (isHost()) {
@@ -1294,6 +1434,7 @@ public final class CoopCampaignReplicator
         CoopMessages.Payload payload = CoopMessages.payload(message);
         String missionId = payload.requiredString("missionId");
         String playerId = payload.requiredString("playerId");
+        if (CoopPersonalBarOffer.isKind(missionId)) return;
         if (!maySubmitMissionClaim(message, playerId)) {
             CoopLog.warn(CoopCampaignReplicator.class, "Coop ignored unready or foreign mission claim");
             return;
@@ -1314,7 +1455,7 @@ public final class CoopCampaignReplicator
                 // and leaving it there let the host walk into the same bar and accept it a second
                 // time. notifyWasInteractedWith is exactly the vanilla consume - it drops the event
                 // from the pool and from active, and puts the creator on its accepted timeout.
-                consumeLocalBarOffer(missionId);
+                consumeLocalBarOffer(missionId, playerId);
             }
             if (freshClaim) {
                 tally(sink -> sink.onMissionClaimed(playerId));
@@ -1429,6 +1570,8 @@ public final class CoopCampaignReplicator
         try {
             if (handle instanceof HubMissionBarEventWrapper wrapper) {
                 undone = undoAcceptedMission(wrapper.getMission());
+            } else if(handle instanceof com.fs.starfarer.api.impl.campaign.intel.bar.events.TriTachLoanBarEvent loan) {
+                undone=CoopRejectedBarLoan.undo(Global.getSector(),session.localPlayerId(),loan);
             }
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopCampaignReplicator.class,
@@ -1439,7 +1582,8 @@ public final class CoopCampaignReplicator
                     + " could not be undone (no live mission handle); the local player keeps whatever"
                     + " the offer already gave them");
         }
-        CoopFeed.post("联机：" + partnerName() + " 已先接受这项报价。你这边的重复接受操作已撤销。",
+        CoopFeed.post("联机：" + partnerName() + " 已先接受这项报价。" + (undone
+                        ? "你这边的重复接受操作已撤销。" : "本地效果仍待核对，请查看个人情报和货舱。"),
                 coop.ui.CoopColors.negativeHighlight());
     }
 
@@ -1472,6 +1616,10 @@ public final class CoopCampaignReplicator
      * accepted. Used when the <em>other</em> player won the claim, so the offer cannot be taken twice.
      */
     private void consumeLocalBarOffer(String missionId) {
+        consumeLocalBarOffer(missionId, null);
+    }
+
+    private void consumeLocalBarOffer(String missionId, String acceptedBy) {
         if (missionId == null || missionId.trim().isEmpty()) {
             return;
         }
@@ -1485,6 +1633,8 @@ public final class CoopCampaignReplicator
                 if (event == null || !id.equals(event.getBarEventId())) {
                     continue;
                 }
+                if (acceptedBy != null)
+                    coop.career.GuestMercenaryPatrolReport.recordBarClaim(Global.getSector(), event, acceptedBy);
                 Runnable withdraw = CoopBarPoolInjector.onOfferRemoved(data, event);
                 BarEventManager manager = BarEventManager.getInstance();
                 if (manager != null) {
@@ -1605,9 +1755,15 @@ public final class CoopCampaignReplicator
         if (outcome == null || !isActive()) {
             return;
         }
-        if (!raidLedger.apply(outcome)) {
+        var receipts = raidReceipts(outcome);
+        if ((receipts != null && receipts.contains(outcome)) || !raidLedger.apply(outcome)) {
             return;
         }
+        if (receipts != null) {
+            receipts.record(outcome);
+            if (isGuest()) receipts.queue(outcome);
+        }
+        if (isGuest()) coop.career.CoopCareerIntel.recordKantaFavorRaid(Global.getSector(), outcome);
         send(CoopMessages.raidResult(session.sessionId(), service.nextSeq(), now(), outcome.encode()));
         CoopLog.info(CoopCampaignReplicator.class, "Coop captured RAID_RESULT " + outcome.kind()
                 + " market=" + outcome.marketId() + " id=" + outcome.outcomeId()
@@ -1615,47 +1771,85 @@ public final class CoopCampaignReplicator
                 + " deficits=" + outcome.deficits().size() + " deciv=" + outcome.decivilized());
     }
 
-    /**
-     * <p><b>Why the deciv call lives here and not in {@link CoopRaidOutcomeSync}.</b> A saturation
-     * bombardment that wipes a colony out is resolved entirely inside vanilla's {@code MarketCMD} on
-     * whichever client ran the dialog — {@code DecivTracker.decivilize(market, true)} at
-     * {@code MarketCMD.java:2638}, then {@code reportSaturationBombardmentFinished} at {@code :2652}.
-     * On a <em>guest</em> that produces no {@code DECIV} world-delta at all (the deciv capture is
-     * host-gated by design), so {@code RAID_RESULT} is the only report that leaves, and it has to be
-     * self-sufficient: without this the host kept a colony the guest had already deleted and the
-     * guest's next reconnect failed the world fingerprint. {@link CoopRaidOutcomeSync} stays
-     * engine-free apart from the market writes it already owns, so the engine call belongs here.
-     *
-     * <p><b>Deliberately outside the replay guard.</b> {@code decivilizeMarket} is what makes the
-     * host's own {@code ColonyDecivListener} fire, which is what broadcasts the normal host
-     * {@code DECIV} delta onward — inert on the guest that already decivilized (its market is gone
-     * from the economy), and the only thing that would reach a third client. The guard would swallow
-     * that capture. It cannot echo back as a {@code RAID_RESULT} either: decivilizing fires no
-     * hostile-act listener, and the raid ledger already holds this outcome.
-     */
+    private CoopRaidReceipts raidReceipts(CoopRaidOutcomeSync.Outcome outcome) {
+        return CoopRaidReceipts.tracks(outcome) ? CoopRaidReceipts.open(Global.getSector(), session.localPlayerId()) : null;
+    }
+
+    private boolean acceptsRaidReceipt(CoopMessages.Message message) {
+        if (!isActive() || !session.sessionId().equals(message.sessionId()) || message.senderId() == null) return false;
+        if (isGuest()) return message.senderId().equals(session.remotePlayerId());
+        var peer = session.peerRegistry().find(message.senderId()).orElse(null);
+        return peer != null && peer.handshakeValidated() && peer.seedLocked();
+    }
+
+    private void resendPendingRaids() {
+        if (!isGuest() || !isActive() || !service.isConnected() || now() < nextRaidReceiptReplay) return;
+        nextRaidReceiptReplay = now() + 2_000L;
+        var receipts = CoopRaidReceipts.open(Global.getSector(), session.localPlayerId());
+        if (receipts == null) return;
+        for (String pending : receipts.awaitingAcknowledgement()) {
+            send(CoopMessages.raidResult(session.sessionId(), service.nextSeq(), now(), pending));
+        }
+    }
+
+    /** The host acknowledges a saved strike only after its market changes can be applied. */
     private void handleRaidResult(CoopMessages.Message message) {
         CoopRaidOutcomeSync.Outcome outcome = CoopRaidOutcomeSync.decode(
                 CoopMessages.requiredPayloadString(message, "outcome"));
-        boolean firstApply = raidLedger.apply(outcome);
+        String actor = outcome.actingPlayerId();
+        if (isHost() && actor != null && !actor.isBlank() && !actor.equals(message.senderId())) return;
+        var receipts = raidReceipts(outcome);
+        if (receipts != null) {
+            if (!acceptsRaidReceipt(message)) return;
+            if (receipts.contains(outcome)) {
+                if (!receipts.matches(outcome)) return;
+                if (isGuest()) receipts.acknowledge(outcome);
+                else sendTo(message.senderId(), CoopMessages.raidResult(session.sessionId(), service.nextSeq(), now(), outcome.encode()));
+                return;
+            }
+        }
+        if (receipts != null && outcome.decivilized()) {
+            try {
+                if (!applySaturationDestruction(outcome)) return;
+            } catch (RuntimeException | LinkageError ex) {
+                CoopLog.warn(CoopCampaignReplicator.class,
+                        "Failed to decivilize for RAID_RESULT market=" + outcome.marketId(), ex);
+                return;
+            }
+        }
+        boolean firstApply = receipts != null || raidLedger.apply(outcome);
         if (firstApply) {
             replayGuard.begin();
             try {
-                CoopRaidOutcomeSync.applyToEngine(outcome);
+                if (receipts == null) CoopRaidOutcomeSync.applyToEngine(outcome);
+                else {
+                    if (!outcome.decivilized() && !CoopRaidOutcomeSync.tryApplyToEngine(outcome)) return;
+                    receipts.record(outcome);
+                    raidLedger.apply(outcome);
+                }
                 if (isHost()) {
-                    coop.career.NativeKantaOutcome.reconcile(Global.getSector(), message.senderId(), outcome);
+                    coop.career.CoopCareerIntel.privateRaid(Global.getSector(),message.senderId(),outcome);
                 }
             } catch (RuntimeException | LinkageError ex) {
                 CoopLog.warn(CoopCampaignReplicator.class, "Failed to apply RAID_RESULT", ex);
+                if (receipts != null && !receipts.contains(outcome)) return;
             } finally {
                 replayGuard.end();
             }
-            if (outcome.decivilized()) {
+            if (receipts == null && outcome.decivilized()) {
                 try {
                     decivilizeMarket(outcome.marketId(), true, "RAID_RESULT");
                 } catch (RuntimeException | LinkageError ex) {
                     CoopLog.warn(CoopCampaignReplicator.class,
                             "Failed to decivilize for RAID_RESULT market=" + outcome.marketId(), ex);
                 }
+            }
+        }
+        if (isHost() && outcome.kind() == CoopRaidOutcomeSync.Kind.BOMBARD_TACTICAL) {
+            try {
+                coop.career.NativeKantaOutcome.reconcile(Global.getSector(), message.senderId(), outcome);
+            } catch (RuntimeException | LinkageError ex) {
+                CoopLog.warn(CoopCampaignReplicator.class, "Failed to record Kanta's tactical bombardment", ex);
             }
         }
         // The host owns the canonical market: it integrates the guest's report and rebroadcasts so
@@ -1666,6 +1860,31 @@ public final class CoopCampaignReplicator
         }
         CoopLog.info(CoopCampaignReplicator.class, "Coop RAID_RESULT " + outcome.kind() + " market="
                 + outcome.marketId() + " id=" + outcome.outcomeId() + " firstApply=" + firstApply);
+    }
+
+    private boolean applySaturationDestruction(CoopRaidOutcomeSync.Outcome outcome) {
+        if (outcome.kind() != CoopRaidOutcomeSync.Kind.BOMBARD_SATURATION) return false;
+        var sector = Global.getSector();
+        if (sector == null || sector.getEconomy() == null) return false;
+        String id = outcome.marketId();
+        var market = sector.getEconomy().getMarket(id);
+        if (market != null) {
+            // Leave the host listener active to broadcast the native DECIV before the receipt.
+            if (!decivilizeMarket(id, true, "RAID_RESULT")) return false;
+        } else {
+            // A preceding host DECIV may have replaced an orbital station's market entirely.
+            market = CoopMarketLookup.find(sector, id);
+            if (market == null) {
+                var station = CoopMarketLookup.find(sector, id + "_deciv");
+                return station != null && !station.isInEconomy() && station.hasCondition(Conditions.ABANDONED_STATION);
+            }
+            var memory = market.getMemoryWithoutUpdate();
+            if (!market.isPlanetConditionMarketOnly() || market.getSize() != 1 || !hasRuins(market)
+                    || market.hasCondition(Conditions.DECIVILIZED)
+                    || memory == null || !memory.getBoolean("$wasCivilized")) return false;
+        }
+        CoopRaidOutcomeSync.applyToMarket(market, outcome);
+        return true;
     }
 
     // ---- Phase 24 M2: colony lifecycle ---------------------------------------------------------
@@ -1693,6 +1912,15 @@ public final class CoopCampaignReplicator
         if (event == null || !isActive()) {
             return;
         }
+        CoopColonyManagement.State management = null;
+        if (event.kind() == CoopColonySync.Kind.FOUNDED) {
+            MarketAPI market = CoopColonySync.resolveMarket(event.planetId(), event.marketId());
+            if (market == null || !event.marketId().equals(market.getId()) || market.getPrimaryEntity() == null
+                    || !event.planetId().equals(market.getPrimaryEntity().getId())) {
+                throw new IllegalStateException("Captured colony has no exact native market: " + event.planetId());
+            }
+            management = CoopColonyManagement.capture("lifecycle:" + event.eventId(), event.actingPlayerId(), market);
+        }
         if (!colonySession.lifecycleLedger().apply(event)) {
             return;
         }
@@ -1701,15 +1929,6 @@ public final class CoopCampaignReplicator
             // stops the host's rebroadcast echoing back into this method, so one founding counts once
             // whichever client did it.
             tally(sink -> sink.onColonyFounded(session.localPlayerId()));
-        }
-        CoopColonyManagement.State management = null;
-        if (event.kind() == CoopColonySync.Kind.FOUNDED) {
-            MarketAPI market = marketRuntime.inventory().findMarket(event.marketId());
-            if (market == null || market.getPrimaryEntity() == null
-                    || !event.planetId().equals(market.getPrimaryEntity().getId())) {
-                throw new IllegalStateException("Captured colony has no exact native market: " + event.planetId());
-            }
-            management = CoopColonyManagement.capture("lifecycle:" + event.eventId(), event.actingPlayerId(), market);
         }
         colonyRecovery().onLocal(new coop.colony.CoopColonyRecovery.Snapshot(event, management));
         CoopLog.info(CoopCampaignReplicator.class, "Coop captured COLONY_" + event.kind()
@@ -1724,6 +1943,7 @@ public final class CoopCampaignReplicator
      * {@link CoopColonySync.ColonizationCapture}.
      */
     public void tickColonyLifecycle() {
+        resendPendingRaids();
         // Drain real native actions first so the initial scan cannot misclassify them as legacy.
         if (colonySession.lifecycleCapture() != null && isActive()) {
             try { colonySession.lifecycleCapture().drainPending(); }
@@ -1745,22 +1965,30 @@ public final class CoopCampaignReplicator
     // ---- Phase 24 M3: colony management --------------------------------------------------------
 
     /**
-     * The local player left a colony screen. Ships the whole post-close management state when it
-     * differs from the open-time baseline, and nothing at all when it does not — which is the common
-     * case, because a player docks at their own colony to trade far more often than to build.
+     * The local player left a colony screen. Use the open-time state to identify edits.
      */
     private void reportColonyMgmtOnClose(MarketAPI market) {
-        sendColonyMgmt(colonySession.managementDiff().onClosed(session.localPlayerId(), market), "close");
+        sendColonyMgmt(colonySession.managementDiff().closeEdit(session.localPlayerId(), market), market, "close");
     }
 
     /**
      * Phase 24 M3 change poll: the primary management capture.
      *
-     * <p>Runs on every client, not just the host: either player can edit either colony (the two shared
-     * a faction), and the channel has always been bidirectional. Divergence is not a risk here because
-     * the payload is absolute and the {@link CoopColonyManagement.Poll} only speaks when the local
-     * content actually moved off what the peer last confirmed.
+     * <p>The host publishes the current colony. Guest polls capture the change from their previous
+     * observation, so an unrelated edit committed on the host is preserved.
      */
+    private Map<String,String> lastColonyRecipients = Map.of();
+
+    private Map<String,String> colonyRecipients() {
+        var live=new java.util.TreeMap<String,String>();
+        if (isHost() && session.lobbyReleased()) for (var p : session.peerRegistry().snapshot()) {
+            if(p.status()==coop.session.CoopPeerSessionRegistry.Status.CONNECTED
+                    && p.handshakeValidated() && p.seedLocked() && Objects.equals(session.sessionId(),p.sessionId())
+                    && service.isPeerConnected(p.playerId())) live.put(p.playerId(),p.peerSessionId());
+        }
+        return live;
+    }
+
     public void tickColonyManagement() {
         if (!isActive()) {
             return;
@@ -1772,9 +2000,31 @@ public final class CoopCampaignReplicator
             // Before the capture, not after: a retry that succeeds marks the market synced, so the
             // poll below sees a market that is in step rather than one still suppressed.
             retryPendingColonyMgmtApplies();
-            for (CoopColonyManagement.State state
-                    : colonySession.managementPoll().poll(session.localPlayerId(), playerColonies(), isHost())) {
-                sendColonyMgmt(state, "poll");
+            if (isGuest()) {
+                for (var edit : colonyRecovery().pendingManagementEdits().values()) {
+                    sendColonyMgmtEdit(CoopCampaignColonySession.ManagementEdit.read(edit));
+                }
+            }
+            var markets = playerColonies();
+            var recipients=colonyRecipients();
+            boolean refresh=recipients.entrySet().stream().anyMatch(e->!e.getValue().equals(lastColonyRecipients.get(e.getKey())));
+            if(refresh)colonySession.managementPoll().resendSnapshot();
+            for (var edit : colonySession.managementPoll().pollEdits(session.localPlayerId(), markets, isHost())) {
+                String marketId=edit.after().marketId();
+                var market = markets.stream().filter(m -> marketId.equals(m.getId())).findFirst().orElse(null);
+                if(refresh && market!=null && market.getPrimaryEntity() instanceof PlanetAPI) {
+                    String id=facilityScope(market)+java.util.UUID.randomUUID();
+                    edit=new CoopColonyManagement.Edit(edit.before(),edit.after().withReportId(id));
+                }
+                sendColonyMgmt(edit, market, "poll");
+            }
+            lastColonyRecipients=recipients;
+            if (isHost()) {
+                for (var market : markets) {
+                    String progress = coop.colony.CoopColonyBuildProgress.capture(market);
+                    if (!progress.isEmpty()) send(CoopMessages.colonyBuildProgress(session.sessionId(), service.nextSeq(),
+                            now(), market.getId(), progress).withSenderId(session.localPlayerId()));
+                }
             }
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopCampaignReplicator.class, "Failed to poll colony management state", ex);
@@ -1849,11 +2099,26 @@ public final class CoopCampaignReplicator
      * The single outbound path for both capture routes, so the ledger entry that kills the host's echo
      * and the known-synced hash that stops the poll re-sending are always taken together.
      */
-    private void sendColonyMgmt(CoopColonyManagement.State state, String source) {
-        if (state == null || !isActive()) {
+    private void sendColonyMgmt(CoopColonyManagement.Edit edit, MarketAPI market, String source) {
+        if (edit == null || !isActive()) {
             return;
         }
+        var state = edit.after();
         if (colonyRecoveryBlocksMarket(state.marketId())) return;
+        if (isGuest()) {
+            if (edit.before() == null || market == null || market.getPrimaryEntity() == null
+                    || market.getFactionId() == null || market.getFactionId().isBlank()) return;
+            String planet = market.getPrimaryEntity().getId();
+            if (planet == null || planet.isBlank()) return;
+            var proposal = state.withReportId(java.util.UUID.randomUUID().toString());
+            long revision = colonyRecovery().committedRevision(planet);
+            var local = new CoopColonyManagement.Edit(edit.before(), proposal);
+            var pending = new CoopCampaignColonySession.ManagementEdit(local, planet, market.getFactionId(), revision);
+            if (!colonyRecovery().enqueueManagementEdit(proposal.reportId(), pending.save())) return;
+            colonySession.managementPoll().markSynced(proposal);
+            sendColonyMgmtEdit(pending);
+            return;
+        }
         // The ledger entry taken now is what makes the host's rebroadcast a no-op when it comes back.
         if (!colonySession.managementLedger().apply(state)) {
             return;
@@ -1866,10 +2131,153 @@ public final class CoopCampaignReplicator
                 + " freePort=" + state.freePort());
     }
 
+    private void sendColonyMgmtEdit(CoopCampaignColonySession.ManagementEdit pending) {
+        var edit = pending.edit();
+        send(CoopMessages.colonyMgmtEdit(session.sessionId(), service.nextSeq(), now(), edit.after().encode(),
+                edit.before().encode(), pending.planet(), pending.faction(), pending.revision()));
+    }
+
+    private boolean confirmColonyMgmtEdit(String editId, String marketId) {
+        if (editId.isEmpty()) return false;
+        var pending = colonyRecovery().pendingManagementEdits();
+        Object saved = pending.get(editId);
+        if (saved == null || !marketId.equals(CoopCampaignColonySession.ManagementEdit.read(saved).edit().after().marketId())) return false;
+        pending.remove(editId);
+        return true;
+    }
+
+    private static String facilityScope(MarketAPI m) {
+        var rows=java.util.List.of(m.getPrimaryEntity().getId(),m.getId(),m.getFactionId(),m.getSize(),
+                Objects.toString(m.getName(),""),Objects.toString(coop.colony.CoopColonyProvenance.owner(m),""));
+        return "facility33:"+coop.handshake.CoopChecksum.sha256Text(coop.compat.CoopNexCommandLedger.json(rows))+":";
+    }
+
+    private void reconcileMissingFacility(CoopColonyManagement.State incoming,long seq) {
+        var m=marketRuntime.inventory().findMarket(incoming.marketId());
+        if(m==null || !m.isPlayerOwned() || !m.isInEconomy() || m.isPlanetConditionMarketOnly()
+                || !(m.getPrimaryEntity() instanceof PlanetAPI p) || p.getMarket()!=m
+                || !incoming.reportId().startsWith(facilityScope(m)))return;
+        var plan=colonyRecovery().facilityPlan(p.getId(),m.getId());
+        if(plan==coop.colony.CoopColonyRecovery.FacilityPlan.HOLD
+                || !colonySession.acceptsBuildProgress(m.getId(),seq))return;
+        boolean paired=plan==coop.colony.CoopColonyRecovery.FacilityPlan.COMMERCE_AND_MAJORITY;
+        String condition="luddic_majority";
+        if(paired && (m.hasCondition(condition) || m.isConditionSuppressed(condition)
+                || m.hasSubmarket("open_market")))return;
+        var here=CoopColonyManagement.capture("local",session.localPlayerId(),m);
+        if(!here.queue().isEmpty() || !incoming.queue().isEmpty() || here.freePort()!=incoming.freePort()
+                || here.immigrationClosed()!=incoming.immigrationClosed()
+                || here.immigrationIncentives()!=incoming.immigrationIncentives()
+                || here.useStockpilesForShortages()!=incoming.useStockpilesForShortages()
+                || !incoming.industries().containsAll(here.industries())
+                || incoming.industries().size()!=here.industries().size()+1 || m.hasIndustry("commerce"))return;
+        var missing=new java.util.ArrayList<>(incoming.industries());
+        missing.removeAll(here.industries());
+        if(!missing.equals(java.util.List.of(new CoopColonyManagement.IndustryState("commerce","",false,
+                CoopColonyManagement.BuildState.NONE,"","",""))))return;
+        replayGuard.begin();
+        try {
+            if(paired) {
+                addWitnessedCommercialPair(m);
+            } else {
+                m.addIndustry("commerce");
+                m.reapplyIndustries();
+            }
+            var after=CoopColonyManagement.capture("readback",session.localPlayerId(),m);
+            if(!m.hasIndustry("commerce") || after.industries().size()!=incoming.industries().size()
+                    || !after.industries().containsAll(incoming.industries()))
+                throw new IllegalStateException("殖民地设施重读不一致，保留原存档");
+            if(paired) CoopLog.info(getClass(),"Coop facility condition paired market="+m.getId()+" id="+condition+" seq="+seq);
+            colonySession.managementPoll().markSynced(after);
+            CoopLog.info(getClass(),"Coop facility paired market="+m.getId()+" industry=commerce seq="+seq);
+        } finally {replayGuard.end();}
+    }
+
+    // Called only for a proved host pair. A failed commerce creation must not leave a new
+    // local condition preventing the unchanged proposal from being retried.
+    static void addWitnessedCommercialPair(MarketAPI m) {
+        String condition="luddic_majority";
+        if (m.hasCondition(condition) || m.isConditionSuppressed(condition)
+                || m.hasSubmarket("open_market") || m.hasIndustry("commerce"))
+            throw new IllegalStateException("殖民地在核账后已变化，保留原存档");
+        String token=m.addCondition(condition);
+        try {
+            var item=token==null ? null : m.getSpecificCondition(token);
+            if(item==null || !condition.equals(item.getId()))
+                throw new IllegalStateException("原生殖民地条件未写入，保留原存档");
+            item.setSurveyed(true);
+            if(!item.isSurveyed() || m.isConditionSuppressed(condition))
+                throw new IllegalStateException("原生殖民地条件仍未确认，保留原存档");
+            m.addIndustry("commerce");
+            m.reapplyIndustries();
+            if(!m.hasIndustry("commerce") || !m.hasSubmarket("open_market") || m.getSpecificCondition(token)!=item
+                    || !item.isSurveyed() || m.isConditionSuppressed(condition))
+                throw new IllegalStateException("殖民地条件或开放市场重读失败，保留原存档");
+        } catch(RuntimeException | LinkageError failure) {
+            // Never destroy an installed industry or touch another condition to compensate.
+            try {
+                if (token!=null && !m.hasIndustry("commerce") && !m.hasSubmarket("open_market")) {
+                    var item=m.getSpecificCondition(token);
+                    if (item!=null && condition.equals(item.getId())) m.removeSpecificCondition(token);
+                }
+            } catch (RuntimeException | LinkageError rollback) {failure.addSuppressed(rollback);}
+            throw failure;
+        }
+    }
+
     private void handleColonyMgmt(CoopMessages.Message message) {
+        var payload = CoopMessages.payload(message);
+        boolean fromHost = isGuest() && isActive() && Objects.equals(session.remotePlayerId(), message.senderId())
+                && Objects.equals(session.sessionId(), message.sessionId());
+        String rejected = payload.optionalString("rejectedEdit", "");
+        if (!rejected.isEmpty()) {
+            if (fromHost && confirmColonyMgmtEdit(rejected, payload.requiredString("market"))) {
+                var ui = Global.getSector().getCampaignUI();
+                if (ui != null) ui.addMessage("殖民地的管辖权或建设版本已变化，这笔管理操作未同步。");
+            }
+            return;
+        }
+        String progress = payload.optionalString("buildProgress", "");
+        if (!progress.isEmpty()) {
+            String market = payload.requiredString("market");
+            if (isGuest() && isActive() && session.remotePlayerId() != null
+                    && session.remotePlayerId().equals(message.senderId()) && session.sessionId().equals(message.sessionId())
+                    && !colonyRecoveryBlocksMarket(market) && colonySession.acceptsBuildProgress(market, message.seq())) {
+                coop.colony.CoopColonyBuildProgress.apply(market, progress);
+            }
+            return;
+        }
         CoopColonyManagement.State state = CoopColonyManagement.decode(
-                CoopMessages.requiredPayloadString(message, "mgmt"));
-        if (colonyRecoveryBlocksMarket(state.marketId())) return;
+                payload.requiredString("mgmt"));
+        String baseline = payload.optionalString("baseline", "");
+        if (!baseline.isEmpty()) {
+            if (isHost()) acceptColonyMgmtEdit(message, payload, state, CoopColonyManagement.decode(baseline));
+            return;
+        }
+        String editId = payload.optionalString("editId", "");
+        if (!editId.isEmpty() && !fromHost) return;
+        if (fromHost) confirmColonyMgmtEdit(editId, state.marketId());
+        if (colonyRecoveryBlocksMarket(state.marketId())) {
+            if(fromHost && state.actingPlayerId().equals(message.senderId())
+                    && state.reportId().startsWith("facility33:") && session.lobbyReleased())
+                reconcileMissingFacility(state,message.seq());
+            return;
+        }
+        if (isGuest()) {
+            boolean latest = colonySession.acceptsBuildProgress(state.marketId(), message.seq());
+            if (fromHost) {
+                if (!latest) return;
+                var market = marketRuntime.inventory().findMarket(state.marketId());
+                if (market != null && market.getPrimaryEntity() != null && market.getFactionId() != null) {
+                    var poll = colonySession.managementPoll();
+                    sendColonyMgmt(poll.localEdit(session.localPlayerId(), market), market, "incoming host state");
+                    String planet = market.getPrimaryEntity().getId();
+                    var recovery = colonyRecovery();
+                    state = CoopCampaignColonySession.overlayManagementEdits(recovery.pendingManagementEdits(), state, planet,
+                            market.getFactionId(), recovery.committedRevision(planet));
+                }
+            }
+        }
         boolean firstApply = colonySession.managementLedger().apply(state);
         if (firstApply) {
             if (applyColonyMgmt(state)) {
@@ -1898,6 +2306,43 @@ public final class CoopCampaignReplicator
                 + " id=" + state.reportId() + " firstApply=" + firstApply);
     }
 
+    private void acceptColonyMgmtEdit(CoopMessages.Message message, CoopMessages.Payload payload,
+                                      CoopColonyManagement.State requested, CoopColonyManagement.State baseline) {
+        String sender = message.senderId();
+        if (!isActive() || sender == null || !sender.equals(requested.actingPlayerId())
+                || !Objects.equals(session.sessionId(), message.sessionId()) || !service.isPeerConnected(sender)
+                || !baseline.marketId().equals(requested.marketId()) || !requested.reportId().matches("[a-f0-9-]{36}")) return;
+        var peer = session.peerRegistry().find(sender).orElse(null);
+        if (peer == null || !peer.handshakeValidated() || !peer.seedLocked()) return;
+        if (colonyRecoveryBlocksMarket(requested.marketId())) return;
+        String planet = payload.requiredString("planet");
+        var market = CoopColonySync.resolveMarket(planet, requested.marketId());
+        var recovery = colonyRecovery();
+        if (market == null || market.getPrimaryEntity() == null || !planet.equals(market.getPrimaryEntity().getId())
+                || !requested.marketId().equals(market.getId()) || !market.isInEconomy() || !market.isPlayerOwned()
+                || market.isPlanetConditionMarketOnly() || !payload.requiredString("faction").equals(market.getFactionId())
+                || payload.requiredLong("colonyRevision") != recovery.committedRevision(planet)) {
+            sendTo(sender, CoopMessages.colonyMgmtRejected(session.sessionId(), service.nextSeq(), now(),
+                    requested.marketId(), requested.reportId()));
+            return;
+        }
+
+        var current = CoopColonyManagement.capture(java.util.UUID.randomUUID().toString(), session.localPlayerId(), market);
+        if (!recovery.managementEditCommitted(sender, requested.reportId())) {
+            var merged = new CoopColonyManagement.Edit(baseline, requested).mergeOnto(current);
+            replayGuard.begin();
+            try {
+                if (!current.sameStateAs(merged) && !CoopColonyManagement.applyToMarket(market, merged)) return;
+            } finally {
+                replayGuard.end();
+            }
+            recovery.commitManagementEdit(sender, requested.reportId());
+            current = CoopColonyManagement.capture(current.reportId(), session.localPlayerId(), market);
+        }
+        colonySession.managementPoll().markSynced(current);
+        send(CoopMessages.colonyMgmtReceipt(session.sessionId(), service.nextSeq(), now(), current.encode(), requested.reportId()));
+    }
+
     // ---- Phase 24 M3: colony income ------------------------------------------------------------
 
     @Override
@@ -1905,11 +2350,66 @@ public final class CoopCampaignReplicator
         return isActive() && !replayGuard.isReplaying();
     }
 
-    /**
-     * A month ended locally. Both engines run the same replicated colonies and each has just paid its
-     * own player the whole colony net, so each deducts the half it does not keep — no credits cross
-     * the wire. See {@link CoopColonyIncome} for why a transfer would pay 150%.
-     */
+    @Override
+    public void onColonyMonthEnd(com.fs.starfarer.api.campaign.econ.MonthlyReport report,CoopColonyIncome.MonthTotals totals) {
+        var sector=Global.getSector();
+        String period=CoopColonyEarnings.period(sector,report);
+        if (period.isEmpty()) {
+            long stamp=report==null?0L:report.getTimestamp();
+            // Preserve the old callback for undated or clockless legacy reports only.
+            if (stamp==0 || (stamp>0 && coop.time.CoopCampaignStamp.valid(stamp)
+                    && sector!=null && sector.getClock()==null)) onColonyMonthEnd(totals);
+            else CoopLog.warn(CoopCampaignReplicator.class,
+                    "Coop invalid dated colony statement retained without split timestamp="+report.getTimestamp());
+            return;
+        }
+        String actor=session.localPlayerId();
+        if (actor==null || !isActive()) return;
+        CoopColonyEarnings.observeLocal(sector,report,period,actor);
+        if (isHost()) {
+            var plan=CoopColonyEarnings.prepare(sector,report,period,actor,incomePeers());
+            CoopColonyEarnings.offer(sector,period,actor,plan.shares().getOrDefault(actor,0L));
+            CoopLog.info(CoopCampaignReplicator.class, "Coop colony allocation period="+period
+                    +" markets="+plan.markets()+" net="+plan.net()+" shares="+plan.shares());
+            sendColonyIncome(plan);
+            nextColonyIncomeReplay=now()+10_000L;
+        }
+        reconcileColonyIncome(sector,actor);
+    }
+
+    private java.util.Set<String> incomePeers() {
+        var participants=new java.util.LinkedHashSet<String>();
+        for (var peer:session.peerRegistry().snapshot()) {
+            if (peer.status()!=coop.session.CoopPeerSessionRegistry.Status.CONNECTED || !peer.handshakeValidated()
+                    || !peer.seedLocked() || !service.isPeerConnected(peer.playerId())) continue;
+            if (creditRoster.isEmpty() || creditRoster.stream().anyMatch(row->incomeParticipant(row,peer.playerId()))) participants.add(peer.playerId());
+        }
+        return participants;
+    }
+
+    private static boolean incomeParticipant(CoopMessages.LobbyPlayer row,String id) {
+        return id.equals(row.playerId()) && row.reconnectingMillis()<0 && row.reason().isBlank()
+                && coop.session.CoopJoinPhase.parse(row.phase(),coop.session.CoopJoinPhase.LINK_ESTABLISHED)
+                .atLeast(coop.session.CoopJoinPhase.SNAPSHOT_APPLIED);
+    }
+
+    private void sendColonyIncome(CoopColonyEarnings.Plan plan) {
+        for (String peer:incomePeers()) {
+            var message=CoopMessages.colonyIncome(session.sessionId(),service.nextSeq(),now(),plan.net(),plan.markets(),
+                    plan.period(),plan.shares().getOrDefault(peer,0L));
+            service.sendToPeerIfConnected(peer,message);
+        }
+    }
+
+    private void reconcileColonyIncome(SectorAPI sector,String actor) {
+        for (var receipt:CoopColonyEarnings.reconcile(sector,actor)) if (receipt.share()!=0L || receipt.corrected()!=0L) {
+            CoopLog.info(CoopCampaignReplicator.class, "Coop colony receipt actor="+actor
+                    +" share="+receipt.share()+" correction="+receipt.corrected());
+            queueIncomeBanner("联机：本月殖民地结算 " + (receipt.share()>=0 ? "+" : "") + receipt.share() + " 信用点。");
+        }
+    }
+
+    /** Compatibility callback for an undated report. */
     @Override
     public void onColonyMonthEnd(CoopColonyIncome.MonthTotals totals) {
         if (totals == null || !isActive()) {
@@ -1936,15 +2436,21 @@ public final class CoopCampaignReplicator
         }
     }
 
-    /**
-     * Host&rarr;guest canonical figure, used for one thing: a drift line. Correcting from it would
-     * mean transferring credits, which is the design the local-half model replaces.
-     */
+    /** A dated allocation is matched against the guest's own native rollover. */
     private void handleColonyIncome(CoopMessages.Message message) {
         if (!isGuest()) {
             return;
         }
         CoopMessages.Payload payload = CoopMessages.payload(message);
+        String period=payload.optionalString("period","");
+        if (!period.isEmpty()) {
+            if (!Objects.equals(session.sessionId(),message.sessionId()) || !Objects.equals(session.remotePlayerId(),message.senderId())) return;
+            var sector=Global.getSector();
+            String actor=session.localPlayerId();
+            if (isActive() && sector!=null && actor!=null && CoopColonyEarnings.offer(sector,period,actor,payload.requiredLong("share")))
+                reconcileColonyIncome(sector,actor);
+            return;
+        }
         colonySession.hostIncomeNet(payload.requiredFloat("netCredits"));
         colonySession.hostIncomeCount(payload.requiredLong("colonyCount"));
         maybeLogColonyIncomeDrift();
@@ -1959,8 +2465,16 @@ public final class CoopCampaignReplicator
 
     private void queueIncomeBanner(String text) { colonySession.queueIncomeBanner(text); }
 
-    /** No sector or UI lookup is performed while the deferred banner queue is empty. */
     public void tickColonyIncome() {
+        if (isHost() && isActive() && service.isConnected() && now()>=nextColonyIncomeReplay) {
+            nextColonyIncomeReplay=now()+10_000L;
+            var sector=Global.getSector();
+            if (sector!=null) {
+                var plans=CoopColonyEarnings.replayPlans(sector,colonyIncomeReplayOffset,6);
+                plans.forEach(this::sendColonyIncome);
+                colonyIncomeReplayOffset+=plans.size();
+            }
+        }
         colonySession.flushIncomeBanners(() -> {
             SectorAPI sector = Global.getSector();
             return sector == null ? null : sector.getCampaignUI();
@@ -2094,6 +2608,17 @@ public final class CoopCampaignReplicator
             pendingDefenderMarkers.put(delta.entityId(), delta);
             return;
         }
+        if (delta.kind() == CoopWorldDelta.Kind.MARKET_GOVERNMENT) {
+            if (!isGuest() || delta.consumed() || !Objects.equals(session.remotePlayerId(),message.senderId())
+                    || !Objects.equals(session.remotePlayerId(),delta.actingPlayerId())
+                    || message.seq() <= marketGovernmentRevisions.getOrDefault(delta.entityId(),-1L)) return;
+            var pending = pendingMarketGovernments.get(delta.entityId());
+            if (pending != null && pending.seq() >= message.seq() || pending == null && pendingMarketGovernments.size() >= 512) return;
+            CoopMarketGovernment.State.decode(delta.newStateJson());
+            pendingMarketGovernments.put(delta.entityId(),message);
+            applyMarketGovernments();
+            return;
+        }
         // Direction check, ahead of the ledger so a refused delta leaves no trace that would make a
         // later legitimate one look like a duplicate. Which kinds are host-only is CoopWorldDelta's
         // to say (DECIV and COMMISSION today), and the host is the only side that can enforce it —
@@ -2104,8 +2629,26 @@ public final class CoopCampaignReplicator
                     + delta.actingPlayerId() + ": that kind never travels guest->host");
             return;
         }
+        if (isHost() && delta.kind() == CoopWorldDelta.Kind.SPAWN
+                && !allowsPodReplacement(message.senderId(), delta)) return;
+        if (delta.kind() == CoopWorldDelta.Kind.OBJECTIVE_CONDITION) {
+            if (delta.consumed() || delta.newStateJson().length() > 128) return;
+            CoopObjectiveCondition.decode(delta.newStateJson());
+            var sector = Global.getSector();
+            if (isHost() && (sector == null || !CoopSkeletonNativeWrites.witnessed(objectiveCaptor(message,delta),
+                    findEntityForDelta(sector,delta.entityId())))) return;
+            if (isGuest() && !Objects.equals(session.remotePlayerId(),message.senderId())) return;
+        }
+        if (isHost() && delta.kind() == CoopWorldDelta.Kind.GATE_ACTIVATED) {
+            var state = CoopSkeletonMutationWatcher.decodeGateState(delta.newStateJson());
+            var sector = Global.getSector();
+            if (state.scanned() && sector != null && coop.career.AcademyGateSurvey.blocksReplicatedScan(sector, sector.getEntityById(delta.entityId())))
+                return;
+            delta = new CoopWorldDelta(delta.entityId(), delta.kind(), false,
+                    CoopSkeletonMutationWatcher.encodeGateState(state.scanned(), false, false, false), delta.actingPlayerId());
+        }
         boolean firstApply = worldLedger.apply(delta);
-        if (firstApply) applyFirstWorldDelta(delta);
+        if (firstApply) applyFirstWorldDelta(delta, objectiveCaptor(message, delta));
         // Drop the entity from the local salvage baseline so applying this remote consume isn't
         // re-detected by our own watcher next tick as a fresh local salvage.
         localWorld.forget(delta.entityId());
@@ -2120,13 +2663,73 @@ public final class CoopCampaignReplicator
                 + delta.entityId() + " consumed=" + delta.consumed() + " firstApply=" + firstApply);
     }
 
-    private void applyFirstWorldDelta(CoopWorldDelta delta) {
+    private void applyMarketGovernments() {
+        var sector = Global.getSector();
+        if (sector == null || sector.getPersistentData() == null || pendingMarketGovernments.isEmpty()) return;
+        var saved = CoopMarketGovernment.saved(sector);
+        for (var entry : List.copyOf(pendingMarketGovernments.entrySet())) {
+            String id = entry.getKey();
+            var message = entry.getValue();
+            var market = marketRuntime.inventory().findMarket(id);
+            var current = CoopMarketGovernment.authority(market);
+            if (current == null) continue;
+            String raw = CoopMessages.requiredPayloadString(message,"newStateJson");
+            var state = CoopMarketGovernment.State.decode(raw);
+            if (!current.primary().equals(state.authority().primary())) {
+                pendingMarketGovernments.remove(id);
+                continue;
+            }
+            replayGuard.begin();
+            try {
+                if (!CoopMarketGovernment.apply(sector,market,state,!raw.equals(saved.get(id)) || !current.equals(state.authority()))) continue;
+                saved.put(id,raw);
+                marketGovernmentRevisions.put(id,message.seq());
+                pendingMarketGovernments.remove(id);
+                if (!current.equals(state.authority())) marketRuntime.refreshGovernment(market);
+            } catch (RuntimeException | LinkageError failure) {
+                CoopLog.warn(CoopCampaignReplicator.class,"Could not apply government at " + id,failure);
+            } finally { replayGuard.end(); }
+        }
+    }
+
+    private boolean allowsPodReplacement(String sender, CoopWorldDelta delta) {
+        var spawn = CoopWorldEntitySpawn.decode(delta.newStateJson());
+        if (!Entities.CARGO_PODS.equals(spawn.entityType()) || spawn.consumedEntityId().isEmpty()) return true;
+        String prior = spawn.consumedEntityId();
+        if (sender == null || !sender.equals(delta.actingPlayerId()) || !delta.entityId().equals(spawn.coopEntityId())
+                || !spawn.coopEntityId().startsWith(sender + ":pod:") || !cargoPodClaim.test(sender, prior)
+                || worldLedger.isConsumed(prior)) return false;
+        var sector = Global.getSector();
+        var original = sector == null ? null : findEntityForDelta(sector, prior);
+        if (original == null || !Entities.CARGO_PODS.equals(original.getCustomEntityType())
+                || original.getContainingLocation() != locationById(sector, spawn.locationId())
+                || original.getMemoryWithoutUpdate() == null
+                || !prior.equals(original.getMemoryWithoutUpdate().get(CoopWorldEntitySpawn.COOP_ENTITY_TAG))) return false;
+        var before = contentsOf(original);
+        return !spawn.contents().isEmpty() && spawn.contents().entrySet().stream().allMatch(entry -> {
+            var quantity = before.get(entry.getKey());
+            return quantity != null && entry.getValue().doubleValue() <= quantity.doubleValue();
+        });
+    }
+
+    private CampaignFleetAPI objectiveCaptor(CoopMessages.Message message, CoopWorldDelta delta) {
+        if (delta.kind() != CoopWorldDelta.Kind.OBJECTIVE_OWNERSHIP && delta.kind() != CoopWorldDelta.Kind.OBJECTIVE_CONDITION
+                || !isHost() || !isActive()
+                || message.senderId() == null || !message.senderId().equals(delta.actingPlayerId())
+                || !Objects.equals(message.sessionId(), session.sessionId())) return null;
+        return session.peerRegistry().find(message.senderId())
+                .filter(peer -> peer.status() == coop.session.CoopPeerSessionRegistry.Status.CONNECTED && peer.handshakeValidated()
+                        && peer.seedLocked() && Objects.equals(peer.sessionId(), message.sessionId()))
+                .map(peer -> coop.fleet.CoopGuestMirrorHandle.current(peer.playerId())).orElse(null);
+    }
+
+    private void applyFirstWorldDelta(CoopWorldDelta delta, CampaignFleetAPI objectiveCaptor) {
         // The immutable ledger decision gates both the tally and native replay. A failing stats
         // hook keeps its existing boundary; replay begins only after that hook has completed.
         if (delta.consumed()) tally(StatsSink::onSalvageConsumed);
         replayGuard.begin();
         try {
-            applyWorldDeltaToEngine(delta);
+            applyWorldDeltaToEngine(delta, objectiveCaptor);
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopCampaignReplicator.class, "Failed to apply WORLD_DELTA", ex);
         } finally {
@@ -2134,11 +2737,21 @@ public final class CoopCampaignReplicator
         }
     }
 
-    private void applyWorldDeltaToEngine(CoopWorldDelta delta) {
+    private void applyWorldDeltaToEngine(CoopWorldDelta delta, CampaignFleetAPI objectiveCaptor) {
         switch (delta.kind()) {
             case SPAWN -> applySpawnToEngine(delta);
             case DECIV -> applyDecivToEngine(delta);
-            case OBJECTIVE_OWNERSHIP, GATE_ACTIVATED, SURVEY, RUINS_EXPLORED -> skeletonWrites.apply(delta);
+            case OBJECTIVE_OWNERSHIP -> skeletonWrites.apply(delta, objectiveCaptor);
+            case OBJECTIVE_CONDITION -> {
+                var sector = Global.getSector();
+                if (sector == null) break;
+                var objective = findEntityForDelta(sector,delta.entityId());
+                if (objective == null) break;
+                CoopObjectiveCondition.decode(delta.newStateJson()).apply(objective,sector.getClock());
+                skeletonWatcher.noteObjectiveFlags(delta.entityId(),
+                        CoopObjectiveCondition.flags(objective,objective.getMemoryWithoutUpdate()),false);
+            }
+            case GATE_ACTIVATED, SURVEY, RUINS_EXPLORED -> skeletonWrites.apply(delta);
             // Hidden-base market translation is shared with MARKET_*; the module owns its state.
             case STORAGE_UNLOCK -> marketRuntime.applyRemoteStorage(delta.entityId());
             // The host-only direction check in handleWorldDelta stays ahead of ledger mutation.
@@ -2258,6 +2871,9 @@ public final class CoopCampaignReplicator
             return false;
         }
         DecivTracker.decivilize(market, fullDestroy, true);
+        if (sector.getEconomy().getMarket(marketId) != null || !market.isPlanetConditionMarketOnly()) {
+            return false;
+        }
         // Decivilization strips every submarket, storage included, and drops the market from the
         // economy. The coop unlock flag now names nothing; leaving it would grow the persistent-data
         // set and ship a phantom market id out again in the host's session-start baseline.
@@ -2333,8 +2949,7 @@ public final class CoopCampaignReplicator
             MemoryAPI sectorMemory = sector.getMemoryWithoutUpdate();
             boolean gatesActive = sectorMemory != null
                     && sectorMemory.getBoolean(GateEntityPlugin.GATES_ACTIVE);
-            boolean canUseGates = sectorMemory != null
-                    && sectorMemory.getBoolean(GateEntityPlugin.PLAYER_CAN_USE_GATES);
+            boolean canUseGates = isHost() && coop.career.JanusGateAccess.canPublishNativeAccess(sector);
             boolean canScanGates = sectorMemory != null
                     && sectorMemory.getBoolean(GateEntityPlugin.CAN_SCAN_GATES);
 
@@ -2346,12 +2961,14 @@ public final class CoopCampaignReplicator
                 if (location == null) {
                     continue;
                 }
-                collectObjectiveOwners(location, objectiveOwners);
+                collectObjectives(sector,location,objectiveOwners);
                 collectSurveyState(location, surveyLevels, ruinsExplored);
                 collectGateStates(location, gatesActive, canUseGates, canScanGates, gateStates);
             }
             emitSkeletonDeltas(CoopWorldDelta.Kind.OBJECTIVE_OWNERSHIP,
                     skeletonWatcher.diffObjectiveOwners(objectiveOwners));
+            skeletonWatcher.retainObjectiveFlags(objectiveOwners.keySet());
+            replaySavedExploration(sector, surveyLevels, ruinsExplored);
             emitSkeletonDeltas(CoopWorldDelta.Kind.SURVEY,
                     skeletonWatcher.diffSurveyLevels(surveyLevels));
             emitSkeletonDeltas(CoopWorldDelta.Kind.RUINS_EXPLORED,
@@ -2363,6 +2980,51 @@ public final class CoopCampaignReplicator
         }
     }
 
+    /** Reapply previously recorded surveys and excavations when a member joins with an older save. */
+    private void replaySavedExploration(SectorAPI sector, Map<String, String> surveys, Map<String, String> ruins) {
+        if (savedExplorationReplayArmed) {
+            savedExplorationReplayArmed = false;
+            savedSurveyReplay.clear();
+            savedRuinsReplay.clear();
+            Map<String, String> nearby = new LinkedHashMap<>();
+            Map<String, String> nearbyRuins = new LinkedHashMap<>();
+            var player = sector.getPlayerFleet();
+            if (player != null && player.getContainingLocation() != null)
+                collectSurveyState(player.getContainingLocation(), nearby, nearbyRuins);
+            if (isHost()) {
+                for (var guest : CoopGuestMirrorHandle.allCurrent().values()) {
+                    if (guest.getContainingLocation() != null) collectSurveyState(guest.getContainingLocation(), nearby, nearbyRuins);
+                }
+            }
+            nearby.forEach(this::queueSavedSurvey);
+            surveys.forEach(this::queueSavedSurvey);
+            nearbyRuins.forEach(this::queueSavedRuins);
+            ruins.forEach(this::queueSavedRuins);
+        }
+        var queued = savedSurveyReplay.iterator();
+        for (int sent = 0; sent < 48 && queued.hasNext(); sent++) {
+            String id = queued.next();
+            String level = surveys.get(id);
+            if ("FULL".equals(level) || "PRELIMINARY".equals(level))
+                emitWorldDeltaBaseline(CoopWorldDelta.Kind.SURVEY, id, level);
+            queued.remove();
+        }
+        var excavations = savedRuinsReplay.iterator();
+        for (int sent = 0; sent < 48 && excavations.hasNext(); sent++) {
+            String id = excavations.next();
+            if ("true".equals(ruins.get(id))) emitWorldDeltaBaseline(CoopWorldDelta.Kind.RUINS_EXPLORED, id, "true");
+            excavations.remove();
+        }
+    }
+
+    private void queueSavedSurvey(String id, String level) {
+        if ("FULL".equals(level) || "PRELIMINARY".equals(level)) savedSurveyReplay.add(id);
+    }
+
+    private void queueSavedRuins(String id, String explored) {
+        if ("true".equals(explored)) savedRuinsReplay.add(id);
+    }
+
     /**
      * Keys on the coop id for a player-built objective and on the engine id for a gen-time one, the
      * same rule {@link #consumeKeyIfTracked} uses. A built objective comes out of
@@ -2370,7 +3032,7 @@ public final class CoopCampaignReplicator
      * reported under it could never resolve on the peer — which is exactly the
      * "OBJECTIVE_OWNERSHIP for unknown entity" warn this removes.
      */
-    private void collectObjectiveOwners(LocationAPI location, Map<String, String> out) {
+    private void collectObjectives(SectorAPI sector,LocationAPI location,Map<String,String> out) {
         List<SectorEntityToken> objectives = location.getEntitiesWithTag(Tags.OBJECTIVE);
         if (objectives == null) {
             return;
@@ -2379,12 +3041,16 @@ public final class CoopCampaignReplicator
             if (objective == null || objective.getId() == null || objective.getFaction() == null) {
                 continue;
             }
-            out.put(coopIdOrEngineId(objective), objective.getFaction().getId());
+            String id = CoopSiteBaseline.key(location,objective,coop.seed.CoopWorldIdentityRegistry.currentOrNull(sector));
+            out.put(id,objective.getFaction().getId());
+            int flags = CoopObjectiveCondition.flags(objective,objective.getMemoryWithoutUpdate());
+            if (skeletonWatcher.noteObjectiveFlags(id,flags,isHost()))
+                emitWorldDelta(CoopWorldDelta.Kind.OBJECTIVE_CONDITION,id,CoopObjectiveCondition.capture(objective,sector.getClock()).encode());
         }
     }
 
     /** The coop id a replicated entity was tagged with, or its engine id when it has none. */
-    private static String coopIdOrEngineId(SectorEntityToken entity) {
+    static String coopIdOrEngineId(SectorEntityToken entity) {
         MemoryAPI memory = entity.getMemoryWithoutUpdate();
         Object coopId = memory == null ? null : memory.get(CoopWorldEntitySpawn.COOP_ENTITY_TAG);
         if (coopId != null && !String.valueOf(coopId).isBlank()) {
@@ -2419,8 +3085,12 @@ public final class CoopCampaignReplicator
      * seen before, so a map that omits the unexplored planets would never notice one becoming
      * explored.
      */
-    private void collectSurveyState(LocationAPI location, Map<String, String> surveyOut,
+    static void collectSurveyState(LocationAPI location, Map<String, String> surveyOut,
                                     Map<String, String> ruinsOut) {
+        collectSurveyState(location,surveyOut,ruinsOut,null);
+    }
+    static void collectSurveyState(LocationAPI location, Map<String,String> surveyOut,
+            Map<String,String> ruinsOut, coop.seed.CoopWorldIdentity.Index index) {
         List<PlanetAPI> planets = location.getPlanets();
         if (planets == null) {
             return;
@@ -2433,13 +3103,15 @@ public final class CoopCampaignReplicator
             if (market == null) {
                 continue;
             }
+            String address=index==null?planet.getId():index.entityKey(planet);
             MarketAPI.SurveyLevel level = market.getSurveyLevel();
             if (level != null) {
-                surveyOut.put(planet.getId(), level.name());
+                if (surveyOut.put(address, level.name())!=null && index!=null)
+                    throw new IllegalStateException("重复星体调查地址");
             }
             if (hasRuins(market)) {
                 MemoryAPI memory = market.getMemoryWithoutUpdate();
-                ruinsOut.put(planet.getId(), Boolean.toString(memory != null
+                ruinsOut.put(address, Boolean.toString(memory != null
                         && memory.getBoolean(CoopSkeletonMutationWatcher.RUINS_EXPLORED_FLAG)));
             }
         }
@@ -2521,6 +3193,8 @@ public final class CoopCampaignReplicator
      * military-submarket access clause read the wrong answer until the host's next commission change.
      */
     public void rearmSessionBaselines() {
+        marketGovernmentBaseline = true;
+        savedExplorationReplayArmed = true;
         defenderMarkersSent.clear();
         colonyGovernance.rearm();
         colonyRecovery().rearmBaselines();
@@ -2558,9 +3232,14 @@ public final class CoopCampaignReplicator
         marketRuntime.tickStorageUnlock();
         marketRuntime.tickCommission();
         if (!localWorld.beginScan(now())) return;
+        if (isGuest()) applyMarketGovernments();
 
         tickDefenderMarkers();
         if (isHost()) resumeKantaOutcome();
+        if (isGuest() && service.isConnected()) {
+            var pending = coop.career.CoopCareerIntel.pendingKantaFavorRaid(Global.getSector());
+            if (pending != null) send(CoopMessages.raidResult(session.sessionId(), service.nextSeq(), now(), pending.encode()));
+        }
         try {
             SectorAPI sector = Global.getSector();
             CampaignFleetAPI player = sector == null ? null : sector.getPlayerFleet();
@@ -2594,7 +3273,11 @@ public final class CoopCampaignReplicator
         public String publishConstruction(SectorEntityToken entity, LocationAPI location) {
             return reportLocalConstruction(entity, location);
         }
-        public void publishConsumption(String id) { reportLocalSalvageConsume(id); }
+        public void publishConsumption(String id) {
+            var sector = Global.getSector();
+            if (!coop.career.CoopCareerIntel.wormholeDetachedStableLocation(sector,id)
+                    && !coop.career.CoopCareerIntel.facilityDismantled(sector,id)) reportLocalSalvageConsume(id);
+        }
         public void enteredLocation(LocationAPI location) {
             if (CoopDebug.diagnosticsEnabled()) dumpOrbitDiagnostics(location);
         }
@@ -2722,6 +3405,7 @@ public final class CoopCampaignReplicator
             for (LocationAPI location : locations) {
                 List<SectorEntityToken> bodies = syncableOrbitBodies(location);
                 List<CoopOrbitSync.OrbitEntry> entries = orbitEntries(bodies);
+                CoopDebrisOrbits.append(location, entries);
                 // The breakdown tracks a single body count across ticks, so only the first location
                 // feeds it; two locations taking turns would report a change every tick and say
                 // nothing about either.
@@ -2796,6 +3480,7 @@ public final class CoopCampaignReplicator
     }
 
     private void resetOrbitSweep() {
+        debrisOrbits.clear();
         orbitSweepCursor = 0;
         orbitSweepSystemsSent = 0;
         orbitSweepJumpPointsSent = 0;
@@ -2841,7 +3526,8 @@ public final class CoopCampaignReplicator
         List<CoopOrbitSync.OrbitEntry> entries = new ArrayList<>(bodies.size());
         for (SectorEntityToken e : bodies) {
             String focusId = e.getOrbitFocus() == null ? null : e.getOrbitFocus().getId();
-            entries.add(new CoopOrbitSync.OrbitEntry(e.getId(), focusId,
+            String key=generatedGate(e)?GATE_ORBIT+e.getId():e.getId();
+            entries.add(new CoopOrbitSync.OrbitEntry(key, focusId,
                     e.getCircularOrbitRadius(), e.getCircularOrbitPeriod(),
                     e.getCircularOrbitAngle()));
         }
@@ -2902,6 +3588,7 @@ public final class CoopCampaignReplicator
             // ties like the planet 'barad' sharing an orbit with the hex-id nav buoy.)
             Map<String, List<SectorEntityToken>> bySignature = new HashMap<>();
             for (SectorEntityToken e : syncableOrbitBodies(location)) {
+                if(generatedGate(e))continue;
                 String focusId = e.getOrbitFocus() == null ? null : e.getOrbitFocus().getId();
                 bySignature.computeIfAbsent(
                         CoopOrbitSync.signature(focusId, e.getCircularOrbitRadius(), e.getCircularOrbitPeriod()),
@@ -2921,6 +3608,7 @@ public final class CoopCampaignReplicator
             }
             int snapped = 0;
             for (CoopOrbitSync.OrbitEntry entry : entries) {
+                if (CoopDebrisOrbits.tagged(entry)) continue;
                 SectorEntityToken local = resolveLocalBody(entry, localById, bySignature);
                 if (local != null) {
                     applyOrbitTo(local, entry, localById, sector);
@@ -2930,6 +3618,7 @@ public final class CoopCampaignReplicator
             // 1 Hz, and the concat ran whether or not anything would read it (perf audit #18). It
             // earned its keep in the orbit-desync smoke tests, so it stays — behind the same
             // diagnostics gate as the orbit dump it is read alongside.
+            snapped += debrisOrbits.apply(locationId, location, message.seq(), entries);
             if (CoopDebug.diagnosticsEnabled()) {
                 CoopLog.info(CoopCampaignReplicator.class, "Coop ORBIT_SNAPSHOT applied loc=" + locationId
                         + " entries=" + entries.size() + " snapped=" + snapped);
@@ -2989,8 +3678,17 @@ public final class CoopCampaignReplicator
     private SectorEntityToken resolveLocalBody(CoopOrbitSync.OrbitEntry entry,
                                                Map<String, SectorEntityToken> localById,
                                                Map<String, List<SectorEntityToken>> bySignature) {
+        if(entry.entityId().startsWith(GATE_ORBIT)){
+            var gate=localById.get(entry.entityId().substring(GATE_ORBIT.length()));
+            if(!generatedGate(gate) || !hasCircularOrbit(gate) || gate.getOrbitFocus()==null
+                    || !java.util.Objects.equals(gate.getOrbitFocus().getId(),entry.focusId())
+                    || Float.compare(gate.getCircularOrbitRadius(),entry.radius())!=0
+                    || Float.compare(gate.getCircularOrbitPeriod(),entry.period())!=0
+                    || !Float.isFinite(entry.angle()))return null;
+            return gate;
+        }
         SectorEntityToken byId = localById.get(entry.entityId());
-        if (byId != null && isSyncableOrbit(byId)) {
+        if (byId != null && !generatedGate(byId) && isSyncableOrbit(byId)) {
             removeFromSignaturePool(bySignature, byId);
             return byId;
         }
@@ -3061,9 +3759,17 @@ public final class CoopCampaignReplicator
         }
     }
 
+    // A zero-radius debris orbit inherits the phase of its gate. The gate can have
+    // a generated hex id. Never match these by radius alone or snap the fleet itself.
+    private static final String GATE_ORBIT="gate33/";
+    private static boolean generatedGate(SectorEntityToken body){
+        return body!=null && body.getId()!=null && !body.getId().isBlank() && !CoopOrbitSync.isStableId(body.getId())
+                && "inactive_gate".equals(body.getCustomEntityType())
+                && body.hasTag(com.fs.starfarer.api.impl.campaign.ids.Tags.GATE);
+    }
     private boolean isSyncableOrbit(SectorEntityToken e) {
         return hasCircularOrbit(e)
-                && (CoopOrbitSync.isStableId(e.getId()) || e instanceof JumpPointAPI || e instanceof PlanetAPI);
+                && (CoopOrbitSync.isStableId(e.getId()) || generatedGate(e) || e instanceof JumpPointAPI || e instanceof PlanetAPI);
     }
 
     /** The part of the orbit-sync filter that is about the orbit rather than about the body. */
@@ -3190,6 +3896,7 @@ public final class CoopCampaignReplicator
 
     /** Finds a replicated entity by coop id, falling back to the engine id for worldgen entities. */
     private SectorEntityToken findEntityForDelta(SectorAPI sector, String entityId) {
+        if (CoopSiteBaseline.address(entityId)) return CoopSiteBaseline.find(sector,entityId);
         SectorEntityToken byEngineId = coop.seed.CoopWorldIdentityRegistry.resolveEntity(sector,entityId);
         if (byEngineId != null) {
             return byEngineId;
@@ -3219,35 +3926,54 @@ public final class CoopCampaignReplicator
         if (!isActive() || pods == null || replayGuard.isReplaying()) {
             return;
         }
+        coop.save.CoopGuestFleetImage.recordCargoChange(Global.getSector(),session.localPlayerId());
         try {
-            LocationAPI location = pods.getContainingLocation();
-            if (location == null) {
-                return;
-            }
-            String coopEntityId = session.localPlayerId() + ":" + pods.getId();
-            pods.getMemoryWithoutUpdate().set(CoopWorldEntitySpawn.COOP_ENTITY_TAG, coopEntityId);
-
-            CoopWorldEntitySpawn spawn = new CoopWorldEntitySpawn(
-                    coopEntityId,
-                    Entities.CARGO_PODS,
-                    coop.seed.CoopWorldIdentityRegistry.locationKey(location),
-                    pods.getLocation() == null ? 0f : pods.getLocation().x,
-                    pods.getLocation() == null ? 0f : pods.getLocation().y,
-                    pods.getVelocity() == null ? 0f : pods.getVelocity().x,
-                    pods.getVelocity() == null ? 0f : pods.getVelocity().y,
-                    contentsOf(pods));
-
-            CoopWorldDelta delta = new CoopWorldDelta(coopEntityId, CoopWorldDelta.Kind.SPAWN, false,
-                    spawn.encode(), session.localPlayerId());
-            // Mark locally applied first so the host's echo rebroadcast is a no-op here.
-            if (worldLedger.apply(delta)) {
-                reportWorldDelta(delta);
-                CoopLog.info(CoopCampaignReplicator.class, "Coop reported cargo pod spawn id="
-                        + coopEntityId + " stacks=" + spawn.contents().size());
-            }
+            reportPodSpawn(pods, session.localPlayerId() + ":" + pods.getId(), "", contentsOf(pods));
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopCampaignReplicator.class, "Failed to report cargo pods", ex);
         }
+    }
+
+    public Map<String, Number> cargoPodContents(SectorEntityToken pod) {
+        return contentsOf(pod);
+    }
+
+    public void reportCargoPodRemainder(SectorEntityToken pod, String original, Map<String, Number> before) {
+        if (!isActive() || replayGuard.isReplaying() || pod == null || original == null
+                || !original.equals(pod.getMemoryWithoutUpdate().get(CoopWorldEntitySpawn.COOP_ENTITY_TAG))
+                || worldLedger.isConsumed(original)) return;
+        var cargo = pod.getCargo();
+        if (cargo == null) return;
+        var after = contentsOf(pod);
+        if (before.equals(after)) return;
+        coop.save.CoopGuestFleetImage.recordCargoChange(Global.getSector(), session.localPlayerId());
+        if (cargo.isEmpty()) {
+            reportLocalSalvageConsume(original);
+        } else {
+            reportPodSpawn(pod, session.localPlayerId() + ":pod:" + java.util.UUID.randomUUID(), original, after);
+        }
+    }
+
+    private void reportPodSpawn(SectorEntityToken pod, String id, String previous, Map<String, Number> contents) {
+        var location = pod.getContainingLocation();
+        if (location == null) return;
+        var at = pod.getLocation();
+        var velocity = pod.getVelocity();
+        var spawn = new CoopWorldEntitySpawn(id, Entities.CARGO_PODS,
+                coop.seed.CoopWorldIdentityRegistry.locationKey(location),
+                at == null ? 0f : at.x, at == null ? 0f : at.y,
+                velocity == null ? 0f : velocity.x, velocity == null ? 0f : velocity.y,
+                contents, "", previous, CoopWorldEntitySpawn.Orbit.NONE);
+        var delta = new CoopWorldDelta(id, CoopWorldDelta.Kind.SPAWN, false, spawn.encode(), session.localPlayerId());
+        if (!worldLedger.apply(delta)) return;
+        pod.getMemoryWithoutUpdate().set(CoopWorldEntitySpawn.COOP_ENTITY_TAG, id);
+        if (!previous.isEmpty()) retirePodId(previous);
+        reportWorldDelta(delta);
+    }
+
+    private void retirePodId(String id) {
+        worldLedger.apply(new CoopWorldDelta(id, CoopWorldDelta.Kind.CONSUME, true, "", ""));
+        localWorld.forget(id);
     }
 
     /**
@@ -3272,6 +3998,7 @@ public final class CoopCampaignReplicator
      * being re-reported straight back at the originator.
      */
     private static boolean isReplicableConstruction(SectorEntityToken entity) {
+        if (coop.career.CoopCareerIntel.wormholeRestoredStableLocation(entity)) return false;
         MemoryAPI memory = entity.getMemoryWithoutUpdate();
         if (memory != null && memory.contains(CoopWorldEntitySpawn.COOP_ENTITY_TAG)) {
             return false;
@@ -3355,8 +4082,8 @@ public final class CoopCampaignReplicator
      * weapons, fighters, and ships players most want to hand each other — and a vanishing ship is a
      * far worse failure than a missing crate of supplies.
      */
-    private Map<String, Integer> contentsOf(SectorEntityToken pods) {
-        Map<String, Integer> out = new LinkedHashMap<>();
+    private Map<String, Number> contentsOf(SectorEntityToken pods) {
+        Map<String, Number> out = new LinkedHashMap<>();
         CargoAPI cargo = pods instanceof CustomCampaignEntityAPI custom ? custom.getCargo() : null;
         if (cargo == null) {
             return out;
@@ -3370,9 +4097,13 @@ public final class CoopCampaignReplicator
             if (kind == null) {
                 continue;
             }
-            int size = Math.round(stack.getSize());
-            if (size > 0) {
-                out.merge(CoopWorldEntitySpawn.key(kind, ref.id()), size, Integer::sum);
+            String key = CoopWorldEntitySpawn.key(kind, ref.id());
+            float size = stack.getSize();
+            if (!Float.isFinite(size) || size <= 0f) continue;
+            if (kind == CoopWorldEntitySpawn.ItemKind.COMMODITY) {
+                out.merge(key, size, (prior, next) -> prior.floatValue() + next.floatValue());
+            } else {
+                out.merge(key, Math.round(size), (prior, next) -> prior.intValue() + next.intValue());
             }
         }
         FleetDataAPI ships = cargo.getMothballedShips();
@@ -3381,7 +4112,7 @@ public final class CoopCampaignReplicator
                 String variantId = marketRuntime.inventory().shipVariantId(member);
                 if (variantId != null) {
                     out.merge(CoopWorldEntitySpawn.key(
-                            CoopWorldEntitySpawn.ItemKind.SHIP, variantId), 1, Integer::sum);
+                            CoopWorldEntitySpawn.ItemKind.SHIP, variantId), 1, (prior, next) -> prior.intValue() + next.intValue());
                 }
             }
         }
@@ -3440,13 +4171,30 @@ public final class CoopCampaignReplicator
         }
         applySpawnOrbit(sector, entity, spawn);
         entity.getMemoryWithoutUpdate().set(CoopWorldEntitySpawn.COOP_ENTITY_TAG, spawn.coopEntityId());
-        removeConsumedStableLocation(sector, spawn);
+        if (!Entities.CARGO_PODS.equals(spawn.entityType())) removeConsumedStableLocation(sector, spawn);
         if (entity instanceof CustomCampaignEntityAPI custom && custom.getCargo() != null) {
-            for (Map.Entry<String, Integer> entry : spawn.contents().entrySet()) {
+            for (var entry : spawn.contents().entrySet()) {
                 addSpawnContent(custom.getCargo(), entry.getKey(), entry.getValue());
             }
         }
         pinMirrorExpiry(entity);
+        if (Entities.CARGO_PODS.equals(spawn.entityType()) && !spawn.consumedEntityId().isEmpty()) {
+            var old = findEntityForDelta(sector, spawn.consumedEntityId());
+            if (old != null && old != entity && Entities.CARGO_PODS.equals(old.getCustomEntityType())
+                    && spawn.consumedEntityId().equals(old.getMemoryWithoutUpdate().get(CoopWorldEntitySpawn.COOP_ENTITY_TAG))
+                    && old.getContainingLocation() == location) {
+                if (old.getCustomPlugin() instanceof CargoPodsEntityPlugin sourcePlugin && !sourcePlugin.isNeverExpire()
+                        && entity.getCustomPlugin() instanceof CargoPodsEntityPlugin newPlugin) {
+                    // The original dropper still owns expiry if another seat took the first share.
+                    boolean stabilized = old.getMemoryWithoutUpdate().getBoolean("$stabilized");
+                    newPlugin.setElapsed(stabilized ? 0f : sourcePlugin.getElapsed());
+                    newPlugin.setExtraDays(stabilized ? 0f : sourcePlugin.getExtraDays());
+                    newPlugin.setNeverExpire(false);
+                }
+                location.removeEntity(old);
+            }
+            retirePodId(spawn.consumedEntityId());
+        }
         CoopLog.info(CoopCampaignReplicator.class, "Coop materialized entity " + spawn.coopEntityId()
                 + " type=" + spawn.entityType() + " faction=" + spawn.factionId()
                 + " in " + spawn.locationId());
@@ -3535,7 +4283,7 @@ public final class CoopCampaignReplicator
     }
 
     /** Adds one {@code KIND:id} content entry back into a materialized pod's cargo. */
-    private void addSpawnContent(CargoAPI cargo, String key, int quantity) {
+    private void addSpawnContent(CargoAPI cargo, String key, Number quantity) {
         int split = key.indexOf(':');
         if (split <= 0 || split == key.length() - 1) {
             CoopLog.warn(CoopCampaignReplicator.class, "Malformed spawn content key: " + key);
@@ -3551,13 +4299,13 @@ public final class CoopCampaignReplicator
         }
         try {
             switch (kind) {
-                case COMMODITY -> cargo.addCommodity(id, quantity);
-                case WEAPON -> cargo.addWeapons(id, quantity);
-                case FIGHTER -> cargo.addFighters(id, quantity);
-                case SPECIAL -> marketRuntime.inventory().addSpecial(cargo, id, quantity);
+                case COMMODITY -> cargo.addCommodity(id, quantity.floatValue());
+                case WEAPON -> cargo.addWeapons(id, quantity.intValue());
+                case FIGHTER -> cargo.addFighters(id, quantity.intValue());
+                case SPECIAL -> marketRuntime.inventory().addSpecial(cargo, id, quantity.intValue());
                 // Pod ships still key by variant id, so they still arrive pristine (see
                 // CoopWorldEntitySpawn.ItemKind.SHIP).
-                case SHIP -> marketRuntime.inventory().addMothballedShipsByVariant(cargo, id, quantity);
+                case SHIP -> marketRuntime.inventory().addMothballedShipsByVariant(cargo, id, quantity.intValue());
             }
         } catch (RuntimeException | LinkageError ex) {
             // A variant or spec this client cannot resolve: skip that stack rather than lose the pod.
@@ -3645,6 +4393,20 @@ public final class CoopCampaignReplicator
         CoopMessages.Payload payload = CoopMessages.payload(message);
         String abilityId = payload.requiredString("abilityId");
         String playerId = payload.requiredString("playerId");
+        String sender = message.senderId();
+        // Older peers have no envelope sender. Only a single proven connection is unambiguous.
+        if (sender == null || sender.isBlank()) {
+            var peers = session.peerRegistry().snapshot();
+            if (peers.size() != 1 || !playerId.equals(peers.get(0).playerId())
+                    || !playerId.equals(session.remotePlayerId())) return;
+        } else if (!playerId.equals(sender)) {
+            return;
+        }
+        var peer = session.peerRegistry().find(playerId).orElse(null);
+        if (peer == null || peer.status() != coop.session.CoopPeerSessionRegistry.Status.CONNECTED
+                || !peer.handshakeValidated() || !peer.seedLocked()
+                || !Objects.equals(session.sessionId(), message.sessionId())
+                || !Objects.equals(peer.sessionId(), message.sessionId())) return;
         // The host applies the world-affecting effect against its authoritative NPC fleets/world by
         // running the vanilla ability plugin on the guest's mirror fleet (Phase 12c A1). NPC fleet
         // state changes propagate back to the guest via the Phase 9 NPC_FLEET_SET rebroadcast, and
@@ -3984,6 +4746,10 @@ public final class CoopCampaignReplicator
         }
     }
     // Keep new anonymous adapters after original members to retain their existing JVM class names.
+    public boolean chooseLegacyStorage(MarketAPI market,boolean confirm) {
+        if(!isGuest() || market==null || Global.getSector()==null || Global.getSector().getEconomy().getMarket(market.getId())!=market)return false;
+        return colonyRecovery().chooseLegacyStorage(market.getId(),confirm);
+    }
     private coop.colony.CoopColonyRecovery colonyRecovery(){
         if(colonySession.recovery()==null)colonySession.recovery(new coop.colony.CoopColonyRecovery(service,session,clock,new coop.colony.CoopColonyRecovery.World(){
             private Object priorSector,priorData;private String campaign="",seed="",fingerprint="",key="";
@@ -4023,6 +4789,25 @@ public final class CoopCampaignReplicator
             public boolean ownsReservation(String planet,String market,String token){
                 var m=market(planet,market);return m!=null&&m.getMemoryWithoutUpdate()!=null
                         &&token.equals(m.getMemoryWithoutUpdate().get("$coop_colonyRecoveryIntent"));
+            }
+            @Override public boolean sealStorage(String planet,String marketId,String token) {
+                var m=market(planet,marketId);
+                if(m==null || marketRuntime.storageIsolatedDuringDock(marketId) || !m.hasSubmarket(Submarkets.SUBMARKET_STORAGE))return false;
+                var save = Global.getSector().getPersistentData();
+                if (!CoopLegacyLockerArchive.seal(save,m.getSubmarket(Submarkets.SUBMARKET_STORAGE),token)) return false;
+                CoopLegacyLockerArchive.bind(save, token, coop.seed.CoopSeedSync.currentCampaignId(), session.localPlayerId());
+                return true;
+            }
+            @Override public String legacyHullProof(String planetId,String marketId) {
+                try {
+                    var colony=market(planetId,marketId);
+                    if(colony==null || !colony.hasSubmarket(Submarkets.SUBMARKET_STORAGE)
+                            || marketRuntime.storageIsolatedDuringDock(marketId))return "";
+                    var locker=colony.getSubmarket(Submarkets.SUBMARKET_STORAGE);
+                    if(locker==null || !Submarkets.SUBMARKET_STORAGE.equals(locker.getSpecId()))return "";
+                    var cargo=locker.getCargo();if(cargo==null)return "";
+                    return CoopLegacyLockerProof.digest(planetId,marketId,session.localPlayerId(),cargo,marketRuntime.inventory().mothballedShips(cargo));
+                } catch(RuntimeException | LinkageError unavailable) {return "";}
             }
             @Override public boolean storageEmpty(String planetId, String marketId) {
                 try {
@@ -4085,6 +4870,12 @@ public final class CoopCampaignReplicator
                 colonySession.lifecycleLedger().observe(snapshot.event());
                 String market = snapshot.event().marketId();
                 marketRuntime.onColonyStateCommitted(market);
+            }
+            @Override public void recordLiveOwner(coop.colony.CoopColonyRecovery.Snapshot s) {
+                var e=s.event();
+                var m=market(e.planetId(),e.marketId());
+                if(e.kind()==CoopColonySync.Kind.FOUNDED) coop.colony.CoopColonyProvenance.record(m,e.actingPlayerId());
+                else coop.colony.CoopColonyProvenance.clear(m);
             }
             public void acceptedLive(coop.colony.CoopColonyRecovery.Snapshot s){
                 // Only remote LIVE successful commit reaches this hook. A legacy import or baseline

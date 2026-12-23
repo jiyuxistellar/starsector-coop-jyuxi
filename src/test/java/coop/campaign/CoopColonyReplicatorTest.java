@@ -9,8 +9,12 @@ import com.fs.starfarer.api.campaign.econ.MarketAPI;
 import com.fs.starfarer.api.campaign.econ.MarketConditionAPI;
 import com.fs.starfarer.api.campaign.listeners.PlayerColonizationListener;
 import com.fs.starfarer.api.characters.MarketConditionSpecAPI;
+import com.fs.starfarer.api.impl.campaign.SurveyPluginImpl;
+import com.fs.starfarer.api.impl.campaign.ids.Commodities;
+import com.fs.starfarer.api.impl.campaign.intel.deciv.DecivTracker;
 import com.fs.starfarer.api.impl.campaign.population.PopulationComposition;
 import coop.colony.CoopColonyManagement;
+import coop.colony.CoopColonyProvenance;
 import coop.colony.CoopColonyRecovery;
 import coop.colony.CoopColonySync;
 import coop.net.CoopMessages;
@@ -24,8 +28,10 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.function.BiFunction;
 
 import static coop.campaign.ColonyRecoveryFixtures298.*;
@@ -121,6 +127,85 @@ class CoopColonyReplicatorTest {
             assertEquals(host.id() + ":1", event.eventId());
             assertEquals(1, CoopMessages.payload(sent.get(0).message()).optionalLong("revision", 0));
         }
+    }
+
+    @Test
+    void simultaneousFoundingsUseTheirExactPlanetsAndChargeOnlyTheTwoOriginalOperators() {
+        try (Room room = room(3)) {
+            String otherPlanet = "planet_perseus";
+            End a = room.ends.get(1), b = room.ends.get(2);
+            var requirements = new SurveyPluginImpl().getOutpostConsumed();
+            assertEquals(Map.of(Commodities.CREW, 1000, Commodities.HEAVY_MACHINERY, 100, Commodities.SUPPLIES, 200), requirements);
+            var startingStock = new LinkedHashMap<End, Map<String, Float>>();
+            for (End end : room.ends) {
+                end.world.add(otherPlanet);
+                int supply = 500 + startingStock.size() * 100;
+                requirements.keySet().forEach(id -> end.world.stock.put(id, 2000f + supply));
+                startingStock.put(end, Map.copyOf(end.world.stock));
+                end.register();
+                end.tick();
+            }
+            room.settle();
+
+            var exact = market(a);
+            var wrongIndex = new Market("old-market-body", exact.id);
+            wrongIndex.nativeFounded("Old detached economy entry");
+            wrongIndex.queue.addToEnd("waystation", 123);
+            a.world.indexedMarkets.put(exact.id, wrongIndex);
+            foundAndPay(a, exact, "First independent colony", requirements);
+            foundAndPay(b, b.world.planets.get(otherPlanet), "Second independent colony", requirements);
+            a.tick();
+            b.tick();
+            assertEquals(List.of(PLANET), colonyWires(a).stream().filter(w -> "LIVE".equals(action(w)))
+                    .map(w -> event(w).planetId()).toList());
+            assertEquals(List.of(otherPlanet), colonyWires(b).stream().filter(w -> "LIVE".equals(action(w)))
+                    .map(w -> event(w).planetId()).toList());
+            room.settle();
+            a.world.indexedMarkets.clear();
+
+            a.use();
+            DecivTracker.removeColony(exact.api, false);
+            listener(a).reportPlayerAbandonedColony(exact.api);
+            room.settle();
+            for (End end : room.ends) {
+                assertFalse(market(end).owned);
+                assertFalse(market(end).inEconomy);
+                assertTrue(end.world.planets.get(otherPlanet).owned);
+            }
+            assertNull(CoopColonyProvenance.owner(market(room.host).api));
+
+            foundAndPay(a, exact, "First colony reclaimed", requirements);
+            a.tick();
+            room.settle();
+
+            assertEquals(a.id(), CoopColonyProvenance.owner(market(room.host).api));
+            assertEquals(b.id(), CoopColonyProvenance.owner(room.host.world.planets.get(otherPlanet).api));
+            for (End end : room.ends) {
+                assertEquals("First colony reclaimed", market(end).name);
+                assertEquals("Second independent colony", end.world.planets.get(otherPlanet).name);
+                assertEquals(List.of(new CoopColonyManagement.QueueItem("spaceport", 0)),
+                        CoopColonyManagement.capture("first queue", end.id(), market(end).api).queue());
+                assertEquals(List.of(new CoopColonyManagement.QueueItem("spaceport", 0)),
+                        CoopColonyManagement.capture("second queue", end.id(), end.world.planets.get(otherPlanet).api).queue());
+                assertEquals(100_000f, end.world.credits.get());
+                int foundings = end == a ? 2 : end == b ? 1 : 0;
+                assertEquals(foundings * requirements.size(), end.world.debitCalls.size());
+                requirements.forEach((id, quantity) -> assertEquals(startingStock.get(end).get(id) - foundings * quantity,
+                        end.world.stock.get(id)));
+            }
+            assertEquals("Old detached economy entry", wrongIndex.name);
+        }
+    }
+
+    private static void foundAndPay(End end, Market market, String name, Map<String, Integer> requirements) {
+        end.use();
+        var cargo = end.world.sector.getPlayerFleet().getCargo();
+        requirements.forEach((id, quantity) -> cargo.removeCommodity(id, quantity));
+        market.nativeFounded(name);
+        market.addIndustry("population");
+        market.queue.getItems().clear();
+        market.queue.addToEnd("spaceport", 0);
+        listener(end).reportPlayerColonizedPlanet(market.planet);
     }
 
     @Test
@@ -236,7 +321,11 @@ class CoopColonyReplicatorTest {
     }
 
     private static Room room() {
-        Room room = new Room(2);
+        return room(2);
+    }
+
+    private static Room room(int players) {
+        Room room = new Room(players);
         for (End end : room.ends) {
             end.world.add(PLANET);
             end.use();

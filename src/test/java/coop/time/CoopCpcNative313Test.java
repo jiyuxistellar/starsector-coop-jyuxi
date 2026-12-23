@@ -124,7 +124,7 @@ class CoopCpcNative313Test {
         RuleTable() throws Exception {
             ruleCtor = Class.forName("com.fs.starfarer.campaign.rules.ooOO", true, nativeLoader)
                     .getConstructor(String.class, String.class, String.class);
-            exprCtor = Class.forName("com.fs.starfarer.campaign.rules.oOOO", true, nativeLoader)
+            exprCtor = Class.forName(coop.Rc8Fixture.EXPRESSION, true, nativeLoader)
                     .getConstructor(String.class);
             add("cpcOptionBar", "cpc_optionBar", OPEN, List.of());
             add("cpcOfferTextBar4", "DialogOptionSelected", PICK, List.of("$option == " + OPEN, "$cpc_armsDealer"),

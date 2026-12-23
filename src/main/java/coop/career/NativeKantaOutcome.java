@@ -23,6 +23,7 @@ public final class NativeKantaOutcome {
     public static boolean reconcile(SectorAPI sector, String sender, CoopRaidOutcomeSync.Outcome outcome) {
         if (sender == null || sender.isBlank() || !sender.equals(outcome.actingPlayerId())
                 || outcome.kind() != CoopRaidOutcomeSync.Kind.BOMBARD_TACTICAL || outcome.decivilized()) return false;
+        if (NativeKantaFavor.confirmedBombardment(sector, sender, outcome)) return true;
         var mission = activeMission(sector);
         if (mission == null || mission.getCurrentStage() != AFavorForKanta.Stage.BOMBARD
                 || mission.isEnding() || mission.isEnded()) return false;
@@ -33,7 +34,6 @@ public final class NativeKantaOutcome {
                 target.getPrimaryEntity())) return false;
 
         var sealed = CareerBoard.table(sector.getPersistentData(), OUTCOMES);
-        if (sealed.size() >= 64 && !sealed.containsKey(id)) return false;
         sealed.putIfAbsent(id, json(Map.of("actor", sender, "outcome", outcome.outcomeId(),
                 "market", outcome.marketId(), "state", "CONFIRMED")));
         return resume(sector, mission, id, sealed);

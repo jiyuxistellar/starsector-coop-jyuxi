@@ -23,6 +23,7 @@ import com.fs.starfarer.api.campaign.rules.MemoryAPI;
 import com.fs.starfarer.api.characters.PersonAPI;
 import com.fs.starfarer.api.fleet.FleetMemberAPI;
 import com.fs.starfarer.api.impl.campaign.RuleBasedInteractionDialogPluginImpl;
+import com.fs.starfarer.api.impl.campaign.ids.MemFlags;
 import com.fs.starfarer.api.impl.campaign.missions.cb.BaseCustomBounty;
 import com.fs.starfarer.api.impl.campaign.missions.cb.CustomBountyCreator.CustomBountyData;
 import com.fs.starfarer.api.impl.campaign.missions.hub.BaseHubMission;
@@ -32,11 +33,14 @@ import coop.testing.ProxyDefaults;
 import exerelin.campaign.intel.missions.remnant.RemnantCustomBounty;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.lwjgl.util.vector.Vector2f;
 
 import java.awt.Color;
 import java.lang.reflect.Proxy;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BiFunction;
@@ -75,12 +79,8 @@ final class NexGuestMobileReviewTest {
         for (int i = 0; i < 4096; ++i) references.put("filler-" + i, new Object());
         f.save.put(NativeCareerMissions.REFERENCES, references);
         f.reloadAndReconcile();
-        assertEquals("REVIEW", f.row().get("state"));
-        assertNull(NativeCareerMissions.savedIdentity(f.sector, f.bounty));
-        references.remove("filler-0");
-
-        f.reloadAndReconcile();
         assertEquals("ACTIVE", f.row().get("state"));
+        assertEquals(4097,references.size());
         String registered = NativeCareerMissions.savedIdentity(f.sector, f.bounty);
         assertNotNull(registered);
         assertEquals("owner", CareerBoard.table(f.save, "owners").get(registered));
@@ -151,11 +151,65 @@ final class NexGuestMobileReviewTest {
         assertNull(NativeCareerMissions.savedIdentity(f.sector, f.bounty));
     }
 
+    @ParameterizedTest
+    @CsvSource({
+            "CBTrader,LOW", "CBPatrol,NORMAL", "CBMerc,HIGH", "CBPather,LOW",
+            "CBEnemyStation,HIGH", "Nex_CBHegInspector,NORMAL"
+    })
+    void stockTargetTypesUseTheOwnersSettledBattleAndTheOriginalTarget(String type, String difficulty) throws Exception {
+        var f = new Fixture();
+        var creator = f.bounty.getCreators().stream().filter(c -> c.getClass().getSimpleName().equals(type)).findFirst().orElseThrow();
+        f.station = "CBEnemyStation".equals(type);
+        setField(BaseCustomBounty.class, f.bounty, "showCreator", creator);
+        setField(BaseCustomBounty.class, f.bounty, "creator", creator);
+        setField(BaseCustomBounty.class, f.bounty, "data", f.preview);
+        f.contactValues.put("$nex_remcb_difficulty", difficulty);
+        f.bounty.setSuccessStage(BaseCustomBounty.Stage.COMPLETED);
+        f.acceptVisibleQuote();
+        f.intelVisible = true;
+        f.reloadAndReconcile();
+        assertEquals("ACTIVE", f.row().get("state"));
+        String id = f.station ? "station-market:enemy-outpost" : "native-fleet";
+        assertEquals(id, f.row().get("target"));
+        var binding = NexRemnantBountyTarget.Target.parse((String) f.row().get("binding"));
+        assertEquals(f.station ? "" : "captain", binding.commander());
+        assertEquals("flagship", binding.flagship());
+
+        CoopEncounterRounds.seal(f.save, "outsider", "", "ally", "ally", Set.of("ally"), Set.of(id));
+        f.recordReturn("outsider", id, true);
+        String finalRound = f.station ? "station-engagement" : "pursuit";
+        if (!f.station) CoopEncounterRounds.seal(f.save, "initial", "", "ally", "ally", Set.of("ally", "owner"), Set.of(id));
+        CoopEncounterRounds.seal(f.save, finalRound, f.station ? "" : "initial", "ally", "ally", Set.of("ally", "owner"), Set.of(id));
+        CoopEncounterRounds.confirmCasualties(f.save, finalRound, "ally", id, 16L, Set.of("flagship"));
+        f.reloadAndReconcile();
+        assertEquals("ACTIVE", f.row().get("state"), "neither the outsider nor an unfinished return can settle");
+        assertTrue(CareerBoard.table(f.save, "effects").isEmpty());
+        f.recordReturn(finalRound, id, false);
+        if (f.station) {
+            f.reloadAndReconcile();
+            assertEquals("ACTIVE", f.row().get("state"), "a station needs its own settled defeat as well");
+            f.recordReturn(finalRound, id, true);
+        }
+        f.reloadAndReconcile();
+        assertEquals("SUCCESS", f.row().get("state"));
+        assertTrue(f.bounty.getResult().success);
+        assertEquals(0, f.bounty.getResult().reward);
+        var effects = new CareerTransfers(f.save, "H").pending("owner");
+        assertEquals(List.of(8000), effects.stream().filter(e -> "CREDITS".equals(e.kind())).map(CareerTransfers.Effect::quantity).toList());
+        assertEquals(4, effects.size());
+        assertTrue(new CareerTransfers(f.save, "H").pending("ally").isEmpty());
+        f.reloadAndReconcile();
+        assertEquals(4, new CareerTransfers(f.save, "H").pending("owner").size());
+    }
+
     private static final class Fixture {
         final Map<String, Object> save = new LinkedHashMap<>();
         final Map<String, Object> contactValues = new LinkedHashMap<>();
+        final MemoryAPI campaignMemory = memory(new LinkedHashMap<>());
         final MemoryAPI contactMemory = memory(contactValues);
         final MemoryAPI portMemory = memory(new LinkedHashMap<>());
+        final Map<String, Object> enemyValues = new LinkedHashMap<>();
+        final MemoryAPI enemyMemory = memory(enemyValues);
         final LocationAPI location = mock(LocationAPI.class, (method, args) -> null);
         final FactionAPI remnant = mock(FactionAPI.class, (method, args) -> method.equals("getId") ? "remnant" : null);
         final PersonAPI commander = mock(PersonAPI.class, (method, args) -> method.equals("getId") ? "captain" : null);
@@ -173,6 +227,7 @@ final class NexGuestMobileReviewTest {
             default -> null;
         });
         final Map<String, MemoryAPI> scopes = Map.of(MemKeys.LOCAL, contactMemory, MemKeys.ENTITY, portMemory);
+        final CustomBountyData preview = new CustomBountyData();
 
         RemnantCustomBounty bounty;
         BaseMissionHubWithNativeReadback hub;
@@ -182,6 +237,7 @@ final class NexGuestMobileReviewTest {
         SectorAPI sector;
         InteractionDialogAPI dialog;
         boolean intelVisible;
+        boolean station;
         boolean flagshipVisible = true;
         boolean hideFlagshipOnAccept;
         long campaignTime = 10L;
@@ -208,6 +264,8 @@ final class NexGuestMobileReviewTest {
                 case "getPrimaryEntity" -> port;
                 default -> null;
             });
+            enemyValues.put(MemFlags.STATION_MARKET, mock(MarketAPI.class,
+                    (method, args) -> "getId".equals(method) ? "enemy-outpost" : null));
             contact = mock(PersonAPI.class, (method, args) -> switch (method) {
                 case "getId" -> "nex_dissonant";
                 case "getFaction" -> remnant;
@@ -244,11 +302,10 @@ final class NexGuestMobileReviewTest {
             bounty.setRepRewardFaction(0.02f);
             bounty.setRepPenaltyPerson(0.01f);
             bounty.setRepPenaltyFaction(0.01f);
-            var data = new CustomBountyData();
-            data.fleet = target;
-            data.repPerson = 0.04f;
-            data.repFaction = 0.02f;
-            setField(BaseCustomBounty.class, bounty, "showData", data);
+            preview.fleet = target;
+            preview.repPerson = 0.04f;
+            preview.repFaction = 0.02f;
+            setField(BaseCustomBounty.class, bounty, "showData", preview);
             contactValues.put("$missionId", "nex_remcb");
             contactValues.put("$nex_remcb_difficulty", "NORMAL");
             contactValues.put("$nex_remcb_ref", bounty);
@@ -259,10 +316,21 @@ final class NexGuestMobileReviewTest {
         CampaignFleetAPI enemy() {
             return mock(CampaignFleetAPI.class, (method, args) -> switch (method) {
                 case "getId" -> "native-fleet";
-                case "getCommander" -> commander;
+                case "getCommander" -> station ? null : commander;
                 case "getFlagship" -> flagshipVisible ? flagship : null;
+                case "isStationMode" -> station;
+                case "getMemory", "getMemoryWithoutUpdate" -> enemyMemory;
                 default -> null;
             });
+        }
+
+        void recordReturn(String round, String targetId, boolean defeated) {
+            CoopEncounterRounds.confirmCasualties(save, round, "ally", targetId, 16L, Set.of("flagship"));
+            CoopEncounterRounds.settleCasualtyReturn(save, round, "ally", targetId);
+            if (defeated) {
+                CoopEncounterRounds.confirmDefeat(save, round, "ally", targetId, 16L);
+                CoopEncounterRounds.settleDefeatReturn(save, round, "ally", targetId);
+            }
         }
 
         void acceptVisibleQuote() {
@@ -290,6 +358,7 @@ final class NexGuestMobileReviewTest {
             var economy = mock(EconomyAPI.class, (method, args) -> method.equals("getMarket") ? market : null);
             sector = mock(SectorAPI.class, (method, args) -> switch (method) {
                 case "getPersistentData" -> save;
+                case "getMemory", "getMemoryWithoutUpdate" -> campaignMemory;
                 case "getClock" -> clock;
                 case "getIntelManager" -> intel;
                 case "getCampaignUI" -> ui;
@@ -317,6 +386,7 @@ final class NexGuestMobileReviewTest {
                 var important = new BaseHubMission.ImportanceData();
                 important.flag = "$nex_remcb_target";
                 important.entity = target;
+                important.memory = enemyMemory;
                 bounty.getData(BaseCustomBounty.Stage.BOUNTY).important.add(important);
                 getOfferedMissions().clear();
             }
@@ -328,6 +398,8 @@ final class NexGuestMobileReviewTest {
             case "contains" -> values.containsKey(args[0]);
             case "get", "getString" -> values.get(args[0]);
             case "getBoolean" -> Boolean.TRUE.equals(values.get(args[0]));
+            case "set" -> { values.put((String)args[0],args[1]); yield null; }
+            case "unset" -> { values.remove(args[0]); yield null; }
             default -> null;
         });
     }

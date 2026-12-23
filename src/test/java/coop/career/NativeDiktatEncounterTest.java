@@ -39,6 +39,27 @@ class NativeDiktatEncounterTest {
         assertTrue(restored.accept(pursuit, state));
     }
 
+    @Test void originalOrderVersionIsStableAcrossColdOnlyForSameNativeReceipt() {
+        var save=new HashMap<String,Object>();
+        var journal=orders(save,"grant");
+        var order=journal.request("enc","round","A");
+        var ship=new NativeDiktatPatrolState.Ship("wolf",.8f,.6f,10f,0);
+        assertTrue(journal.accept(order,new NativeDiktatPatrolState("loc",1,2,Set.of("id"),null,java.util.Map.of("id",ship))));
+        String expected=journal.delegatedVersion("enc","round","A");
+        assertFalse(expected.isBlank());
+        var reloaded=new HashMap<>(save);
+        var saved=orders(reloaded,"grant");
+        assertEquals(expected,saved.delegatedVersion("enc","round","A"));
+        assertEquals("",saved.delegatedVersion("enc","round","B"));
+        assertEquals("",saved.delegatedVersion("enc2","round","A"));
+        assertEquals("",orders(reloaded,"unrelated").delegatedVersion("enc","round","A"));
+        assertNotNull(saved.pursue(order,"next"));
+        assertEquals("",saved.delegatedVersion("enc","round","A"));
+        assertEquals("",saved.delegatedVersion("enc","next","A"));
+        journal.close("enc");
+        assertEquals("",journal.delegatedVersion("enc","round","A"));
+    }
+
     @Test void finalResultRequiresAllFrozenIdsExactConditionAndTheMatchingNativeReceipt() {
         var ship = new NativeDiktatPatrolState.Ship("ziggurat", .8f, .7f, 50, 0);
         var state = new NativeDiktatPatrolState("askonia", 0, 0, Set.of("a", "b"), null,

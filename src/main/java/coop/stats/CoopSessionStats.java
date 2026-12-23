@@ -248,6 +248,18 @@ public class CoopSessionStats {
         timeFlownTogetherSeconds += seconds;
     }
 
+    /** One room second per sample, and one personal second for each player travelling with a peer. */
+    public void noteTravelTogether(Map<String, String> locations, float seconds) {
+        if (!(seconds > 0f) || !Float.isFinite(seconds)) return;
+        var counts = new java.util.HashMap<String, Integer>();
+        locations.values().forEach(location -> counts.merge(location, 1, Integer::sum));
+        if (counts.values().stream().noneMatch(count -> count > 1)) return;
+        noteTogether(seconds);
+        locations.forEach((id, location) -> {
+            if (counts.get(location) > 1) player(id).togetherSeconds += seconds;
+        });
+    }
+
     /** One consumed salvageable entity, from the world-delta ledger. Team-owned. */
     public void noteSalvage() {
         salvageEventsTeam++;
@@ -424,6 +436,13 @@ public class CoopSessionStats {
         private long battlesWon;
         private long shipsLost;
         private float distanceTraveledSu;
+        private float togetherSeconds;
+
+        public float togetherSeconds() { return togetherSeconds; }
+
+        void restoreTogether(float seconds) {
+            togetherSeconds = Float.isFinite(seconds) ? Math.max(0f, seconds) : 0f;
+        }
         private long netWorthCredits;
         private long bestSingleTradeCredits;
         private long missionsClaimed;

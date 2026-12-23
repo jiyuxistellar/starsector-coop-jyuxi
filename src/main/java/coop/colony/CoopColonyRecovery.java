@@ -30,6 +30,9 @@ public final class CoopColonyRecovery implements AutoCloseable {
         Object targetIdentity(String planet,String market);
         /** Strict native proof: existing storage cargo, complete stack/ship/credit reads, all zero. */
         default boolean storageEmpty(String planet,String market){return false;}
+        /** Null for older adapters, empty for unproven stock, or the digest of the exact, origin-identified stored hulls. */
+        default String legacyHullProof(String planet,String market){return null;}
+        default boolean sealStorage(String planet,String market,String token) { return false; }
         default boolean storageIsolatedDuringDock(String market) { return false; }
         /** Durable reservation is scoped to this native Market, never just a matching id. */
         default boolean reserveTarget(String planet,String market,String token){return false;}
@@ -41,6 +44,7 @@ public final class CoopColonyRecovery implements AutoCloseable {
         void notice(String text);
         /** Only a new remote LIVE founding, after durable authority commit; never import/baseline. */
         default void acceptedLive(Snapshot snapshot){}
+        default void recordLiveOwner(Snapshot snapshot) {}
         /** Keeps the receiving adapter's legacy diagnostic ledger in step; never counts founding. */
         default void stateCommitted(Snapshot snapshot){}
     }
@@ -55,8 +59,15 @@ public final class CoopColonyRecovery implements AutoCloseable {
     private boolean closed,baselineArmed=true;
     private Set<String> peers=Set.of();
     private final Map<String,String> guestProposed=new HashMap<>();
+    // A rejected LEGACY request is evidence of the local baseline. Never promote
+    // it to a colony, stock receipt or permission to overwrite subsequent edits.
+    private record FacilityWitness(String connection, Object target, Snapshot host) {}
+    private final Map<String,FacilityWitness> facilityWitnesses=new HashMap<>();
     private final Map<String,Pending> pending=new LinkedHashMap<>();
     private final Map<String, DeferredStorageState> deferredStorageStates = new LinkedHashMap<>();
+    private record SharedLocker(Envelope state,String peer,String connection,Object target) {}
+    private final Map<String,SharedLocker> lockerOffers=new HashMap<>();
+    private final Map<String,SharedLocker> lockerChoices=new HashMap<>();
     private Prompt prompt;
     private final Set<String> authorityConflictNotices=new HashSet<>();
     private record Envelope(String action,long revision,long base,String nonce,Snapshot snapshot,String reason) { }
@@ -123,6 +134,42 @@ public final class CoopColonyRecovery implements AutoCloseable {
         return sync() && !host() && STORAGE_AUTHORITY_CONFLICT.equals(blockedStorage().get(market));
     }
 
+    private boolean matchingColony(Snapshot incoming) {
+        var e=incoming.event();
+        return world.colonies(session.localPlayerId()).stream().anyMatch(local->e.planetId().equals(local.event().planetId()) && metadataCompatible(local,incoming));
+    }
+    private boolean currentLocker(SharedLocker offer) {
+        if(offer==null || host() || !stillCurrent() || !transport.isConnected() || offer.connection().isBlank()
+                || !offer.peer().equals(session.remotePlayerId()) || !offer.connection().equals(peerEpoch(offer.peer())))return false;
+        var e=offer.state().snapshot().event();
+        return saved(e.planetId())==null && !hasOutboxPlanet(e.planetId()) && storageAuthorityConflicts(e.marketId())
+                && offer.target()!=null && world.targetIdentity(e.planetId(),e.marketId())==offer.target()
+                && world.inspect(e.planetId(),e.marketId())==Target.COLONY;
+    }
+    public boolean chooseLegacyStorage(String market,boolean confirm) {
+        if(!sync() || host())return false;
+        var offer=lockerOffers.get(market);
+        if(!currentLocker(offer) || !matchingColony(offer.state().snapshot()))return false;
+        if(confirm)lockerChoices.put(market,offer);
+        return true;
+    }
+    private void finishLockerChoices() {
+        for(var pair:List.copyOf(lockerChoices.entrySet())) {
+            String market=pair.getKey();var offer=pair.getValue();
+            if(!currentLocker(offer) || lockerOffers.get(market)!=offer) {lockerChoices.remove(market);continue;}
+            if(world.storageIsolatedDuringDock(market))continue;
+            lockerChoices.remove(market);
+            var e=offer.state();var snapshot=e.snapshot();String planet=snapshot.event().planetId();
+            if(!matchingColony(snapshot))continue;
+            String token=UUID.nameUUIDFromBytes((identity+"|"+session.localPlayerId()+"|"+planet+"|"+e.nonce()).getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+            if(!world.sealStorage(planet,market,token) || !world.storageEmpty(planet,market)){
+                world.notice("旧仓未完成封存，共享仓储仍保持隔离。");continue;
+            }
+            blockedStorage().remove(market);save(e.revision(),e.nonce(),snapshot);
+            lockerOffers.remove(market);deferredStorageStates.remove(planet);legacyIntents().remove(planet);
+            world.notice("本机旧仓已封存。再次停靠即可打开房主的共享仓库。");
+        }
+    }
     private void recordStorageAuthorityConflict(String market) {
         Object prior = blockedStorage().get(market);
         if (!"LEGACY_DECLINED".equals(prior) && !"LEGACY_CHANGED".equals(prior)) {
@@ -145,6 +192,108 @@ public final class CoopColonyRecovery implements AutoCloseable {
         return canonical(old).equals(canonical(e.snapshot()))&&world.ownsReservation(e.snapshot().event().planetId(),e.snapshot().event().marketId(),reservation(e));
     }
     public long committedRevision(String planet){return sync()?revision(planet):0;}
+    public Map<String,Object> pendingManagementEdits() {
+        return !host() && sync() ? child(child(rows(), "managementEdits"), session.localPlayerId()) : Map.of();
+    }
+
+    public boolean enqueueManagementEdit(String editId, Map<String, Object> edit) {
+        if (host() || !sync()) return false;
+        pendingManagementEdits().put(editId, edit);
+        return true;
+    }
+
+    public enum FacilityPlan { HOLD, COMMERCE, COMMERCE_AND_MAJORITY }
+
+    private static FacilityPlan facilityHeld(String market, String reason) {
+        coop.util.CoopLog.info(CoopColonyRecovery.class,
+                "Coop facility proof held market="+market+" reason="+reason);
+        return FacilityPlan.HOLD;
+    }
+
+    /** Storage pairing remains separate. A fresh host facility witness cannot
+     * accept a legacy colony, seal its stock or acknowledge a local proposal. */
+    public boolean canProjectFacilities(String planet,String market) {
+        return facilityPlan(planet,market)==FacilityPlan.COMMERCE;
+    }
+
+    public FacilityPlan facilityPlan(String planet,String market) {
+        if (!sync() || host() || hasOutboxPlanet(planet) || pending.containsKey(planet)
+                || quarantine().containsKey(planet) || guestProposed.containsKey(planet))
+            return facilityHeld(market,"pending-colony");
+        if (!pendingManagementEdits().isEmpty()
+                || world.storageIsolatedDuringDock(market) || world.inspect(planet,market)!=Target.COLONY)
+            return facilityHeld(market,"edit-dock-or-target");
+        Object block=blockedStorage().get(market);
+        if (!legacyIntents().containsKey(planet)) return block==null || STORAGE_AUTHORITY_CONFLICT.equals(block)
+                ? FacilityPlan.COMMERCE : facilityHeld(market,"storage");
+        var w=facilityWitnesses.get(planet);
+        if (!STORAGE_AUTHORITY_CONFLICT.equals(block) || saved(planet)!=null || w==null)
+            return facilityHeld(market,w==null ? "host-witness" : "conflict-or-version");
+        if (w.target()==null
+                || w.target()!=world.targetIdentity(planet,market) || w.connection().isBlank()
+                || !w.connection().equals(peerEpoch(session.remotePlayerId()))
+                || !world.storageEmpty(planet,market))return facilityHeld(market,"target-connection-or-stock");
+        if (!(legacyIntents().get(planet) instanceof Map<?,?> row)
+                || !(row.get("nonce") instanceof String nonce) || nonce.isBlank()
+                || !(row.get("colony") instanceof String c) || !(row.get("mgmt") instanceof String m)) return facilityHeld(market,"intent");
+        Snapshot initial=new Snapshot(CoopColonySync.decode(c),CoopColonyManagement.decode(m));
+        if (!session.localPlayerId().equals(initial.event().actingPlayerId())
+                || !session.localPlayerId().equals(initial.management().actingPlayerId())
+                || !market.equals(initial.event().marketId()) || !planet.equals(initial.event().planetId()))return facilityHeld(market,"owner-or-planet");
+        var local=world.colonies(session.localPlayerId()).stream().filter(x -> x.event().planetId().equals(planet)).toList();
+        if(local.size()!=1 || !canonical(initial).equals(canonical(local.get(0))))return facilityHeld(market,"local-change");
+        if (onlyMissingCommerce(initial,w.host())) return FacilityPlan.COMMERCE;
+        if (onlyMissingCommerceAndMajority(initial,w.host())) return FacilityPlan.COMMERCE_AND_MAJORITY;
+        return facilityHeld(market,"host-delta");
+    }
+
+
+    // D3-01 has two positive host facts. Require a complete match after adding just these
+    // two. A missing host fact, a suppressed effect or a changed local condition is not consent.
+    static boolean onlyMissingCommerceAndMajority(Snapshot local,Snapshot host) {
+        var e=local.event();
+        var h=host.event();
+        if (!"player".equals(e.factionId()) || !"FULL".equals(e.surveyLevel())
+                || !e.storageUnlocked() || e.submarkets().contains("open_market")
+                || !h.submarkets().contains("open_market") || local.management()==null
+                || e.conditions().stream().anyMatch(c -> "luddic_majority".equals(c.conditionId())))return false;
+        var conditions=new ArrayList<>(e.conditions());
+        conditions.add(new CoopColonySync.ConditionState("luddic_majority",true));
+        // Do not normalize away an unrelated local or host condition for this additional path.
+        var byId=Comparator.comparing(CoopColonySync.ConditionState::conditionId);
+        if(!conditions.stream().sorted(byId).toList().equals(h.conditions().stream().sorted(byId).toList()))
+            return false;
+        var projected=new CoopColonySync.Event("pair",e.kind(),e.planetId(),e.marketId(),e.actingPlayerId(),
+                e.name(),e.factionId(),e.size(),e.freePort(),e.surveyLevel(),e.storageUnlocked(),conditions,
+                e.industries(),e.submarkets(),e.queue());
+        return onlyMissingCommerce(new Snapshot(projected,local.management()),host);
+    }
+
+    static boolean onlyMissingCommerce(Snapshot local,Snapshot host){
+        var e=local.event();var h=host.event();var m=local.management();
+        if(e.kind()!=CoopColonySync.Kind.FOUNDED || host.management()==null || !e.queue().isEmpty()
+                || !m.queue().isEmpty() || e.industries().contains("commerce")
+                || m.industries().stream().anyMatch(i->i.industryId().equals("commerce")))return false;
+        var facilities=new ArrayList<>(e.industries());facilities.add("commerce");
+        var markets=new ArrayList<>(e.submarkets());
+        if(!markets.contains("open_market")&&h.submarkets().contains("open_market"))markets.add("open_market");
+        var projected=new CoopColonySync.Event("projected",e.kind(),e.planetId(),e.marketId(),e.actingPlayerId(),
+                e.name(),e.factionId(),e.size(),e.freePort(),e.surveyLevel(),e.storageUnlocked(),e.conditions(),
+                facilities,markets,e.queue());
+        var rows=new ArrayList<>(m.industries());
+        rows.add(new CoopColonyManagement.IndustryState("commerce","",false,CoopColonyManagement.BuildState.NONE,"","",""));
+        var management=new CoopColonyManagement.State("projected",m.marketId(),m.actingPlayerId(),m.freePort(),
+                m.immigrationClosed(),m.immigrationIncentives(),m.useStockpilesForShortages(),rows,m.queue());
+        return canonical(new Snapshot(projected,management)).equals(canonical(host));
+    }
+
+    public boolean managementEditCommitted(String actor, String editId) {
+        return host() && sync() && child(rows(), "managementReceipts").containsKey(actor + ":" + editId);
+    }
+
+    public void commitManagementEdit(String actor, String editId) {
+        if (host() && sync()) child(rows(), "managementReceipts").put(actor + ":" + editId, "committed");
+    }
     public boolean isAbandoned(String planet){if(!sync())return false;var r=saved(planet);return r!=null&&r.snapshot().event().kind()==CoopColonySync.Kind.ABANDONED;}
     @SuppressWarnings("unchecked") private Saved saved(String planet){
         var old=records().get(planet);if(old==null)return null;
@@ -203,8 +352,12 @@ public final class CoopColonyRecovery implements AutoCloseable {
         return i; // UPGRADING/changed target or any asset/configuration difference stays exact.
     }
     private void send(String to,String action,long revision,long base,String nonce,Snapshot s,String reason){
+        String proof=null;
+        if(host() && "STATE".equals(action) && s.event().kind()==CoopColonySync.Kind.FOUNDED) {
+            proof=world.legacyHullProof(s.event().planetId(),s.event().marketId());
+        }
         var wire=message(s.event().kind()==CoopColonySync.Kind.FOUNDED?CoopMessages.Type.COLONY_FOUNDED:CoopMessages.Type.COLONY_ABANDONED,
-                sessionId,transport.nextSeq(),clock.getAsLong(),action,identity,revision,base,nonce,s,reason);
+                sessionId,transport.nextSeq(),clock.getAsLong(),action,identity,revision,base,nonce,s,reason,proof);
         if(host())transport.sendToPeerIfConnected(to,wire);else transport.send(wire);
     }
     private void state(String to,Saved requested){
@@ -254,7 +407,7 @@ public final class CoopColonyRecovery implements AutoCloseable {
         if(host()){
             // Native action is the successful engine-apply boundary. The caller invokes this only
             // after captureChecked sees the native postconditions, including abandonment.
-            save(base+1,op,snapshot);quarantine().remove(e.planetId());pending.remove(e.planetId());broadcast(saved(e.planetId()));
+            save(base+1,op,snapshot);world.recordLiveOwner(snapshot);quarantine().remove(e.planetId());pending.remove(e.planetId());broadcast(saved(e.planetId()));
         }else{
             var out=child(rows(),"outbox");
             if(out.size()>=MAX_PENDING)throw new IllegalStateException("colony recovery outbox capacity");
@@ -340,7 +493,16 @@ public final class CoopColonyRecovery implements AutoCloseable {
             var deferred = deferredStorageStates.get(planet);
             if (deferred != null && deferred.revision() > e.revision()) return true;
             String stateMarket = snapshot.event().marketId();
-            if (STORAGE_AUTHORITY_CONFLICT.equals(blockedStorage().get(stateMarket))
+            facilityWitnesses.remove(planet);
+            var oldOffer=lockerOffers.get(stateMarket);
+            if(oldOffer!=null && e.revision()<oldOffer.state().revision())return true;
+            if(oldOffer!=null && (e.revision()!=oldOffer.state().revision() || !e.nonce().equals(oldOffer.state().nonce())
+                    || !canonical(snapshot).equals(canonical(oldOffer.state().snapshot())))) {
+                lockerOffers.remove(stateMarket);lockerChoices.remove(stateMarket);
+            }
+            String authorityProof=p.optionalString("legacyHullProof","");
+            boolean stockChecked=!authorityProof.isEmpty();
+            if ((STORAGE_AUTHORITY_CONFLICT.equals(blockedStorage().get(stateMarket)) || stockChecked && saved(planet)==null)
                     && world.storageIsolatedDuringDock(stateMarket)) {
                 // The player can still add local stock during this dock. Recheck actual assets
                 // after the locker is closed, before accepting any authority over its contents.
@@ -364,15 +526,12 @@ public final class CoopColonyRecovery implements AutoCloseable {
             if(known==null&&world.inspect(planet,snapshot.event().marketId())==Target.COLONY){
                 String market = snapshot.event().marketId();
                 boolean legacyApproval=e.nonce().equals(guestProposed.get(planet));
-                // An already matching H/G legacy colony is normal shared authority, including
-                // nonempty storage. Initial waiting must not permanently disable existing trade.
-                // A real orphan import still requires strict-empty proof at its own approval.
                 Object storageState = blockedStorage().get(market);
-                // A previously isolated locker may have gained local cargo. Only reconcile it
-                // automatically once it is proven empty, even if the colony metadata now matches.
-                boolean needsEmptyStorage = legacyApproval || STORAGE_AUTHORITY_CONFLICT.equals(storageState);
-                if(!"LEGACY_DECLINED".equals(storageState)
-                        &&(!needsEmptyStorage||world.storageEmpty(planet,market))){
+                boolean needsProof = legacyApproval || stockChecked || STORAGE_AUTHORITY_CONFLICT.equals(storageState);
+                boolean matchedHulls = !legacyApproval && authorityProof.matches("[0-9a-f]{64}")
+                        && authorityProof.equals(world.legacyHullProof(planet,market));
+                if(!"LEGACY_DECLINED".equals(storageState) && !"LEGACY_CHANGED".equals(storageState)
+                        &&(!needsProof || matchedHulls || world.storageEmpty(planet,market))){
                     for(var local:world.colonies(session.localPlayerId()))if(local.event().planetId().equals(planet)
                             &&metadataCompatible(local,snapshot)){
                         save(e.revision(),e.nonce(),snapshot);blockedStorage().remove(snapshot.event().marketId());legacyIntents().remove(planet);guestProposed.remove(planet);child(rows(),"outbox").remove(e.nonce());return true;
@@ -388,7 +547,10 @@ public final class CoopColonyRecovery implements AutoCloseable {
                 }
                 if(!sameIncomplete(sender,e)&&!hasOutboxPlanet(planet)&&!world.storageEmpty(planet,market)){
                     recordStorageAuthorityConflict(market);
-                    world.notice("旧殖民地仓储并非可证全空，尚未安全合并；本地库存已保留并隔离同步。");return true;
+                    if(e.snapshot().event().kind()==CoopColonySync.Kind.FOUNDED && matchingColony(snapshot) && !lockerOffers.containsKey(market) && lockerOffers.size()<MAX_PLANETS) {
+                        lockerOffers.put(market,new SharedLocker(e,sender,peerEpoch(sender),world.targetIdentity(planet,market)));
+                    }
+                    world.notice("旧仓存在独立库存，已隔离。可在该港查看封存本机旧仓和接入共享仓库的选项。");return true;
                 }
                 // Normal LIVE confirmation is authenticated by the durable actual outgoing intent.
                 boolean ownLive=false;var raw=child(rows(),"outbox").get(e.nonce());
@@ -401,6 +563,12 @@ public final class CoopColonyRecovery implements AutoCloseable {
                 // copy. A matching approval nonce, or actual LIVE outbox, is the explicit merge.
                 if(!ownLive&&!sameIncomplete(sender,e)&&!e.nonce().equals(guestProposed.get(planet))){
                     recordStorageAuthorityConflict(market);
+                    if (legacyIntents().containsKey(planet) && facilityWitnesses.size()<MAX_PLANETS
+                            && e.revision()>0 && snapshot.event().kind()==CoopColonySync.Kind.FOUNDED
+                            && snapshot.management()!=null && world.storageEmpty(planet,market)) {
+                        facilityWitnesses.put(planet,new FacilityWitness(peerEpoch(sender),
+                                world.targetIdentity(planet,market),snapshot));
+                    }
                     world.notice("对方副本信息与主机殖民记录冲突，尚未自动合并。");return true;
                 }
             }
@@ -438,12 +606,14 @@ public final class CoopColonyRecovery implements AutoCloseable {
         boolean applied;try{applied=world.apply(s);}catch(RuntimeException|LinkageError failure){applied=false;}
         if(!applied||!stillCurrent())return;
         long rev=host()?e.base()+1:e.revision();save(rev,e.nonce(),s);quarantine().remove(planet);pending.remove(planet);
+        if(host() && e.action().equals("LIVE")) world.recordLiveOwner(s);
         if(host()&&e.action().equals("LIVE")&&s.event().kind()==CoopColonySync.Kind.FOUNDED)world.acceptedLive(s);
         if(host()){world.stateCommitted(s);broadcast(saved(planet));}else{child(rows(),"outbox").remove(e.nonce());blockedStorage().remove(s.event().marketId());legacyIntents().remove(planet);guestProposed.remove(planet);}
     }
-    public void rearmBaselines(){baselineArmed=true;guestProposed.clear();}
+    public void rearmBaselines(){baselineArmed=true;guestProposed.clear();facilityWitnesses.clear();}
     public void tick(){
         if(!sync())return;long now=clock.getAsLong();
+        if(!host() && !lockerChoices.isEmpty())finishLockerChoices();
         if (!deferredStorageStates.isEmpty() && transport.isConnected()) {
             for (var row : new ArrayList<>(deferredStorageStates.entrySet())) {
                 if (world.storageIsolatedDuringDock(row.getValue().market())) continue;
@@ -471,7 +641,7 @@ public final class CoopColonyRecovery implements AutoCloseable {
         if(host()){
             for(var peer:session.peerRegistry().snapshot())if(!peerEpoch(peer.playerId()).isBlank())current.add(peer.playerId()+"|"+peerEpoch(peer.playerId()));
         }else if(transport.isConnected())current.add(Objects.toString(session.remotePlayerId(),""));
-        if(!current.equals(peers)){peers=Set.copyOf(current);baselineArmed=true;guestProposed.clear();}
+        if(!current.equals(peers)){peers=Set.copyOf(current);baselineArmed=true;guestProposed.clear();facilityWitnesses.clear();}
         if(baselineArmed&&!current.isEmpty()){
             baselineArmed=false;
             if(host()){
@@ -582,13 +752,18 @@ public final class CoopColonyRecovery implements AutoCloseable {
     private void clearTransient(){
         if(prompt!=null&&prompt.dialog!=null&&world.ui()!=null&&world.ui().getCurrentInteractionDialog()==prompt.dialog
                 &&prompt.dialog.getPlugin()==prompt)prompt.dialog.dismiss();
-        prompt=null;pending.clear();deferredStorageStates.clear();guestProposed.clear();authorityConflictNotices.clear();peers=Set.of();baselineArmed=true;
+        prompt=null;lockerChoices.clear();lockerOffers.clear();pending.clear();deferredStorageStates.clear();guestProposed.clear();facilityWitnesses.clear();authorityConflictNotices.clear();peers=Set.of();baselineArmed=true;
     }
     @Override public void close(){if(closed)return;clearTransient();closed=true;}
     /** Flat, explicit wire factory; keeps the original event payload format and message types. */
     public static CoopMessages.Message message(CoopMessages.Type type,String session,long seq,long now,
             String action,String world,long revision,long base,String nonce,Snapshot snapshot,String reason){
+        return message(type,session,seq,now,action,world,revision,base,nonce,snapshot,reason,null);
+    }
+    private static CoopMessages.Message message(CoopMessages.Type type,String session,long seq,long now,
+            String action,String world,long revision,long base,String nonce,Snapshot snapshot,String reason,String proof){
         var fields=new LinkedHashMap<String,Object>();fields.put("colonyRecovery",action);fields.put("worldKey",world);
+        if(proof!=null)fields.put("legacyHullProof",proof.isEmpty()?"UNPROVEN":proof);
         fields.put("revision",revision);fields.put("baseRevision",base);fields.put("nonce",nonce);
         if("LEGACY".equals(action))fields.put("storageEmpty","true");
         fields.put("colony",snapshot.event().encode());fields.put("mgmt",snapshot.management()==null?"":snapshot.management().encode());fields.put("reason",reason);

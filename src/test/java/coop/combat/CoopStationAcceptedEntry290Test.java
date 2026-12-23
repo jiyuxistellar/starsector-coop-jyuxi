@@ -27,11 +27,11 @@ class CoopStationAcceptedEntry290Test {
         } catch (ReflectiveOperationException error) { throw new AssertionError(error); }
     }
     static Object optionData(Object option) {
-        try { return option.getClass().getMethod("new").invoke(option); }
+        try { return option.getClass().getMethod(coop.Rc8Fixture.name("new","Ò00000")).invoke(option); }
         catch (ReflectiveOperationException error) { throw new AssertionError(error); }
     }
     static void metadata(Object option, String field, Object value) {
-        try { option.getClass().getField(field).set(option, value); }
+        try { option.getClass().getField(coop.Rc8Fixture.field(field)).set(option, value); }
         catch (ReflectiveOperationException error) { throw new AssertionError(error); }
     }
     static class UI implements AutoCloseable {

@@ -1,0 +1,437 @@
+Askonia Star System	comm_relay	sindria_relay	-	sindrian_diktat
+Askonia Star System	nav_buoy	7f	-	sindrian_diktat
+Askonia Star System	sensor_array_makeshift	8b	-	sindrian_diktat
+Aztlan Star System	sensor_array	1cf	-	hegemony
+Aztlan Star System	comm_relay	aztlan_relay	-	hegemony
+Aztlan Star System	nav_buoy_makeshift	8777	1d5	hegemony
+Samarra Star System	comm_relay	samarra_relay	-	hegemony
+Samarra Star System	comm_relay	orthrus_relay	-	independent
+Samarra Star System	sensor_array	213	-	hegemony
+Corvus Star System	sensor_array_makeshift	194	-	hegemony
+Corvus Star System	comm_relay	corvus_relay	-	hegemony
+Corvus Star System	nav_buoy_makeshift	8be0	1a0	hegemony
+Valhalla Star System	nav_buoy_makeshift	100	-	hegemony
+Valhalla Star System	comm_relay	ragnar_relay	-	hegemony
+Valhalla Star System	sensor_array_makeshift	87ab	ff	hegemony
+Arcadia Star System	comm_relay_makeshift	syrinx_relay	-	hegemony
+Arcadia Star System	nav_buoy_makeshift	87ac	131	hegemony
+Magec Star System	nav_buoy	achaman_relay	-	tritachyon
+Magec Star System	comm_relay_makeshift	guayota_relay	-	independent
+Eos Exodus Star System	sensor_array_makeshift	bc	-	luddic_church
+Eos Exodus Star System	comm_relay	hesperus_relay	-	luddic_church
+Hybrasil Star System	comm_relay	elada_relay	-	tritachyon
+Hybrasil Star System	sensor_array_makeshift	2cf	-	tritachyon
+Hybrasil Star System	nav_buoy_makeshift	2d4	-	tritachyon
+Yma Star System	nav_buoy_makeshift	299	-	pirates
+Yma Star System	comm_relay	qaras_relay	-	pirates
+Yma Star System	sensor_array_makeshift	87ad	292	persean
+Tyle Star System	nav_buoy_makeshift	551	-	persean
+Tyle Star System	comm_relay	canaria_relay	-	persean
+Tyle Star System	sensor_array_makeshift	8a29	557	persean
+Naraka Star System	comm_relay	naraka_relay	-	hegemony
+Naraka Star System	nav_buoy_makeshift	8a2a	431	hegemony
+Canaan Star System	comm_relay_makeshift	gilead_relay	-	luddic_church
+Canaan Star System	sensor_array_makeshift	352	-	luddic_church
+Mayasura Star System	sensor_array_makeshift	49f	-	tritachyon
+Mayasura Star System	comm_relay	mayasura_relay	-	tritachyon
+Mayasura Star System	nav_buoy_makeshift	87c8	4a5	tritachyon
+Westernesse Star System	comm_relay	westernesse_relay	-	persean
+Westernesse Star System	nav_buoy_makeshift	50f	-	independent
+Zagan Star System	comm_relay	mazalot_relay	-	persean
+Zagan Star System	nav_buoy_makeshift	4d3	-	independent
+Thule Star System	sensor_array	465	-	persean
+Thule Star System	comm_relay	kazeron_relay	-	persean
+Thule Star System	nav_buoy_makeshift	8769	46f	persean
+Al Gebbar Star System	sensor_array_makeshift	37f	-	luddic_path
+Al Gebbar Star System	nav_buoy_makeshift	876b	380	luddic_path
+Kumari Kandam Star System	comm_relay_makeshift	3ea	-	luddic_path
+Kumari Kandam Star System	nav_buoy_makeshift	3eb	-	luddic_path
+Kumari Kandam Star System	sensor_array_makeshift	3ef	-	pirates
+Isirah Star System	sensor_array_makeshift	3b0	-	persean
+Isirah Star System	comm_relay_makeshift	3b1	-	persean
+Penelope's Star Star System	stable_location	245	-	neutral
+Penelope's Star Star System	stable_location	249	-	neutral
+Penelope's Star Star System	stable_location	24a	-	neutral
+Duzahk Star System	sensor_array_makeshift	311	-	pirates
+Duzahk Star System	stable_location	312	-	neutral
+Delta Al Bari Star System	sensor_array_makeshift	ab22	1a65	pirates
+Alpha Al Bari Star System	stable_location	1ad0	-	neutral
+Zirnitra Star System	nav_buoy	20dc	-	neutral
+Zirnitra Star System	comm_relay	20dd	-	neutral
+Elgard Star System	stable_location	1a88	-	neutral
+Epsilon Al Bari Star System	stable_location	1a3e	-	neutral
+Epsilon Al Bari Star System	stable_location	1a3f	-	neutral
+Epsilon Al Bari Star System	stable_location	1a40	-	neutral
+Dis Star System	sensor_array_makeshift	ab21	965	pirates
+Dis Star System	nav_buoy_makeshift	ab23	966	pirates
+New Biscay Star System	stable_location	9af	-	neutral
+New Biscay Star System	stable_location	9b0	-	neutral
+Beta Knossos Star System	stable_location	990	-	neutral
+Beta Knossos Star System	stable_location	991	-	neutral
+Beta Knossos Star System	stable_location	992	-	neutral
+Delta Knossos Star System	stable_location	958	-	neutral
+Delta Knossos Star System	stable_location	956	-	neutral
+Delta Knossos Star System	stable_location	957	-	neutral
+Epsilon Knossos Nebula	stable_location	938	-	neutral
+Epsilon Knossos Nebula	stable_location	939	-	neutral
+Epsilon Knossos Nebula	stable_location	93a	-	neutral
+Galatia Star System	comm_relay	ancyra_relay	-	hegemony
+Galatia Star System	stable_location	35	-	neutral
+Tia Star System	stable_location	336	-	neutral
+Tia Star System	stable_location	341	-	neutral
+Limbo Star System	stable_location	5b6	-	neutral
+Gamma Heimos Star System	stable_location	5d8	-	neutral
+Gamma Heimos Star System	stable_location	5d9	-	neutral
+Hul Star System	stable_location	5f5	-	neutral
+Hul Star System	stable_location	5f6	-	neutral
+Hul Star System	stable_location	5f7	-	neutral
+Lempo Star System	sensor_array	250e	-	neutral
+Freyja Star System	stable_location	65a	-	neutral
+Freyja Star System	stable_location	65b	-	neutral
+Freyja Star System	stable_location	65c	-	neutral
+Gamma Brazimua Star System	stable_location	63d	-	neutral
+Gamma Brazimua Star System	stable_location	63e	-	neutral
+Gamma Brazimua Star System	stable_location	63f	-	neutral
+Delta Kosambi Star System	stable_location	68e	-	neutral
+Delta Kosambi Star System	stable_location	68f	-	neutral
+Delta Kosambi Star System	stable_location	690	-	neutral
+Meros Star System	stable_location	741	-	neutral
+Meros Star System	stable_location	740	-	neutral
+Meros Star System	stable_location	742	-	neutral
+Beta Kosambi Star System	stable_location	709	-	neutral
+Beta Kosambi Star System	stable_location	70a	-	neutral
+Xezbeth Star System	stable_location	6d0	-	neutral
+Xezbeth Star System	stable_location	6d1	-	neutral
+Delta Glith Star System	stable_location	74f	-	neutral
+Delta Glith Star System	stable_location	750	-	neutral
+Delta Glith Star System	stable_location	751	-	neutral
+Alpha Glith Star System	stable_location	782	-	neutral
+Alpha Glith Star System	stable_location	783	-	neutral
+Vasuki Star System	stable_location	76a	-	neutral
+Vasuki Star System	stable_location	76b	-	neutral
+Vasuki Star System	stable_location	76c	-	neutral
+Gamma Glith Star System	stable_location	758	-	neutral
+Zeta Dargor Star System	stable_location	7a5	-	neutral
+Basan Star System	sensor_array	201b	-	neutral
+Gamma Dargor Star System	stable_location	809	-	neutral
+Sar Star System	stable_location	7f7	-	neutral
+Ferragut Star System	stable_location	7e2	-	neutral
+Ferragut Star System	stable_location	7e3	-	neutral
+Ferragut Star System	stable_location	7e4	-	neutral
+Sunda Star System	stable_location	88d	-	neutral
+Sunda Star System	stable_location	88e	-	neutral
+Sunda Star System	stable_location	88f	-	neutral
+Surasa Star System	stable_location	8ef	-	neutral
+Surasa Star System	stable_location	8f0	-	neutral
+Beta Akron Star System	stable_location	8e7	-	neutral
+Beta Akron Star System	stable_location	8e8	-	neutral
+Laphirial Star System	stable_location	8d6	-	neutral
+Laphirial Star System	sensor_array	2190	-	neutral
+Ausir Star System	stable_location	8b9	-	neutral
+Epsilon Akron Star System	stable_location	8a3	-	neutral
+Epsilon Akron Star System	stable_location	8a4	-	neutral
+Thalos Star System	stable_location	a2d	-	neutral
+Karanan Star System	stable_location	ae4	-	neutral
+Hero Star System	stable_location	ab0	-	neutral
+Hero Star System	stable_location	ab1	-	neutral
+Gamma Pantheon Star System	stable_location	a80	-	neutral
+Gamma Pantheon Star System	stable_location	a81	-	neutral
+Gamma Pantheon Star System	stable_location	a82	-	neutral
+Delta Pantheon Star System	stable_location	a53	-	neutral
+Delta Pantheon Star System	stable_location	a54	-	neutral
+Delta Pantheon Star System	stable_location	a55	-	neutral
+Delta Vuzgrimeti Star System	stable_location	afe	-	neutral
+Hadreel Star System	stable_location	b2c	-	neutral
+Lilith Star System	stable_location	b21	-	neutral
+Valac Star System	stable_location	b5b	-	neutral
+Valac Star System	sensor_array	24d6	-	neutral
+Valac Star System	nav_buoy	24d7	-	neutral
+Svarga Star System	stable_location	bc8	-	neutral
+Svarga Star System	sensor_array	249c	-	neutral
+Frey Star System	stable_location	baf	-	neutral
+Frey Star System	stable_location	bb0	-	neutral
+Frey Star System	stable_location	bb1	-	neutral
+Tiamat Star System	stable_location	b8c	-	neutral
+Tiamat Star System	stable_location	b8d	-	neutral
+Tiamat Star System	nav_buoy	24c2	-	neutral
+Naamaraq Star System	stable_location	bd5	-	neutral
+Naamaraq Star System	stable_location	bd6	-	neutral
+Naamaraq Star System	stable_location	bd7	-	neutral
+Alpha Marathon Star System	stable_location	c50	-	neutral
+Alpha Marathon Star System	stable_location	c51	-	neutral
+Alpha Marathon Star System	stable_location	c52	-	neutral
+Beta Marathon Star System	stable_location	c23	-	neutral
+Gamma Marathon Star System	stable_location	c0e	-	neutral
+Gamma Marathon Star System	stable_location	c0f	-	neutral
+Delta Marathon Star System	stable_location	bf1	-	neutral
+Delta Marathon Star System	stable_location	bf2	-	neutral
+Delta Marathon Star System	stable_location	bf3	-	neutral
+Gamma Terror Star System	stable_location	c69	-	neutral
+Gamma Terror Star System	stable_location	c6a	-	neutral
+Gamma Terror Star System	stable_location	c6b	-	neutral
+Labraxas Star System	stable_location	c9f	-	neutral
+World Mill Star System	stable_location	c85	-	neutral
+World Mill Star System	stable_location	c86	-	neutral
+Yamaros' Work Star System	stable_location	ca6	-	neutral
+Yamaros' Work Star System	stable_location	ca7	-	neutral
+Alpha Brahe Star System	stable_location	d4d	-	neutral
+Alpha Brahe Star System	stable_location	d4e	-	neutral
+Aaru Star System	stable_location	cd0	-	neutral
+Hantu Raya Star System	sensor_array	220b	-	neutral
+Alpha Ucharos Star System	stable_location	dee	-	neutral
+Alpha Ucharos Star System	stable_location	def	-	neutral
+Alpha Ucharos Star System	stable_location	df0	-	neutral
+Beta Ucharos Star System	stable_location	dcb	-	neutral
+Tharos Star System	stable_location	dc0	-	neutral
+Kiten Star System	stable_location	e11	-	neutral
+Abaddon Star System	stable_location	e27	-	neutral
+Abaddon Star System	stable_location	e28	-	neutral
+Alpha Madron Star System	stable_location	e66	-	neutral
+Alpha Madron Star System	stable_location	e67	-	neutral
+Beta Madron Star System	stable_location	e4e	-	neutral
+Beta Madron Star System	stable_location	e4f	-	neutral
+Beta Madron Star System	stable_location	e50	-	neutral
+Gamma Madron Star System	stable_location	e46	-	neutral
+Elsbeth Star System	stable_location	e87	-	neutral
+Both Star System	stable_location	ed4	-	neutral
+Both Star System	stable_location	ed5	-	neutral
+Both Star System	stable_location	ed6	-	neutral
+Chird Bogotanma Star System	stable_location	eb5	-	neutral
+Chird Bogotanma Star System	stable_location	eb6	-	neutral
+Chird Bogotanma Star System	stable_location	eb7	-	neutral
+Venera Star System	stable_location	f0c	-	neutral
+Vassago Star System	stable_location	f3f	-	neutral
+Vassago Star System	stable_location	f40	-	neutral
+Vassago Star System	nav_buoy	213c	-	neutral
+Dantalion Star System	stable_location	f18	-	neutral
+Dantalion Star System	stable_location	f19	-	neutral
+Dantalion Star System	stable_location	f1a	-	neutral
+Beta Bhel Star System	stable_location	f5d	-	neutral
+Urid Star System	stable_location	f74	-	neutral
+Urid Star System	stable_location	f75	-	neutral
+Zeta Mu Star System	stable_location	f81	-	neutral
+Zeta Mu Star System	stable_location	f82	-	neutral
+Mel Texat Star System	stable_location	ff6	-	neutral
+Maderakka Star System	stable_location	fe8	-	neutral
+Maderakka Star System	stable_location	fe9	-	neutral
+Maderakka Star System	nav_buoy	2434	-	neutral
+Gamma Mu Star System	stable_location	fd1	-	neutral
+Gamma Mu Star System	stable_location	fd2	-	neutral
+Delta Mu Star System	stable_location	fb6	-	neutral
+Delta Mu Star System	stable_location	fb7	-	neutral
+Delta Mu Star System	stable_location	fb8	-	neutral
+Epsilon Mu Star System	stable_location	f9b	-	neutral
+Epsilon Mu Star System	stable_location	f9c	-	neutral
+Breya Star System	stable_location	1017	-	neutral
+Breya Star System	stable_location	1018	-	neutral
+Shethe Mah Star System	stable_location	1087	-	neutral
+Gamma O Toka Star System	stable_location	1042	-	neutral
+Gamma O Toka Star System	stable_location	1043	-	neutral
+Gamma O Toka Star System	stable_location	1044	-	neutral
+Erebus Star System	stable_location	102e	-	neutral
+Erebus Star System	nav_buoy	223a	-	neutral
+Epsilon Abandon Star System	stable_location	109f	-	neutral
+Epsilon Abandon Star System	stable_location	10a0	-	neutral
+Epsilon Abandon Star System	stable_location	10a1	-	neutral
+Eisheth Star System	nav_buoy	23e4	-	neutral
+Eisheth Star System	sensor_array	23e5	-	neutral
+Eisheth Star System	comm_relay	23e6	-	neutral
+Gamma Abandon Star System	stable_location	10d6	-	neutral
+Gamma Abandon Star System	stable_location	10d7	-	neutral
+Gamma Abandon Star System	stable_location	10d8	-	neutral
+Delta Abandon Star System	stable_location	10be	-	neutral
+Delta Abandon Star System	stable_location	10bf	-	neutral
+Epsilon Xophiel Star System	stable_location	1133	-	neutral
+Epsilon Xophiel Star System	stable_location	1134	-	neutral
+Epsilon Xophiel Star System	stable_location	1135	-	neutral
+Tered Kathon Star System	stable_location	1170	-	neutral
+Tered Kathon Star System	stable_location	1171	-	neutral
+Gamma Xophiel Star System	stable_location	115b	-	neutral
+Gamma Xophiel Star System	stable_location	115c	-	neutral
+Delta Xophiel Star System	stable_location	1149	-	neutral
+Gadfium Star System	sensor_array	20b9	-	neutral
+Beta Kigameng Star System	stable_location	1248	-	neutral
+Beta Kigameng Star System	stable_location	1249	-	neutral
+Beta Kigameng Star System	stable_location	124a	-	neutral
+Gamma Kigameng Star System	stable_location	1230	-	neutral
+Gamma Prisma Star System	stable_location	1280	-	neutral
+Gamma Prisma Star System	stable_location	1281	-	neutral
+Gamma Prisma Star System	stable_location	1282	-	neutral
+Marax Star System	stable_location	12d7	-	neutral
+Marax Star System	stable_location	12d8	-	neutral
+Marax Star System	stable_location	12d9	-	neutral
+Beta Prisma Star System	stable_location	12a4	-	neutral
+Beta Prisma Star System	stable_location	12a5	-	neutral
+Beta Prisma Star System	stable_location	12a6	-	neutral
+Mangindusa Star System	stable_location	12f0	-	neutral
+Alpha Elnor Star System	stable_location	133e	-	neutral
+Alpha Elnor Star System	stable_location	133f	-	neutral
+Suroclarile Star System	stable_location	1329	-	neutral
+Suroclarile Star System	stable_location	132a	-	neutral
+Suroclarile Star System	stable_location	132b	-	neutral
+Jigoku Star System	stable_location	1308	-	neutral
+Delta Mojave Star System	stable_location	1372	-	neutral
+Delta Mojave Star System	stable_location	1373	-	neutral
+Daphon Star System	comm_relay	246d	-	neutral
+Gamma Mojave Star System	stable_location	1386	-	neutral
+Togar Star System	stable_location	1416	-	neutral
+Diyu Star System	stable_location	14b7	-	neutral
+Diyu Star System	nav_buoy	22a1	-	neutral
+Diyu Star System	comm_relay	22a2	-	neutral
+Wotan Star System	stable_location	1480	-	neutral
+Wotan Star System	comm_relay	22b9	-	neutral
+Gamma Samarat Star System	stable_location	1456	-	neutral
+Gamma Samarat Star System	stable_location	1457	-	neutral
+Delta Samarat Star System	stable_location	143a	-	neutral
+Delta Samarat Star System	stable_location	143b	-	neutral
+Epsilon New Pendera Star System	stable_location	14bf	-	neutral
+Epsilon New Pendera Star System	stable_location	14c0	-	neutral
+Alpha New Pendera Star System	stable_location	1521	-	neutral
+Alpha New Pendera Star System	stable_location	1522	-	neutral
+Alpha New Pendera Star System	stable_location	1523	-	neutral
+Zhu Que Star System	stable_location	14fb	-	neutral
+Gamma New Pendera Star System	stable_location	14ed	-	neutral
+Gamma New Pendera Star System	stable_location	14ee	-	neutral
+Her Star System	stable_location	14cb	-	neutral
+Her Star System	stable_location	14cc	-	neutral
+Her Star System	stable_location	14cd	-	neutral
+Gamma Deina Star System	stable_location	153f	-	neutral
+Revachol Star System	stable_location	1570	-	neutral
+Weaver Star System	stable_location	1583	-	neutral
+Weaver Star System	stable_location	1584	-	neutral
+Weaver Star System	stable_location	1585	-	neutral
+Jahim Star System	sensor_array	2170	-	neutral
+Jahim Star System	comm_relay	2171	-	neutral
+Jahim Star System	nav_buoy	2172	-	neutral
+Beta Zuan Star System	stable_location	15a2	-	neutral
+Beta Zuan Star System	stable_location	15a3	-	neutral
+Beta Zuan Star System	stable_location	15a4	-	neutral
+Mnemosyne Star System	stable_location	15e2	-	neutral
+Alpha Ib Nwork Star System	stable_location	1630	-	neutral
+Alpha Ib Nwork Star System	stable_location	1631	-	neutral
+Beta Ib Nwork Star System	stable_location	1612	-	neutral
+Beta Ib Nwork Star System	stable_location	1613	-	neutral
+Gamma Ib Nwork Star System	stable_location	1608	-	neutral
+Delta Kestral Star System	stable_location	164f	-	neutral
+Alpha Kestral Star System	stable_location	169d	-	neutral
+Alpha Kestral Star System	stable_location	169e	-	neutral
+Alpha Kestral Star System	stable_location	169f	-	neutral
+Surganna Star System	stable_location	1658	-	neutral
+Gamma Zabala Star System	stable_location	16aa	-	neutral
+Gamma Zabala Star System	stable_location	16ab	-	neutral
+Alpha Zabala Star System	stable_location	16fb	-	neutral
+Alpha Zabala Star System	stable_location	16fc	-	neutral
+Alpha Zabala Star System	stable_location	16fd	-	neutral
+Zeta Kydoimos Star System	stable_location	171e	-	neutral
+Zeta Kydoimos Star System	stable_location	171f	-	neutral
+New Marmara Star System	nav_buoy	2301	-	neutral
+Idimmeron Star System	stable_location	178e	-	neutral
+Idimmeron Star System	stable_location	178f	-	neutral
+Delta Kydoimos Star System	stable_location	1748	-	neutral
+Epsilon Kydoimos Star System	stable_location	1738	-	neutral
+Epsilon Kydoimos Star System	stable_location	1739	-	neutral
+Epsilon Kydoimos Star System	stable_location	173a	-	neutral
+Delta Mance Star System	stable_location	17ca	-	neutral
+Delta Mance Star System	stable_location	17cb	-	neutral
+Morganna Star System	stable_location	182a	-	neutral
+Morganna Star System	stable_location	182b	-	neutral
+Morganna Star System	sensor_array	2371	-	neutral
+The Incineration Star System	sensor_array	2390	-	neutral
+The Incineration Star System	nav_buoy	2391	-	neutral
+The Incineration Star System	comm_relay	2392	-	neutral
+Rephanaraq Star System	stable_location	17e5	-	neutral
+Rephanaraq Star System	stable_location	17e6	-	neutral
+Baraq Star System	stable_location	1853	-	neutral
+Baraq Star System	stable_location	1854	-	neutral
+Hassa Star System	stable_location	1896	-	neutral
+Zendar Star System	stable_location	1867	-	neutral
+Delta Bellerophon Star System	stable_location	18ac	-	neutral
+Delta Bellerophon Star System	stable_location	18ad	-	neutral
+Delta Bellerophon Star System	stable_location	18ae	-	neutral
+Eros Star System	stable_location	1915	-	neutral
+Eros Star System	stable_location	1916	-	neutral
+Atahsaya Star System	stable_location	18d8	-	neutral
+Atahsaya Star System	nav_buoy	2420	-	neutral
+Atahsaya Star System	comm_relay	2421	-	neutral
+Zenerre Star System	stable_location	191d	-	neutral
+Zenerre Star System	stable_location	191e	-	neutral
+Zenerre Star System	stable_location	191f	-	neutral
+Alpha Roharos Star System	stable_location	1974	-	neutral
+Beta Roharos Star System	stable_location	195b	-	neutral
+Beta Roharos Star System	stable_location	195c	-	neutral
+Delta Meropia Star System	stable_location	1995	-	neutral
+Delta Meropia Star System	stable_location	1996	-	neutral
+Blue Crow Star System	stable_location	1a1f	-	neutral
+Blue Crow Star System	sensor_array	2476	-	neutral
+Gamma Meropia Star System	stable_location	19ad	-	neutral
+Shistriel Star System	stable_location	1af8	-	neutral
+Shistriel Star System	stable_location	1af9	-	neutral
+Shistriel Star System	stable_location	1afa	-	neutral
+Alpha Zumuzi Star System	stable_location	1b53	-	neutral
+Al Nar Star System	stable_location	1b40	-	neutral
+Delta Char Star System	stable_location	1b5e	-	neutral
+Stribog Star System	stable_location	1bb5	-	neutral
+New Labrador Star System	stable_location	1ba5	-	neutral
+New Labrador Star System	stable_location	1ba6	-	neutral
+Gamma Char Star System	stable_location	1b77	-	neutral
+Gamma Char Star System	stable_location	1b78	-	neutral
+Gamma Char Star System	stable_location	1b79	-	neutral
+Alpha Barax Star System	stable_location	1bd7	-	neutral
+Oberon Star System	stable_location	1be2	-	neutral
+Kupe Star System	stable_location	1c51	-	neutral
+Beta Mbombo Star System	stable_location	1c25	-	neutral
+Delta Mbombo Star System	stable_location	1be9	-	neutral
+Delta Mbombo Star System	stable_location	1bea	-	neutral
+Delta Mbombo Star System	stable_location	1beb	-	neutral
+Delta Ferror Star System	stable_location	1c70	-	neutral
+Delta Ferror Star System	stable_location	1c71	-	neutral
+Enki Star System	sensor_array	247d	-	neutral
+Beta Ferror Star System	stable_location	1c93	-	neutral
+Beta Ferror Star System	stable_location	1c94	-	neutral
+Gamma Ferror Star System	stable_location	1c78	-	neutral
+Zenobia Star System	nav_buoy	2293	-	neutral
+Zenobia Star System	sensor_array	2294	-	neutral
+Zenobia Star System	comm_relay	2295	-	neutral
+Alpha Morvah Star System	stable_location	1d81	-	neutral
+Alpha Morvah Star System	stable_location	1d82	-	neutral
+Alpha Morvah Star System	stable_location	1d83	-	neutral
+Beta Morvah Nebula	stable_location	1d61	-	neutral
+Beta Morvah Nebula	stable_location	1d62	-	neutral
+Gamma Morvah Star System	stable_location	1cf7	-	neutral
+Gamma Morvah Star System	stable_location	1cf8	-	neutral
+Gamma Morvah Star System	stable_location	1cf9	-	neutral
+Qilin Star System	stable_location	1def	-	neutral
+Beta Spira Star System	stable_location	1de7	-	neutral
+Beta Spira Star System	stable_location	1de8	-	neutral
+Gamma Spira Star System	stable_location	1ddf	-	neutral
+Maan-Emo Star System	stable_location	1daa	-	neutral
+Maan-Emo Star System	stable_location	1dab	-	neutral
+Delta Chu Star System	stable_location	1e2b	-	neutral
+Delta Chu Star System	stable_location	1e2c	-	neutral
+Delta Chu Star System	stable_location	1e2d	-	neutral
+Kardashev Star System	stable_location	1e64	-	neutral
+Kardashev Star System	stable_location	1e65	-	neutral
+Kardashev Star System	stable_location	1e66	-	neutral
+Gamma Chu Star System	stable_location	1e49	-	neutral
+Gamma Chu Star System	stable_location	1e4a	-	neutral
+Gamma Chu Star System	stable_location	1e4b	-	neutral
+Gamma Chu Star System	sensor_array	8e89	-	neutral
+Epsilon Rotanna Star System	stable_location	1e7c	-	neutral
+Epsilon Rotanna Star System	stable_location	1e7d	-	neutral
+Epsilon Rotanna Star System	stable_location	1e7e	-	neutral
+Binsutu Star System	stable_location	1ef9	-	neutral
+Beta Rotanna Star System	stable_location	1ed8	-	neutral
+Beta Rotanna Star System	stable_location	1ed9	-	neutral
+Cadejo Star System	stable_location	1ec8	-	neutral
+Arkoman Star System	stable_location	1ea8	-	neutral
+Arkoman Star System	stable_location	1ea9	-	neutral
+Arkoman Star System	stable_location	1eaa	-	neutral
+Delta Huma Star System	stable_location	1f18	-	neutral
+Delta Huma Star System	stable_location	1f19	-	neutral
+Delta Huma Star System	stable_location	1f1a	-	neutral
+Gaap Star System	stable_location	1f6c	-	neutral
+Sawal Star System	stable_location	1f58	-	neutral
+Sawal Star System	stable_location	1f59	-	neutral
+Gamma Huma Star System	stable_location	1f34	-	neutral
+Gamma Huma Star System	stable_location	1f35	-	neutral
+Gamma Huma Star System	stable_location	1f33	-	neutral

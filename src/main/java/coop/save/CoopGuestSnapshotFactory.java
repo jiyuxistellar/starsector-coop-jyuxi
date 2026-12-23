@@ -38,6 +38,7 @@ public final class CoopGuestSnapshotFactory {
     public static CoopGuestSnapshot capture(SectorAPI sector, String sessionId, String playerId,
                                             String playerName, String campaignId, String seedString,
                                             long nowMillis) {
+        coop.career.CareerAssetCheckpoint.requireStable();
         if (sector == null) {
             return null;
         }
@@ -68,6 +69,12 @@ public final class CoopGuestSnapshotFactory {
         snapshot.setCargo(captureCargo(cargo));
         snapshot.setShips(captureShips(fleet));
         snapshot.setOfficers(captureOfficers(fleet));
+        snapshot.setFleetImage(CoopGuestFleetImage.tryCapture(sector, fleet, snapshot));
+        if (snapshot.getFleetImage().isEmpty() && !CoopDebrisCargo.localHold(sector.getPersistentData())) CoopGuestWalletImage.capture(sector,cargo,snapshot);
+        try {
+            String proof=coop.career.CareerAssetCheckpoint.artifactProof(sector,playerId);
+            if (proof.length()<=CoopGuestSnapshot.MAX_ARTIFACT_PROOF_CHARS) snapshot.setArtifactProof(proof);
+        } catch (RuntimeException | LinkageError unavailable) { /* Leave the other recovery data available. */ }
         return snapshot;
     }
 

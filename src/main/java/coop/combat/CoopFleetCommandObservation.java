@@ -57,7 +57,7 @@ final class CoopFleetCommandObservation {
         return new CoopFleetCommandObservation(hostId, player, members, duplicateTarget ? null : target);
     }
 
-    private static String targetId(ShipAPI ship, String remoteId, String hostId) {
+    static String targetId(ShipAPI ship, String remoteId, String hostId) {
         if (remoteId != null && !remoteId.isBlank()) return remoteId;
         String memberId;
         try { memberId = ship.getFleetMemberId(); }

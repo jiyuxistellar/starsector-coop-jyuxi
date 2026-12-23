@@ -3,6 +3,7 @@ package coop.campaign;
 import com.fs.starfarer.api.campaign.SectorAPI;
 import com.fs.starfarer.api.impl.campaign.missions.hub.HubMission;
 import com.fs.starfarer.api.impl.campaign.missions.hub.HubMissionBarEventWrapper;
+import coop.career.CoopRegionalBountyIntel;
 import coop.util.CoopLog;
 import java.util.List;
 import java.util.Objects;
@@ -18,6 +19,7 @@ final class CoopBarMissionSession {
     private Consumer<HubMission> acceptedObserver = mission -> {};
     private long lastPoolPollMillis;
     private long nextHostBountySync;
+    private long lastHostBountySequence = Long.MIN_VALUE;
 
     CoopBarMissionSession() { rebuildPool = injector::apply; }
 
@@ -76,5 +78,19 @@ final class CoopBarMissionSession {
     }
 
     void rearmBountyPoll() { nextHostBountySync = 0; }
-    void clearHostBounties(SectorAPI sector) { rearmBountyPoll(); CoopHostBountySync.clear(sector); }
+
+    void applyBountySnapshot(SectorAPI sector, long sequence, String descriptions, String regional) {
+        if (sequence <= lastHostBountySequence || sector == null || sector.getIntelManager() == null) return;
+        var individual = CoopHostBountySync.decode(descriptions);
+        if (!regional.isEmpty()) CoopRegionalBountyIntel.reconcile(sector, regional);
+        CoopHostBountySync.reconcile(sector, individual);
+        lastHostBountySequence = sequence;
+    }
+
+    void clearHostBounties(SectorAPI sector) {
+        rearmBountyPoll();
+        lastHostBountySequence = Long.MIN_VALUE;
+        CoopHostBountySync.clear(sector);
+        CoopRegionalBountyIntel.clear(sector);
+    }
 }

@@ -70,7 +70,7 @@ final class NexDetachedMobileOffer {
             request = new Request(actor, live, UUID.randomUUID().toString());
             requests.put(player, request);
         }
-        return new CareerBoard.Card(prefix + "request", 11, "异响 · 查询移动舰队赏金", "向同一市场的原生联系人查询委托",
+        return new CareerBoard.Card(prefix + "request", 11, "异响 · 查询余晖赏金", "向同一市场的原生联系人查询委托",
                 player, live.port().getId(), "可查询", request.revision(), List.of(new CareerBoard.Choice(REQUEST, "查询原生赏金")));
     }
 
@@ -113,7 +113,7 @@ final class NexDetachedMobileOffer {
                 && orphan.getHub() == hub && failed.stream().noneMatch(item -> item == orphan)) failed.add(orphan);
         abort(hub, failed);
         sector.getPersistentData().remove(SAVED);
-        return "异响当前没有可接取的原生移动赏金";
+        return "异响当前没有可接取的原生赏金";
     }
 
     Prepared current(String player, CampaignFleetAPI actor) {

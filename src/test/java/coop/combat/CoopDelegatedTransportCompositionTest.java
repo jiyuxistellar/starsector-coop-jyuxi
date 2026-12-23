@@ -110,7 +110,7 @@ class CoopDelegatedTransportCompositionTest {
         }
     }
 
-    @Test void disconnectedSupportCannotBecomeARecipientOrCauseBroadcastFallback() {
+    @Test void acceptedSupportDisconnectCancelsTheUnconfiguredSharedSceneWithoutBroadcasting() {
         try (var fixture = new Fixture()) {
             String battle = fixture.invite();
             fixture.decision(battle, "support", true);
@@ -118,9 +118,14 @@ class CoopDelegatedTransportCompositionTest {
             fixture.transport.directed.clear();
             fixture.decision(battle, "decliner", false);
             assertNull(fixture.authorized);
-            assertEquals(1, fixture.solo);
+            assertEquals(0, fixture.solo);
             assertTrue(fixture.transport.directed.stream().noneMatch(d -> d.recipient().equals("support")));
             assertTrue(fixture.transport.roleRouted.isEmpty());
+            var notice = fixture.transport.directed.stream().filter(d -> "authority".equals(d.recipient())).findFirst().orElseThrow();
+            var fault = CoopMessages.payload(notice.message());
+            assertEquals("FAULT",fault.requiredString("action"));
+            assertEquals(battle,fault.requiredString("battle"));
+            assertTrue(fault.requiredString("reason").contains("accepted participant disconnected"));
         }
     }
 

@@ -5,7 +5,9 @@ import com.fs.starfarer.api.campaign.*;
 import com.fs.starfarer.api.campaign.econ.*;
 import com.fs.starfarer.api.campaign.listeners.ListenerManagerAPI;
 import com.fs.starfarer.api.campaign.rules.MemoryAPI;
+import com.fs.starfarer.api.characters.MarketConditionSpecAPI;
 import com.fs.starfarer.api.impl.campaign.econ.impl.ConstructionQueue;
+import com.fs.starfarer.api.impl.campaign.population.PopulationComposition;
 import com.fs.starfarer.api.util.MutableValue;
 import com.fs.starfarer.api.loading.IndustrySpecAPI;
 import coop.net.*;
@@ -49,11 +51,12 @@ final class ColonyRecoveryFixtures298 {
     static final class Market {
         final String id,planetId;final MarketAPI api;final PlanetAPI planet;
         final ConstructionQueue queue=new ConstructionQueue();
+        final PopulationComposition population=new PopulationComposition();
         final Map<String,Object> memoryData=new LinkedHashMap<>();final MemoryAPI memory=ApiProxies.memory(memoryData);
         final Map<String,Industry> industries=new LinkedHashMap<>();
         final Map<String,IndustryData> industryData=new LinkedHashMap<>();
         final Set<String> conditions=new LinkedHashSet<>(),surveyed=new LinkedHashSet<>();
-        boolean conditionOnly=true,owned,inEconomy,freePort,immigrationClosed,immigrationIncentives,useStockpiles;int size=1,industryAdds,failSizeWrites;
+        boolean conditionOnly=true,owned,inEconomy,freePort,immigrationClosed,immigrationIncentives,useStockpiles,discoverable;int size=1,industryAdds,failSizeWrites;
         String name,faction="neutral";StarSystemAPI location;MarketAPI.SurveyLevel survey=MarketAPI.SurveyLevel.NONE;
         Market(String planetId,String id){
             this.id=id;this.planetId=planetId;name=planetId;
@@ -61,6 +64,7 @@ final class ColonyRecoveryFixtures298 {
             planet=api(PlanetAPI.class,(m,a)->switch(m){
                 case "getId"->planetId;case "getName"->name;case "getMarket"->market[0];
                 case "getStarSystem","getContainingLocation"->location;
+                case "isDiscoverable"->discoverable;
                 case "getMemoryWithoutUpdate","getMemory"->memory;
                 case "setName"->{name=(String)a[0];yield null;}
                 case "setFaction"->{faction=(String)a[0];yield null;}
@@ -85,11 +89,26 @@ final class ColonyRecoveryFixtures298 {
                 case "getIndustry"->industries.get(a[0]);case "hasIndustry"->industries.containsKey(a[0]);
                 case "addIndustry"->{addIndustry((String)a[0]);yield null;}
                 case "removeIndustry"->{industries.remove(a[0]);industryData.remove(a[0]);yield null;}
-                case "getConditions"->conditions.stream().map(id2->api(MarketConditionAPI.class,(n,b)->switch(n){case "getId"->id2;case "isSurveyed"->surveyed.contains(id2);case "setSurveyed"->{if((boolean)b[0])surveyed.add(id2);else surveyed.remove(id2);yield null;}default->null;})).toList();
+                case "getPopulation"->population;
+                case "getConditions"->conditions.stream().map(this::condition).toList();
                 case "hasCondition"->conditions.contains(a[0]);case "addCondition"->{conditions.add((String)a[0]);yield a[0];}
-                case "removeCondition"->{conditions.remove(a[0]);yield null;}
+                case "removeCondition","removeSpecificCondition"->{conditions.remove(a[0]);surveyed.remove(a[0]);yield null;}
                 case "getSubmarketsCopy","getPeopleCopy"->new ArrayList<>();
                 case "getCommDirectory"->api(CommDirectoryAPI.class,(n,b)->null);
+                default->null;
+            });
+        }
+        private MarketConditionAPI condition(String id) {
+            var spec=api(MarketConditionSpecAPI.class,(method,args)->switch(method){
+                case "getId"->id;
+                case "isDecivRemove"->id.startsWith("population_");
+                default->null;
+            });
+            return api(MarketConditionAPI.class,(method,args)->switch(method){
+                case "getId","getIdForPluginModifications"->id;
+                case "getSpec"->spec;
+                case "isSurveyed"->surveyed.contains(id);
+                case "setSurveyed"->{if((boolean)args[0])surveyed.add(id);else surveyed.remove(id);yield null;}
                 default->null;
             });
         }
@@ -100,12 +119,18 @@ final class ColonyRecoveryFixtures298 {
         }
     }
     static final class IndustryData {
-        final String id;final Industry api;boolean building,upgrading,improved;String core;SpecialItemData special;int starts,finishes;
+        final String id;final Industry api;boolean building,upgrading,improved;String core,upgradeTarget;SpecialItemData special;int starts,finishes;
+        float disruptedDays;
         IndustryData(String id){
-            this.id=id;var spec=api(IndustrySpecAPI.class,(m,a)->m.equals("getId")?id:null);
+            this.id=id;var spec=api(IndustrySpecAPI.class,(m,a)->switch(m){case "getId"->id;case "getUpgrade"->upgradeTarget;default->null;});
             api=api(Industry.class,(m,a)->switch(m){
                 case "getId"->id;case "getSpec"->spec;case "isBuilding"->building;case "isUpgrading"->upgrading;
+                case "canUpgrade"->upgradeTarget!=null;
                 case "startBuilding"->{starts++;building=true;upgrading=false;yield null;}
+                case "startUpgrading"->{starts++;upgrading=true;building=false;yield null;}
+                case "cancelUpgrade"->{upgrading=false;yield null;}
+                case "getDisruptedDays"->disruptedDays;
+                case "setDisrupted"->{disruptedDays=(float)a[0];yield null;}
                 case "finishBuildingOrUpgrading"->{finishes++;building=false;upgrading=false;yield null;}
                 case "getAICoreId"->core;case "setAICoreId"->{core=(String)a[0];yield null;}
                 case "isImproved"->improved;case "setImproved"->{improved=(boolean)a[0];yield null;}
@@ -121,11 +146,12 @@ final class ColonyRecoveryFixtures298 {
         final List<String> debitCalls=new ArrayList<>(),text=new ArrayList<>();
         final List<Menu> menus=new ArrayList<>();final SectorAPI sector;final StarSystemAPI system;
         final Map<String,Float> stock=new LinkedHashMap<>(Map.of("supplies",100f,"crew",2000f));
+        final Map<String,Market> indexedMarkets=new LinkedHashMap<>();
         InteractionDialogAPI current;
         World(){this(new LinkedHashMap<>());}
         World(Map<String,Object> saved){
             this.saved=saved;
-            system=api(StarSystemAPI.class,(m,a)->switch(m){case "getId"->"Dagon";case "getName"->"Dagon";case "getPlanets"->planets.values().stream().map(x->x.planet).toList();case "getAllEntities"->new ArrayList<SectorEntityToken>(planets.values().stream().map(x->x.planet).toList());default->null;});
+            system=api(StarSystemAPI.class,(m,a)->switch(m){case "getId"->"Dagon";case "getName"->"Dagon";case "getPlanets"->planets.values().stream().map(x->x.planet).toList();case "getAllEntities"->new ArrayList<SectorEntityToken>(planets.values().stream().map(x->x.planet).toList());case "getTerrainCopy"->List.of();default->null;});
             var cargo=api(CargoAPI.class,(m,a)->switch(m){
                 case "getCredits"->credits;case "getStacksCopy"->new ArrayList<>();
                 case "removeCommodity"->{debitCalls.add(a[0]+":"+a[1]);stock.merge((String)a[0],-((Number)a[1]).floatValue(),Float::sum);yield null;}
@@ -135,7 +161,8 @@ final class ColonyRecoveryFixtures298 {
             var fleetData=api(FleetDataAPI.class,(m,a)->m.equals("getSnapshot")?new ArrayList<>():m.equals("getMembersListCopy")?List.of():null);
             var fleet=api(CampaignFleetAPI.class,(m,a)->switch(m){case "getId"->"player";case "getCargo"->cargo;case "getFleetData"->fleetData;case "getContainingLocation"->system;default->null;});
             var economy=api(EconomyAPI.class,(m,a)->switch(m){
-                case "getMarket"->planets.values().stream().filter(x->x.inEconomy&&x.id.equals(a[0])).map(x->x.api).findFirst().orElse(null);
+                case "getMarket"->indexedMarkets.containsKey(a[0])?indexedMarkets.get(a[0]).api
+                        :planets.values().stream().filter(x->x.inEconomy&&x.id.equals(a[0])).map(x->x.api).findFirst().orElse(null);
                 case "getMarketsCopy"->planets.values().stream().filter(x->x.inEconomy).map(x->x.api).toList();
                 case "addMarket"->{planets.values().stream().filter(x->x.api==a[0]).forEach(x->x.inEconomy=true);yield null;}
                 case "removeMarket"->{planets.values().stream().filter(x->x.api==a[0]).forEach(x->x.inEconomy=false);yield null;}
@@ -146,11 +173,20 @@ final class ColonyRecoveryFixtures298 {
                 case "showInteractionDialog"->{if(!(a[0] instanceof InteractionDialogPlugin plugin))yield false;var menu=new Menu(this,plugin);menus.add(menu);current=menu.dialog;plugin.init(current);yield true;}
                 default->null;
             });
-            ListenerManagerAPI lm=ApiProxies.listenerManager(listeners);
+            ListenerManagerAPI lm=api(ListenerManagerAPI.class,(m,a)->switch(m){
+                case "addListener"->{listeners.add(a[0]);yield null;}
+                case "removeListener"->{listeners.remove(a[0]);yield null;}
+                case "hasListener"->listeners.contains(a[0]);
+                case "getListeners"->listeners.stream().filter(((Class<?>)a[0])::isInstance).toList();
+                default->null;
+            });
+            var intel=api(com.fs.starfarer.api.campaign.comm.IntelManagerAPI.class,(m,a)->m.equals("getIntel")?List.of():null);
+            var clock=api(CampaignClockAPI.class,(m,a)->m.equals("getTimestamp")?10_000L:null);
             sector=api(SectorAPI.class,(m,a)->switch(m){
                 case "getPersistentData"->saved;case "getMemoryWithoutUpdate","getMemory"->memory;
                 case "getSeedString"->"MN-298-colony-world";case "getPlayerFleet"->fleet;
                 case "getCampaignUI"->ui;case "getEconomy"->economy;case "getListenerManager"->lm;
+                case "getIntelManager"->intel;case "getClock"->clock;
                 case "getEntityById"->{var planet=planets.get(a[0]);yield planet==null?null:planet.planet;}
                 case "getStarSystems"->List.of(system);case "getAllLocations"->List.of(system);
                 default->null;

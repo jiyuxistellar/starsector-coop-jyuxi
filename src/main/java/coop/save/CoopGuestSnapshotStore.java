@@ -14,8 +14,7 @@ import java.util.Objects;
  *
  * <p>The original {@link #PERSISTENT_KEY} is retained for saves written by older builds and older
  * tools that expect one guest snapshot. Multi-guest builds write the complete peer-indexed archive to
- * {@link #PERSISTENT_MAP_KEY} as well. The archive is deliberately write-only in this phase: it is
- * stored recovery material, not permission to rewrite a guest's campaign state during live play.
+ * {@link #PERSISTENT_MAP_KEY} as well. The recovery UI selects a saved archive for the authenticated guest before a local replacement.
  *
  * <p>Snapshots are indexed by the <em>authenticated envelope sender</em>, and the ID inside the
  * snapshot must match that sender. A caller cannot overwrite another player's recovery record by
@@ -28,6 +27,9 @@ public final class CoopGuestSnapshotStore {
     public static final String PERSISTENT_KEY = "coop.guestFleetSnapshot";
     /** New sector persistent-data key containing all current-session guest recovery snapshots. */
     public static final String PERSISTENT_MAP_KEY = "coop.guestFleetSnapshots.v2";
+    public static final String PINNED_KEY = "coop.guestFleetSnapshots.protected.v1";
+    private static final String LAST_COMPLETE_KEY = "coop.guestSnapshots.lastComplete.v1";
+    private static final String LAST_WALLET_KEY = "coop.guestSnapshots.lastWallet.v1";
     public static final int ARCHIVE_FORMAT_VERSION = 2;
 
     private static final LinkedHashMap<String, CoopGuestSnapshot> latestByPlayer = new LinkedHashMap<>();
@@ -123,14 +125,237 @@ public final class CoopGuestSnapshotStore {
         if (persistentData == null || latestByPlayer.isEmpty()) {
             return false;
         }
-        LinkedHashMap<String, CoopGuestSnapshot> archive = new LinkedHashMap<>(latestByPlayer);
-        persistentData.put(PERSISTENT_MAP_KEY, archive);
-        CoopGuestSnapshot latest = latest();
-        if (latest != null) {
-            // Compatibility for pre-multi-guest readers; new recovery tooling should use MAP_KEY.
-            persistentData.put(PERSISTENT_KEY, latest);
+        LinkedHashMap<String, CoopGuestSnapshot> archive = savedMap(persistentData.get(PERSISTENT_MAP_KEY));
+        if (persistentData.get(PERSISTENT_KEY) instanceof CoopGuestSnapshot legacy && !normalize(legacy.getPlayerId()).isEmpty())
+            archive.putIfAbsent(legacy.getPlayerId(), legacy);
+        LinkedHashMap<String, CoopGuestSnapshot> pinned = savedMap(persistentData.get(PINNED_KEY));
+        var lastComplete = savedMap(persistentData.get(LAST_COMPLETE_KEY));
+        CoopGuestSnapshot selected = null;
+        for (var entry : latestByPlayer.entrySet()) {
+            var id = entry.getKey();
+            var fresh = entry.getValue();
+            if (!id.equals(fresh.getPlayerId()) || !CoopDebrisFence.accepts(persistentData,fresh)) continue;
+            CoopGuestSnapshot previous = archive.get(id);
+            if (previous != null && !previous.getShips().isEmpty()) {
+                CoopGuestSnapshot protectedCopy = pinned.get(id);
+                if (protectedCopy == null || protectedCopy.getFleetImage().isEmpty() && !previous.getFleetImage().isEmpty())
+                    pinned.put(id, previous);
+            }
+            if (!sameCampaign(lastComplete.get(id),fresh)) lastComplete.remove(id);
+            if (!lastComplete.containsKey(id) && sameCampaign(previous,fresh) && !previous.getFleetImage().isEmpty()) {
+                lastComplete.put(id, previous);
+            }
+            if (!keepComplete(persistentData,lastComplete,fresh) && CoopDebrisFence.tracked(persistentData,id))
+                continue;
+            archive.put(id, fresh);
+            if (selected == null || id.equals(latestPlayerId)) selected = fresh;
         }
+        if (selected == null) return false;
+        persistentData.put(PINNED_KEY, pinned);
+        persistentData.put(LAST_COMPLETE_KEY, lastComplete);
+        persistentData.put(PERSISTENT_MAP_KEY, archive);
+        // Compatibility for pre-multi-guest readers. Never publish a rejected owner in this slot.
+        persistentData.put(PERSISTENT_KEY, selected);
         return true;
+    }
+
+    private static LinkedHashMap<String, CoopGuestSnapshot> savedMap(Object raw) {
+        LinkedHashMap<String, CoopGuestSnapshot> copy = new LinkedHashMap<>();
+        if (raw instanceof Map<?, ?> entries) entries.forEach((id, snapshot) -> {
+            if (id instanceof String key && snapshot instanceof CoopGuestSnapshot value
+                    && key.equals(value.getPlayerId())) copy.put(key, value);
+        });
+        return copy;
+    }
+
+    public static CoopGuestSnapshot archived(Map<String,Object> data, String player, boolean pinned) {
+        if (data == null || normalize(player).isEmpty()) return null;
+        Object raw = data.get(pinned ? PINNED_KEY : PERSISTENT_MAP_KEY);
+        if (raw instanceof Map<?,?> entries && entries.get(player) instanceof CoopGuestSnapshot found
+                && player.equals(found.getPlayerId())) return found;
+        return !pinned && data.get(PERSISTENT_KEY) instanceof CoopGuestSnapshot legacy
+                && player.equals(legacy.getPlayerId()) ? legacy : null;
+    }
+
+    private static boolean sameCampaign(CoopGuestSnapshot stored, CoopGuestSnapshot current) {
+        return stored != null && java.util.Objects.equals(stored.getCampaignId(), current.getCampaignId())
+                && java.util.Objects.equals(stored.getSeedString(), current.getSeedString());
+    }
+
+    public static synchronized boolean rememberComplete(Map<String,Object> data,CoopGuestSnapshot snapshot) {
+        if (!CoopDebrisFence.accepts(data,snapshot)) return false;
+        if (!saveComplete(data,snapshot)) return false;
+        CoopDebrisFence.confirmUpload(data,snapshot);
+        return true;
+    }
+
+    static synchronized boolean canCommitCheckout(Map<String,Object> data,CoopGuestSnapshot source,CoopGuestSnapshot next) {
+        var owner=source.getPlayerId();
+        var live=latestByPlayer.get(owner);
+        return source==lastComplete(data,owner) && owner.equals(next.getPlayerId()) && sameCampaign(source,next)
+                && (live==null || CoopDebrisArchive.fingerprint(live).equals(CoopDebrisArchive.fingerprint(source)))
+                && CoopDebrisFence.accepts(data,source)
+                && keepComplete(data,savedMap(data.get(LAST_COMPLETE_KEY)),next);
+    }
+
+    /** Only for the verified native order. The host never promotes an unapproved purchase. */
+    static synchronized boolean commitCheckout(Map<String,Object> data,CoopGuestSnapshot source,CoopGuestSnapshot next) {
+        if (!canCommitCheckout(data,source,next) || !saveComplete(data,next)) return false;
+        var current = savedMap(data.get(PERSISTENT_MAP_KEY));
+        current.put(next.getPlayerId(),next);
+        data.put(PERSISTENT_MAP_KEY,current);
+        if (data.get(PERSISTENT_KEY) instanceof CoopGuestSnapshot legacy
+                && next.getPlayerId().equals(legacy.getPlayerId())) data.put(PERSISTENT_KEY,next);
+        latestByPlayer.remove(next.getPlayerId());
+        if (next.getPlayerId().equals(latestPlayerId)) latestPlayerId=null;
+        CoopDebrisFence.confirmCheckout(data,next,source);
+        return CoopDebrisFence.confirmedImage(data,next);
+    }
+
+    /** Refuse to discard a more recent, unpublished owner image when taking the reservation. */
+    public static synchronized boolean freezeDebris(Map<String,Object> data, CoopGuestSnapshot source) {
+        var owner = source.getPlayerId();
+        var live = latestByPlayer.get(owner);
+        if (live != null && !CoopDebrisArchive.fingerprint(live).equals(CoopDebrisArchive.fingerprint(source))) return false;
+        if (CoopDebrisFence.busy(data,owner) || !CoopDebrisFence.accepts(data,source)
+                || !saveComplete(data,source)) return false;
+        latestByPlayer.remove(owner);
+        if (owner.equals(latestPlayerId)) latestPlayerId = null;
+        return true;
+    }
+
+    public static synchronized boolean postDebris(Map<String,Object> data,String id,String ticket,String from,
+                                                   CoopGuestSnapshot next,boolean promote) {
+        if (!CoopDebrisFence.matches(data,id,ticket,from,next,promote)) return false;
+        if (!promote) return saveComplete(data,next);
+        var archive = savedMap(data.get(PERSISTENT_MAP_KEY));
+        archive.put(next.getPlayerId(),next);
+        data.put(PERSISTENT_MAP_KEY,archive);
+        if (!(data.get(PERSISTENT_KEY) instanceof CoopGuestSnapshot legacy)
+                || next.getPlayerId().equals(legacy.getPlayerId())) data.put(PERSISTENT_KEY,next);
+        return true;
+    }
+
+    private static boolean saveComplete(Map<String,Object> data,CoopGuestSnapshot snapshot) {
+        var saved=savedMap(data.get(LAST_COMPLETE_KEY));
+        String player=snapshot.getPlayerId();
+        if (!saved.containsKey(player)) {
+            var previous=archived(data,player,false);
+            if (sameCampaign(previous,snapshot) && !previous.getFleetImage().isEmpty()) saved.put(player,previous);
+        }
+        if (!keepComplete(data,saved,snapshot)) return false;
+        data.put(LAST_COMPLETE_KEY,saved);
+        return true;
+    }
+
+    private static boolean keepComplete(Map<String,Object> data,Map<String,CoopGuestSnapshot> saved,CoopGuestSnapshot snapshot) {
+        if (snapshot.getFleetImage().isEmpty()) return false;
+        String player=snapshot.getPlayerId();
+        var known=saved.get(player);
+        if (sameCampaign(known,snapshot) && !CoopGuestFleetImage.preservesAssetHistory(known,snapshot)) return false;
+        var previousWallet=lastWallet(data,player);
+        if (sameCampaign(previousWallet,snapshot)) {
+            var previous=CoopGuestWalletImage.read(previousWallet);
+            var candidate=CoopGuestFleetImage.completeWallet(snapshot);
+            var prior=CoopGuestFleetImage.completeWallet(known);
+            if (previous!=null && CoopGuestWalletImage.preserves(prior,previous)
+                    && !CoopGuestWalletImage.preserves(previous,candidate) && !CoopGuestWalletImage.preserves(candidate,previous))
+                return false;
+        }
+        saved.put(player,snapshot);
+        return true;
+    }
+
+    public static CoopGuestSnapshot lastComplete(Map<String, Object> data, String player) {
+        var current = archived(data,player,false);
+        if (data.get(LAST_COMPLETE_KEY) instanceof Map<?,?> entries && entries.get(player) instanceof CoopGuestSnapshot copy
+                && player.equals(copy.getPlayerId()) && !copy.getFleetImage().isEmpty()
+                && (current==null || sameCampaign(copy,current))) return copy;
+        if (current==null || !current.getFleetImage().isEmpty()) return current;
+        var pinned = archived(data, player, true);
+        return sameCampaign(pinned, current) && !pinned.getFleetImage().isEmpty() ? pinned : null;
+    }
+
+    public static boolean rememberWallet(Map<String,Object> data,CoopGuestSnapshot snapshot) {
+        if (CoopDebrisFence.busy(data,snapshot.getPlayerId())) return false;
+        var incoming=CoopGuestWalletImage.read(snapshot);
+        if (incoming==null || incoming.time()!=snapshot.getCapturedAtMillis() || incoming.balance()!=snapshot.getCredits()) return false;
+        String owner=snapshot.getPlayerId();
+        var entries=savedMap(data.get(LAST_WALLET_KEY));
+        var complete=lastComplete(data,owner);
+        var canonical=sameCampaign(complete,snapshot)?CoopGuestFleetImage.completeWallet(complete):null;
+        if (canonical!=null && !CoopGuestWalletImage.preserves(canonical,incoming)) return false;
+        var previous=entries.get(owner);
+        if (sameCampaign(previous,snapshot)) {
+            var old=CoopGuestWalletImage.read(previous);
+            if (old!=null && CoopGuestWalletImage.preserves(canonical,old) && !CoopGuestWalletImage.preserves(old,incoming)) return false;
+        }
+        entries.put(owner,CoopGuestWalletImage.onlyWallet(snapshot));
+        data.put(LAST_WALLET_KEY,entries);
+        return true;
+    }
+
+    public static CoopGuestSnapshot lastWallet(Map<String,Object> data,String player) {
+        if (!(data.get(LAST_WALLET_KEY) instanceof Map<?,?> rows)
+                || !(rows.get(player) instanceof CoopGuestSnapshot entry) || !player.equals(entry.getPlayerId())) return null;
+        return entry;
+    }
+
+    public static CoopGuestSnapshot withLatestWallet(Map<String,Object> data,CoopGuestSnapshot archive) {
+        var wallet=lastWallet(data,archive.getPlayerId());
+        if (!sameCampaign(wallet,archive)) return archive;
+        if (archive.getFleetImage().isEmpty()) return archive;
+        var income=CoopGuestWalletImage.read(wallet);
+        var baseline=CoopGuestFleetImage.completeWallet(archive);
+        if (baseline==null || !CoopGuestWalletImage.preserves(baseline,income)) return archive;
+        var copy=CoopGuestSnapshot.decodeBody(archive.encodeBody());
+        copy.setWalletImage(wallet.getWalletImage());
+        return copy;
+    }
+
+    public static boolean admitsSave(Map<String,Object> data,CoopGuestSnapshot image) {
+        return saveConflict(data,image).isEmpty();
+    }
+
+    public static String saveConflict(Map<String,Object> data,CoopGuestSnapshot image) {
+        if (!CoopDebrisFence.accepts(data,image)) return "debrisFence";
+        var prior=lastComplete(data,image.getPlayerId());
+        if (image.getFleetImage().isEmpty()) {
+            if (sameCampaign(prior,image)) return "missingFleetImage";
+            return conflictsWithLatestAssets(data,image)?"latestAssets":"";
+        }
+        if (CoopGuestFleetImage.completeWallet(image)==null) return "invalidWallet";
+        return sameCampaign(prior,image)?CoopGuestFleetImage.assetHistoryConflict(prior,image):"";
+    }
+
+    public static boolean conflictsWithLatestAssets(Map<String,Object> data,CoopGuestSnapshot archive) {
+        if (!CoopDebrisFence.accepts(data,archive)) return true;
+        String owner=archive.getPlayerId();
+        var complete=lastComplete(data,owner);
+        if (CoopGuestFleetImage.conflictsWithCompleteArchive(complete,archive)) return true;
+        var savedWallet=lastWallet(data,owner);
+        if (!sameCampaign(savedWallet,archive) || !archive.getFleetImage().isEmpty()) return false;
+        var newest=CoopGuestWalletImage.read(savedWallet);
+        var selected=CoopGuestWalletImage.read(archive);
+        var baseline=sameCampaign(complete,archive)?CoopGuestFleetImage.completeWallet(complete):null;
+        return newest!=null && selected!=null && CoopGuestWalletImage.preserves(baseline,newest)
+                && !CoopGuestWalletImage.preserves(newest,selected);
+    }
+
+    public static Map<String, CoopGuestSnapshot> savedPlayers(Map<String, Object> data, boolean pinned) {
+        var snapshots = savedMap(data.get(pinned ? PINNED_KEY : PERSISTENT_MAP_KEY));
+        if (!pinned) savedMap(data.get(LAST_WALLET_KEY)).forEach(snapshots::putIfAbsent);
+        if (!pinned && data.get(PERSISTENT_KEY) instanceof CoopGuestSnapshot legacy
+                && !normalize(legacy.getPlayerId()).isEmpty()) snapshots.putIfAbsent(legacy.getPlayerId(), legacy);
+        return Collections.unmodifiableMap(snapshots);
+    }
+
+    public static void protect(Map<String,Object> data, String player, CoopGuestSnapshot saved) {
+        if (saved == null || !player.equals(saved.getPlayerId()) || archived(data, player, false) != saved)
+            throw new IllegalArgumentException("Archive selection changed");
+        var pinned = savedMap(data.get(PINNED_KEY));
+        pinned.put(player, saved);
+        data.put(PINNED_KEY, pinned);
     }
 
     /** Engine-facing form for {@code CoopModPlugin.beforeGameSave()}. Never throws into a game save. */

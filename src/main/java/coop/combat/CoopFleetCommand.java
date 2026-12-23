@@ -8,24 +8,37 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.nio.charset.StandardCharsets;
 
-/** Versioned, authenticated fleet-command request/result model for future co-op AI command UI. */
+/** Versioned, authenticated fleet-command request and result. */
 public final class CoopFleetCommand {
     private CoopFleetCommand() { }
 
     public static final int WIRE_VERSION = 1;
+    private static final int NATIVE_ORDER_VERSION = 2;
     public static final int MAX_BODY_CHARS = 8192;
     public static final int MAX_ID_CHARS = 160;
     public static final int MAX_REASON_CHARS = 256;
     public static final int RESULT_WIRE_VERSION = 2;
     public static final int MAX_MEMBER_DETAILS = 6;
 
-    public enum Action { FULL_ASSAULT, FULL_RETREAT, SEARCH_AND_DESTROY, ENGAGE_TARGET }
+    public enum Action {
+        FULL_ASSAULT, FULL_RETREAT, SEARCH_AND_DESTROY, ENGAGE_TARGET,
+        CAPTURE_OBJECTIVE, DEFEND_OBJECTIVE, ESCORT_TARGET, AVOID_TARGET, ASSAULT_OWNED, NATIVE_ASSIGNMENT;
+
+        boolean objective() { return this == CAPTURE_OBJECTIVE || this == DEFEND_OBJECTIVE; }
+        boolean shipTarget() { return this == ENGAGE_TARGET || this == ESCORT_TARGET || this == AVOID_TARGET; }
+        boolean tactical() { return objective() || this == ESCORT_TARGET || this == AVOID_TARGET || this == ASSAULT_OWNED; }
+    }
     public enum Code { QUEUED, PARTIAL_APPLIED, ENGINE_UNCERTAIN, NO_COMMAND_POINTS, APPLIED, BAD_REQUEST, UNAUTHORIZED, WRONG_SESSION, WRONG_BATTLE, STALE_REVISION,
         OUT_OF_ORDER, BUSY, TARGET_NOT_FOUND, TARGET_NOT_FRIENDLY, TARGET_NOT_HOSTILE,
         PLAYER_SHIP_LOCKED, ENGINE_REJECTED, INTERNAL_ERROR }
 
     public record Request(String sessionId, String battleId, String playerId, long sequence,
-                          long baseRevision, Action action, String controlledEntityId, String targetEntityId) {
+                          long baseRevision, Action action, String controlledEntityId, String targetEntityId,
+                          CoopNativeTacticalCommand nativeOrder) {
+        public Request(String sessionId, String battleId, String playerId, long sequence,
+                       long baseRevision, Action action, String controlledEntityId, String targetEntityId) {
+            this(sessionId, battleId, playerId, sequence, baseRevision, action, controlledEntityId, targetEntityId, null);
+        }
         public Request {
             sessionId = id(sessionId, "sessionId");
             battleId = id(battleId, "battleId");
@@ -34,24 +47,41 @@ public final class CoopFleetCommand {
             controlledEntityId = optionalId(controlledEntityId, "controlledEntityId");
             targetEntityId = optionalId(targetEntityId, "targetEntityId");
             if (sequence < 1 || baseRevision < 0) throw new IllegalArgumentException("invalid sequence/revision");
-            if (action == Action.ENGAGE_TARGET && (controlledEntityId.isBlank() || targetEntityId.isBlank())) {
-                throw new IllegalArgumentException("ENGAGE_TARGET requires controlled and target entity ids");
+            if (action == Action.ENGAGE_TARGET && controlledEntityId.isBlank()) {
+                throw new IllegalArgumentException("ENGAGE_TARGET requires a controlled entity id");
             }
-            if (action != Action.ENGAGE_TARGET && (!controlledEntityId.isBlank() || !targetEntityId.isBlank())) {
-                throw new IllegalArgumentException("global action must not carry target ids");
+            if ((nativeOrder != null) != (action == Action.NATIVE_ASSIGNMENT))
+                throw new IllegalArgumentException("native assignment details do not match action");
+            if (nativeOrder != null && nativeOrder.target() == CoopNativeTacticalCommand.Target.POINT
+                    && CoopNativeTacticalCommand.point(targetEntityId, null) == null)
+                throw new IllegalArgumentException("invalid native assignment coordinates");
+            boolean targeted = action.shipTarget() || action.objective()
+                    || nativeOrder != null && nativeOrder.target() != CoopNativeTacticalCommand.Target.NONE;
+            if (targeted == targetEntityId.isBlank() || action == Action.FULL_ASSAULT && !controlledEntityId.isBlank()) {
+                throw new IllegalArgumentException("fleet command target does not match action");
             }
         }
         public String encodeBody() {
-            return String.join("|", Integer.toString(WIRE_VERSION), CoopDelimited.field(sessionId),
+            String body = String.join("|", Integer.toString(nativeOrder == null ? WIRE_VERSION : NATIVE_ORDER_VERSION), CoopDelimited.field(sessionId),
                     CoopDelimited.field(battleId), CoopDelimited.field(playerId), Long.toString(sequence),
                     Long.toString(baseRevision), action.name(), CoopDelimited.field(controlledEntityId),
                     CoopDelimited.field(targetEntityId));
+            return nativeOrder == null ? body : body + "|" + nativeOrder.type().name() + "|" + nativeOrder.target().name()
+                    + "|" + (nativeOrder.remove() ? "REMOVE" : "SET");
         }
         public static Request decodeBody(String body) {
-            List<String> f = fields(body, 9);
-            if (integer(f.get(0), "version") != WIRE_VERSION) throw new IllegalArgumentException("unsupported fleet command version");
+            if (body == null || body.length() > MAX_BODY_CHARS) throw new IllegalArgumentException("fleet request too large");
+            List<String> f = CoopDelimited.split(body);
+            var nativeOrder = (CoopNativeTacticalCommand) null;
+            int version = integer(f.get(0), "version");
+            if (version == NATIVE_ORDER_VERSION && f.size() == 12 && List.of("SET","REMOVE").contains(f.get(11))) {
+                nativeOrder = new CoopNativeTacticalCommand(enumValue(com.fs.starfarer.api.combat.CombatAssignmentType.class, f.get(9)),
+                        enumValue(CoopNativeTacticalCommand.Target.class, f.get(10)), "REMOVE".equals(f.get(11)));
+            } else if (version != WIRE_VERSION || f.size() != 9) {
+                throw new IllegalArgumentException("unsupported fleet command format");
+            }
             return new Request(f.get(1), f.get(2), f.get(3), number(f.get(4), "sequence"),
-                    number(f.get(5), "baseRevision"), enumValue(Action.class, f.get(6)), f.get(7), f.get(8));
+                    number(f.get(5), "baseRevision"), enumValue(Action.class, f.get(6)), f.get(7), f.get(8), nativeOrder);
         }
     }
 

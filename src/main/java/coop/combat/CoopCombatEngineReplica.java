@@ -192,7 +192,35 @@ public final class CoopCombatEngineReplica implements CoopCombatEntityReconciler
     void baseline(long now,long simulation){resetSakuraWindow();nativeSteps.baseline();presentationClock.reanchor();discontinuities.clear();wreckTicks.clear();remoteWeaponAi.releaseAll();snapshots.recovery();shipVisuals.baseline();glowColors.clear();identityClassifications.clear();localMotion.baseline(bindings,now,simulation);for(var motion:nativeRemoteMotion.values())motion.baseline(now);for(var entry:visualMotion.entrySet()){var ship=entry.getKey();if(ship.getLocation()!=null)entry.getValue().baseline(ship,now);}appliedTicks.clear();reconciler.baseline();presentation.baseline();}
     /** Source pause is a presentation signal only; tactical permission and engine pause belong to the bridge. */
     void sourcePauseChanged(boolean paused,long now){if(snapshots.sourcePauseChanged(paused,now)){presentationClock.reanchor();resetSakuraWindow();}}
-    void reliableRemovals(List<CoopCombatAuthorityFrame.Removal> removals){reconciler.reliableRemovals(removals);presentation.reliableRemovals(removals);}
+    // Remote sprites need not own a native fleet record. Use the name from
+    // this battle's accepted frames, even when no local body exists at exit.
+    private final Map<String,String> hullNames=new HashMap<>();
+    private final Set<String> terminalNotices=new HashSet<>();
+    void reliableRemovals(List<CoopCombatAuthorityFrame.Removal> removals){
+        reconciler.reliableRemovals(removals);
+        presentation.reliableRemovals(removals);
+        showRetreats(removals);
+    }
+    private void showRetreats(List<CoopCombatAuthorityFrame.Removal> removals) {
+        for(var row:removals) {
+            var id=row.entityId();
+            if(terminalNotices.contains(id) || terminalNotices.size()>=4096)continue;
+            if(row.destroyed()){terminalNotices.add(id);hullNames.remove(id);continue;}
+            var name=hullNames.get(id);
+            if(name==null)continue;
+            try {
+                var ui=engine.getCombatUI();
+                if(ui==null)continue;
+                ui.addMessage(0,name," 已撤离");
+                terminalNotices.add(id);
+                hullNames.remove(id);
+                coop.util.CoopLog.info(CoopCombatEngineReplica.class,
+                        "Coop authority retreat displayed entity="+id+" tick="+row.tick()+" name="+name);
+            } catch(RuntimeException | LinkageError unavailable) {
+                // Tactical projection and the terminal receipt remain independent of the HUD.
+            }
+        }
+    }
     public void offer(CoopCombatAuthorityFrame frame) {display(frame,-1L);}
     public void offer(CoopCombatAuthorityFrame frame,long receivedAt) {if(snapshots.offer(frame,receivedAt))display(frame,receivedAt);}
     void offer(CoopCombatAuthorityFrame frame,long receivedAt,Map<String,CoopCombatSnapshotBuffer.MotionSample> samples) {
@@ -200,6 +228,14 @@ public final class CoopCombatEngineReplica implements CoopCombatEntityReconciler
     }
     private void display(CoopCombatAuthorityFrame frame,long receivedAt) {
         if (!reconciler.offer(frame)) return;
+        for(var state:frame.entities()) {
+            if(state.kind()!=CoopSharedCombatFrame.EntityKind.SHIP || !state.alive()
+                    || terminalNotices.contains(state.entityId()) || hullNames.size()>=4096)continue;
+            var name=state.displayName();
+            if(name!=null && !name.isBlank() && name.length()<=128 && name.chars().noneMatch(Character::isISOControl))
+                hullNames.putIfAbsent(state.entityId(),name);
+        }
+        showRetreats(frame.removals());
         // Restore before the next pilot input sample if authority transfers ownership locally.
         for(var state:frame.entities())if(localPlayerId.equals(state.ownerPlayerId())){
             var ship=bindings.get(state.entityId());if(ship!=null)remoteWeaponAi.release(ship);
@@ -671,6 +707,8 @@ public final class CoopCombatEngineReplica implements CoopCombatEntityReconciler
         return remote != null && remote.weaponId().equals(weapon.getId()) ? remote : null;
     }
 
+    private boolean authorityNotices;
+    void useAuthorityNotices(){authorityNotices=true;}
     @Override public void remove(ShipAPI ship, boolean destroyed) {
         nativeSteps.forget(ship);presentationClock.forget(ship);discontinuities.forget(ship);presentation.forgetShip(ship);
         runtimeWeaponSlots.forget(ship);
@@ -690,7 +728,9 @@ public final class CoopCombatEngineReplica implements CoopCombatEntityReconciler
             if(stats!=null){stats.getHullDamageTakenMult().unmodify(KEY);stats.getArmorDamageTakenMult().unmodify(KEY);}
             try{
                 ship.setHitpoints(1f);
-                engine.applyDamage(ship,new org.lwjgl.util.vector.Vector2f(ship.getLocation()),1000000f,DamageType.OTHER,0f,true,false,null,false);
+                // Never ask a delegated replica to roll the native disabled/destroyed decision again.
+                if(authorityNotices)ship.setHulk(true);
+                else engine.applyDamage(ship,new org.lwjgl.util.vector.Vector2f(ship.getLocation()),1000000f,DamageType.OTHER,0f,true,false,null,false);
                 ship.setHitpoints(0f);ship.setRenderEngines(false);retired.add(ship);
                 detachTacticalRecord(engine,ship);
             }finally{
@@ -698,7 +738,21 @@ public final class CoopCombatEngineReplica implements CoopCombatEntityReconciler
             }
             // A small native bloom is independent of the user's full-screen-whiteout setting.
             engine.addSmoothParticle(new org.lwjgl.util.vector.Vector2f(ship.getLocation()),new org.lwjgl.util.vector.Vector2f(),Math.max(180,ship.getCollisionRadius()*8),1f,.35f,java.awt.Color.WHITE);
-        } else engine.removeEntity(ship);
+        } else {
+            // Retire the tactical record *before* removing its body. A bare removal
+            // lets RC8 classify a missing deployed member as a local casualty.
+            int side=ship.getOriginalOwner();
+            if((side==0 || side==1) && !ship.isFighter() && ship.getParentStation()==null
+                    && ship.getStationSlot()==null && ship.getFleetMember()!=null) {
+                var manager=engine.getFleetManager(side);
+                if(manager!=null) {
+                    manager.removeDeployed(ship,true);
+                    coop.util.CoopLog.info(CoopCombatEngineReplica.class,
+                            "Coop replica retreat entity="+removedId+" member="+ship.getFleetMemberId());
+                }
+            }
+            engine.removeEntity(ship);
+        }
     }
     /** removeDeployed(false) detaches the tactical roster but preserves native wreck/debris. */
     static void detachTacticalRecord(CombatEngineAPI engine, ShipAPI ship) {
@@ -793,6 +847,7 @@ public final class CoopCombatEngineReplica implements CoopCombatEntityReconciler
             } catch (RuntimeException | LinkageError ignored) { }
         }
         controlledBinding="";
+        hullNames.clear();terminalNotices.clear();
         retired.clear();wrecks.clear();wreckFrame=null;
         limitApplied.clear();originals.clear(); spawned.clear(); bindings.clear(); bindingIds.clear(); armorApplier.clear(); applied.clear(); receivedFrame=false;
         appliedTicks.clear(); shipDetails.clear(); weaponDetails.clear();

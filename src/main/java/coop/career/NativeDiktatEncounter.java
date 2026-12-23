@@ -45,6 +45,14 @@ final class NativeDiktatEncounter {
         Order current() {
             return save.get(key) instanceof String raw ? Order.read(CoopJson.parse(raw)) : null;
         }
+        String delegatedVersion(String encounter,String battle,String actor) {
+            var order=current();
+            if (order==null || order.closed() || !order.encounter().equals(encounter) || !order.round().equals(battle)
+                    || !order.authority().equals(actor)) return "";
+            var state=baseline(order);
+            if (state==null || state.ships().isEmpty() || !state.roster().equals(state.ships().keySet())) return "";
+            return coop.handshake.CoopChecksum.sha256Text(json(List.of(key,order.wire(),state.wire())));
+        }
         Order request(String encounter, String round, String authority) {
             var prior = current();
             if (prior != null && !prior.closed())

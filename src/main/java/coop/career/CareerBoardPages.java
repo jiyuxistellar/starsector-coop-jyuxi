@@ -11,7 +11,6 @@ import java.util.function.Supplier;
 /** Paginated career Intel for one channel. A host publishes a view per owner. A guest assembles one view per lease. */
 final class CareerBoardPages {
     private static final int PAGE_SIZE = 10;
-    private static final int MAX_CARDS = 40_000;
 
     private CareerBoardPages() {}
 
@@ -27,7 +26,7 @@ final class CareerBoardPages {
 
         Map<String, Object> page(int start) {
             if (start > cards.size() || start % PAGE_SIZE != 0) return null;
-            int end = Math.min(start + PAGE_SIZE, cards.size());
+            int end = start + Math.min(PAGE_SIZE, cards.size() - start);
             return Map.of("view", version, "cursor", start, "total", cards.size(),
                     "rows", cards.subList(start, end).stream().map(Card::wire).toList());
         }
@@ -64,6 +63,7 @@ final class CareerBoardPages {
     static final class Receiver {
         private String completeVersion = "";
         private String incomingVersion = "";
+        private int incomingTotal;
         private final List<Card> incoming = new ArrayList<>();
 
         boolean hasCompleteVersion() { return !completeVersion.isEmpty(); }
@@ -80,6 +80,7 @@ final class CareerBoardPages {
         private void clearIncoming() {
             incoming.clear();
             incomingVersion = "";
+            incomingTotal = 0;
         }
 
         Update accept(Map<String, Object> page) {
@@ -87,15 +88,16 @@ final class CareerBoardPages {
             int start = Math.toIntExact(CoopNexCommandLedger.number(page, "cursor"));
             int total = Math.toIntExact(CoopNexCommandLedger.number(page, "total"));
             var rows = (List<?>) page.get("rows");
-            if (total > MAX_CARDS || start > total || rows.size() != Math.min(PAGE_SIZE, total - start) || start % PAGE_SIZE != 0)
+            if (start < 0 || start > total || rows.size() != Math.min(PAGE_SIZE, total - start) || start % PAGE_SIZE != 0)
                 return Update.IGNORED;
-            if (start != 0 && (start != incoming.size() || !version.equals(incomingVersion))) return Update.IGNORED;
+            if (start != 0 && (start != incoming.size() || total != incomingTotal || !version.equals(incomingVersion))) return Update.IGNORED;
 
             // A malformed replacement page must not erase the previous partial view before it has been parsed.
             var cards = rows.stream().map(raw -> Card.parse(CoopNexCommandLedger.map(raw))).toList();
             if (start == 0) {
                 clearIncoming();
                 incomingVersion = version;
+                incomingTotal = total;
             }
             incoming.addAll(cards);
             if (incoming.size() < total) return Update.MORE;

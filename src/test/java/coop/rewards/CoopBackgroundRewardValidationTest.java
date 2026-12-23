@@ -159,7 +159,7 @@ class CoopBackgroundRewardValidationTest {
         try(var party=new Party()) {
             var shopping=new ShoppingDialog(party);var eligible=Set.of(party.a.id(),party.b.id());
             String ticket=permit(party,shopping,eligible,false);party.cargo(ticket,eligible);
-            var offer=takeForHost(party.a).stream().map(Wire::message).filter(m->body(m).getString("action").equals("OFFER")).findFirst().orElseThrow();
+            var offer=CoopD11AIRewardBarrierTest.premature(party);
             shopping.use(); assertThrows(IllegalStateException.class,()->party.host.rewards.handle(offer));
             assertFalse(party.host.world.saved.containsKey("coop.sharedRewardPools.v1")); shopping.intact();
             party.host.rewards.commitBattleSettlement(ticket);

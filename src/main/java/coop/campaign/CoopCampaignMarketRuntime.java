@@ -20,7 +20,6 @@ import coop.net.CoopMessages;
 import coop.net.CoopMessageTransport;
 import coop.session.CoopSessionState;
 import coop.util.CoopLog;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -45,6 +44,8 @@ final class CoopCampaignMarketRuntime {
     private final CoopMessageTransport service;
     private final CoopSessionState session;
     private final LongSupplier clock;
+    private final coop.net.CoopReliableTextParts stockParts = new coop.net.CoopReliableTextParts();
+    private final coop.net.CoopReliableTextParts transactionParts = new coop.net.CoopReliableTextParts();
     private final CampaignPort campaign;
     private final Class<?> logSource;
     private final CoopCampaignMarketSession<HeldMarketTxn> marketSession =
@@ -52,6 +53,8 @@ final class CoopCampaignMarketRuntime {
     private final CoopMarketInventory inventory;
     private final CoopMarketPeople people;
     private final CoopMarketTransactionReceiver transactions;
+    private final CoopCommodityCheckout commodityCheckout;
+    private final CoopMarketOfficerCheckout officerCheckout;
     private final CoopStoredShipDetails hulls;
     private java.util.function.BiConsumer<String, String> marketCloseObserver;
     private static final List<String> SHARED_SUBMARKETS = CoopMarketInventory.SHARED_SUBMARKETS;
@@ -61,7 +64,9 @@ final class CoopCampaignMarketRuntime {
         this.service = service; this.session = session; this.clock = clock;
         this.campaign = campaign; this.logSource = logSource; this.hulls = hulls;
         this.inventory = new CoopMarketInventory(session, marketSession.ids(), campaign, this::isGuest, hulls, logSource);
+        this.commodityCheckout = new CoopCommodityCheckout(service,session,clock,campaign,marketSession,inventory,hulls);
         this.people = new CoopMarketPeople(marketSession, campaign, logSource);
+        this.officerCheckout = new CoopMarketOfficerCheckout(service,session,clock,campaign,marketSession,people);
         this.transactions = new CoopMarketTransactionReceiver(service, session, clock, campaign, marketSession,
                 inventory, people, hulls, this::storageSyncBlocked, logSource);
     }
@@ -91,7 +96,7 @@ final class CoopCampaignMarketRuntime {
     void reportAndClearUnflushed() { marketSession.reportAndClearUnflushed(); }
     void clearMappings() { marketSession.clearMappings(); }
     void clearCommissionMirror() { marketSession.clearCommissionMirror(); }
-    void resetMarketState() { marketSession.resetMarketState(); }
+    void resetMarketState() { marketSession.resetMarketState(); stockParts.clear(); transactionParts.clear(); }
     void releaseGateForTeardown() { marketSession.releaseGateForTeardown(() -> releaseMarketSyncGate("session teardown")); }
     void onColonyStateCommitted(String market) {
         if (!isGuest() || !market.equals(marketSession.blockedStorageMarket())
@@ -120,28 +125,9 @@ final class CoopCampaignMarketRuntime {
      * Bound on the above. The window is one {@code BASE_SET} wide, so a handful is the realistic
      * worst case; the cap only exists so a mapping that never lands cannot grow this without limit.
      */
-    static final int MAX_HELD_MARKET_TXNS = 256;
-    /**
-     * Soft threshold at which an outbound {@code MARKET_SNAPSHOT} is loud about its size. Mirrors
-     * {@code CoopNetService.WARN_FRAME_BYTES}; the transport warns once per message <em>type</em>,
-     * which for a per-market snapshot is one warning for the whole session.
-     */
-    static final int SNAPSHOT_WARN_BYTES = 256 * 1024;
-    /**
-     * Hard cap, mirroring {@code CoopNetService.MAX_FRAME_BYTES}. Mirrored rather than referenced
-     * because both transport constants are package-private to {@code coop.net} and this class must
-     * not widen them; if that cap is ever changed, change this one with it. Past this the transport
-     * drops the frame with a
-     * WARN and continues, and nothing above it learns the snapshot never went — the guest's gate
-     * then times out, its locker keeps whatever it had, and the two engines diverge silently.
-     *
-     * <p><b>No chunking (accepted limitation).</b> Splitting a submarket's listings across frames is
-     * a protocol change; this build refuses the send instead and tells the host's player, so the
-     * divergence is visible rather than silent. A locker that big is unreachable in ordinary play:
-     * a fully specified capital hull encodes to a few KB, so the cap is thousands of hulls.
-     */
+    static final int SNAPSHOT_WARN_BYTES = 768 * 1024;
     static final int SNAPSHOT_MAX_BYTES = 1024 * 1024;
-
+    static final int MAX_HELD_MARKET_TXNS = 256;
     /**
      * Per-frame (guest): hold the dock dialog's trade options shut while a {@code MARKET_SNAPSHOT} is
      * outstanding, so nothing can be bought against the guest's own un-synced roll and no snapshot can
@@ -218,6 +204,11 @@ final class CoopCampaignMarketRuntime {
         if (!isActive() || campaign.isReplaying() || market == null) {
             return;
         }
+        try {
+            coop.career.CareerTradeReceipts.observePlanetkillerStorage(Global.getSector(),session.localPlayerId(),market);
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(logSource,"Could not read original planetkiller storage",ex);
+        }
         // Phase 12c gap 2e: the host re-snapshots when the engine says the submarket plugins just
         // restocked. Without it a market the host reopened after a 30-day ship/weapon reroll kept
         // serving the guest the stock it had captured before the reroll.
@@ -243,6 +234,15 @@ final class CoopCampaignMarketRuntime {
         // used to promise was cancelled on 2026-08-20 — see the Phase 18 banner).
     }
 
+    void refreshGovernment(MarketAPI market) {
+        var sector = Global.getSector();
+        var ui = sector == null ? null : sector.getCampaignUI();
+        var dialog = ui == null ? null : ui.getCurrentInteractionDialog();
+        if (dialog != null && dialog.getInteractionTarget() != null && dialog.getInteractionTarget().getMarket() == market
+                && dialog.getPlugin() instanceof com.fs.starfarer.api.impl.campaign.RuleBasedInteractionDialogPluginImpl rules)
+            rules.updateMemory();
+    }
+
     /**
      * Phase 18: the local player left a market screen. Pure forwarding — the observer (the pump)
      * uses it to confirm a rejected interaction's dialog is gone; Phase 24 will diff the colony
@@ -252,6 +252,7 @@ final class CoopCampaignMarketRuntime {
         if (market == null) {
             return;
         }
+        coop.career.CareerTradeReceipts.observePlanetkillerStorage(Global.getSector(),session.localPlayerId(),null);
         // Phase 32 (P1-4): the dock is over, so the next open of this market is a real one again.
         // Cleared unconditionally rather than only for a matching id: a close is a close.
         marketSession.closeDock();
@@ -301,6 +302,7 @@ final class CoopCampaignMarketRuntime {
 
     boolean marketAccessPending() {
         var sector = Global.getSector();
+        if (sector != null && coop.save.CoopDebrisCargo.localHold(sector.getPersistentData())) return true;
         var ui = sector == null ? null : sector.getCampaignUI();
         var dialog = ui == null ? null : ui.getCurrentInteractionDialog();
         var target = dialog == null ? null : dialog.getInteractionTarget();
@@ -310,6 +312,8 @@ final class CoopCampaignMarketRuntime {
     }
 
     void tickMarketSyncGate() {
+        commodityCheckout.tick();
+        officerCheckout.tick();
         String openMarket = marketSession.openRequestedFor();
         if (openMarket != null && !marketSession.storageIsolatedDuringDock(openMarket)
                 && campaign.storageAuthorityConflicts(openMarket)) {
@@ -553,16 +557,13 @@ final class CoopCampaignMarketRuntime {
             String encoded = CoopMarketSync.encodeStock(items);
             String prismHistory = coop.compat.CoopNexMarketCompat.PRISM_ID.equals(specId)
                     ? coop.compat.CoopNexMarketCompat.captureHistory(market) : null;
-            if (!snapshotFitsAFrame(market, specId, items.size(), encoded + (prismHistory == null ? "" : prismHistory))) {
-                continue;
-            }
             if (Submarkets.GENERIC_MILITARY.equals(specId)) {
                 sendMilitaryStock(market, toSenderId, count, items);
             } else {
                 var snapshot = CoopMessages.marketSnapshot(session.sessionId(), service.nextSeq(), now(),
                         market.getId(), specId, count, encoded);
                 if (prismHistory != null) snapshot = CoopMessages.withMarketPrismHistory(snapshot, prismHistory);
-                sendTo(toSenderId, snapshot);
+                sendStock(toSenderId, snapshot);
             }
             CoopLog.info(logSource, "Coop MARKET_SNAPSHOT market=" + market.getId()
                     + " submarket=" + specId + " of " + count
@@ -581,40 +582,17 @@ final class CoopCampaignMarketRuntime {
             List<CoopMarketSync.StockItem> visible = access == null ? List.of()
                     : access.visibleStock(canonical, session.localPlayerId(), inventory);
             // An empty permission result still completes the requested dock's stock batch.
-            sendTo(player, CoopMessages.marketSnapshot(session.sessionId(), service.nextSeq(), now(),
+            sendStock(player, CoopMessages.marketSnapshot(session.sessionId(), service.nextSeq(), now(),
                     market.getId(), Submarkets.GENERIC_MILITARY, submarketCount,
                     CoopMarketSync.encodeStock(visible)));
         }
     }
 
-    /**
-     * Host: is this snapshot small enough to put on the wire? Warns near the transport's soft
-     * threshold; refuses, logs at ERROR and posts a feed line past its hard cap (Phase 32, P2-8).
-     */
-    boolean snapshotFitsAFrame(MarketAPI market, String specId, int itemCount, String encoded) {
-        int bytes = encoded == null ? 0 : encoded.getBytes(StandardCharsets.UTF_8).length;
-        if (bytes < SNAPSHOT_WARN_BYTES) {
-            return true;
-        }
-        String marketId = market == null ? "?" : market.getId();
-        if (bytes < SNAPSHOT_MAX_BYTES) {
-            CoopLog.warn(logSource, "Coop MARKET_SNAPSHOT is large: market="
-                    + marketId + " submarket=" + specId + " items=" + itemCount + " bytes=" + bytes
-                    + " (soft threshold " + SNAPSHOT_WARN_BYTES + ", hard cap " + SNAPSHOT_MAX_BYTES
-                    + "); there is no chunking, so past the cap it will not be sent at all");
-            return true;
-        }
-        CoopLog.error(logSource, "Coop MARKET_SNAPSHOT refused: market="
-                + marketId + " submarket=" + specId + " items=" + itemCount + " encodes to " + bytes
-                + " bytes, past the " + SNAPSHOT_MAX_BYTES + " byte frame cap. It is not sent, so"
-                + " the partner's copy of this inventory stays their own until it shrinks.");
-        // CoopColors rather than Misc: Misc's static initializer reads a dozen values out of
-        // Global.getSettings(), so the first touch of that class outside a live game leaves it
-        // permanently unusable for the rest of the JVM. Nothing on a snapshot path is worth that.
-        CoopFeed.post("联机：市场“" + marketDisplayName(market) + "”的“" + specId
-                + "”库存过大，无法共享（" + (bytes / 1024) + " KB）。",
-                coop.ui.CoopColors.negativeHighlight());
-        return false;
+    private void sendStock(String player, CoopMessages.Message snapshot) {
+        if (coop.net.CoopReliableTextParts.send(snapshot, service::nextSeq, part -> sendTo(player, part))) return;
+        var details = CoopMessages.payload(snapshot);
+        CoopFeed.post("联机：库存超出同步容量 · " + details.requiredString("marketId")
+                + " · " + details.requiredString("submarketId"), coop.ui.CoopColors.negativeHighlight());
     }
 
     /** The market's display name for a player-facing line, falling back to its id. Total. */
@@ -648,6 +626,21 @@ final class CoopCampaignMarketRuntime {
         // the host applies it to its canonical market. Since both sides started identical at open and
         // apply the same delta, displayed quantities stay consistent without any live re-sync.
         String submarketId = submarketSpecId(transaction);
+        coop.career.CareerTradeReceipts.PlanetkillerStorageMove original=null;
+        if (Submarkets.SUBMARKET_STORAGE.equals(submarketId)) {
+            try {
+                original=coop.career.CareerTradeReceipts.planetkillerStorage(Global.getSector(),session.localPlayerId(),transaction);
+            } catch (RuntimeException | LinkageError ex) {
+                CoopLog.warn(logSource,"Could not verify original planetkiller storage",ex);
+            }
+        }
+        coop.save.CoopGuestFleetImage.recordCargoChange(Global.getSector(),session.localPlayerId());
+        try {
+            if (isGuest() && !holdUntilBasePaired(transaction.getMarket().getId())
+                    && commodityCheckout.capture(transaction,submarketId)) return;
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(logSource, "Could not capture the native commodity checkout", ex);
+        }
         if (!Submarkets.SUBMARKET_STORAGE.equals(submarketId)) {
             try {
                 coop.career.CareerTradeReceipts.market(Global.getSector(), session.localPlayerId(), transaction);
@@ -660,7 +653,7 @@ final class CoopCampaignMarketRuntime {
             if (isHost() && inventory.isSharedSubmarket(submarketId)) {
                 try {
                     String id = transaction.getMarket().getId();
-                    reportTransactionDeltas(transaction, id, submarketId);
+                    reportTransactionDeltas(transaction, id, submarketId,original);
                 } catch (RuntimeException | LinkageError ex) {
                     CoopLog.warn(logSource, "Failed to publish host market transaction", ex);
                 }
@@ -709,7 +702,7 @@ final class CoopCampaignMarketRuntime {
             // Storage reads the same two directions: taking a ship out of the locker is "bought"
             // (by member id), leaving one there is "sold" (with its full CoopShipDetail).
             if (!Submarkets.SUBMARKET_STORAGE.equals(submarketId) || !storageSyncBlocked(marketId)) {
-                reportTransactionDeltas(transaction, marketId, submarketId);
+                reportTransactionDeltas(transaction, marketId, submarketId,original);
             }
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(logSource, "Failed to report market transaction", ex);
@@ -732,6 +725,10 @@ final class CoopCampaignMarketRuntime {
 
     /** Report commodity/weapon/fighter deltas from one side of a transaction (sign +1 bought, -1 sold). */
     void reportCargoDeltas(String marketId, String submarketId, CargoAPI cargo, int sign) {
+        reportCargoDeltas(marketId,submarketId,cargo,sign,null);
+    }
+
+    private void reportCargoDeltas(String marketId,String submarketId,CargoAPI cargo,int sign,String warehouseMark) {
         if (cargo == null) {
             return;
         }
@@ -742,7 +739,12 @@ final class CoopCampaignMarketRuntime {
             }
             int qty = Math.round(stack.getSize()) * sign;
             if (qty != 0) {
-                sendMarketTxn(marketId, submarketId, ref.kind(), ref.id(), qty);
+                var data=stack.isSpecialStack()?stack.getSpecialDataIfSpecial():null;
+                String item=warehouseMark!=null && data!=null
+                        && com.fs.starfarer.api.impl.campaign.ids.Items.PLANETKILLER.equals(data.getId())
+                        && (data.getData()==null || warehouseMark.equals(data.getData()))
+                        ?CoopMarketSync.specialItemId(data.getId(),warehouseMark):ref.id();
+                sendMarketTxn(marketId, submarketId, ref.kind(), item, qty);
             }
         }
     }
@@ -859,13 +861,27 @@ final class CoopCampaignMarketRuntime {
     }
 
     void receiveMarketTransaction(CoopMessages.Message message) {
+        if (commodityCheckout.receive(message)) return;
+        if (officerCheckout.receive(message)) return;
         transactions.receive(message);
+    }
+
+    CoopMessages.Message assembleMarketTransaction(CoopMessages.Message message) {
+        String sender = message.senderId();
+        // Legacy in-process deliveries can be anonymous. Never allocate a network
+        // fragment buffer for them or ask the peer registry for a missing identity.
+        if (sender==null || sender.isBlank())
+            return coop.net.CoopReliableTextParts.isPart(message) ? null : message;
+        String lease = isHost() ? session.peerRegistry().peerSessionId(sender) : session.peerSessionId();
+        return transactionParts.accept(sender+"|"+lease, message, now());
     }
 
     void applyMarketSnapshot(CoopMessages.Message message) {
         if (!isGuest()) {
             return;
         }
+        message = stockParts.accept(message.sessionId(), message, now());
+        if (message == null) return;
         CoopMessages.Payload payload = CoopMessages.payload(message);
         // Phase 32 addition A: translated once, here, so everything downstream -- the in-memory
         // stock model, the engine apply and the sync gate, which was armed with the local id -- is
@@ -910,6 +926,8 @@ final class CoopCampaignMarketRuntime {
             // The host includes storage only when its locker is unlocked. Recover that flag
             // from a successful shared snapshot if a previous isolated visit ignored the delta.
             marketSession.unlock().applyRemote(marketId);
+            if (marketId.equals(marketSession.openRequestedFor()))
+                coop.career.CareerTradeReceipts.observePlanetkillerStorage(Global.getSector(),session.localPlayerId(),inventory.findMarket(marketId));
         }
         if (Submarkets.SUBMARKET_OPEN.equals(submarketId)) {
             // The hireable pool lives on the market, not in a submarket cargo, so it applies even
@@ -1112,8 +1130,11 @@ final class CoopCampaignMarketRuntime {
         return open != null && open.getCargoNullOk() != null;
     }
     private void reportHiresOnClose(MarketAPI market) {
-        people.reportHiresOnClose(market, (kind, id) ->
-                sendMarketTxn(market.getId(), Submarkets.SUBMARKET_OPEN, kind, id, 1, ""));
+        people.reportHiresOnClose(market, (kind, person) -> {
+            if (kind == CoopMarketSync.ItemKind.OFFICER && !holdUntilBasePaired(market.getId())
+                    && officerCheckout.capture(market.getId(), person)) return;
+            sendMarketTxn(market.getId(), Submarkets.SUBMARKET_OPEN, kind, person.getId(), 1, "");
+        });
     }
 
     private boolean holdTradeOptions() {
@@ -1121,9 +1142,10 @@ final class CoopCampaignMarketRuntime {
         return options != null && setTradeOptionsEnabled(options, false);
     }
 
-    private void reportTransactionDeltas(PlayerMarketTransaction transaction, String marketId, String submarketId) {
-        reportCargoDeltas(marketId, submarketId, transaction.getBought(), +1);
-        reportCargoDeltas(marketId, submarketId, transaction.getSold(), -1);
+    private void reportTransactionDeltas(PlayerMarketTransaction transaction,String marketId,String submarketId,
+                                         coop.career.CareerTradeReceipts.PlanetkillerStorageMove original) {
+        reportCargoDeltas(marketId,submarketId,transaction.getBought(),+1,original!=null && !original.deposited()?original.mark():null);
+        reportCargoDeltas(marketId,submarketId,transaction.getSold(),-1,original!=null && original.deposited()?original.mark():null);
         reportShipDeltas(marketId, submarketId, transaction.getShipsBought(), +1);
         reportShipDeltas(marketId, submarketId, transaction.getShipsSold(), -1);
     }

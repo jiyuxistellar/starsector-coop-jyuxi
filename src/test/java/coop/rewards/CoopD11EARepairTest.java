@@ -8,6 +8,22 @@ import coop.rewards.CoopRewardJson.ObjectValue;
 import static org.junit.jupiter.api.Assertions.*;
 import static coop.rewards.CoopSharedRewardServiceTest.*;
 class CoopD11EARepairTest {
+ @Test void receiptOfExactOriginalLossIsRequiredToRetireRepair(){
+  var data=new HashMap<String,Object>();
+  var battle=coop.combat.CoopBattleIdentity.createId("s","H",721);
+  var scope="round:"+battle;
+  String id="shared:"+battle+":A";
+  data.put("coop.appliedSharedLoss:"+id,true);
+  assertFalse(CoopSharedRewardService.confirmedLoss(data,"A",scope,"H","5b58"));
+  data.put("coop.confirmedHullLoss:"+id,coop.net.CoopMessages.allyBattleResult("s",1,1,id,"H",
+      new coop.combat.CoopAllyBattleOutcome("A",List.of("5b58","5c16"),List.of())).payloadJson());
+  assertTrue(CoopSharedRewardService.confirmedLoss(data,"A",scope,"H","5b58"));
+  assertFalse(CoopSharedRewardService.confirmedLoss(data,"A",scope,"B","5b58"));
+  assertFalse(CoopSharedRewardService.confirmedLoss(data,"A",scope,"H","5b59"));
+  assertFalse(CoopSharedRewardService.confirmedLoss(data,"B",scope,"H","5b58"));
+  data.remove("coop.appliedSharedLoss:"+id);
+  assertFalse(CoopSharedRewardService.confirmedLoss(data,"A",scope,"H","5b58"));
+ }
  @Test void absentOriginalIsNotFalselyMarkedRepairedAndIsRepairedWhenItReturns(){try(var r=new Rig()){
   var damaged=new CoopD11DWDamagedRepairTest.Damaged("returning-main-ship");r.host.ships.add(damaged.member);
   r.h.captureDamagedFleetRepairs(Set.of(r.hs.localPlayerId()),"end");var p=CoopD11DWDamagedRepairTest.state(r);String pool=p.getString("id"),item=p.getJSONArray("items").getJSONObject(0).getString("id");

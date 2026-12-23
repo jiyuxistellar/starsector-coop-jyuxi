@@ -14,7 +14,6 @@ import java.util.TreeMap;
 /** Durable guest-side ground spoil manifests. Native host spoils continue through Nex. */
 final class NexGroundLoot {
     static final String PREFIX = "nex-ground-loot.";
-    private static final int LIMIT = 4096;
     private final Map<String, String> settlements;
     private final CareerTransfers transfers;
     private boolean recoverPending = true;
@@ -29,7 +28,7 @@ final class NexGroundLoot {
     }
 
     void settle(String battle, String market, List<Contribution> contributions, List<Spoil> loot) {
-        if (settlements.containsKey(battle) || settlements.size() >= LIMIT || contributions.isEmpty()) return;
+        if (settlements.containsKey(battle) || contributions.isEmpty()) return;
         var weights = new TreeMap<String, Double>();
         for (var unit : contributions) weights.merge(unit.actor(), unit.strength(), Double::sum);
         var quantities = new TreeMap<String, Integer>();
@@ -107,7 +106,6 @@ final class NexGroundLoot {
                     + (effect.item().isEmpty() ? "信用点" : commodityLabel(effect.item()))).toList());
             rows.add(CareerBoard.Card.of(PREFIX + entry.getKey(), 10, "地面战战利品", description, actor,
                     (String) settlement.get("market"), state, "", List.of()));
-            if (rows.size() >= 16) break;
         }
         return rows;
     }

@@ -53,20 +53,26 @@ public final class MissionTcpRoom312 implements AutoCloseable {
 
     public MissionTcpRoom312(int players)throws Exception{this(players,-1);}
     public MissionTcpRoom312(int players,int seedUnlockedSeat)throws Exception{
+        this(players,seedUnlockedSeat,null,"seed-312");
+    }
+    public MissionTcpRoom312(List<String> guestIds,String seed)throws Exception{
+        this(guestIds.size()+1,-1,guestIds,seed);
+    }
+    private MissionTcpRoom312(int players,int seedUnlockedSeat,List<String> guestIds,String seed)throws Exception{
         if(players<2||players>4)throw new IllegalArgumentException("two to four independent endpoints");
         Global.setSector(null);
         var hs=new CoopSessionState(TestSessions.sequencedIds("lobby-312","host-312","session-312"));
         hs.startHost("Host");
         var sessions=new ArrayList<CoopSessionState>();
         for(int seat=1;seat<players;seat++){
-            var gs=new CoopSessionState(TestSessions.sequencedIds("guest-312-"+seat));gs.startGuest("Guest "+seat);
+            var gs=new CoopSessionState(TestSessions.sequencedIds(guestIds==null?"guest-312-"+seat:guestIds.get(seat-1)));gs.startGuest("Guest "+seat);
             hs.hostAcceptGuest(new CoopPlayerInfo(gs.localPlayerId(),gs.localName()),3);
             String sid=hs.hostAcceptHandshakeForPeer(gs.localPlayerId());
-            hs.recordHostSeedLockOfferForPeer(gs.localPlayerId(),312,"seed-312","fingerprint-312");
+            hs.recordHostSeedLockOfferForPeer(gs.localPlayerId(),312,seed,"fingerprint-312");
             if(seat!=seedUnlockedSeat)assertTrue(hs.confirmPeerSeedLock(gs.localPlayerId()));
             gs.guestAcceptLobby(hs.provisionalLobbyId(),new CoopPlayerInfo(hs.localPlayerId(),hs.localName()));
             gs.guestAcceptHandshake(sid,hs.peerRegistry().peerSessionId(gs.localPlayerId()));
-            if(seat!=seedUnlockedSeat)gs.recordSeedLock(312,"seed-312","fingerprint-312");
+            if(seat!=seedUnlockedSeat)gs.recordSeedLock(312,seed,"fingerprint-312");
             gs.releaseLobby();sessions.add(gs);
         }
         hs.releaseLobby();

@@ -20,6 +20,8 @@ import static coop.compat.CoopNexPublicAccess.invoke;
 
 /** Performs the existing native alliance transactions using the authenticated player's faction. */
 final class CoopNexMembershipActions {
+    private static final String FORM = "ACTOR_ALLIANCE_FORM";
+    private static final String FACTION_ASSET = "nex.faction.";
     private static final String JOIN = "ACTOR_ALLIANCE_JOIN";
     private static final String LEAVE = "ACTOR_ALLIANCE_LEAVE";
     private static final String ALLIANCE_MANAGER = "exerelin.campaign.AllianceManager";
@@ -32,7 +34,7 @@ final class CoopNexMembershipActions {
     }
 
     static boolean owned(Offer offer) {
-        return JOIN.equals(offer.action()) || LEAVE.equals(offer.action());
+        return FORM.equals(offer.action()) || JOIN.equals(offer.action()) || LEAVE.equals(offer.action());
     }
 
     List<Offer> catalogue(String owner) throws ReflectiveOperationException {
@@ -56,6 +58,18 @@ final class CoopNexMembershipActions {
         if (!(alliances instanceof Collection<?> rows) || rows.size() > 128) return List.of();
         for (Object alliance : rows) {
             if (Boolean.TRUE.equals(invoke(alliance, "canJoin", faction))) result.add(offer(owner, factionId, alliance, JOIN));
+        }
+        Object nativeManager = invoke(manager, "getManager");
+        Class<?> sectorManager = type("exerelin.campaign.SectorManager");
+        for (FactionAPI other : sector.getAllFactions()) {
+            if (result.size() >= 128) break;
+            String target = other.getId();
+            if (factionId.equals(target) || Factions.NEUTRAL.equals(target) || Factions.PLAYER.equals(target)) continue;
+            if (!Boolean.TRUE.equals(invoke(sectorManager, "isFactionAlive", target))
+                    || !Boolean.TRUE.equals(invoke(nativeManager, "canAlly", factionId, target))) continue;
+            String revision = hash(List.of(owner, factionId, target, Float.toString(faction.getRelationship(target))));
+            result.add(new Offer(hash(List.of(FORM, revision)), FORM, FACTION_ASSET + target, factionId, revision,
+                    "你的势力：与 " + other.getDisplayName() + " 创建联盟", "房主按两个势力当前的原生结盟资格执行"));
         }
         return List.copyOf(result);
     }
@@ -101,6 +115,15 @@ final class CoopNexMembershipActions {
         if (!current) throw new PreconditionFailed("本人委任、原生联盟或加入条件已变化，请刷新");
         Class<?> manager = type(ALLIANCE_MANAGER);
         String faction = offer.argument();
+        if (FORM.equals(offer.action())) {
+            String target = offer.asset().substring(FACTION_ASSET.length());
+            Object created = invoke(manager, "createAlliance", faction, target);
+            if (created == null || invoke(manager, "getFactionAlliance", faction) != created
+                    || invoke(manager, "getFactionAlliance", target) != created) {
+                throw new IllegalStateException("原生联盟成员与申请不符，请核对联盟情报");
+            }
+            return "本人势力已与目标势力创建联盟";
+        }
         String allianceId = offer.asset().substring("nex.alliance.".length());
         Object alliance = invoke(manager, "getAllianceByUUID", allianceId);
         if (alliance == null) throw new PreconditionFailed("该联盟已不存在");

@@ -2,6 +2,7 @@ package coop.career;
 
 import com.fs.starfarer.api.FactoryAPI;
 import com.fs.starfarer.api.Global;
+import com.fs.starfarer.api.campaign.BattleAPI;
 import com.fs.starfarer.api.campaign.CampaignFleetAPI;
 import com.fs.starfarer.api.campaign.CampaignUIAPI;
 import com.fs.starfarer.api.campaign.CargoAPI;
@@ -27,6 +28,9 @@ import com.fs.starfarer.api.impl.campaign.missions.luddic.LuddicPilgrimsPath;
 import coop.fleet.CoopGuestMirrorHandle;
 import coop.testing.ProxyDefaults;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.lwjgl.util.vector.Vector2f;
 
 import java.lang.reflect.Proxy;
@@ -36,10 +40,57 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
+import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 class NativePilgrimBeholderTest {
+    @Test
+    void nativeHesperusRefusalUnlocksOnlyTheRecordedAlternativesAndWaitingIsNotRenewedOnReplay() {
+        fixture(f -> {
+            f.dockAtHesperus();
+            var shrine = NativePilgrimVisits.Shrine.HESPERUS;
+            f.visit.rememberGuestHesperus("mission", f.mission, f.site, "DENIED");
+            assertFalse(f.visit.matchesHesperusBribe("mission", f.mission));
+            f.visit.rememberGuestHesperus("mission", f.mission, f.planet, "WAIT");
+            assertTrue(f.global.getBoolean("$lpp_hesperusWait"));
+            assertTrue(f.visit.matchesHesperusBribe("mission", f.mission));
+            f.visit.rememberGuestHesperus("mission", f.mission, f.planet, "ALLOWED");
+            assertFalse(f.planetMemory.getBoolean("$allowedToVisitShrine"));
+            f.global.unset("$lpp_hesperusWait");
+            var loaded = new NativePilgrimVisits(f.sector, f.entitlements, f.transfers);
+            loaded.rememberGuestHesperus("mission", f.mission, f.planet, "WAIT");
+            assertFalse(f.global.getBoolean("$lpp_hesperusWait"));
+            loaded.rememberGuestHesperus("mission", f.mission, f.planet, "DENIED");
+            assertTrue(f.global.getBoolean("$lpp_deniedHesperusShrineAccess"));
+            assertTrue(loaded.matchesHesperusBribe("mission", f.mission));
+            loaded.rememberGuestVisit("mission", f.mission, "visitor", f.planet, "lpp_hesperusShrineWrapUp");
+            assertFalse(loaded.permits("mission", f.mission, null, shrine, "visitor"));
+            loaded.rememberGuestHesperus("mission", f.mission, f.planet, "ALLOWED");
+            loaded.rememberGuestVisit("mission", f.mission, "visitor", f.planet, "lpp_hesperusShrineWrapUp");
+            assertFalse(loaded.matchesHesperusBribe("mission", f.mission));
+            assertTrue(loaded.permits("mission", f.mission, null, shrine, "visitor"));
+            assertFalse(loaded.permits("mission", f.mission, null, shrine, "host"));
+        });
+    }
+
+    @Test
+    void guestBeholderSelectionAllowsTheExactVisitAfterTheHostClosesTheirDialog() {
+        fixture(f -> {
+            var shrine = NativePilgrimVisits.Shrine.BEHOLDER;
+            f.visit.rememberGuestVisit("mission", f.mission, "visitor", f.planet, "lpp_beholderShrineVisit");
+            assertFalse(f.visit.permits("mission", f.mission, null, shrine, "visitor"));
+            f.visit.rememberGuestVisit("mission", f.mission, "visitor", f.site, "someOtherOption");
+            assertFalse(f.visit.permits("mission", f.mission, null, shrine, "visitor"));
+            f.visit.rememberGuestVisit("mission", f.mission, "visitor", f.site, "lpp_beholderShrineVisit");
+            var restored = new NativePilgrimVisits(f.sector, f.entitlements, f.transfers);
+            assertFalse(restored.permits("mission", f.mission, null, shrine, "host"));
+            assertTrue(restored.begin("mission", f.mission, "visitor", null, shrine, false));
+            assertFalse(restored.begin("mission", f.mission, "visitor", null, shrine, false));
+            assertEquals(1, f.entitlements.cards("visitor").size());
+        });
+    }
+
     @Test
     void sixthNativeShrineVisitAwardsTheActorAndPreservesTheSharedCounter() {
         fixture(f -> {
@@ -237,12 +288,14 @@ class NativePilgrimBeholderTest {
         });
     }
 
-    @Test
-    void hesperusStealthRequiresTheOriginalAttemptAndResumesTheActorsReplyBeforeNativeCompletion() {
+    @ParameterizedTest
+    @MethodSource("originalHesperusReplies")
+    void hesperusStealthRequiresTheOriginalAttemptAndResumesTheActorsReplyBeforeNativeCompletion(
+            NativeHesperusReply reply, String attitude, int before, int after) {
         fixture(f -> {
             String id = "mission";
             var shrine = NativePilgrimVisits.Shrine.HESPERUS;
-            var reply = NativeHesperusReply.FAITHFUL;
+            f.playerFlags.put(attitude, before);
             f.marketId = "hesperus";
             f.shownTarget = f.planet;
             f.flags.put("$lpp_hesperusWait", true);
@@ -252,6 +305,9 @@ class NativePilgrimBeholderTest {
             f.transponder = true;
             assertFalse(f.visit.beginHesperusStealth(id, f.mission, "visitor", f.fleet, reply));
             f.transponder = false;
+            f.inBattle = true;
+            assertFalse(f.visit.beginHesperusStealth(id, f.mission, "visitor", f.fleet, reply));
+            f.inBattle = false;
             assertTrue(f.visit.beginHesperusStealth(id, f.mission, "visitor", f.fleet, reply));
             assertFalse(f.visit.beginHesperusStealth(id, f.mission, "host", f.fleet, reply));
             assertFalse(f.global.getBoolean(shrine.flag));
@@ -265,10 +321,14 @@ class NativePilgrimBeholderTest {
             assertEquals("REFUSED", f.transfers.apply("host", effect, f.fleet));
             f.transfers.acknowledge("host", effect.id(), "APPLIED");
             assertFalse(restored.advance(id, f.mission));
+            f.inBattle = true;
+            assertEquals("WAIT", f.transfers.apply("visitor", effect, f.fleet));
+            assertEquals(before, f.playerFlags.get(attitude));
+            f.inBattle = false;
 
             assertEquals("APPLIED", f.transfers.apply("visitor", effect, f.fleet));
             assertEquals("APPLIED", f.transfers.apply("visitor", effect, f.fleet));
-            assertEquals(1, f.playerFlags.get("$luddicAttitudeFaithful"));
+            assertEquals(Map.of(attitude, after), f.playerFlags);
             f.transfers.acknowledge("visitor", effect.id(), "APPLIED");
             assertTrue(restored.advance(id, f.mission));
             assertTrue(f.global.getBoolean("$lpp_snuckIntoHesperusShrine"));
@@ -278,6 +338,74 @@ class NativePilgrimBeholderTest {
             assertTrue(f.entitlements.cards("host").isEmpty());
             assertEquals(1, f.entitlements.cards("visitor").size());
             assertFalse(restored.advance(id, f.mission));
+        });
+    }
+
+    private static Stream<Arguments> originalHesperusReplies() {
+        return Stream.of(
+                Arguments.of(NativeHesperusReply.AGNOSTIC, "$luddicAttitudeAgnostic", 0, 1),
+                Arguments.of(NativeHesperusReply.FAITHFUL, "$luddicAttitudeFaithful", 2, 3),
+                Arguments.of(NativeHesperusReply.ATHEISTIC, "$luddicAttitudeAtheistic", 0, 1),
+                Arguments.of(NativeHesperusReply.CYNICAL, "$luddicAttitudeCynical", 1, 2),
+                Arguments.of(NativeHesperusReply.PATHER, "$luddicAttitudePather", 1, 2),
+                Arguments.of(NativeHesperusReply.PATHER_APPROVE, "$luddicAttitudePather", 1, 3),
+                Arguments.of(NativeHesperusReply.PATHER_REJECT, "$luddicAttitudePather", 1, 1));
+    }
+
+    @Test
+    void refusingAnIneligibleHesperusReplyLetsTheSamePilgrimMakeANewChoiceAfterReload() {
+        fixture(f -> {
+            String id = "mission";
+            f.marketId = "hesperus";
+            f.shownTarget = f.planet;
+            f.flags.put("$lpp_didHesperusFirstShrineAttempt", true);
+            assertTrue(f.visit.beginHesperusStealth(id, f.mission, "visitor", f.fleet, NativeHesperusReply.PATHER_APPROVE));
+            var first = f.transfers.pending("visitor").get(0);
+            assertEquals("REFUSED", f.transfers.apply("visitor", first, f.fleet));
+            f.transfers.acknowledge("visitor", first.id(), "REFUSED");
+            var restored = new NativePilgrimVisits(f.sector, f.entitlements, f.transfers);
+            assertFalse(restored.advance(id, f.mission));
+            assertFalse(restored.hasPendingVisit(id));
+            assertTrue(f.playerFlags.isEmpty());
+            assertFalse(LuddicShrineIntel.isVisited(f.planet));
+
+            assertTrue(restored.beginHesperusStealth(id, f.mission, "visitor", f.fleet, NativeHesperusReply.ATHEISTIC));
+            var second = f.transfers.pending("visitor").get(0);
+            assertNotEquals(first.id(), second.id());
+            assertEquals("REFUSED", f.transfers.apply("visitor", first, f.fleet));
+            assertEquals("APPLIED", f.transfers.apply("visitor", second, f.fleet));
+            f.transfers.acknowledge("visitor", second.id(), "APPLIED");
+            assertTrue(restored.advance(id, f.mission));
+            assertEquals(Map.of("$luddicAttitudeAtheistic", 1), f.playerFlags);
+            assertTrue(LuddicShrineIntel.isVisited(f.planet));
+        });
+    }
+
+    @Test
+    void theOlderHesperusSaveRetainsItsOriginalReplyReceiptAcrossTheUpgrade() {
+        fixture(f -> {
+            String id = "mission";
+            f.marketId = "hesperus";
+            f.shownTarget = f.planet;
+            f.flags.put("$lpp_didHesperusFirstShrineAttempt", true);
+            var reader = NativePilgrimVisits.rewards();
+            var reply = NativeHesperusReply.FAITHFUL.choice();
+            CareerBoard.table(f.save, "pilgrimageBeholder").put(id, coop.compat.CoopNexCommandLedger.json(Map.of(
+                    "actor", "visitor", "shrine", "HESPERUS", "previous", reader.visits(f.mission),
+                    "xp", reader.nextXP(f.mission), "reply", reply, "bribed", 0)));
+            var receipt = new CareerTransfers.Effect("hesperus-reply." + CareerBoard.hash(id), "visitor",
+                    NativeHesperusReply.KIND, reply, "", 1);
+            f.transfers.queue(receipt);
+            assertEquals("APPLIED", f.transfers.apply("visitor", receipt, f.fleet));
+
+            var restored = new NativePilgrimVisits(f.sector, f.entitlements, f.transfers);
+            assertFalse(restored.advance(id, f.mission));
+            assertEquals(List.of(receipt), f.transfers.pending("visitor"));
+            assertEquals("APPLIED", f.transfers.apply("visitor", receipt, f.fleet));
+            f.transfers.acknowledge("visitor", receipt.id(), "APPLIED");
+            assertTrue(restored.advance(id, f.mission));
+            assertEquals(Map.of("$luddicAttitudeFaithful", 1), f.playerFlags);
+            assertTrue(LuddicShrineIntel.isVisited(f.planet));
         });
     }
 
@@ -681,6 +809,7 @@ class NativePilgrimBeholderTest {
         boolean interruptBook;
         boolean interruptVisitFlag;
         boolean transponder;
+        boolean inBattle;
         boolean interruptHesperusBribeMarker;
         boolean localDocked;
         final List<IntelInfoPlugin> intel = new ArrayList<>();
@@ -701,6 +830,7 @@ class NativePilgrimBeholderTest {
         final CampaignFleetAPI fleet = proxy(CampaignFleetAPI.class, (m, a) -> switch (m) {
             case "isAlive" -> true;
             case "isTransponderOn" -> transponder;
+            case "getBattle" -> inBattle ? proxy(BattleAPI.class, (name, values) -> null) : null;
             case "getCargo" -> cargo;
             case "getFleetData" -> fleetData;
             case "getContainingLocation" -> location;

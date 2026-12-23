@@ -18,7 +18,7 @@ import java.util.Optional;
  * sender binding, session, and peer-session lease before accepting a resume.
  */
 public final class CoopPeerReconnectGraceRegistry {
-    public static final long MAX_WINDOW_MILLIS = 1_800_000L;
+    public static final long MAX_WINDOW_MILLIS = coop.net.CoopNetStartupConfig.MAX_RECONNECT_GRACE_SECONDS * 1000L;
 
     public enum ResumeDecision {
         ACCEPT,
@@ -49,26 +49,29 @@ public final class CoopPeerReconnectGraceRegistry {
     private final LinkedHashMap<String, Window> windows = new LinkedHashMap<>();
 
     public CoopPeerReconnectGraceRegistry(long graceMillis) {
-        this.graceMillis = Math.max(0L, graceMillis);
+        this.graceMillis = Math.min(MAX_WINDOW_MILLIS, Math.max(0L, graceMillis));
     }
 
     /** Opens one window per peer. A repeated drop cannot reset or extend the existing deadline. */
     public synchronized Optional<Window> begin(String playerId, String sessionId, String peerSessionId,
                                                 long nowMillis, long attachGeneration) {
+        if (graceMillis == 0L) return Optional.empty();
+        return Optional.of(recordDrop(playerId, sessionId, peerSessionId, nowMillis, attachGeneration));
+    }
+
+    /** Include a due-only record when G=0, consumed by the same expiry path as positive windows. */
+    synchronized Window recordDrop(String playerId, String sessionId, String peerSessionId,
+                                   long nowMillis, long attachGeneration) {
         String player = requireText(playerId, "playerId");
         String session = requireText(sessionId, "sessionId");
         String lease = requireText(peerSessionId, "peerSessionId");
-        if (graceMillis <= 0L) {
-            return Optional.empty();
-        }
+        // A due window must go through expire(), even when a duplicate drop is queued first.
         Window existing = windows.get(player);
-        if (existing != null && existing.remainingMillis(nowMillis) > 0L) {
-            return Optional.of(existing);
-        }
-        long expiry = safeAdd(nowMillis, Math.min(graceMillis, MAX_WINDOW_MILLIS));
+        if (existing != null) return existing;
+        long expiry = safeAdd(nowMillis, graceMillis);
         Window created = new Window(player, session, lease, nowMillis, expiry, attachGeneration);
         windows.put(player, created);
-        return Optional.of(created);
+        return created;
     }
 
     public synchronized Optional<Window> find(String playerId) {

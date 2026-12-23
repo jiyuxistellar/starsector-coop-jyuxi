@@ -16,6 +16,8 @@ import java.util.function.BooleanSupplier;
 public final class CoopReconnectHostDialog extends CoopReconnectDialogPlugin {
 
     private final String guestName;
+    private final Runnable saveWindow;
+    @Override Runnable saveWindowAction() { return saveWindow; }
 
     /**
      * @param guestName        the disconnected guest's display name; blank falls back to "The guest"
@@ -31,7 +33,14 @@ public final class CoopReconnectHostDialog extends CoopReconnectDialogPlugin {
     /** Lifecycle gate supplied by an owner; the original constructor remains always enabled. */
     public CoopReconnectHostDialog(String guestName, IntSupplier remainingSeconds,
                                    Runnable onWaitMore, Runnable onEndSession, BooleanSupplier callbackAllowed) {
+        this(guestName, remainingSeconds, onWaitMore, onEndSession, callbackAllowed, null);
+    }
+
+    public CoopReconnectHostDialog(String guestName, IntSupplier remainingSeconds,
+                                   Runnable onWaitMore, Runnable onEndSession, BooleanSupplier callbackAllowed,
+                                   Runnable saveWindow) {
         super(remainingSeconds, onWaitMore, onEndSession, callbackAllowed);
+        this.saveWindow = saveWindow;
         this.guestName = guestName == null || guestName.trim().isEmpty() ? "加入者" : guestName.trim();
     }
 

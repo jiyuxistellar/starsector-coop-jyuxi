@@ -162,7 +162,15 @@ class InspectionBribesTest {
             f.tick();
             assertEquals(phase.equals("INVESTED") ? "APPLIED" : "REVIEW", f.row().get("phase"));
             assertTrue(f.transfers.pending("A").isEmpty());
-            assertTrue(f.card().choices().isEmpty());
+            if (phase.equals("INVESTED")) {
+                assertTrue(f.card().choices().isEmpty());
+            } else {
+                assertEquals(List.of("RECHECK"),f.card().choices().stream().map(CareerBoard.Choice::id).toList());
+                assertTrue(f.board.view("B").get(0).choices().isEmpty());
+                assertEquals("等待原检查命令的执行凭据",f.bribes.recheck(EVENT,"A",f.intel));
+                assertEquals("REVIEW",f.row().get("phase"));
+                assertEquals(-debit.quantity(),f.intel.getInvestedCredits());
+            }
         }
     }
 
@@ -216,7 +224,7 @@ class InspectionBribesTest {
             transfers = new CareerTransfers(saved, "campaign");
             bribes = new InspectionBribes(sector, new InspectionOrders(sector, "host", Map::of), transfers);
             board = new CareerBoard(saved, new CareerBoard.Actions() {
-                public List<CareerBoard.Card> view(String player) { return bribes.cards(Map.of(EVENT, intel)); }
+                public List<CareerBoard.Card> view(String player) { return bribes.cards(player,Map.of(EVENT, intel)); }
                 public String execute(String player, CareerBoard.Card card, String choice) { return bribes.request(EVENT, player, intel); }
             });
         }

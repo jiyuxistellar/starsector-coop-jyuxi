@@ -105,6 +105,10 @@ public record CoopWorldDelta(String entityId, Kind kind, boolean consumed,
          * set-based (kind, entity) key would swallow after the first flip.
          */
         OBJECTIVE_OWNERSHIP,
+        /** Repeated changes to native facility availability, hacking and calibration. */
+        OBJECTIVE_CONDITION,
+        /** Transfer of an existing market to a different native owner. */
+        MARKET_GOVERNMENT,
         /**
          * A story gate's activation state changed on the host (Phase 13). {@code entityId} is the
          * gate's gen-time engine id; {@link #newStateJson} is a
@@ -176,7 +180,8 @@ public record CoopWorldDelta(String entityId, Kind kind, boolean consumed,
          * change repeatedly — including changing back to a value it already held.
          */
         public boolean latestWins() {
-            return this == OBJECTIVE_OWNERSHIP || this == GATE_ACTIVATED || this == SURVEY
+            return this == OBJECTIVE_OWNERSHIP || this == OBJECTIVE_CONDITION || this == MARKET_GOVERNMENT
+                    || this == GATE_ACTIVATED || this == SURVEY
                     || this == DECIV || this == COMMISSION;
         }
 
@@ -198,7 +203,7 @@ public record CoopWorldDelta(String entityId, Kind kind, boolean consumed,
          * test per delta.
          */
         public boolean hostOnly() {
-            return this == DECIV || this == COMMISSION || this == DEFENDER_FINALIZED;
+            return this == DECIV || this == COMMISSION || this == DEFENDER_FINALIZED || this == MARKET_GOVERNMENT;
         }
     }
 

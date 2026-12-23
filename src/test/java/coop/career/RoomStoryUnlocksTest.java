@@ -5,6 +5,8 @@ import com.fs.starfarer.api.impl.campaign.ids.Abilities;
 import com.fs.starfarer.api.impl.campaign.missions.academy.GADerelictArtifact;
 import com.fs.starfarer.api.impl.campaign.missions.academy.GAProbePackage;
 import com.fs.starfarer.api.impl.campaign.missions.hub.BaseHubMission;
+import com.thoughtworks.xstream.XStream;
+import com.thoughtworks.xstream.io.xml.DomDriver;
 import coop.career.fixtures.CareerEngineFixture;
 import coop.net.CoopMessages;
 import coop.seed.CoopSeedSync;
@@ -228,6 +230,59 @@ class RoomStoryUnlocksTest {
         assertEquals(Abilities.REVERSE_POLARITY,peer.bars.get(2).get(1).getInHyperAbilityId());
         assertEquals(Abilities.GENERATE_SLIPSURGE,peer.bars.get(1).get(3).getInHyperAbilityId());
         assertTrue(RoomStoryUnlocks.localFindings(peer.sector,"local").isEmpty());
+    }
+
+    @Test void acceptedAwardKeepsAllSevenUnlocksThroughIndependentLoads() {
+        var peer = player("world");
+        var unrelated = player("another-world");
+        var abilityIds = java.util.Set.of(DRIVE, Abilities.GRAVITIC_SCAN, Abilities.REVERSE_POLARITY, Abilities.GENERATE_SLIPSURGE);
+        var modIds = java.util.Set.of("shrouded_mantle", "shrouded_thunderhead", "shrouded_lens");
+        var knowledge = new java.util.ArrayList<String>(abilityIds);
+        knowledge.addAll(modIds);
+        var remote = Map.<String, Object>of("campaign", "world", "knowledge", knowledge);
+        Global.setSector(unrelated.sector);
+        RoomStoryUnlocks.applyRemoteSnapshot(unrelated.sector, remote);
+        assertTrue(RoomStoryUnlocks.earned(unrelated.saved).isEmpty());
+        assertTrue(unrelated.abilities.isEmpty());
+
+        peer.uiReady = false;
+        Global.setSector(peer.sector);
+        RoomStoryUnlocks.applyRemoteSnapshot(peer.sector, remote);
+        assertEquals(java.util.Set.copyOf(knowledge), java.util.Set.copyOf(RoomStoryUnlocks.earned(peer.saved)));
+        assertTrue(peer.abilities.isEmpty());
+        assertEquals(modIds, peer.hullmods);
+
+        var reloaded = player("world");
+        var codec = new XStream(new DomDriver());
+        @SuppressWarnings("unchecked") var savedAwards = (Map<String, Object>) codec.fromXML(codec.toXML(peer.saved));
+        reloaded.saved.putAll(savedAwards);
+        reloaded.bar = 3;
+        reloaded.bars.get(1).get(1).setAbilityId(Abilities.SCAVENGE);
+        reloaded.bars.get(1).get(1).setInHyperAbilityId("other-alternate");
+        reloaded.bars.get(2).get(0).setAbilityId(Abilities.SCAVENGE);
+        reloaded.bars.get(4).get(0).setAbilityId(Abilities.DISTRESS_CALL);
+        Global.setSector(reloaded.sector);
+        RoomStoryUnlocks.restoreEarned(reloaded.sector);
+        RoomStoryUnlocks.restoreEarned(reloaded.sector);
+        assertEquals(abilityIds, reloaded.abilities);
+        assertEquals(modIds, reloaded.hullmods);
+        assertEquals(4, reloaded.grants);
+        assertEquals(3, reloaded.bar);
+        assertEquals("other-alternate", reloaded.bars.get(1).get(1).getInHyperAbilityId());
+        assertEquals(Abilities.REVERSE_POLARITY, reloaded.bars.get(2).get(0).getInHyperAbilityId());
+        assertEquals(Abilities.GENERATE_SLIPSURGE, reloaded.bars.get(4).get(0).getInHyperAbilityId());
+        RoomStoryUnlocks.applyRemoteSnapshot(reloaded.sector, remote);
+        assertEquals(4, reloaded.grants);
+        assertTrue(RoomStoryUnlocks.localFindings(reloaded.sector, "B").isEmpty());
+
+        for (int i = 0; i < 2; i++) {
+            var teammate = player("world");
+            Global.setSector(teammate.sector);
+            RoomStoryUnlocks.applyRemoteSnapshot(teammate.sector, remote);
+            assertEquals(abilityIds, teammate.abilities);
+            assertEquals(modIds, teammate.hullmods);
+            assertEquals(java.util.Set.copyOf(knowledge), java.util.Set.copyOf(RoomStoryUnlocks.earned(teammate.saved)));
+        }
     }
 
     @Test void peerResearchIsRestrictedToThisCampaignTheActualSenderAndStockLocalSources() {

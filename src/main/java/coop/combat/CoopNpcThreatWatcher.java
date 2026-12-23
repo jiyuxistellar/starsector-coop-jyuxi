@@ -30,6 +30,7 @@ import org.lwjgl.util.vector.Vector2f;
 
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -368,10 +369,57 @@ public final class CoopNpcThreatWatcher {
     /** Live state of one patrol's synthesized inspection chase. Mutable; owned by the watcher. */
     private static final class CustomsPursuit {
         private final long startedAtTimestamp;
+        private final CampaignFleetAPI patrol;
+        private final CampaignFleetAPI mirror;
         private int unseenScans;
 
-        private CustomsPursuit(long startedAtTimestamp) {
+        private CustomsPursuit(long startedAtTimestamp, CampaignFleetAPI patrol, CampaignFleetAPI mirror) {
             this.startedAtTimestamp = startedAtTimestamp;
+            this.patrol = patrol;
+            this.mirror = mirror;
+        }
+    }
+
+    /** One original patrol can pursue or hail only one guest at a time. Shared by the room's watchers. */
+    public static final class CustomsClaims {
+        private record Claim(CampaignFleetAPI mirror, long dialogUntil) {}
+
+        private final Map<CampaignFleetAPI, Claim> claims = new IdentityHashMap<>();
+        private long lastFrame = Long.MIN_VALUE;
+        private long activeMillis;
+
+        private void noteFrame(long now, boolean paused) {
+            if (!paused && lastFrame != Long.MIN_VALUE) activeMillis += Math.max(0L, now - lastFrame);
+            lastFrame = now;
+        }
+
+        private boolean available(CampaignFleetAPI patrol, CampaignFleetAPI mirror) {
+            Claim claim = claims.get(patrol);
+            return claim == null || (claim.dialogUntil() == 0L ? claim.mirror() == mirror : activeMillis >= claim.dialogUntil());
+        }
+
+        private void pursue(CampaignFleetAPI patrol, CampaignFleetAPI mirror) {
+            claims.put(patrol, new Claim(mirror, 0L));
+        }
+
+        private void dispatched(CampaignFleetAPI patrol, CampaignFleetAPI mirror) {
+            claims.values().removeIf(claim -> claim.dialogUntil() > 0L && activeMillis >= claim.dialogUntil());
+            // Match the receiving queue's timeout, which also excludes frames paused by the room.
+            claims.put(patrol, new Claim(mirror, activeMillis + CoopBattleBridge.PENDING_ACTION_TIMEOUT_MILLIS));
+        }
+
+        private int releasePursuit(CustomsPursuit pursuit) {
+            Claim claim = claims.get(pursuit.patrol);
+            if (claim != null && claim.dialogUntil() == 0L && claim.mirror() == pursuit.mirror) {
+                claims.remove(pursuit.patrol);
+            }
+            return removeOurInterceptAssignments(pursuit.patrol, pursuit.mirror);
+        }
+
+        public void clear() {
+            claims.clear();
+            lastFrame = Long.MIN_VALUE;
+            activeMillis = 0L;
         }
     }
 
@@ -402,6 +450,7 @@ public final class CoopNpcThreatWatcher {
     private final BooleanSupplier synthesizedPursuit;
     private final IntSupplier p95RttMillis;
     private final LongPredicate encounterHandoffStarted;
+    private final CustomsClaims customsClaims;
     private final Cooldowns cooldowns = new Cooldowns();
     /** coopFleetId -> deadline for applying the post-battle do-not-attack window. */
     private final Map<String, Long> pendingPostDefeatGrace = new HashMap<>();
@@ -412,6 +461,7 @@ public final class CoopNpcThreatWatcher {
     private final Set<String> loggedDerivedMargin = new HashSet<>();
     private long nextScanAtMillis;
     private long lastHandoffAtMillis = Long.MIN_VALUE;
+    private CommissionHandoff commissionHandoff;
     /** Wall-clock millis this watcher has spent with the shared world paused (class doc: Pause). */
     private long pausedMillisTotal;
     /** Wall clock of the previous {@link #tick}; the pause accumulator's other endpoint. */
@@ -457,18 +507,25 @@ public final class CoopNpcThreatWatcher {
 
     public CoopNpcThreatWatcher(CoopMessageTransport service, CoopSessionState session,
                                 IntSupplier p95RttMillis, LongPredicate encounterHandoffStarted) {
+        this(service, session, p95RttMillis, encounterHandoffStarted, new CustomsClaims());
+    }
+
+    public CoopNpcThreatWatcher(CoopMessageTransport service, CoopSessionState session,
+                                IntSupplier p95RttMillis, LongPredicate encounterHandoffStarted,
+                                CustomsClaims customsClaims) {
         this.service = Objects.requireNonNull(service, "service");
         this.session = Objects.requireNonNull(session, "session");
         this.synthesizedPursuit = CoopNpcThreatWatcher::synthesizedPursuitConfigured;
         this.p95RttMillis = Objects.requireNonNull(p95RttMillis, "p95RttMillis");
         this.encounterHandoffStarted = Objects.requireNonNull(encounterHandoffStarted, "encounterHandoffStarted");
+        this.customsClaims = Objects.requireNonNull(customsClaims, "customsClaims");
     }
 
     // ---- pure decision core ----------------------------------------------------------------------
 
     /**
-     * The trigger predicate. {@code coopBattleActive} covers both "someone is already fighting" and
-     * "the shared clock is already held by a combat intent" — the watcher never stacks engagements.
+     * The trigger predicate. {@code coopBattleActive} covers the watched player fighting or preparing
+     * an encounter. The watcher checks shared-clock pauses separately before scanning the location.
      *
      * @param synthesizedPursuit true for the fallback model (the watcher decides pursuit itself);
      *                           false for the primary model (vanilla's own target is the signal)
@@ -750,11 +807,12 @@ public final class CoopNpcThreatWatcher {
     public void reset() {
         cooldowns.clear();
         pendingPostDefeatGrace.clear();
-        customsPursuits.clear();
+        clearCustomsPursuits();
         lastDiagnosticAtMillis.clear();
         loggedDerivedMargin.clear();
         nextScanAtMillis = 0L;
         lastHandoffAtMillis = Long.MIN_VALUE;
+        commissionHandoff = null;
         // The freeze is session state like everything else above: a resumed session's deadlines are
         // all cleared here, so carrying the offset that produced them would only skew the next one.
         pausedMillisTotal = 0L;
@@ -830,11 +888,13 @@ public final class CoopNpcThreatWatcher {
     /** Host-only, once per pump frame while the session is streaming. Never throws. */
     private String watchedPlayerId="";
     public void scopePlayer(String id){watchedPlayerId=id==null?"":id;}
-    private void sendToWatchedPlayer(CoopMessages.Message message){
+    private boolean sendToWatchedPlayer(CoopMessages.Message message){
         String id=watchedPlayerId.isBlank()?session.remotePlayerId():watchedPlayerId;
         if(!watchedPlayerId.isBlank()||service.peerCapacity()>1){
-            if(id!=null&&!id.isBlank())service.sendToPeerIfConnected(id,message);
-        }else service.send(message);
+            return id!=null&&!id.isBlank() && service.sendToPeerIfConnected(id,message);
+        }
+        service.send(message);
+        return true;
     }
     public void tick(SectorAPI sector, long nowMillis, boolean coopBattleActive) {
         if (sector == null) {
@@ -842,6 +902,7 @@ public final class CoopNpcThreatWatcher {
         }
         try {
             boolean paused = worldPaused(sector);
+            customsClaims.noteFrame(nowMillis, paused);
             long now = noteFrame(nowMillis, paused);
             // O(1) handle rather than a sector-wide scan (see CoopGuestMirrorHandle). This used to be
             // the first statement of every frame — a full location+fleet walk, above the scan throttle
@@ -849,6 +910,7 @@ public final class CoopNpcThreatWatcher {
             // throttle because the battle eject under it is load-bearing per frame; it is just free now.
             CampaignFleetAPI mirror = watchedPlayerId.isBlank()?CoopGuestMirrorHandle.current():CoopGuestMirrorHandle.current(watchedPlayerId);
             if (mirror == null) {
+                clearCustomsPursuits();
                 return;
             }
             ejectFromBattleIfNeeded(mirror);
@@ -868,6 +930,11 @@ public final class CoopNpcThreatWatcher {
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopNpcThreatWatcher.class, "Coop NPC threat watcher pass failed", ex);
         }
+    }
+
+    private void clearCustomsPursuits() {
+        customsPursuits.values().forEach(customsClaims::releasePursuit);
+        customsPursuits.clear();
     }
 
     /**
@@ -1024,6 +1091,10 @@ public final class CoopNpcThreatWatcher {
         // (found in-game 2026-08-19: every fleet ignored the guest).
         Set<String> seenThisScan = new HashSet<>();
         var bridge = CoopBattleBridge.active();
+        String threatenedPlayer = watchedPlayerId.isBlank() ? session.remotePlayerId() : watchedPlayerId;
+        String employer = threatenedPlayer == null || sector.getPersistentData() == null ? ""
+                : coop.career.PersonalCommissions.forPlayer(sector,threatenedPlayer);
+        var commission = employer.isBlank() ? null : sector.getFaction(employer);
         for (CampaignFleetAPI fleet : fleetsIn(location)) {
             if (bridge != null && bridge.holdsEncounterTarget(fleet)) continue;
             if (fleet == null || fleet == mirror || isMirror(fleet) || isPlayerFleet(sector, fleet)) {
@@ -1031,10 +1102,13 @@ public final class CoopNpcThreatWatcher {
             }
             if (!CoopKallichorePatrol.canFollow(fleet, mirror)) continue;
             String coopFleetId = safeId(fleet);
+            if (com.fs.starfarer.api.impl.campaign.ids.Factions.LUDDIC_PATH.equals(factionOf(fleet))
+                    && coop.career.CrisisPatherTithe.protectedFrom(sector,threatenedPlayer,coopFleetId)) continue;
             seenThisScan.add(coopFleetId);
             boolean visible = canSee(fleet, mirror);
-            CustomsPursuit pursuit = trackCustomsVisibility(coopFleetId, visible);
-            FleetView view = viewOf(fleet, mirror, coopFleetId, visible, pursuit,
+            CustomsPursuit pursuit = trackCustomsVisibility(coopFleetId, fleet, mirror, visible);
+            var decision = decisionForGuest(fleet,mirror,commission);
+            FleetView view = viewOf(fleet, mirror, coopFleetId, decision, visible, pursuit,
                     elapsedDaysSince(pursuit), p95Rtt, speedMult);
             applyPendingGraceIfQueued(fleet, mirror, view);
             boolean battleBusy = coopBattleActive || handedOff;
@@ -1042,7 +1116,10 @@ public final class CoopNpcThreatWatcher {
                 dumpPursuitState(view, synthesized, nowMillis);
                 logDerivedMarginOnce(view, p95Rtt, speedMult);
             }
-            Action action = decide(view, synthesized, transponderOn, battleBusy,
+            var inspectionMarket = coop.career.GuestMercenaryPatrolReport.inspectionMarket(
+                    fleet, mirror, threatenedPlayer, transponderOn, pursuit != null);
+            boolean clearedTransponder = transponderOn && inspectionMarket == null;
+            Action action = decide(view, synthesized, clearedTransponder, battleBusy,
                     cooldowns.isReady(cooldownKey(view.coopFleetId(), Action.ENGAGE_GUEST),
                             nowMillis, ENGAGE_COOLDOWN_MILLIS),
                     cooldowns.isReady(cooldownKey(view.coopFleetId(), Action.STEER_PURSUIT),
@@ -1051,19 +1128,29 @@ public final class CoopNpcThreatWatcher {
                             nowMillis, CUSTOMS_COOLDOWN_MILLIS));
             if ((action == Action.ENGAGE_GUEST || action == Action.CUSTOMS_PURSUE || action == Action.CUSTOMS_DIALOG)
                     && coop.career.NativeZigguratPatrolChoice.awaitingHail(fleet, mirror)) continue;
+            if ((action == Action.CUSTOMS_PURSUE || action == Action.CUSTOMS_DIALOG)
+                    && !customsClaims.available(fleet, mirror)) continue;
             switch (action) {
                 case ENGAGE_GUEST -> {
-                    fireEngageGuest(view, nowMillis);
+                    fireEngageGuest(view, nowMillis, decision.commissionWar());
                     handedOff = true;
                 }
                 case STEER_PURSUIT -> steerPursuit(fleet, mirror, view, nowMillis);
                 case CUSTOMS_PURSUE -> pursueForInspection(fleet, mirror, view);
                 case CUSTOMS_DIALOG -> {
-                    endCustomsPursuit(fleet, mirror, view, nowMillis, "caught");
-                    fireCustomsDialog(view, nowMillis);
+                    var kind = inspectionMarket == null ? CoopMessages.DialogKind.CUSTOMS : CoopMessages.DialogKind.INSPECTION;
+                    if (fireCustomsDialog(view, nowMillis, kind)) {
+                        if (inspectionMarket != null)
+                            coop.career.GuestMercenaryPatrolReport.noteInspection(inspectionMarket, threatenedPlayer,
+                                    20f + java.util.concurrent.ThreadLocalRandom.current().nextFloat() * 10f);
+                        endCustomsPursuit(fleet, mirror, view, nowMillis, "caught");
+                        customsClaims.dispatched(fleet, mirror);
+                        lastHandoffAtMillis = nowMillis;
+                        handedOff = true;
+                    }
                 }
                 case CUSTOMS_GIVE_UP -> endCustomsPursuit(fleet, mirror, view, nowMillis,
-                        customsGiveUpReason(view, transponderOn, battleBusy));
+                        customsGiveUpReason(view, clearedTransponder, battleBusy));
                 case NONE -> {
                     // nothing to synthesize for this fleet this scan
                 }
@@ -1076,9 +1163,15 @@ public final class CoopNpcThreatWatcher {
      * Advances (or seeds) the lost-contact counter for a live inspection chase. Runs before
      * {@link #decide} so the count the decision reads is this scan's, not the previous one's.
      */
-    private CustomsPursuit trackCustomsVisibility(String coopFleetId, boolean visible) {
+    private CustomsPursuit trackCustomsVisibility(String coopFleetId, CampaignFleetAPI patrol,
+                                                 CampaignFleetAPI mirror, boolean visible) {
         CustomsPursuit pursuit = customsPursuits.get(coopFleetId);
         if (pursuit == null) {
+            return null;
+        }
+        if (pursuit.patrol != patrol || pursuit.mirror != mirror) {
+            customsPursuits.remove(coopFleetId);
+            customsClaims.releasePursuit(pursuit);
             return null;
         }
         if (visible) {
@@ -1091,8 +1184,7 @@ public final class CoopNpcThreatWatcher {
 
     /**
      * Drops chase state for a patrol that was not in the mirror's location this scan — it jumped out,
-     * despawned, or the guest left. There is no fleet handle left to cancel the assignment through, so
-     * this relies on {@link #CUSTOMS_PURSUIT_ASSIGNMENT_DAYS} bounding it instead.
+     * despawned, or the guest left. Use the original handles to clear the patrol's abandoned order.
      */
     private void forgetUnscannedCustomsPursuits(Set<String> seenThisScan) {
         if (customsPursuits.isEmpty()) {
@@ -1100,12 +1192,13 @@ public final class CoopNpcThreatWatcher {
         }
         Iterator<Map.Entry<String, CustomsPursuit>> it = customsPursuits.entrySet().iterator();
         while (it.hasNext()) {
-            String id = it.next().getKey();
+            var entry = it.next();
+            String id = entry.getKey();
             if (!seenThisScan.contains(id)) {
+                customsClaims.releasePursuit(entry.getValue());
                 it.remove();
                 CoopLog.info(CoopNpcThreatWatcher.class, "Coop customs pursuit gaveUp reason=outOfScan"
-                        + " coopFleetId=" + id + " (the assignment expires on its own within "
-                        + CUSTOMS_PURSUIT_ASSIGNMENT_DAYS + " campaign days)");
+                        + " coopFleetId=" + id);
             }
         }
     }
@@ -1121,6 +1214,10 @@ public final class CoopNpcThreatWatcher {
     // Package-private so the wall-clock/pause-boundary handoff contract can be regression-tested
     // without requiring a live campaign AI graph.
     void fireEngageGuest(FleetView view, long nowMillis) {
+        fireEngageGuest(view,nowMillis,"");
+    }
+
+    void fireEngageGuest(FleetView view, long nowMillis, String commissionWar) {
         cooldowns.mark(cooldownKey(view.coopFleetId(), Action.ENGAGE_GUEST), nowMillis);
         lastHandoffAtMillis = nowMillis;
         boolean hostHandoffHold = false;
@@ -1135,9 +1232,11 @@ public final class CoopNpcThreatWatcher {
             CoopLog.warn(CoopNpcThreatWatcher.class,
                     "Could not establish the local encounter handoff hold before ENGAGE_GUEST", ex);
         }
+        commissionHandoff = hostHandoffHold && !commissionWar.isBlank()
+                ? new CommissionHandoff(commissionWar,view.factionId(),wallMillis(nowMillis)) : null;
         sendToWatchedPlayer(CoopMessages.engageGuest(session.sessionId(), service.nextSeq(),
                 wallMillis(nowMillis), view.coopFleetId(), view.fleetName(), view.factionId(),
-                hostHandoffHold));
+                hostHandoffHold,commissionWar));
         CoopLog.info(CoopNpcThreatWatcher.class, "Coop ENGAGE_GUEST sent coopFleetId=" + view.coopFleetId()
                 + " fleet=" + view.fleetName() + " faction=" + view.factionId()
                 + " trigger=" + (view.huntingMirror() ? "vanilla-pursuit" : "contact-guard")
@@ -1146,6 +1245,19 @@ public final class CoopNpcThreatWatcher {
                 + " dist=" + String.format("%.1f", view.distance())
                 + " contact=" + String.format("%.1f", view.contactDistance())
                 + " vanillaHunting=" + view.huntingMirror());
+    }
+
+    private record CommissionHandoff(String employer,String enemy,long startedAt) { }
+
+    public long expiredCommissionHandoff(SectorAPI sector) {
+        var pending = commissionHandoff;
+        if (pending == null || sector == null || watchedPlayerId.isBlank()) return Long.MIN_VALUE;
+        var employer = sector.getFaction(pending.employer());
+        var enemy = sector.getFaction(pending.enemy());
+        if (employer != null && enemy != null && employer.isHostileTo(enemy)
+                && pending.employer().equals(coop.career.PersonalCommissions.forPlayer(sector,watchedPlayerId))) return Long.MIN_VALUE;
+        commissionHandoff = null;
+        return pending.startedAt();
     }
 
     /**
@@ -1176,7 +1288,8 @@ public final class CoopNpcThreatWatcher {
     private void pursueForInspection(CampaignFleetAPI patrol, CampaignFleetAPI mirror, FleetView view) {
         boolean starting = !customsPursuits.containsKey(view.coopFleetId());
         if (starting) {
-            customsPursuits.put(view.coopFleetId(), new CustomsPursuit(clockTimestamp()));
+            customsPursuits.put(view.coopFleetId(), new CustomsPursuit(clockTimestamp(), patrol, mirror));
+            customsClaims.pursue(patrol, mirror);
             CoopLog.info(CoopNpcThreatWatcher.class, "Coop customs pursuit starting coopFleetId="
                     + view.coopFleetId() + " fleet=" + view.fleetName() + " (" + view.factionId() + ")"
                     + " dist=" + String.format("%.1f", view.distance())
@@ -1210,10 +1323,10 @@ public final class CoopNpcThreatWatcher {
      */
     private void endCustomsPursuit(CampaignFleetAPI patrol, CampaignFleetAPI mirror, FleetView view,
                                    long nowMillis, String reason) {
-        boolean wasPursuing = customsPursuits.remove(view.coopFleetId()) != null;
+        CustomsPursuit pursuit = customsPursuits.remove(view.coopFleetId());
         cooldowns.mark(cooldownKey(view.coopFleetId(), Action.CUSTOMS_DIALOG), nowMillis);
-        int removed = removeOurInterceptAssignments(patrol, mirror);
-        if (!wasPursuing && removed == 0) {
+        int removed = pursuit == null ? removeOurInterceptAssignments(patrol, mirror) : customsClaims.releasePursuit(pursuit);
+        if (pursuit == null && removed == 0) {
             return;
         }
         CoopLog.info(CoopNpcThreatWatcher.class, "Coop customs pursuit " + reason + " coopFleetId="
@@ -1289,14 +1402,15 @@ public final class CoopNpcThreatWatcher {
         }
     }
 
-    private void fireCustomsDialog(FleetView view, long nowMillis) {
-        cooldowns.mark(cooldownKey(view.coopFleetId(), Action.CUSTOMS_DIALOG), nowMillis);
-        sendToWatchedPlayer(CoopMessages.dialogBegin(session.sessionId(), service.nextSeq(),
+    private boolean fireCustomsDialog(FleetView view, long nowMillis, CoopMessages.DialogKind kind) {
+        boolean sent = sendToWatchedPlayer(CoopMessages.dialogBegin(session.sessionId(), service.nextSeq(),
                 wallMillis(nowMillis), view.coopFleetId(), view.factionId(),
-                CoopMessages.DialogKind.CUSTOMS));
-        CoopLog.info(CoopNpcThreatWatcher.class, "Coop DIALOG_BEGIN sent (customs, transponder-off guest)"
+                kind));
+        if (!sent) return false;
+        CoopLog.info(CoopNpcThreatWatcher.class, "Coop DIALOG_BEGIN sent kind=" + kind
                 + " coopFleetId=" + view.coopFleetId() + " fleet=" + view.fleetName()
                 + " faction=" + view.factionId() + " dist=" + String.format("%.1f", view.distance()));
+        return true;
     }
 
     /**
@@ -1414,7 +1528,7 @@ public final class CoopNpcThreatWatcher {
 
     // ---- engine reads (all best-effort) ----------------------------------------------------------
 
-    private static FleetView viewOf(CampaignFleetAPI fleet, CampaignFleetAPI mirror, String coopFleetId,
+    private static FleetView viewOf(CampaignFleetAPI fleet, CampaignFleetAPI mirror, String coopFleetId, GuestDecision decision,
                                     boolean visible, CustomsPursuit pursuit, float customsPursuitDays,
                                     int p95RttMillis, float campaignSpeedMult) {
         TacticalModulePlugin tactical = tacticalModule(fleet);
@@ -1425,8 +1539,8 @@ public final class CoopNpcThreatWatcher {
                 coopFleetId,
                 safeName(fleet),
                 factionOf(fleet),
-                isHostileTo(fleet, mirror),
-                picksEngage(fleet, mirror),
+                decision.hostile(),
+                decision.engage(),
                 patrol,
                 isCombatCapable(fleet),
                 visible,
@@ -1441,6 +1555,34 @@ public final class CoopNpcThreatWatcher {
                 customsPursuitDays,
                 pursuit == null ? 0 : pursuit.unseenScans,
                 closingSpeed);
+    }
+
+    record GuestDecision(boolean hostile, boolean engage, String commissionWar) { }
+
+    static GuestDecision decisionForGuest(CampaignFleetAPI fleet, CampaignFleetAPI mirror,
+                                          com.fs.starfarer.api.campaign.FactionAPI employer) {
+        if (employer == null || fleet.getFaction() == null || mirror.getFaction() == null) return nativeDecision(fleet,mirror);
+        String previous = mirror.getFaction().getId();
+        String commissioned = employer.getId();
+        if (previous == null || commissioned == null || previous.equals(commissioned)) return nativeDecision(fleet,mirror);
+        boolean atWar = employer.isHostileTo(fleet.getFaction());
+        // Only the read-only native encounter sample sees the commission. Presence and player standings stay separate.
+        try {
+            mirror.setFaction(commissioned);
+            if (mirror.getFaction() != null && commissioned.equals(mirror.getFaction().getId())) {
+                var sample = nativeDecision(fleet,mirror);
+                return new GuestDecision(sample.hostile(),sample.engage(),sample.hostile() && atWar ? commissioned : "");
+            }
+        } catch (RuntimeException | LinkageError unavailable) {
+            CoopLog.warn(CoopNpcThreatWatcher.class,"Unable to sample the commissioned encounter",unavailable);
+        } finally {
+            if (mirror.getFaction() == null || !previous.equals(mirror.getFaction().getId())) mirror.setFaction(previous);
+        }
+        return nativeDecision(fleet,mirror);
+    }
+
+    private static GuestDecision nativeDecision(CampaignFleetAPI fleet,CampaignFleetAPI mirror) {
+        return new GuestDecision(isHostileTo(fleet,mirror),picksEngage(fleet,mirror),"");
     }
 
     /**

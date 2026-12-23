@@ -1,10 +1,11 @@
 package coop.career;
 
+import com.fs.starfarer.api.impl.campaign.missions.cb.BaseCustomBounty;
+
 import com.fs.starfarer.api.Global;
 import com.fs.starfarer.api.campaign.CampaignFleetAPI;
 import com.fs.starfarer.api.campaign.RepLevel;
 import com.fs.starfarer.api.impl.campaign.intel.contacts.ContactIntel;
-import com.fs.starfarer.api.impl.campaign.missions.cb.MilitaryCustomBounty;
 import coop.campaign.CoopPersonalReputation;
 import coop.net.CoopJson;
 
@@ -19,7 +20,11 @@ final class CoopGuestMilitaryBountyStanding {
 
     private CoopGuestMilitaryBountyStanding() {}
 
-    static String terms(MilitaryCustomBounty mission) {
+    static String terms(BaseCustomBounty mission) {
+        return nativeTerms(mission);
+    }
+
+    static String nativeTerms(com.fs.starfarer.api.impl.campaign.missions.hub.BaseHubMission mission) {
         var issuer = mission.getPerson();
         if (issuer == null || issuer.getFaction() == null || issuer.getMarket() == null) return null;
         var identity = NativeKantaParley.Contact.capture(issuer);
@@ -35,6 +40,17 @@ final class CoopGuestMilitaryBountyStanding {
         return json(List.of(positivePerson, positiveFaction, negativePerson, negativeFaction));
     }
 
+    static String regionalTerms(com.fs.starfarer.api.impl.campaign.missions.PirateSystemBounty mission,
+                                float personal, float factionChange) {
+        var issuer=mission.getPerson();
+        if(issuer==null || issuer.getFaction()==null || issuer.getMarket()==null)return null;
+        var identity=NativeKantaParley.Contact.capture(issuer);
+        String faction=issuer.getFaction().getId(), market=issuer.getMarket().getId();
+        if(identity==null || !id(faction) || !id(market))return null;
+        return json(List.of(terms(identity.wire(),faction,market,personal,mission.getRewardLimitPerson(),mission.isBarEvent()),
+                terms(List.of(),faction,market,factionChange,mission.getRewardLimitFaction(),false),"",""));
+    }
+
     private static String terms(List<?> person, String faction, String market, float delta, RepLevel limit, boolean prospectiveContact) {
         if (!Float.isFinite(delta) || Math.abs(delta) > 1f || limit == null)
             throw new IllegalArgumentException("invalid native reputation terms");
@@ -42,10 +58,15 @@ final class CoopGuestMilitaryBountyStanding {
     }
 
     static void queue(Map<String, Object> save, String contract, String player, String encoded, boolean success) {
+        effects(contract,player,encoded,success,effect -> CareerTransfers.queue(save,effect));
+    }
+
+    static void effects(String contract,String player,String encoded,boolean success,
+                        java.util.function.Consumer<CareerTransfers.Effect> accept) {
         var terms = entries(encoded);
         for (int i = success ? 0 : 2; i < (success ? 2 : 4); i++) {
             String payload = (String) terms.get(i);
-            if (!payload.isEmpty()) CareerTransfers.queue(save, new CareerTransfers.Effect(
+            if (!payload.isEmpty()) accept.accept(new CareerTransfers.Effect(
                     contract + ".military-standing." + i, player, KIND, "", payload, 1));
         }
     }

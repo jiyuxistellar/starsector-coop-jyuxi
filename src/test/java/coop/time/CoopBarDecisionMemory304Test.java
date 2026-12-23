@@ -61,7 +61,7 @@ class CoopBarDecisionMemory304Test {
         Offer(Bounty bounty){super("mcb");mission=bounty;}
     }
     static boolean nativeCondition(String text,CoopBarReturnMemory297Test.View v) throws Exception {
-        var type=Class.forName("com.fs.starfarer.campaign.rules.oOOO",true,CoopBarReturnMemory297Test.nativeLoader);
+        var type=Class.forName(coop.Rc8Fixture.EXPRESSION,true,CoopBarReturnMemory297Test.nativeLoader);
         var expression=type.getConstructor(String.class).newInstance(text);
         return (boolean)type.getMethod("isTrueFor",String.class,InteractionDialogAPI.class,Map.class)
                 .invoke(expression,"MCBShowBountyBar",v.dialog,v.map);

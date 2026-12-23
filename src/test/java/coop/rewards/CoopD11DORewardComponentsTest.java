@@ -39,9 +39,16 @@ class CoopD11DORewardComponentsTest {
         var credits=new MutableValue(0);long[] xp={0};var calls=new ArrayList<String>();
         var cargo=api(CargoAPI.class,(m,a)->{if(m.equals("getCredits"))return credits;throw new AssertionError("financial grant touched cargo objects: "+m);});
         var fleet=api(CampaignFleetAPI.class,(m,a)->{if(m.equals("getCargo"))return cargo;throw new AssertionError("financial grant touched fleet state: "+m);});
-        var stats=api(MutableCharacterStatsAPI.class,(m,a)->switch(m){case "addXP"->{xp[0]+=(long)a[0];calls.add("addXP");yield null;}case "levelUpIfNeeded"->{calls.add("levelUpIfNeeded");yield null;}default->throw new AssertionError("financial grant touched a skill: "+m);});
+        var stats=api(MutableCharacterStatsAPI.class,(m,a)->switch(m){case "addXP"->{
+            assertEquals(List.of(true,true,false),Arrays.asList(a[2],a[3],a[4]));
+            xp[0]+=(long)a[0];calls.add("addXP");yield null;
+        }case "levelUpIfNeeded"->{calls.add("levelUpIfNeeded");yield null;}default->throw new AssertionError("financial grant touched a skill: "+m);});
         Global.setSector(api(SectorAPI.class,(m,a)->switch(m){case "getPlayerFleet"->fleet;case "getPlayerStats"->stats;default->throw new AssertionError("financial grant touched progression/world state: "+m);}));
-        new CoopSharedMissionRewards.NativeEngine().award(8000,1200);assertEquals(8000,credits.get());assertEquals(1200,xp[0]);assertEquals(List.of("addXP","levelUpIfNeeded"),calls);
+        var payout = new CoopSharedMissionRewards.NativeEngine();
+        payout.addCredits(8000);
+        payout.addExperience(1200);
+        payout.finishExperience();
+        assertEquals(8000,credits.get());assertEquals(1200,xp[0]);assertEquals(List.of("addXP","levelUpIfNeeded"),calls);
     }finally{Global.setSector(before);}}
     @Test void unknownStoryPaymentPathRemainsPendingRatherThanAutomaticallyEnablingWholeMission(){String gates="com.fs.starfarer.api.impl.campaign.missions.academy.GAAtTheGates";assertTrue(CoopMissionPolicy.isStoryTask(gates));assertNull(CoopMissionPolicy.forClass(gates));assertFalse(CoopMissionPolicy.sharesComponent(gates,Component.ABILITY_UNLOCK));}
     @Test void ordinaryPrivateTransactionsKeepTheirExistingMoneyOwnership(){for(String name:CoopMissionPolicy.supported().keySet())if(CoopMissionPolicy.forClass(name)==CoopMissionPolicy.Kind.PRIVATE){assertFalse(CoopMissionPolicy.sharesComponent(name,Component.CREDITS));assertFalse(CoopMissionPolicy.sharesComponent(name,Component.EXPERIENCE));}}

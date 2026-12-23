@@ -147,6 +147,22 @@ class CoopSpecialStackSyncTest {
                 "the old default mangled the core into a commodity of the same id");
     }
 
+    @Test
+    void jettisonCarriesEvenCommodityStacksSmallerThanOneUnit() {
+        Global.setSector(new FakeSectorWithSpecials().sector());
+        var net = new RecordingNetService(CoopConnectionRole.GUEST);
+        var replicator = new CoopCampaignReplicator(net, activeGuestSession(), () -> 1L);
+        var stacks = List.of(commodityStack("fuel", .1f), commodityStack("supplies", 2.75f),
+                specialStack("alpha_core", null, 1));
+        replicator.onPlayerLeftCargoPods(pods(cargoWith(stacks)));
+        var spawn = CoopWorldEntitySpawn.decode(CoopMessages.requiredPayloadString(
+                net.lastOfType(CoopMessages.Type.WORLD_DELTA), "newStateJson"));
+        assertEquals(.1f, spawn.contents().get("COMMODITY:fuel"));
+        assertEquals(2.75f, spawn.contents().get("COMMODITY:supplies"));
+        assertEquals(1, spawn.contents().get(CoopWorldEntitySpawn.key(
+                CoopWorldEntitySpawn.ItemKind.SPECIAL, CoopMarketSync.specialItemId("alpha_core", null))));
+    }
+
     // ---- Harness ---------------------------------------------------------------------------------
 
     private static CargoStackAPI specialStack(String id, String data, int size) {
@@ -166,7 +182,7 @@ class CoopSpecialStackSyncTest {
                 });
     }
 
-    private static CargoStackAPI commodityStack(String id, int size) {
+    private static CargoStackAPI commodityStack(String id, float size) {
         return (CargoStackAPI) Proxy.newProxyInstance(
                 CargoStackAPI.class.getClassLoader(),
                 new Class<?>[]{CargoStackAPI.class},
@@ -174,7 +190,7 @@ class CoopSpecialStackSyncTest {
                     case "isCommodityStack" -> Boolean.TRUE;
                     case "isSpecialStack", "isWeaponStack", "isFighterWingStack" -> Boolean.FALSE;
                     case "getCommodityId" -> id;
-                    case "getSize" -> (float) size;
+                    case "getSize" -> size;
                     case "toString" -> "FakeStack[" + id + "]";
                     case "hashCode" -> System.identityHashCode(proxy);
                     case "equals" -> proxy == args[0];
@@ -205,7 +221,10 @@ class CoopSpecialStackSyncTest {
 
     /** Cargo pods holding fuel plus an AI core. */
     private static SectorEntityToken pods() {
-        CargoAPI cargo = cargoWith(mixedStacks());
+        return pods(cargoWith(mixedStacks()));
+    }
+
+    private static SectorEntityToken pods(CargoAPI cargo) {
         MemoryAPI memory = (MemoryAPI) Proxy.newProxyInstance(
                 MemoryAPI.class.getClassLoader(),
                 new Class<?>[]{MemoryAPI.class},

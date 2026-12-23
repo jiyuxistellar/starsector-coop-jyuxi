@@ -106,11 +106,13 @@ class NativeAcademyDetectorTest {
     static final class Room {
         final Map<String, Object> saved = new HashMap<>();
         final HashSet<String> abilities = new HashSet<>();
+        final HashSet<String> hullmods = new HashSet<>();
         final List<List<AbilitySlotAPI>> bars = new ArrayList<>();
         final com.fs.starfarer.api.campaign.rules.MemoryAPI global = ApiProxies.memory(new HashMap<>());
         final com.fs.starfarer.api.campaign.rules.MemoryAPI player = ApiProxies.memory(new HashMap<>());
         com.fs.starfarer.api.campaign.rules.RulesAPI rules;
         boolean sensors;
+        boolean uiReady = true;
         int grants;
         int bar;
         final MutableCharacterStatsAPI stats = proxy(MutableCharacterStatsAPI.class, (method, args) ->
@@ -139,13 +141,20 @@ class NativeAcademyDetectorTest {
         });
         final PersistentUIDataAPI ui = proxy(PersistentUIDataAPI.class, (method, args) ->
                 method.equals("getAbilitySlotsAPI") ? slots : null);
+        final com.fs.starfarer.api.campaign.FactionAPI faction = proxy(com.fs.starfarer.api.campaign.FactionAPI.class,
+                (method, args) -> switch (method) {
+                    case "knowsHullMod" -> hullmods.contains(args[0]);
+                    case "addKnownHullMod" -> { hullmods.add((String) args[0]); yield null; }
+                    default -> null;
+                });
         final SectorAPI sector = proxy(SectorAPI.class, (method, args) -> switch (method) {
             case "getPersistentData" -> saved;
             case "getRules" -> rules;
             case "getMemoryWithoutUpdate" -> global;
             case "getCharacterData" -> character;
             case "getPlayerFleet" -> fleet;
-            case "getUIData" -> ui;
+            case "getUIData" -> uiReady ? ui : null;
+            case "getPlayerFaction" -> faction;
             default -> null;
         });
         final CareerTransfers transfers = new CareerTransfers(saved, "scope");

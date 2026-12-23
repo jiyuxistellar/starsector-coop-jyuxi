@@ -1,11 +1,15 @@
 package coop.campaign;
 
+import com.fs.starfarer.api.Global;
+import com.fs.starfarer.api.SettingsAPI;
 import com.fs.starfarer.api.campaign.*;
 import com.fs.starfarer.api.campaign.rules.MemoryAPI;
 import com.fs.starfarer.api.fleet.FleetMemberAPI;
 import com.fs.starfarer.api.impl.campaign.ids.MemFlags;
 import com.fs.starfarer.api.impl.campaign.ids.Tags;
 import coop.career.CoopEncounterRounds;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.LinkedHashMap;
@@ -13,12 +17,19 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import static com.fs.starfarer.api.impl.campaign.procgen.themes.MiscellaneousThemeGenerator.PLANETARY_SHIELD_PLANET;
+import static com.fs.starfarer.api.impl.campaign.procgen.themes.MiscellaneousThemeGenerator.PLANETARY_SHIELD_PLANET_KEY;
 import static coop.testing.ApiProxies.proxy;
 import static org.junit.jupiter.api.Assertions.*;
 
 class CoopDefenderMarkerTest {
     private static final String SITE = "original-probe";
     private static final String TARGET = CoopExplorationDefenders.PREFIX + SITE;
+    private final SettingsAPI priorSettings = Global.getSettings();
+
+    @BeforeEach void configureSettings() { Global.setSettings(coop.testing.ApiProxies.whiteSettings()); }
+
+    @AfterEach void restoreSettings() { Global.setSettings(priorSettings); }
 
     @Test
     void exactFinalizedSitePreservesSalvageAndClearsOnlyItsOriginalDormantLocalDefender() {
@@ -54,15 +65,50 @@ class CoopDefenderMarkerTest {
         assertTrue(CoopWorldDelta.Kind.DEFENDER_FINALIZED.hostOnly());
     }
 
+    @Test
+    void theOriginalRedPlanetDefenderReturnsToTheObserverBeforeSomeoneCanClaimItsBlueprint() {
+        var host = new World(53, "wolf", true);
+        CoopEncounterRounds.seal(host.data,"red-planet-fight","","H","B",Set.of("H","A","B"),Set.of(TARGET));
+        CoopEncounterRounds.confirmCasualties(host.data,"red-planet-fight","B",TARGET,1,Set.of("member"));
+        CoopEncounterRounds.confirmDefeat(host.data,"red-planet-fight","B",TARGET,1);
+        CoopDefenderMarker.remember(host.sector,"red-planet-fight",TARGET,host.defender);
+        String wire=CoopDefenderMarker.witnessed(host.sector).get(SITE);
+        assertNotNull(wire);
+        assertFalse(CoopDefenderMarker.finalized(host.sector,SITE,wire));
+        assertTrue(CoopExplorationDefenders.markDefeated(host.sector,TARGET,host.defender));
+        assertFalse(CoopDefenderMarker.finalized(host.sector,SITE,wire));
+        CoopEncounterRounds.settleDefeatReturn(host.data,"red-planet-fight","B",TARGET);
+        assertTrue(CoopDefenderMarker.finalized(host.sector,SITE,wire));
+
+        var observer = new World(53, "wolf", true);
+        var impostor = new World(53, "wolf", true);
+        impostor.worldData.put(PLANETARY_SHIELD_PLANET_KEY, observer.site);
+        assertFalse(CoopDefenderMarker.apply(impostor.sector,SITE,wire));
+        assertSame(impostor.defender,impostor.siteData.get("$defenderFleet"));
+        assertTrue(CoopDefenderMarker.apply(observer.sector,SITE,wire));
+        assertTrue(CoopDefenderMarker.apply(observer.sector,SITE,wire));
+        assertFalse(observer.siteData.containsKey("$defenderFleet"));
+        assertEquals(Boolean.TRUE,observer.siteData.get("$defenderFleetDefeated"));
+        assertSame(observer.site,observer.worldData.get(PLANETARY_SHIELD_PLANET_KEY));
+
+        host.siteData.remove(PLANETARY_SHIELD_PLANET);
+        host.worldData.remove(PLANETARY_SHIELD_PLANET_KEY);
+        assertTrue(CoopDefenderMarker.finalized(host.sector,SITE,wire),"already claiming the blueprint preserves the original defeat proof");
+    }
+
     private static final class World {
         final Map<String, Object> data = new LinkedHashMap<>();
         final Map<String, Object> siteData = new LinkedHashMap<>();
+        final Map<String, Object> worldData = new LinkedHashMap<>();
         final CampaignFleetAPI defender;
         final SectorAPI sector;
+        final SectorEntityToken site;
         boolean active;
         int removeScripts;
 
-        World(long seed, String hull) {
+        World(long seed, String hull) { this(seed,hull,false); }
+
+        World(long seed, String hull, boolean planet) {
             var battle = proxy(BattleAPI.class, (method, args) -> null);
             var member = proxy(FleetMemberAPI.class, (method, args) -> switch (method) {
                 case "getId" -> "member";
@@ -90,19 +136,27 @@ class CoopDefenderMarkerTest {
                 case "getAllEntities" -> List.of(token[0]);
                 default -> null;
             });
-            token[0] = proxy(CustomCampaignEntityAPI.class, (method, args) -> switch (method) {
+            Class<? extends SectorEntityToken> type = planet ? PlanetAPI.class : CustomCampaignEntityAPI.class;
+            token[0] = proxy(type, (method, args) -> switch (method) {
                 case "getId" -> SITE;
-                case "hasTag" -> Tags.SALVAGEABLE.equals(args[0]);
-                case "getCustomEntityType" -> "derelict_probe";
+                case "hasTag" -> !planet && Tags.SALVAGEABLE.equals(args[0]);
+                case "getCustomEntityType" -> planet ? null : "derelict_probe";
                 case "getMemoryWithoutUpdate" -> originMemory;
                 case "getContainingLocation" -> location;
                 case "isAlive" -> true;
                 case "removeScriptsOfClass" -> { removeScripts++; yield null; }
                 default -> null;
             });
+            site=token[0];
+            if (planet) {
+                siteData.put(MemFlags.SALVAGE_SPEC_ID_OVERRIDE,"red_planet");
+                siteData.put(PLANETARY_SHIELD_PLANET,true);
+                worldData.put(PLANETARY_SHIELD_PLANET_KEY,site);
+            }
             sector = proxy(SectorAPI.class, (method, args) -> switch (method) {
                 case "getPersistentData" -> data;
                 case "getEntityById" -> SITE.equals(args[0]) ? token[0] : null;
+                case "getMemoryWithoutUpdate" -> memory(worldData);
                 case "getAllLocations" -> List.of(location);
                 default -> null;
             });
@@ -111,7 +165,7 @@ class CoopDefenderMarkerTest {
         private static MemoryAPI memory(Map<String, Object> state) {
             return proxy(MemoryAPI.class, (method, args) -> switch (method) {
                 case "contains" -> state.containsKey(args[0]);
-                case "get", "getFleet", "getLong" -> state.get(args[0]);
+                case "get", "getFleet", "getLong", "getString" -> state.get(args[0]);
                 case "getBoolean" -> Boolean.TRUE.equals(state.get(args[0]));
                 case "set" -> { state.put((String) args[0], args[1]); yield null; }
                 case "unset" -> { state.remove(args[0]); yield null; }

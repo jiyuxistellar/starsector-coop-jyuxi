@@ -21,7 +21,7 @@ class CoopD11DITradeDuringBattleTest {
   var session=viewer==0?TestSessions.activeHostSession():TestSessions.activeGuestSession();
   if(viewer>1){session=new CoopSessionState(TestSessions.sequencedIds(local));session.startGuest(local);session.guestAcceptLobby("lobby-a",new CoopPlayerInfo(ids[0],"Host"));session.guestAcceptHandshake("session-a");session.recordSeedLock(123,"seed-a","fingerprint-a");}
   for(int i=1;i<count;i++)if(i!=viewer){var registry=session.peerRegistry();registry.register(new CoopPlayerInfo(ids[i],ids[i]));registry.markHandshakeValidated(ids[i],"session-a");registry.recordSeedLock(ids[i],123,"seed-a","fingerprint-a");}
-  var net=new RecordingNetService(viewer==0?CoopConnectionRole.HOST:CoopConnectionRole.GUEST);var pump=new CoopNetPump(net,session,()->1000L);
+  var net=new RecordingNetService(viewer==0?CoopConnectionRole.HOST:CoopConnectionRole.GUEST);net.connectedPeerIds.add(remote);var pump=new CoopNetPump(net,session,()->1000L);
   var field=CoopNetPump.class.getDeclaredField("battleBridge");field.setAccessible(true);var bridge=(CoopBattleBridge)field.get(pump);
   var gate=CoopD11CPInteractionNameTest.gate(pump);gate.arbitrate("enemy-fleet",remote,"enemy");
   var blocked=new AtomicInteger();var ui=api(CampaignUIAPI.class,(m,a)->{if(m.equals("setDisallowPlayerInteractionsForOneFrame"))blocked.incrementAndGet();return null;});

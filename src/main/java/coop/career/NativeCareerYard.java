@@ -48,6 +48,12 @@ final class NativeCareerYard implements CareerOrders.Yard {
         }
     }
 
+    private CareerContactHulls contactHulls;
+    void attach(CareerContactHulls contactHulls){this.contactHulls=contactHulls;}
+    @Override public boolean ready(CareerOrders.Order order){return ContactProduction.BATCH.equals(order.type())?contactHulls!=null && contactHulls.production.delivered(order.id()):CareerContactHulls.handles(order) || ready(order.started());}
+
+    @Override public boolean failed(CareerOrders.Order order){return ContactProduction.BATCH.equals(order.type()) && contactHulls!=null && contactHulls.production.failed(order.id());}
+
     private final SectorAPI sector;
     private final String host;
     private final CareerOrders orders;
@@ -106,6 +112,8 @@ final class NativeCareerYard implements CareerOrders.Yard {
 
     @Override
     public CareerOrders.Manifest produce(CareerOrders.Order order) {
+        if(ContactProduction.BATCH.equals(order.type()))return contactHulls.production.purchase(order);
+        if(CareerContactHulls.handles(order))return contactHulls.purchase(order);
         var market = sector.getEconomy().getMarket(order.market());
         var product = new Product(ProductionItemType.valueOf(order.type()), order.item());
         if (!eligible(market) || !known(product)) throw new IllegalStateException("shipyard no longer eligible");
@@ -310,7 +318,11 @@ final class NativeCareerYard implements CareerOrders.Yard {
                     ? "已登记认购" : "认购额度已变化";
         }
         if (choice.equals("CANCEL")) orders.cancel(order, player);
-        else if (choice.equals("COLLECT")) orders.collect(order, player);
+        else if (choice.equals("COLLECT")) {
+            var economy=sector.getEconomy();
+            if(economy==null || !near(player,economy.getMarket(order.market())))return "请先返回订单的领取市场";
+            orders.collect(order,player);
+        }
         return "订单已更新";
     }
 

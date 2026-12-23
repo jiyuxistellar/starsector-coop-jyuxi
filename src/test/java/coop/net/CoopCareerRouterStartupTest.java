@@ -33,10 +33,15 @@ class CoopCareerRouterStartupTest {
             var drain = CoopNetPump.class.getDeclaredMethod("drainInbound");
             drain.setAccessible(true);
             String lease = actor.session.sessionId() + "|" + actor.session.peerSessionId();
-            for (String attempt : List.of("stale", "accepted", "retry")) {
+            String ticket=java.util.UUID.randomUUID().toString();
+            for (String attempt : List.of("stale", "missing", "accepted", "retry", "conflict")) {
                 var grant = CoopMessages.career(room.host.session.sessionId(), room.host.net.nextSeq(), room.now.get(),
                         CoopNexCommandLedger.json(Map.of("kind", "EFFECT", "lease", "stale".equals(attempt) ? "expired" : lease,
-                                "id", "native-credit-test", "player", actor.id(), "asset", "CREDITS", "item", "", "payload", "", "qty", 25)));
+                                "assetAuthority", switch (attempt) {
+                                    case "missing" -> "";
+                                    case "conflict" -> java.util.UUID.randomUUID().toString();
+                                    default -> ticket;
+                                }, "id", "native-credit-test", "player", actor.id(), "asset", "CREDITS", "item", "", "payload", "", "qty", 25)));
                 long prior = actor.net.received.stream().filter(message -> message.type() == CoopMessages.Type.CAREER).count();
                 assertTrue(room.host.net.sendToPeerIfConnected(actor.id(), grant));
                 for (int i = 0; i < 150; i++) {
@@ -50,7 +55,7 @@ class CoopCareerRouterStartupTest {
                     Thread.sleep(2);
                 }
                 assertEquals(prior + 1, actor.net.received.stream().filter(message -> message.type() == CoopMessages.Type.CAREER).count());
-                assertEquals("stale".equals(attempt) ? 100f : 125f, wallet.get());
+                assertEquals(List.of("stale","missing").contains(attempt) ? 100f : 125f, wallet.get());
                 assertEquals(100f, otherWallet.get());
                 assertTrue(other.net.received.stream().noneMatch(message -> message.type() == CoopMessages.Type.CAREER));
             }

@@ -17,6 +17,11 @@ final class CareerOrders {
     private static final String DONE = "已交付";
     private static final String DELIVERY_REVIEW = "须核对交付";
 
+    static final class PendingPurchase extends RuntimeException {}
+    static final class UncertainPurchase extends RuntimeException {
+        UncertainPurchase(Throwable cause){super("native contact acceptance requires readback",cause);}
+    }
+    private static final String PURCHASE_REVIEW="须核对原单舰体";
     record Manifest(String member, String ship) {}
 
     record Order(String id, String market, String type, String item, String name, int units, int price,
@@ -112,16 +117,21 @@ final class CareerOrders {
     interface Yard {
         Manifest produce(Order order);
         boolean ready(long start);
+        default boolean failed(Order order){return false;}
+        default boolean ready(Order order){return ready(order.started());}
     }
 
     record Payment(int pledged, int locked, int refundable, int refunded) {}
 
+    private static final Set<String> PROCESSING=Set.of(FUNDING,PURCHASE_REVIEW,REFUNDING,PAYMENT_REVIEW,BUILDING,DELIVERING,DELIVERY_REVIEW);
     private final Map<String, String> rows;
+    private final Set<String> processing=new LinkedHashSet<>();
     private final CareerTransfers transfers;
     private final CareerOrderPayments payments;
 
     CareerOrders(Map<String, Object> data, CareerTransfers transfers) {
         rows = CareerBoard.table(data, "orders");
+        rows.forEach((id,raw)->{if (PROCESSING.contains(Order.parse(raw).state)) processing.add(id);});
         this.transfers = transfers;
         payments = new CareerOrderPayments(transfers);
     }
@@ -137,6 +147,8 @@ final class CareerOrders {
 
     private void save(Order order) {
         rows.put(order.id, CoopNexCommandLedger.json(order.wire()));
+        if (PROCESSING.contains(order.state)) processing.add(order.id);
+        else processing.remove(order.id);
     }
 
     Order open(String market, String type, String item, String name, int units, int price, String recipient, long now) {
@@ -146,8 +158,8 @@ final class CareerOrders {
     Order open(String market, String type, String item, String name, int units, int price, String creator,
                Map<String, Integer> allocations, long now) {
         CareerBoard.word(creator, 160);
-        if (!Set.of("SHIP", "WEAPON", "FIGHTER").contains(type) || price < 1 || price > 100_000_000
-                || units < 1 || units > 100 || ("SHIP".equals(type) && units != 1) || rows.size() >= 8192) {
+        if (!Set.of("SHIP", "WEAPON", "FIGHTER",ContactProduction.BATCH).contains(type) || price < 1 || price > 100_000_000
+                || units < 1 || units > 100 || (("SHIP".equals(type) || ContactProduction.BATCH.equals(type)) && units != 1)) {
             throw new IllegalArgumentException("order bounds");
         }
         var order = new Order(UUID.randomUUID().toString(), market, type, item, name, units, price, creator,
@@ -161,12 +173,14 @@ final class CareerOrders {
     }
 
     Payment payment(Order order, String player) {
+        if (!CareerOrderPayments.bound(order.id,order.price,order.pledges)) return new Payment(0,0,0,0);
         boolean refundable = Set.of(FUNDING, REFUNDING, PAYMENT_REVIEW).contains(order.state);
         return payments.read(order.pledges, player, refundable);
     }
 
     boolean pledge(Order order, String payer, int amount) {
-        if (!order.equals(get(order.id)) || !order.canFund() || amount < 1
+        if (!order.equals(get(order.id)) || !order.canFund() || payer==null || payer.isBlank() || amount < 1
+                || !CareerOrderPayments.bound(order.id,order.price,order.pledges)
                 || amount > order.price - reserved(order) || order.pledges.size() >= 32) return false;
         String id = order.id + "." + order.pledges.size();
         var next = new ArrayList<>(order.pledges);
@@ -182,12 +196,20 @@ final class CareerOrders {
     }
 
     void advance(long now, Yard yard) {
-        for (var order : orders()) {
+        for (String id : List.copyOf(processing)) {
+            var order=get(id);
+            if (order==null) continue;
+            if (!id.equals(order.id)) continue;
+            if (!CareerOrderPayments.bound(id,order.price,order.pledges)) {
+                if (!PAYMENT_REVIEW.equals(order.state)) save(order.state(PAYMENT_REVIEW,order.started,order.member,order.ship));
+                continue;
+            }
             switch (order.state) {
-                case FUNDING -> takePayments(order, now, yard);
+                case FUNDING, PURCHASE_REVIEW -> takePayments(order, now, yard);
                 case REFUNDING, PAYMENT_REVIEW -> refund(order);
                 case BUILDING -> {
-                    if (yard.ready(order.started)) save(order.state(READY, order.started, order.member, order.ship));
+                    if(yard.failed(order))save(order.state("原生生产失败",order.started,"",""));
+                    else if (yard.ready(order)) save(order.state(READY, order.started, order.member, order.ship));
                 }
                 case DELIVERING, DELIVERY_REVIEW -> settleDeliveries(order);
                 default -> { }
@@ -203,6 +225,10 @@ final class CareerOrders {
                 try {
                     var manifest = yard.produce(order);
                     save(order.state(BUILDING, now, manifest.member, manifest.ship));
+                } catch (PendingPurchase pending) {
+                    return;
+                } catch (UncertainPurchase incomplete) {
+                    if(!PURCHASE_REVIEW.equals(order.state))save(order.state(PURCHASE_REVIEW,now,"",""));
                 } catch (RuntimeException | LinkageError failure) {
                     save(order.state(REFUNDING, 0, "", ""));
                 }
@@ -227,16 +253,22 @@ final class CareerOrders {
     String receipt(Order order, String player) {
         if (!order.allocations.containsKey(player)) return "";
         if (DONE.equals(order.state)) return "APPLIED";
-        return order.claims.contains(player) ? transfers.status(deliveryId(order, player)) : "";
+        if(!order.claims.contains(player))return "";
+        if(ContactProduction.BATCH.equals(order.type))return batchStatus(order,player,false);
+        return transfers.status(deliveryId(order, player));
     }
 
     private void settleDeliveries(Order order) {
         boolean allDelivered = order.claims.size() == order.allocations.size();
         boolean review = false;
         for (String player : order.claims) {
-            var effect = delivery(order, player);
-            transfers.queue(effect);
-            String status = transfers.status(effect.id());
+            String status;
+            if(ContactProduction.BATCH.equals(order.type))status=batchStatus(order,player,true);
+            else{
+                var effect = delivery(order, player);
+                transfers.queue(effect);
+                status = transfers.status(effect.id());
+            }
             allDelivered &= "APPLIED".equals(status);
             review |= "REVIEW".equals(status) || "REFUSED".equals(status);
         }
@@ -244,6 +276,27 @@ final class CareerOrders {
         else if (review && !DELIVERY_REVIEW.equals(order.state)) {
             save(order.state(DELIVERY_REVIEW, order.started, order.member, order.ship));
         }
+    }
+
+    private String batchStatus(Order order,String player,boolean send) {
+        try {
+            var rows=(List<?>)CoopJson.parseObject(order.ship).get("lines");
+            if(rows==null || rows.isEmpty())return "REVIEW";
+            var lines=new ArrayList<CareerTransfers.Effect>();
+            for(Object raw:rows){
+                var e=CareerTransfers.Effect.parse(CoopNexCommandLedger.map(raw));
+                if(!player.equals(e.player()) || !(e.id().equals(order.id+".line."+lines.size()) || e.kind().equals(ContactProduction.STORAGE)
+                        && e.id().equals(order.id+".storage") && lines.size()==rows.size()-1))return "REVIEW";
+                lines.add(e);
+            }
+            boolean done=true,review=false;
+            for(var e:lines){
+                if(send)transfers.queue(e);
+                String state=transfers.status(e.id());done &= "APPLIED".equals(state);
+                review |= "REVIEW".equals(state) || "REFUSED".equals(state);
+            }
+            return done?"APPLIED":review?"REVIEW":"PENDING";
+        }catch(RuntimeException invalid){return "REVIEW";}
     }
 
     private static String deliveryId(Order order, String player) {

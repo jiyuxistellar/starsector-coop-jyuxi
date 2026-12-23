@@ -2,6 +2,7 @@ package coop.campaign;
 
 import com.fs.starfarer.api.campaign.CampaignFleetAPI;
 import com.fs.starfarer.api.campaign.CustomCampaignEntityAPI;
+import com.fs.starfarer.api.campaign.PlanetAPI;
 import com.fs.starfarer.api.campaign.SectorAPI;
 import com.fs.starfarer.api.campaign.SectorEntityToken;
 import com.fs.starfarer.api.impl.campaign.ids.MemFlags;
@@ -14,6 +15,9 @@ import coop.seed.CoopWorldIdentityRegistry;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
+import static com.fs.starfarer.api.impl.campaign.procgen.themes.MiscellaneousThemeGenerator.PLANETARY_SHIELD_PLANET;
+import static com.fs.starfarer.api.impl.campaign.procgen.themes.MiscellaneousThemeGenerator.PLANETARY_SHIELD_PLANET_KEY;
+
 /** The existing stock salvage site and the exact defender attached to it before confirmed defeat. */
 public final class CoopDefenderMarker {
     private static final String KEY = "coop.exploration.defenderMarkers.v1";
@@ -24,14 +28,15 @@ public final class CoopDefenderMarker {
     public static void remember(SectorAPI sector, String round, String target, CampaignFleetAPI fleet) {
         if (sector == null || fleet == null || !target.equals(CoopExplorationDefenders.id(fleet))) return;
         var origin = CoopExplorationDefenders.origin(sector, fleet);
-        if (!eligible(origin)) return;
         try {
+            if (siteType(sector, origin) == null || origin instanceof PlanetAPI
+                    && !origin.getMemoryWithoutUpdate().getBoolean(PLANETARY_SHIELD_PLANET)) return;
             var losses = CoopEncounterRounds.casualties(sector.getPersistentData(), round, target);
             var members = fleet.getFleetData().getMembersListCopy();
             if (losses == null || members.isEmpty() || members.size() != losses.memberIds().size()
                     || members.stream().anyMatch(member -> !losses.memberIds().contains(member.getId()))) return;
-            var signature = describe(origin, round, roster(fleet));
-            if (!matches(origin, signature) || uniqueSite(sector, origin.getId(), signature) != origin) return;
+            var signature = describe(sector, origin, round, roster(fleet));
+            if (signature == null || uniqueSite(sector, origin.getId(), signature) != origin) return;
             var before = table(sector, true);
             if (before.size() < LIMIT || before.containsKey(origin.getId()))
                 before.put(origin.getId(), signature.wire());
@@ -90,8 +95,10 @@ public final class CoopDefenderMarker {
         }
     }
 
-    private static Proof describe(SectorEntityToken site, String round, String roster) {
-        return new Proof(round, CoopWorldIdentityRegistry.locationKey(site.getContainingLocation()), site.getCustomEntityType(),
+    private static Proof describe(SectorAPI sector, SectorEntityToken site, String round, String roster) {
+        String type = siteType(sector, site);
+        if (type == null) return null;
+        return new Proof(round, CoopWorldIdentityRegistry.locationKey(site.getContainingLocation()), type,
                 site.getMemoryWithoutUpdate().getLong(MemFlags.SALVAGE_SEED), roster);
     }
 
@@ -108,15 +115,20 @@ public final class CoopDefenderMarker {
         }
     }
 
-    private static boolean eligible(SectorEntityToken site) {
-        return site instanceof CustomCampaignEntityAPI && site.isAlive() && !site.isExpired()
-                && site.hasTag(Tags.SALVAGEABLE) && site.getContainingLocation() != null
-                && site.getCustomEntityType() != null && !site.getCustomEntityType().isBlank()
-                && site.getMemoryWithoutUpdate() != null && site.getMemoryWithoutUpdate().contains(MemFlags.SALVAGE_SEED);
-    }
-
-    private static boolean matches(SectorEntityToken site, Proof proof) {
-        return eligible(site) && proof.equals(describe(site, proof.round(), proof.roster()));
+    private static String siteType(SectorAPI sector, SectorEntityToken site) {
+        if (site == null || !site.isAlive() || site.isExpired() || site.getContainingLocation() == null) return null;
+        var memory = site.getMemoryWithoutUpdate();
+        if (memory == null || !memory.contains(MemFlags.SALVAGE_SEED)) return null;
+        if (site instanceof PlanetAPI && "red_planet".equals(memory.getString(MemFlags.SALVAGE_SPEC_ID_OVERRIDE))) {
+            var world = sector.getMemoryWithoutUpdate();
+            if (world == null) return null;
+            Object original = world.get(PLANETARY_SHIELD_PLANET_KEY);
+            if (memory.getBoolean(PLANETARY_SHIELD_PLANET) ? original == site : original == null) return "red_planet";
+            return null;
+        }
+        if (!(site instanceof CustomCampaignEntityAPI) || !site.hasTag(Tags.SALVAGEABLE)) return null;
+        String type = site.getCustomEntityType();
+        return type == null || type.isBlank() ? null : type;
     }
 
     private static SectorEntityToken uniqueSite(SectorAPI sector, String id, Proof proof) {
@@ -125,7 +137,7 @@ public final class CoopDefenderMarker {
         SectorEntityToken found = null;
         for (var candidate : location.getAllEntities()) {
             if (candidate == null || !id.equals(candidate.getId())) continue;
-            if (found != null || !matches(candidate, proof)) return null;
+            if (found != null || !proof.equals(describe(sector, candidate, proof.round(), proof.roster()))) return null;
             found = candidate;
         }
         return found;

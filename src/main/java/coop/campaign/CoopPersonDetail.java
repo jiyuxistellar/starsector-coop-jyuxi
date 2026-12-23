@@ -58,6 +58,14 @@ public record CoopPersonDetail(String personId,
         ADMIN
     }
 
+    public static CoopPersonDetail administrator(com.fs.starfarer.api.characters.PersonAPI person) {
+        return CoopMarketPeople.describePerson(person, Role.ADMIN, 0, 0, 0, 0);
+    }
+
+    public com.fs.starfarer.api.characters.PersonAPI createPerson() {
+        return CoopMarketPeople.createPerson(this);
+    }
+
     /** Number of {@code |}-separated fields in the encoded form. */
     public static final int FIELD_COUNT = 17;
 

@@ -11,6 +11,15 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class CoopBattleStatusTest {
 
+    @Test void hostRollingTailIsReadOnceAndCannotReclassifyAnAlreadyReportedCasualty(){
+        var feed=new CoopCasualtyNotices.Feed();
+        String row=new CoopCasualtyNotices.Status(1,"7251","Magnus",CoopBattleStatus.ShipState.DISABLED).display();
+        var status=new CoopBattleStatus("one",1,10,List.of(),List.of(row));
+        assertEquals(List.of(row),feed.receive(CoopBattleStatus.decode("one",1,10,status.encodeBody())));
+        assertTrue(feed.receive(new CoopBattleStatus("one",2,20,List.of(),List.of(row,row.replace("失能","被毁"),"unknown"))).isEmpty());
+        assertEquals(List.of(row),feed.receive(new CoopBattleStatus("two",1,10,List.of(),List.of(row))));
+    }
+
     // ---- codec round trip -------------------------------------------------------------------------
 
     @Test
@@ -192,5 +201,19 @@ class CoopBattleStatusTest {
                                                     float hull, float flux,
                                                     CoopBattleStatus.ShipState state) {
         return new CoopBattleStatus.ShipRecord(id, hullId, name, enemy, hull, flux, state);
+    }
+
+    @Test void onlyTemporaryHudIdsAreShortenedAfterDedup() {
+        var id="083d8fbf-9dcf-4923-a1ea-a969d5bb79ea";
+        String a="敌方 空间站模块 ["+id+"] 失能", b=a.replace("79ea","79eb");
+        var feed=new CoopCasualtyNotices.Feed();
+        var batch=new CoopBattleStatus("one",1,1,List.of(),List.of(a,b,a));
+        assertEquals(List.of(a,b),feed.receive(CoopBattleStatus.decode("one",1,1,batch.encodeBody())));
+        assertTrue(feed.receive(batch).isEmpty());
+        assertEquals("敌方 空间站模块 [083d8fbf] 失能",CoopCasualtyNotices.forHud(a));
+        assertEquals("战场单位 [083d8fbf] 被毁",CoopCasualtyNotices.forHud("战场单位 ["+id+"] 被毁"));
+        String named=a.replace("空间站模块","temp");
+        assertEquals(named,CoopCasualtyNotices.forHud(named));
+        assertEquals("战场单位 [A01] 被毁",CoopCasualtyNotices.forHud("战场单位 [A01] 被毁"));
     }
 }

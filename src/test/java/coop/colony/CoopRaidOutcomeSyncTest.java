@@ -435,7 +435,7 @@ class CoopRaidOutcomeSyncTest {
 
     /** Session teardown must not leave the guard pinned to the last act of the old session. */
     @Test
-    void resetRearmsTheCollapseGuardAndRestartsTheIdCounter() {
+    void resetRearmsTheCollapseGuardWithoutReusingTheRaidId() {
         FakeMarket market = new FakeMarket("market_agreus", 5);
         Industry industry = market.addIndustry("heavyindustry").proxy();
         RecordingSink sink = new RecordingSink();
@@ -448,7 +448,8 @@ class CoopRaidOutcomeSyncTest {
         capture.capture(CoopRaidOutcomeSync.Kind.RAID_DISRUPT, market.proxy(), visit, industry);
 
         assertEquals(2, sink.captured.size());
-        assertEquals("guest-player:1", sink.captured.get(1).outcomeId());
+        assertTrue(sink.captured.get(1).outcomeId().startsWith("guest-player:"));
+        assertFalse(sink.captured.get(0).outcomeId().equals(sink.captured.get(1).outcomeId()));
     }
 
     // ---- Helpers -------------------------------------------------------------------------------

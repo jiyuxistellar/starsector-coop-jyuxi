@@ -3,12 +3,14 @@ package coop.rewards;
 import com.fs.starfarer.api.*;
 import com.fs.starfarer.api.campaign.*;
 import com.fs.starfarer.api.campaign.econ.CommoditySpecAPI;
+import com.fs.starfarer.api.campaign.econ.MarketAPI;
 import com.fs.starfarer.api.campaign.rules.*;
 import com.fs.starfarer.api.characters.*;
 import com.fs.starfarer.api.impl.campaign.CoreReputationPlugin.*;
 import com.fs.starfarer.api.impl.campaign.rulecmd.salvage.AICores;
 import com.fs.starfarer.api.util.MutableValue;
 import coop.campaign.CoopCampaignReplicator;
+import coop.campaign.CoopStoryChainGate;
 import com.fs.starfarer.api.impl.campaign.rulecmd.CoopAICoreTurnIn;
 import com.fs.starfarer.api.util.Misc;
 import coop.seed.CoopSeedSync;
@@ -45,7 +47,9 @@ class CoopD11DNNativeCoreTradeTest {
     static class World {
         End endpoint;Stock stock;final Map<String,Float> relations=new HashMap<>();final Map<String,Object> factionMemory=new HashMap<>();float personRep,coreValueMultiplier,coreReputationMultiplier;String pickerTitle;CargoPickerListener picker;Stock offered;
         final TextPanelAPI text=api(TextPanelAPI.class,(m,a)->null);
-        final InteractionDialogAPI dialog=api(InteractionDialogAPI.class,(m,a)->switch(m){case "getTextPanel"->text;case "getInteractionTarget"->api(SectorEntityToken.class,(n,b)->n.equals("getActivePerson")?this.person:null);case "showCargoPickerDialog"->{pickerTitle=(String)a[0];offered=(Stock)factoryStocks.get(a[5]);picker=(CargoPickerListener)a[6];yield null;}default->null;});
+        final MemoryAPI global = coop.testing.ApiProxies.memory(new HashMap<>());
+        InteractionDialogAPI displayed;
+        final InteractionDialogAPI dialog=api(InteractionDialogAPI.class,(m,a)->switch(m){case "getTextPanel"->text;case "getInteractionTarget"->this.target;case "showCargoPickerDialog"->{pickerTitle=(String)a[0];offered=(Stock)factoryStocks.get(a[5]);picker=(CargoPickerListener)a[6];yield null;}default->null;});
         final MemoryAPI factionLedger = api(MemoryAPI.class, (method, args) -> switch (method) {
             case "getInt" -> ((Number) factionMemory.getOrDefault(args[0], 0)).intValue();
             case "set" -> { factionMemory.put((String) args[0], args[1]); yield null; }
@@ -54,11 +58,20 @@ class CoopD11DNNativeCoreTradeTest {
         final FactionAPI authority=api(FactionAPI.class,(m,a)->switch(m){case "getId"->"hegemony";case "getCustomFloat"->switch ((String)a[0]){case "AICoreValueMult"->coreValueMultiplier;case "AICoreRepMult"->coreReputationMultiplier;default->0f;};case "getMemoryWithoutUpdate"->factionLedger;default->null;});
         final FactionAPI player=api(FactionAPI.class,(m,a)->switch(m){case "getId"->"player";case "getRelationship"->relations.getOrDefault((String)a[0],0f);case "setRelationship"->{relations.put((String)a[0],(float)a[1]);yield null;}default->null;});
         final PersonAPI person=api(PersonAPI.class,(m,a)->switch(m){case "getId"->"core-accepting-contact";case "getFaction"->authority;case "getRelToPlayer"->api(RelationshipAPI.class,(n,b)->switch(n){case "getRel"->personRep;case "setRel"->{personRep=(float)b[0];yield null;}default->null;});default->null;});
+        final MarketAPI market = api(MarketAPI.class, (m, a) -> "getId".equals(m) ? "market-" + endpoint.id() : null);
+        final SectorEntityToken target = api(SectorEntityToken.class, (m, a) -> switch (m) {
+            case "getActivePerson" -> person;
+            case "getMarket" -> market;
+            default -> null;
+        });
         CoopCampaignReplicator rep;
         final CoopReliableRelayFixture reliableRelay = new CoopReliableRelayFixture();
         final SectorAPI sector=api(SectorAPI.class,(m,a)->switch(m){
             case "getPersistentData"->endpoint.world.saved;case "getPlayerFleet"->api(CampaignFleetAPI.class,(n,b)->n.equals("getCargo")?stock.cargo:n.equals("getFleetData")?endpoint.world.fleetData:null);
             case "getPlayerFaction"->player;case "getAllFactions"->List.of(authority,player);case "getImportantPeople"->api(ImportantPeopleAPI.class,(n,b)->n.equals("getPerson")?person:null);
+            case "getFaction" -> "hegemony".equals(a[0]) ? authority : player;
+            case "getCampaignUI" -> api(CampaignUIAPI.class, (n, b) -> "getCurrentInteractionDialog".equals(n) ? displayed : null);
+            case "getMemoryWithoutUpdate" -> global;
             case "getIntelManager"->api(com.fs.starfarer.api.campaign.comm.IntelManagerAPI.class,(n,b)->n.equals("getIntel")?List.of():null);
             case "getRules"->api(RulesAPI.class,(n,b)->null);
             case "getCharacterData"->api(CharacterDataAPI.class,(n,b)->n.equals("getMemoryWithoutUpdate")?coop.testing.ApiProxies.memory(new HashMap<>()):null);
@@ -67,13 +80,14 @@ class CoopD11DNNativeCoreTradeTest {
                 else {float old=personRep;personRep=Math.max(-1,Math.min(1,old+delta));rep.onPlayerReputationChange(person,personRep-old);}
                 yield null;}
             default->null;});
-        World(End e){endpoint=e;stock=new Stock(e.world.credits);stock.goods.putAll(Map.of("gamma_core",3f,"beta_core",3f,"alpha_core",3f,"supplies",20f));rep=new CoopCampaignReplicator(e.net,e.session,()->100000L);}
+        World(End e){endpoint=e;displayed=dialog;stock=new Stock(e.world.credits);stock.goods.putAll(Map.of("gamma_core",3f,"beta_core",3f,"alpha_core",3f,"supplies",20f));rep=new CoopCampaignReplicator(e.net,e.session,()->100000L);}
         void use(){Global.setSector(sector);}
     }
     static final Map<CargoAPI,Stock> factoryStocks=new IdentityHashMap<>();
     static class Rig implements AutoCloseable {
         final SectorAPI beforeSector=Global.getSector();final FactoryAPI beforeFactory=Global.getFactory();final SettingsAPI beforeSettings=Global.getSettings();final Party party=new Party();final List<End> ends;final Map<End,World> worlds=new IdentityHashMap<>();
         Rig(int count){ends=List.of(party.host,party.a,party.b,party.c).subList(0,count);for(End e:ends){e.session.recordSeedLock(123,"seed","fp");if(e!=party.host)party.host.session.peerRegistry().recordSeedLock(e.id(),123,"seed","fp");worlds.put(e,new World(e));}
+            worlds.forEach((end, world) -> { if (end != party.host) world.global.set(CoopStoryChainGate.GUEST_MEMORY_FLAG, true); });
             Global.setFactory(api(FactoryAPI.class,(m,a)->{if(m.equals("createCargo")){var stock=new Stock();factoryStocks.put(stock.cargo,stock);return stock.cargo;}return null;}));
             Global.setSettings(api(SettingsAPI.class,(m,a)->switch(m){case "getColor"->java.awt.Color.WHITE;case "getCurrentState"->GameState.CAMPAIGN;case "getCommoditySpec"->stack((String)a[0],1).getResourceIfResource();default->null;}));}
         void deliver() { deliver(false); }
@@ -153,4 +167,100 @@ class CoopD11DNNativeCoreTradeTest {
     }}
 
     @Test void aiCoreCommandIsAnExplicitPersonalTransactionAndNotASharedTask(){assertTrue(CoopMissionPolicy.isPersonalCommand(AICores.class.getName()));assertNull(CoopMissionPolicy.forClass(AICores.class.getName()));}
+
+    @Test void twoVanillaGuestsKeepTheirOwnTurnInsAcrossInterleavedConfirmations() {
+        verifyInterleavedTurnIns(() -> {});
+    }
+
+    static void verifyInterleavedTurnIns(Runnable configureProfile) {
+        try (var rig = new Rig(4)) {
+            configureProfile.run();
+            var a = rig.worlds.get(rig.party.a);
+            var b = rig.worlds.get(rig.party.b);
+            var host = rig.worlds.get(rig.party.host);
+            var spectator = rig.worlds.get(rig.party.c);
+            assertNotEquals(a.market.getId(), b.market.getId());
+            a.coreValueMultiplier = 3f;
+            a.coreReputationMultiplier = 1f;
+            b.coreValueMultiplier = .5f;
+            b.coreReputationMultiplier = 1f;
+
+            var tooOld = openNativePicker(a);
+            a.displayed = api(InteractionDialogAPI.class, (method, args) -> null);
+            var firstCargo = new Stock();
+            firstCargo.goods.put("alpha_core", 2f);
+            tooOld.pickedCargo(firstCargo.cargo);
+            a.displayed = a.dialog;
+            tooOld.pickedCargo(firstCargo.cargo);
+            assertEquals(0, a.stock.removals);
+
+            var overdrawn = openNativePicker(a);
+            a.stock.goods.put("alpha_core", 1f);
+            overdrawn.pickedCargo(firstCargo.cargo);
+            assertEquals(0, a.stock.removals);
+            a.stock.goods.put("alpha_core", 3f);
+
+            var first = openNativePicker(a);
+            var second = openNativePicker(b);
+            var secondCargo = new Stock();
+            secondCargo.goods.put("beta_core", 2f);
+            second.pickedCargo(secondCargo.cargo);
+            second.pickedCargo(secondCargo.cargo);
+            a.use();
+            CoopSeedSync.storeLocalPlayerId(a.endpoint.id());
+            first.pickedCargo(firstCargo.cargo);
+            first.pickedCargo(firstCargo.cargo);
+            var third = openNativePicker(b);
+            var thirdCargo = new Stock();
+            thirdCargo.goods.put("gamma_core", 2f);
+            third.pickedCargo(thirdCargo.cargo);
+            third.pickedCargo(thirdCargo.cargo);
+            assertEquals(60_000f, a.stock.credits.get());
+            assertEquals(4_000f, b.stock.credits.get());
+            assertEquals(1f, a.stock.goods.get("alpha_core"));
+            assertEquals(1f, b.stock.goods.get("beta_core"));
+            assertEquals(1f, b.stock.goods.get("gamma_core"));
+            assertEquals(1, a.stock.removals);
+            assertEquals(2, b.stock.removals);
+            assertEquals(.10f, a.relations.get("hegemony"), .0001f);
+            assertEquals(.025f, a.personRep, .0001f);
+            assertEquals(.06f, b.relations.get("hegemony"), .0001f);
+            assertEquals(.01f, b.personRep, .0001f);
+            assertEquals(1, turnInReceipts(a));
+            assertEquals(2, turnInReceipts(b));
+            assertTrue(a.endpoint.net.queue.stream().noneMatch(wire -> wire.message().type() == CoopMessages.Type.GUEST_REP_DELTA));
+            assertTrue(b.endpoint.net.queue.stream().noneMatch(wire -> wire.message().type() == CoopMessages.Type.GUEST_REP_DELTA));
+            rig.deliver(true);
+            for (var other : List.of(host, spectator)) {
+                assertTrue(other.relations.isEmpty());
+                assertEquals(0f, other.personRep);
+                assertEquals(0f, other.stock.credits.get());
+                assertEquals(0, other.stock.removals);
+                assertEquals(0, turnInReceipts(other));
+            }
+
+            host.use();
+            host.relations.put("hegemony", .20f);
+            host.rep.onPlayerReputationChange("hegemony", .20f);
+            rig.deliver(true);
+            assertEquals(.30f, a.relations.get("hegemony"), .0001f);
+            assertEquals(.26f, b.relations.get("hegemony"), .0001f);
+            assertEquals(.20f, spectator.relations.get("hegemony"), .0001f);
+        }
+    }
+
+    private static CargoPickerListener openNativePicker(World client) {
+        client.use();
+        CoopSeedSync.storeLocalPlayerId(client.endpoint.id());
+        var command = new CoopAICoreTurnIn();
+        assertTrue(command.execute("coopNativeAiCoreReceipt", client.dialog,
+                List.of(new Misc.Token("selectCores", Misc.TokenType.LITERAL)), Map.of()));
+        assertNotNull(client.picker);
+        return client.picker;
+    }
+
+    private static int turnInReceipts(World client) {
+        return client.endpoint.world.saved.entrySet().stream().filter(entry -> entry.getKey().startsWith("coop.career.commerce."))
+                .mapToInt(entry -> ((Map<?, ?>) entry.getValue()).size()).sum();
+    }
 }

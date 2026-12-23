@@ -6,8 +6,11 @@ import java.util.List;
 
 /** Captures vanilla control bindings into a compact, network-safe pilot intent. */
 final class CoopCombatPilotInputCollector {
-    // The bundled engine implements isUIAutopilotOn() inverted. Track the explicit
-    // native U binding instead of deriving remote control ownership from that flag.
+    // RC8 CombatEngine.isUIAutopilotOn negates the native UI result. U is
+    // provisional. Automatic takeover on retreat or a flagship change has no key edge.
+    void afterNativeUi(com.fs.starfarer.api.combat.CombatEngineAPI engine) {
+        autopilot=!engine.isUIAutopilotOn();
+    }
     private boolean autopilot;
     boolean autopilot(){return autopilot;}
     private boolean accelerate;

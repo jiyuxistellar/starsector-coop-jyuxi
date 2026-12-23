@@ -62,8 +62,8 @@ class NativeIndustryInvestmentsTest {
         assertEquals(1, f.reapplications);
         assertEquals(8, f.points.get("B"));
         var receipt = f.investments.cards("B").get(0);
-        assertTrue(receipt.detail().contains("{ore=3}"));
-        assertTrue(receipt.detail().contains("{ore=4}"));
+        var supply=f.investments.cards("B").stream().filter(card->card.id().contains(".supply.")).findFirst().orElseThrow();
+        assertTrue(supply.detail().contains("ore 3 → 4"));
         assertEquals("产能回执待确认", receipt.state());
         assertTrue(f.investments.cards("A").isEmpty());
         assertEquals("已保存个人产能回执", f.investments.execute("B", receipt, "RECEIVE"));

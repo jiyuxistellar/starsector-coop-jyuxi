@@ -162,8 +162,8 @@ class CoopKallichorePatrolTest {
             var spawn = CoopKallichorePatrol.uniqueAction(trigger, HubMissionWithTriggers.SpawnFleetAtPickedLocationAction.class);
             var position = CoopKallichorePatrol.uniqueAction(trigger, HubMissionWithTriggers.PickLocationTowardsPlayerAction.class);
             var intercept = CoopKallichorePatrol.uniqueAction(trigger, HubMissionWithTriggers.OrderFleetInterceptPlayerAction.class);
-            assertTrue(CoopAcademyVipAmbush.bind(mission, "A"));
-            assertFalse(CoopAcademyVipAmbush.bind(mission, "B"), "never rebind an existing carrier's trigger");
+            CoopAcademyVipAmbush.prepare(mission, "A");
+            assertTrue(assertInstanceOf(CoopKallichorePatrol.GuestRange.class, trigger.getCondition()).follows("A"));
             assertSame(original.get(spawn), trigger.getActions().get(spawn));
             assertEquals(original.size(), trigger.getActions().size());
             assertFalse(trigger.getCondition().conditionsMet(), "host and nearby partner do not trigger the stock ambush");
@@ -209,10 +209,10 @@ class CoopKallichorePatrolTest {
         var mission = vip(f, false);
         var stock = mission.getTriggers().get(0);
         mission.getTriggers().add(vip(f, true).getTriggers().get(0));
-        assertFalse(CoopAcademyVipAmbush.bind(mission, "A"));
+        CoopAcademyVipAmbush.prepare(mission, "A");
         assertInstanceOf(BaseHubMission.InHyperRangeOfEntityChecker.class, stock.getCondition());
         mission.getTriggers().clear();
-        assertFalse(CoopAcademyVipAmbush.bind(mission, "A"));
+        CoopAcademyVipAmbush.prepare(mission, "A");
         assertTrue(mission.getTriggers().isEmpty());
     }
 

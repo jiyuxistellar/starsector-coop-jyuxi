@@ -2,6 +2,7 @@ package coop.compat;
 
 import com.fs.starfarer.api.campaign.SectorAPI;
 import com.fs.starfarer.api.campaign.comm.IntelInfoPlugin;
+import com.fs.starfarer.api.impl.campaign.intel.BaseIntelPlugin;
 import java.util.*;
 
 /** Fixed getter surface. Keeps a known native object until its final state is journalled. */
@@ -32,7 +33,10 @@ public final class CoopNexTerminalCapture {
         if(current==null||current.size()>4096)throw new IllegalStateException("intel scan cap");
         Set<Object> seen=Collections.newSetFromMap(new IdentityHashMap<>());
         for(IntelInfoPlugin intel:current){
-            if(intel==null||classify(intel.getClass())==null)continue;
+            if(intel==null)continue;
+            var kind=classify(intel.getClass());
+            if(kind==null || "REBELLION".equals(kind.domain())
+                    && (!(intel instanceof BaseIntelPlugin published) || !published.isPlayerVisible() || published.isHidden()))continue;
             seen.add(intel);
             String id=CoopNexStableIds.id(sector,intel,"NEXEND",()->{throw new IllegalStateException("persistent sector required");});
             if(!refs.containsKey(id)&&refs.size()>=1024)throw new IllegalStateException("terminal reference cap");
@@ -43,11 +47,24 @@ public final class CoopNexTerminalCapture {
             Kind kind=classify(intel.getClass());if(kind==null)throw new IllegalStateException("unknown saved terminal type");
             // Removal/ending is not proof of completion. Unknown results never award anything.
             if(!intel.isEnded())continue;
-            Object result=kind.outcome()==null?null:CoopNexNativeCommands.invoke(intel,kind.outcome());
+            Object result="REBELLION".equals(kind.domain())?rebellionResult(intel)
+                    :kind.outcome()==null?null:CoopNexNativeCommands.invoke(intel,kind.outcome());
             if(result!=null&&!(result instanceof Enum<?>))throw new IllegalStateException("invalid native outcome");
             journal.append(kind.domain(),e.getKey(),kind.label(),result==null?"已结束；未提供可审计的公开结果":((Enum<?>)result).name());
             refs.remove(e.getKey());
         }
         seen.addAll(refs.values());CoopNexStableIds.prune(sector,"NEXEND",seen);
+    }
+
+    public static Enum<?> rebellionResult(IntelInfoPlugin intel) {
+        try {
+            Class<?> type=Class.forName("exerelin.campaign.intel.rebellion.RebellionIntel");
+            if (!type.isInstance(intel)) return null;
+            var field=type.getDeclaredField("result");
+            if (field.trySetAccessible() && field.get(intel) instanceof Enum<?> result) return result;
+            return null;
+        } catch (ReflectiveOperationException | LinkageError unavailable) {
+            return null;
+        }
     }
 }

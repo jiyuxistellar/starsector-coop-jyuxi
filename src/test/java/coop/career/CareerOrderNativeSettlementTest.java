@@ -52,7 +52,8 @@ class CareerOrderNativeSettlementTest {
 
     @Test void jointlyFundedNativeShipWaitsForOfflineBAndThenEntersOnlyBsFleetOnce() {
         var fixture = new Fixture();
-        fixture.payBoth();
+        var lostReceipt = fixture.payBothAndLoseBsReceipt();
+        fixture.confirmRejoinedB(lostReceipt);
         fixture.advance();
         assertEquals("生产中", fixture.order().state());
         assertEquals(1, fixture.nativeBuilds);
@@ -99,13 +100,21 @@ class CareerOrderNativeSettlementTest {
 
     @Test void sameShipOrderRefundsExactlySixAndFourHundredThousandToItsTwoPayers() {
         var fixture = new Fixture();
-        fixture.payBoth();
+        var lostReceipt = fixture.payBothAndLoseBsReceipt();
         fixture.orders.cancel(fixture.order(), "A");
         fixture.reload();
         fixture.advance();
+        assertEquals("退款中", fixture.order().state());
+        assertEquals(lostReceipt, fixture.effect(fixture.b, "CREDITS", -400_000));
         assertEquals(new CareerOrders.Payment(600_000, 600_000, 600_000, 0), fixture.orders.payment(fixture.order(), "A"));
-        assertEquals(new CareerOrders.Payment(400_000, 400_000, 400_000, 0), fixture.orders.payment(fixture.order(), "B"));
         fixture.settle(fixture.a, fixture.effect(fixture.a, "CREDITS", 600_000));
+        fixture.advance();
+        assertEquals("退款中", fixture.order().state());
+        assertEquals(700_000f, fixture.a.credits.get());
+        assertEquals(100_000f, fixture.b.credits.get());
+        fixture.confirmRejoinedB(lostReceipt);
+        fixture.advance();
+        assertEquals(new CareerOrders.Payment(400_000, 400_000, 400_000, 0), fixture.orders.payment(fixture.order(), "B"));
         fixture.settle(fixture.b, fixture.effect(fixture.b, "CREDITS", 400_000));
         fixture.reload();
         fixture.advance();
@@ -126,8 +135,11 @@ class CareerOrderNativeSettlementTest {
         var roundedDebit = new CareerTransfers.Effect("rounded-debit", "B", "CREDITS", "", "", -3);
         var roundedRefund = new CareerTransfers.Effect("rounded-refund", "B", "CREDITS", "", "", 3);
         assertEquals("REFUSED", wallet.local().apply("B", roundedDebit, wallet.fleet));
-        assertEquals("REFUSED", wallet.local().apply("B", roundedRefund, wallet.fleet));
         assertEquals(31_000_000f, wallet.credits.get());
+        var fractionalRefund=new Wallet("B",31_000_000);
+        assertEquals("APPLIED",fractionalRefund.local().apply("B",roundedRefund,fractionalRefund.fleet));
+        assertEquals(31_000_002f,fractionalRefund.credits.get());
+        assertEquals(0,CareerAssetCheckpoint.carry(fractionalRefund.saved,"B").compareTo(java.math.BigDecimal.ONE));
 
         var exactDebit = new CareerTransfers.Effect("exact-debit", "B", "CREDITS", "", "", -4);
         var exactRefund = new CareerTransfers.Effect("exact-refund", "B", "CREDITS", "", "", 4);
@@ -245,12 +257,27 @@ class CareerOrderNativeSettlementTest {
         CareerOrders.Order order() { return orders.get(orderId); }
         void advance() { orders.advance(day, yard); }
 
-        void payBoth() {
+        CareerTransfers.Effect payBothAndLoseBsReceipt() {
             assertTrue(orders.pledge(order(), "A", 600_000));
             assertTrue(orders.pledge(order(), "B", 400_000));
             advance();
             settle(a, effect(a, "CREDITS", -600_000));
-            settle(b, effect(b, "CREDITS", -400_000));
+            var lostReceipt = effect(b, "CREDITS", -400_000);
+            b.apply(lostReceipt);
+            reload();
+            advance();
+            assertEquals("认购中", order().state());
+            assertEquals(0, nativeBuilds);
+            assertEquals(new CareerOrders.Payment(600_000, 600_000, 600_000, 0), orders.payment(order(), "A"));
+            assertEquals(new CareerOrders.Payment(400_000, 0, 0, 0), orders.payment(order(), "B"));
+            return lostReceipt;
+        }
+
+        void confirmRejoinedB(CareerTransfers.Effect lostReceipt) {
+            assertEquals(lostReceipt, effect(b, "CREDITS", -400_000));
+            assertEquals(100_000f, b.credits.get());
+            settle(b, lostReceipt);
+            assertEquals(100_000f, b.credits.get());
         }
 
         CareerTransfers.Effect effect(Wallet wallet, String kind, int amount) {

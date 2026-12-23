@@ -69,7 +69,10 @@ class CoopD11CJReservedFlagshipTest {
             var engine=api(CombatEngineAPI.class,(m,a)->switch(m){case "getFleetManager"->manager;case "getPlayerShip"->current.get();case "setPlayerShipExternal"->{switches.incrementAndGet();current.set((ShipAPI)a[0]);yield null;}default->null;});
             var bridge=new CoopBattleBridge(r.a.net,r.a.session,r.now::get,new CoopSharedPauseCoordinator());
             var send=CoopBattleBridge.class.getDeclaredMethod("sendLocalCombatInput",CombatEngineAPI.class,long.class,String.class);send.setAccessible(true);
-            send.invoke(bridge,engine,1000L,"battle");
+            var round=CoopBattleIdentity.createId(r.h.session.sessionId(),r.h.id(),1);
+            CoopCombatPause280Test.activate(bridge,r.a.session,r.h.id(),java.util.Set.of(r.a.id()),round);
+            CoopCombatPause280Test.resumed(bridge);
+            send.invoke(bridge,engine,1000L,round);
             assertSame(pod,current.get());assertEquals(0,switches.get());assertEquals(1,r.a.net.udp.size());
             var msg=CoopMessages.parseDatagram(r.a.net.udp.get(0).data());
             var command=CoopCombatInputCommand.decodeBody(msg.sections().get(0).body());

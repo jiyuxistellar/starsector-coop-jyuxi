@@ -122,6 +122,38 @@ class NexGuestStrategicFleetsTest {
         assertEquals("等待退款", f.orders.cards("B").get(0).state());
     }
 
+    @org.junit.jupiter.api.TestFactory java.util.stream.Stream<org.junit.jupiter.api.DynamicTest> raidAndRebuildPermissions(){
+        return List.of("A","B","C").stream().map(owner->org.junit.jupiter.api.DynamicTest.dynamicTest(owner+" strategic raid",()->{
+            var f=new Fixture();var orders=f.orders;
+            var opening=orders.cards(owner).get(0);orders.execute(owner,opening,"REQUEST");
+            var fee=f.transfers.pending(owner).get(0);f.transfers.acknowledge(owner,fee.id(),"APPLIED");orders.advance();
+            var first=orders.cards(owner).get(0);String option=first.choices().stream().map(CareerBoard.Choice::id).filter(id->id.startsWith("EVENT.")).findFirst().orElseThrow();
+            for(var other:List.of("host","A","B","C"))if(!owner.equals(other))orders.execute(other,first,option);
+            assertEquals(0,f.assignments);
+            f.offense=false;orders.execute(owner,first,option);assertEquals(0,f.assignments);
+            var fresh=orders.cards(owner).get(0);orders.execute(owner,fresh,option);assertEquals(1,f.assignments);
+            orders.execute(owner,fresh,option);assertEquals(1,f.assignments);
+            var rebuild=orders.cards(owner).get(0);f.damaged=false;orders.execute(owner,rebuild,"REBUILD");assertEquals(1,f.assignments);
+            f.damaged=true;orders.execute(owner,orders.cards(owner).get(0),"REBUILD");assertEquals(2,f.assignments);
+        }));
+    }
+    @org.junit.jupiter.api.TestFactory java.util.stream.Stream<org.junit.jupiter.api.DynamicTest> releasePinnedShipAtItsPort(){
+        return List.of("A","B","C").stream().map(owner->org.junit.jupiter.api.DynamicTest.dynamicTest(owner+" release at home",()->{
+            var f=new Fixture();var orders=f.orders;
+            orders.execute(owner,orders.cards(owner).get(0),"REQUEST");
+            var payment=f.transfers.pending(owner).get(0);f.transfers.acknowledge(owner,payment.id(),"APPLIED");orders.advance();
+            var card=orders.cards(owner).get(0);
+            assertTrue(card.choices().stream().noneMatch(c->c.id().equals("RELEASE")));
+            f.docked=true;card=orders.cards(owner).get(0);
+            assertTrue(card.choices().stream().anyMatch(c->c.id().equals("RELEASE")));
+            for(var other:List.of("host","A","B","C"))if(!owner.equals(other))orders.execute(other,card,"RELEASE");
+            assertEquals(0,f.returnCalls);
+            orders.execute(owner,card,"RELEASE");assertEquals(Phase.RELEASING,f.savedOrder().phase());
+            var resumed=f.reconnect();f.canFinish=true;resumed.advance();resumed.advance();
+            assertEquals(Phase.ENDED,f.savedOrder().phase());assertEquals(2,f.returnCalls);
+            assertTrue(f.transfers.pending(owner).isEmpty());
+        }));
+    }
     private static final class Fixture implements Native {
         final Map<String, Object> save = new HashMap<>();
         final Map<String, String> commissions = new HashMap<>(Map.of("A", "commission", "B", "commission", "C", "commission"));
@@ -161,6 +193,17 @@ class NexGuestStrategicFleetsTest {
         int launches;
         int assignments;
         boolean singleSlot;
+        boolean damaged=true,offense=true,docked,canFinish;
+        int returnCalls;
+        final CampaignFleetAPI commissioned=fleet("commissioned-task-group");
+        @Override public boolean canRelease(RouteView view){return docked;}
+        @Override public boolean release(MarketAPI origin,IntelInfoPlugin current,CampaignFleetAPI returning){
+            assertSame(port,origin);assertSame(intel,current);assertSame(commissioned,returning);
+            returnCalls++;return canFinish;
+        }
+        @Override public boolean canRebuild(RouteView view){return damaged;}
+        @Override public List<Raid> raids(RouteView view){return List.of(new Raid(intel,offense,offense?"进攻":"协防"));}
+        @Override public boolean join(RouteView view,Raid raid){if(raid.offensive()!=offense)return false;assignments++;task=new Object();return true;}
 
         NexGuestStrategicFleets reconnect() {
             return new NexGuestStrategicFleets(sector, "host", transfers,
@@ -195,7 +238,7 @@ class NexGuestStrategicFleetsTest {
         @Override public Launch launch(MarketAPI market, Terms wanted, IntelInfoPlugin pinned) { launches++; return Launch.ACTIVE; }
         @Override public boolean launched(MarketAPI market, IntelInfoPlugin pinned) { return market == port && pinned == intel && launches == 1; }
         @Override public RouteView observe(MarketAPI market, IntelInfoPlugin pinned, CampaignFleetAPI actor) {
-            return launched(market, pinned) ? new RouteView(null, null, task, null, actor, target, patrol, home, phase, position) : null;
+            return launched(market, pinned) ? new RouteView(null, null, task, commissioned, actor, target, patrol, home, phase, position) : null;
         }
         @Override public boolean assign(RouteView view, Action action) {
             assignments++;

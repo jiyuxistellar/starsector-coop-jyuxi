@@ -80,10 +80,10 @@ final class NativeStorySchema {
                 List.of("gaPZSellFakes2", "gaPZ_adminAstraia7", "gaPZ_calHamatsu6", "gaPZ_investigateRelay3")),
         entry("academy.GAAtTheGates", 1, "星门之际", "$gaATG_ref",
                 flags(List.of(new BooleanFlag(Scope.EPIPHANY_MARKET, "$gaATG_findingLoke")),
-                        "$gaATG_completed", "$gaATG_missionCompleted", "$gaATG_findingLoke", "$gaATG_firstJanusResults", "$gaATG_foundLoke", "$gaATG_foundZal", "$gaATG_getMissionFromCoureuse", "$gaATG_goTalkToDaud", "$gaATG_goTalkToYaribay", "$gaATG_goToDaudMeeting", "$gaATG_gotDaudDeal", "$gaATG_gotKantaToken", "$gaATG_scannedSixGates", "$gaATG_useJanusPrototype"),
+                        "$gaATG_completed", "$gaATG_missionCompleted", "$gaATG_findingLoke", "$gaATG_firstJanusResults", "$gaATG_foundLoke", "$gaATG_foundZal", "$gaATG_getMissionFromCoureuse", "$gaATG_goTalkToDaud", "$gaATG_goTalkToYaribay", "$gaATG_goToDaudMeeting", "$gaATG_gotDaudDeal", "$gaATG_gotKantaToken", "$gaATG_gotLokeViaRaid", "$gaATG_gotZalViaRaid", "$gaATG_scannedSixGates", "$gaATG_useJanusPrototype"),
                 List.of("gaATG_daudMeeting14", "gaATG_daudMeetingSetupEnd", "gaATG_returnAfterJanusFail8", "gaATG_returnLokeEnd")),
         entry("academy.GADetectHyperspaceOddity", 1, "超空间异常", "$gaDHO_ref",
-                globals("$gaDHO_arrayFirstThenAbyss", "$gaDHO_arrayFirstThenElek", "$gaDHO_completed", "$gaDHO_declinedTwice", "$gaDHO_foundOneslaught", "$gaDHO_foundRock", "$gaDHO_gotCoordinates", "$gaDHO_gotScanPackage", "$gaDHO_playerMadeElekMad"),
+                globals("$gaDHO_arrayFirstThenAbyss", "$gaDHO_arrayFirstThenElek", "$gaDHO_completed", "$gaDHO_declinedTwice", "$gaDHO_foundOneslaught", "$gaDHO_foundRock", "$gaDHO_gotCoordinates", "$gaDHO_gotScanPackage", "$gaDHO_playerMadeElekMad", "$gaDHO_foundArrayFirst", "$gaDHO_didInvite", "$gaDHO_elekMentionedPatron", "$gaDHO_rejectedOffer"),
                 List.of("aDHO_mk1explore8interrupt2", "gaDHO_arrayEnd", "gaDHO_justFoundArrayEndAbyss", "gaDHO_justFoundArrayEndElek", "gaDHO_namelessRock2", "gaDHO_visitElekAltEnd")),
         entry("academy.GADataFromRuins", 2, "取得遗迹数据", "$gaData_ref",
                 globals("$gaData_gaveCoordsToPirates", "$gaData_gotData"),
@@ -96,6 +96,35 @@ final class NativeStorySchema {
                 List.of()),
         entry("academy.GAProbePackage", 2, "回收探测器仪器包", "$gaProbe_ref",
                 globals("$gaProbe_canReturn", "$gaProbe_finished"), List.of()),
+        Map.entry("com.fs.starfarer.api.impl.campaign.missions.ANewHope", new Schema(4, "Volturn 之旅", "$anh_ref",
+                globals("$anh_completed", "$anh_deliveredBoth", "$anh_deliveredKid", "$anh_handedOverEveryone", "$anh_handedOverRobedMan", "$anh_chargeMore"),
+                List.of())),
+        Map.entry("com.fs.starfarer.api.impl.campaign.missions.askonia.TheUsurpers", new Schema(4, "篡位者们", "$sdtu_ref",
+                globals("$sdtu_completed", "$sdtu_deliverNews", "$sdtu_didPatrolTraitorTransfer", "$sdtu_didUmbraRaid", "$sdtu_emergencyIntercept", "$sdtu_oweARCfavor", "$sdtu_setCadenOffAboutMacario", "$sdtu_toldMacarioKnowLuddic",
+                        "$sdtu_umbraAgentCoop", "$sdtu_umbraAgentCoopButLied", "$sdtu_gaveDoubleAgentToSD",
+                        "$sdtu_liedToCadenAboutAgentToMacarioAlready", "$sdtu_enragedCaden"),
+                List.of("sdtu_umbraTrickVIPending1", "sdtu_cadenAgentMacarioSecondLie", "sdtu_postCadenLuddic"))),
+        Map.entry("com.fs.starfarer.api.impl.campaign.missions.luddic.BornanewFilesFalseIdols", new Schema(4, "伪像", "$bffi_ref",
+                globals("$bffi_completed", "$bffi_goMeetMenesYaribay", "$bffi_gotPartyInvite", "$bffi_horusToParty", "$bffi_talkToUlmusPond", "$bffi_goTalkToHorus", "$bffi_talkToEngineer", "$bffi_followUlmusPond", "$bffi_investigatePatherStation", "$bffi_destroyedStationEarly", "$bffi_intendToSteal", "$bffi_arrestedKeepfaith"),
+                List.of("bffi_mmBornDoSteal", "bffi_talkHorusPartyEnd", "bffi_onBoardEndPLhostile3c", "bffi_onBoardEndPLhostile4"))),
+        Map.entry("com.fs.starfarer.api.impl.campaign.missions.luddic.LostOutpostCrewReturnLuddicFind", new Schema(4, "迷途羔羊", "$locrlf_ref",
+                globals("$locrlf_foundHeretics", "$locrlf_completed"),
+                List.of("locrlf_sayLookingFor"))),
+        Map.entry("exerelin.campaign.intel.missions.remnant.RemnantM1", new Schema(11, "被俘核心", "$nex_remM1_ref",
+                globals("$nex_remM1_seenMission", "$nex_remM1_completed"),
+                List.of("nex_remM1_betray1"))),
+        Map.entry("exerelin.campaign.intel.missions.remnant.RemnantLostScientist", new Schema(11, "文员困局", "$nex_remLostSci_ref",
+                globals(),
+                List.of("nex_remLostSci_inquireSeb4", "nex_remLostSci_inquireSpacer2", "nex_remLostSci_findScientist9Keep", "nex_remLostSci_findScientist9Destroy"))),
+        Map.entry("exerelin.campaign.intel.missions.remnant.RemnantFragments", new Schema(11, "破碎之物", "$nex_remFragments_ref",
+                globals(),
+                List.of("nex_remFragments_engineerConvoEvacuate", "nex_remFragments_engineerConvoEvacuateAlt"))),
+        Map.entry("exerelin.campaign.intel.missions.remnant.RemnantBrawl", new Schema(11, "一决雌雄", "$nex_remBrawl_ref",
+                globals(),
+                List.of("nex_remBrawl_scoutSendFalse"))),
+        Map.entry("exerelin.campaign.intel.missions.remnant.RemnantSalvation", new Schema(11, "伟大救赎", "$nex_remSalvation_ref",
+                globals("$nex_remSalvation_toldKnightsAboutMidnight"),
+                List.of("nex_remSalvation_base14", "nex_remSalvation_siyavongQuestionRaiders", "nex_remSalvation_siyavongQuestionLoot"))),
         entry("SwordOfEventide", 4, "事件湖之剑", "$soe_ref",
                 globals("$soe_completed"),
                 List.of()),
@@ -115,6 +144,7 @@ final class NativeStorySchema {
                         "$lke_gotVirensContactFreebie", "$lke_helpedFakeBornanewDeath"),
                 NativeKnightOptions.OPTIONS));
     static Schema schema(String className) {
+        if("coop.career.CoopRemnantBrawl".equals(className))className="exerelin.campaign.intel.missions.remnant.RemnantBrawl";
         if (CoopAcademyRuinsMission.class.getName().equals(className)) {
             className = "com.fs.starfarer.api.impl.campaign.missions.academy.GADataFromRuins";
         }
@@ -148,6 +178,8 @@ final class NativeStorySchema {
             Map.entry("gaATG_returnLokeEnd", "Continue"),
             Map.entry("gaDA_continuePirates", "Continue"),
             Map.entry("gaDA_continueScav", "Continue"),
+            Map.entry("nex_remLostSci_findScientist9Keep", "保留研究论文"),
+            Map.entry("nex_remLostSci_findScientist9Destroy", "销毁研究论文"),
             Map.entry("gaDHO_arrayEnd", "Continue"),
             Map.entry("gaDHO_justFoundArrayEndAbyss", "Why wait? Go straight to the coordinates in the Abyss"),
             Map.entry("gaDHO_justFoundArrayEndElek", "Talk to Academician Elek at the Galatia Academy first"),
@@ -169,6 +201,23 @@ final class NativeStorySchema {
             Map.entry("gaPZ_adminAstraia7", "Continue"),
             Map.entry("gaPZ_calHamatsu6", "Continue"),
             Map.entry("gaPZ_investigateRelay3", "Continue")));
+        labels.put("sdtu_umbraTrickVIPending1", "答应欠抵抗组织一次人情");
+        labels.put("sdtu_cadenAgentMacarioSecondLie", "继续向凯登隐瞒情况");
+        labels.put("sdtu_postCadenLuddic", "向马卡里奥谈起卢德信仰");
+        labels.put("bffi_mmBornDoSteal", "选择窃取圣物");
+        labels.put("bffi_talkHorusPartyEnd", "与霍鲁斯确认宴会邀请");
+        labels.put("bffi_onBoardEndPLhostile3c", "前往会见雅里贝");
+        labels.put("bffi_onBoardEndPLhostile4", "前往会见雅里贝");
+        labels.put("locrlf_sayLookingFor", "向遇到的舰队询问失踪人员");
+        labels.put("nex_remM1_betray1", "询问交出核心的另一种选择");
+        labels.put("nex_remLostSci_inquireSeb4", "向塞贝斯蒂安询问刘的下落");
+        labels.put("nex_remLostSci_inquireSpacer2", "记录船员给出的行星线索");
+        labels.put("nex_remFragments_engineerConvoEvacuate", "要求撤离人员");
+        labels.put("nex_remFragments_engineerConvoEvacuateAlt", "确认撤离人员");
+        labels.put("nex_remBrawl_scoutSendFalse", "向对方传送错误侦察报告");
+        labels.put("nex_remSalvation_base14", "转入调查线索阶段");
+        labels.put("nex_remSalvation_siyavongQuestionRaiders", "询问袭击者");
+        labels.put("nex_remSalvation_siyavongQuestionLoot", "询问战利品");
         labels.putAll(NativeStoryOptionLabels.knightDefaults());
         return Map.copyOf(labels);
     }

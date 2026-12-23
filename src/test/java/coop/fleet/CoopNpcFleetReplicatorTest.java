@@ -26,8 +26,10 @@ import org.lwjgl.util.vector.Vector2f;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -496,6 +498,28 @@ class CoopNpcFleetReplicatorTest {
     }
 
     @Test
+    void aDistressOfferChangeRebroadcastsTheSameFleetAndExpiresImmediately() {
+        CoopGuestMirrorHandle.clear();
+        TwoSystemWorld world = twoSystemWorld();
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        var replicator = new CoopNpcFleetReplicator(service,
+                TestSessions.activeHostSession(), () -> 0L, new CoopStreamClock(), sent::add);
+        replicator.sendSetIfChanged(world.sector, 0L);
+        var baseline = decodeSet(service.sent.get(0));
+        String fleetId = baseline.fleets().stream().filter(fleet -> "Raiders".equals(fleet.name()))
+                .findFirst().orElseThrow().coopFleetId();
+        world.farMemory.set("$coop_distress_caller", "B");
+        replicator.sendSetIfChanged(world.sector, 100L);
+        assertEquals(2, service.sent.size());
+        assertEquals(baseline.setHash(), decodeSet(service.sent.get(1)).setHash());
+        assertEquals(Map.of(fleetId, "B"), CoopMessages.decodePayload(service.sent.get(1)).get("distressAid"));
+        world.farMemory.unset("$coop_distress_caller");
+        replicator.sendSetIfChanged(world.sector, 200L);
+        assertEquals(3, service.sent.size());
+        assertFalse(CoopMessages.decodePayload(service.sent.get(2)).containsKey("distressAid"));
+    }
+
+    @Test
     void aFleetJumpingIntoTheObserversSystemIsImmediate() {
         CoopGuestMirrorHandle.clear();
         TwoSystemWorld world = twoSystemWorld();
@@ -625,6 +649,7 @@ class CoopNpcFleetReplicatorTest {
         private boolean farTransponder = true;
         private boolean farPresent = true;
         private boolean farInCorvus;
+        private final MemoryAPI farMemory = coop.testing.ApiProxies.memory(new HashMap<>());
     }
 
     private static TwoSystemWorld twoSystemWorld() {
@@ -653,6 +678,7 @@ class CoopNpcFleetReplicatorTest {
                     case "getVelocity" -> new Vector2f(0f, 0f);
                     case "getFleetData" -> oneShipFleetData("far");
                     case "isTransponderOn" -> world.farTransponder;
+                    case "getMemoryWithoutUpdate" -> world.farMemory;
                     case "getNullAIActionText" -> "";
                     default -> null;
                 });

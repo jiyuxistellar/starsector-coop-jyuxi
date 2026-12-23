@@ -48,7 +48,10 @@ class CoopD11CEDeploymentTest {
    var engine=api(CombatEngineAPI.class,(m,a)->m.equals("getFleetManager")?manager:null);
    var bridge=new CoopBattleBridge(r.a.net,r.a.session,r.now::get,new CoopSharedPauseCoordinator());
    var send=CoopBattleBridge.class.getDeclaredMethod("sendLocalCombatInput",CombatEngineAPI.class,long.class,String.class);send.setAccessible(true);
-   send.invoke(bridge,engine,1000L,"battle");
+   var round=CoopBattleIdentity.createId(r.h.session.sessionId(),r.h.id(),1);
+            CoopCombatPause280Test.activate(bridge,r.a.session,r.h.id(),java.util.Set.of(r.a.id()),round);
+            CoopCombatPause280Test.resumed(bridge);
+            send.invoke(bridge,engine,1000L,round);
    assertEquals(1,r.a.net.udp.size());
    var packet=CoopMessages.parseDatagram(r.a.net.udp.get(0).data());
    var command=CoopCombatInputCommand.decodeBody(packet.sections().get(0).body());

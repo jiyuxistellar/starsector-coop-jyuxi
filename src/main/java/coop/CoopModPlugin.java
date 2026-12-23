@@ -49,6 +49,9 @@ public class CoopModPlugin extends BaseModPlugin {
      * one-hour lease. That is why the lease is short.
      */
     private CoopNetPump netPump;
+    private boolean roomReadBlocked;
+    private final CoopSaveVeto veto = new CoopSaveVeto();
+    private final CoopSavePublication publication = new CoopSavePublication();
 
     @Override
     public void onApplicationLoad() throws Exception {
@@ -298,8 +301,32 @@ public class CoopModPlugin extends BaseModPlugin {
      * {@code onGameLoad} is too late for a new game (the engine calls it after procgen and the
      * initial time pass).
      */
+    private coop.seed.CoopHomeworldRandom homeworldRandom;
+
+    private void finishHomeworldRandom() {
+        if (homeworldRandom == null) return;
+        homeworldRandom.finish();
+        homeworldRandom = null;
+    }
+
+    @Override
+    public void onNewGameAfterEconomyLoad() {
+        if (homeworldRandom == null) homeworldRandom = coop.seed.CoopHomeworldRandom.begin();
+    }
+
+    @Override
+    public void onNewGameAfterTimePass() {
+        if (homeworldRandom == null) return;
+        try {
+            coop.campaign.CoopGeneratedHomeSites.finishNewHomeworld(Global.getSector());
+        } finally {
+            finishHomeworldRandom();
+        }
+    }
+
     @Override
     public void onNewGame() {
+        finishHomeworldRandom();
         finishPreviousGameRuntime();
         coop.seed.CoopWorldIdentityRegistry.invalidate();
         beginGameSession();
@@ -307,9 +334,17 @@ public class CoopModPlugin extends BaseModPlugin {
 
     @Override
     public void onGameLoad(boolean newGame) {
+        finishHomeworldRandom();
+        veto.clear();
+        if (publication.active()) publication.complete(null, false, () -> {});
+        roomReadBlocked=!newGame && !CoopNetPump.verifySavedRoom(Global.getSector().getPersistentData());
+        coop.career.CareerMissionAdapters.register(Global.getSettings());
         coop.colony.CoopColonyCapacity.apply(Global.getSector(), 1);
         if (!newGame) coop.colony.CoopColonyConditions.recoverLoadedMarkets(Global.getSector());
-        if (newGame) coop.compat.CoopNexWorldgenProfile.captureNewCampaign();
+        if (newGame) {
+            coop.compat.CoopNexWorldgenProfile.captureNewCampaign();
+            coop.compat.CoopNexOpeningGrants.afterTimePass(Global.getSector());
+        }
         coop.compat.CoopNexWorldgenProfile.publishCurrent();
         beginGameSession();
         try {
@@ -328,6 +363,18 @@ public class CoopModPlugin extends BaseModPlugin {
         // unique within a campaign) and the handle on the previous session's mirror fleet.
         CoopLocations.invalidate();
         CoopGuestMirrorHandle.clear();
+        coop.career.DebrisVisitSave.loaded(Global.getSector());
+        if (roomReadBlocked) {
+            String warning="联机存档切点与个人档案不符。本次未开启联机，请保留原档并核对上一次有效保存。";
+            CoopLog.warn(CoopModPlugin.class,warning);
+            try {
+                var ui=Global.getSector().getCampaignUI();
+                if (ui!=null) ui.addMessage(warning);
+            } catch (RuntimeException | LinkageError ex) {
+                CoopLog.warn(CoopModPlugin.class,"Unable to display save verification failure",ex);
+            }
+            return;
+        }
         // Phase 33: both players carry the ally toggle from the first co-op load, whether the save
         // predates 0.1.4 or not. Idempotent, and the toggle's own state persists with the fleet, so
         // this only ever adds the ability and never resets the player's answer.
@@ -627,6 +674,7 @@ public class CoopModPlugin extends BaseModPlugin {
     @Override
     public void configureXStream(XStream x) {
         super.configureXStream(x);
+        CoopSaveVeto.install(x);
         x.alias("coopGuestSnap", CoopGuestSnapshot.class);
         x.alias("coopGuestSnapStack", CoopGuestSnapshot.CargoStack.class);
         x.alias("coopGuestSnapShip", CoopGuestSnapshot.Ship.class);
@@ -650,75 +698,89 @@ public class CoopModPlugin extends BaseModPlugin {
      */
     @Override
     public void beforeGameSave() {
-        coop.colony.CoopColonyCapacity.apply(Global.getSector(), 1);
-        coop.compat.CoopNexWorldgenProfile.publishCurrent();
-        coop.campaign.CoopHyperspaceWeatherSync.restoreNativePulses();
-        if (netPump != null) netPump.beforeMarketRestockSave();
-        CoopFullFidelitySystemDriver.beginSave();
-        CoopGuestSnapshotStore.writeIntoCurrentSector();
-        // Phase 21: the tally goes in, the two intel pages come out. Both pages are transient by
-        // design (see CoopSessionIntel) -- nothing of either class may reach XStream -- while the
-        // counters they render are plain data and are exactly what has to survive.
-        CoopSessionStatsStore.writeIntoCurrentSector();
-        CoopSessionIntel.remove(Global.getSector());
-        CoopSessionStatsIntel.remove(Global.getSector());
-        CoopNexerelinOperationsIntel.remove(Global.getSector());
-        coop.career.CoopCareerIntel.remove(Global.getSector());
-        coop.ui.CoopNexerelinCommandIntel.remove(Global.getSector());
-        CoopOptionsPage.remove(Global.getSector());
-        coop.career.NativeDiktatOwnerTransfer.prepareNativeSave(Global.getSector());
-        // Red-team B4: both roles announce the stall a save is about to cause, flushed inline, so
-        // the partner's link-death rule does not read a guest's manual save as a dead link. Last,
-        // because the two calls above are what make the save correct and this one is courtesy.
-        CoopStallNotice.notifyLocalStall(CoopStallNotice.REASON_LOCAL_SAVE,
-                CoopStallNotice.SAVE_EXPECTED_MILLIS);
+        var sector = Global.getSector();
+        try {
+            coop.save.CoopNativeWrite.begin(sector);
+            prepareSave(sector);
+        } catch (RuntimeException refused) {
+            if (sector == null) throw refused;
+            coop.save.CoopNativeWrite.fail();
+            veto.arm(sector.getPersistentData(), refused);
+            // The RC8 temporary writer may take longer than the link-death interval even on veto.
+            // This is a bounded stall notice, never a successful checkpoint or a lease renewal.
+            CoopStallNotice.notifyLocalStall(CoopStallNotice.REASON_LOCAL_SAVE,
+                    CoopStallNotice.SAVE_EXPECTED_MILLIS);
+            CoopLog.warn(CoopModPlugin.class, "Rejected co-op save before publication", refused);
+        }
     }
 
-    /**
-     * Coordinated saves (Phase 16): every completed host save tells the guest to take its own
-     * autosave. This fires on the guest too — the role gate lives in the pump's sender, so a guest's
-     * coordinated autosave cannot echo a checkpoint back at the host.
-     */
-    /**
-     * The other end of {@link #beforeGameSave()}, and the one the engine takes when the write throws
-     * (out of memory, disk full): {@code afterGameSave} is on the success path only, so without this
-     * a failed save left the three intel pages removed for the rest of the session and the
-     * full-fidelity guest-system drive latched off for the rest of the <em>process</em> - a static
-     * nothing else clears. Everything {@code afterGameSave} does except the checkpoint: no save was
-     * written, so there is nothing to tell the partner to mirror.
-     */
+    private void prepareSave(com.fs.starfarer.api.campaign.SectorAPI sector) {
+        var pump = netPump;
+        publication.prepare(sector, published -> {
+            if (pump != null) pump.finishRoomSave(published);
+        }, () -> {
+            coop.career.CareerAssetCheckpoint.requireStable();
+            if (pump != null) pump.preflightRoomSave(sector);
+            if (!roomReadBlocked && (pump==null || !pump.preparingRoomSave()))
+                publication.restoreWith(CoopNetPump.localSaveMarker(sector.getPersistentData()));
+            coop.save.CoopGuestFleetImage.recordCargoChange(sector, CoopSeedSync.currentLocalPlayerId());
+            coop.colony.CoopColonyCapacity.apply(sector, 1);
+            coop.career.CoopCareerIntel.prepareMilestonesForSave(sector);
+            coop.compat.CoopNexWorldgenProfile.publishCurrent();
+            coop.campaign.CoopHyperspaceWeatherSync.restoreNativePulses();
+            if (pump != null) {
+                publication.restoreWith(pump::afterMarketRestockSave);
+                pump.beforeMarketRestockSave();
+            }
+            publication.restoreWith(CoopFullFidelitySystemDriver::endSave);
+            CoopFullFidelitySystemDriver.beginSave();
+            CoopGuestSnapshotStore.writeIntoCurrentSector();
+            publication.restoreWith(() -> coop.career.DebrisVisitSave.restore(sector));
+            coop.career.DebrisVisitSave.before(sector);
+            CoopSessionStatsStore.writeIntoCurrentSector();
+            publication.restoreWith(() -> CoopSessionIntel.ensureRegistered(sector));
+            publication.restoreWith(() -> CoopSessionStatsIntel.ensureRegistered(sector));
+            publication.restoreWith(() -> CoopNexerelinOperationsIntel.ensureRegistered(sector));
+            publication.restoreWith(coop.career.CoopCareerIntel.afterSave(sector));
+            publication.restoreWith(() -> coop.ui.CoopNexerelinCommandIntel.ensureRegistered(sector));
+            publication.restoreWith(() -> CoopOptionsPage.ensureRegistered(sector));
+            CoopSessionIntel.remove(sector);
+            CoopSessionStatsIntel.remove(sector);
+            CoopNexerelinOperationsIntel.remove(sector);
+            coop.career.CoopCareerIntel.remove(sector);
+            coop.ui.CoopNexerelinCommandIntel.remove(sector);
+            CoopOptionsPage.remove(sector);
+            publication.restoreWith(() -> coop.career.NativeDiktatOwnerTransfer.restoreNativeSaveAliases(sector));
+            coop.career.NativeDiktatOwnerTransfer.prepareNativeSave(sector);
+            if (pump != null) pump.captureRoomSave(sector);
+            CoopStallNotice.notifyLocalStall(CoopStallNotice.REASON_LOCAL_SAVE,
+                    CoopStallNotice.SAVE_EXPECTED_MILLIS);
+        });
+    }
+
     @Override
     public void onGameSaveFailed() {
-        coop.career.NativeDiktatOwnerTransfer.restoreNativeSaveAliases(Global.getSector());
-        if (netPump != null) netPump.afterMarketRestockSave();
-        CoopFullFidelitySystemDriver.endSave();
-        CoopSessionIntel.ensureRegistered(Global.getSector());
-        CoopSessionStatsIntel.ensureRegistered(Global.getSector());
-        CoopNexerelinOperationsIntel.ensureRegistered(Global.getSector());
-        coop.ui.CoopNexerelinCommandIntel.ensureRegistered(Global.getSector());
-        CoopOptionsPage.ensureRegistered(Global.getSector());
-        CoopLog.warn(CoopModPlugin.class, "The game reported a failed save; the coop intel pages and"
-                + " the full-fidelity guest-system drive have been put back");
+        coop.save.CoopNativeWrite.fail();
+        veto.clear();
+        if (publication.active()) publication.complete(Global.getSector(), false, () -> {});
+        else CoopFullFidelitySystemDriver.endSave();
+        CoopLog.warn(CoopModPlugin.class, "Save failed. No co-op checkpoint was announced.");
     }
 
     @Override
     public void afterGameSave() {
-        coop.career.NativeDiktatOwnerTransfer.restoreNativeSaveAliases(Global.getSector());
-        if (netPump != null) netPump.afterMarketRestockSave();
-        CoopFullFidelitySystemDriver.endSave();
-        // Phase 21: put the transient pages back, before anything else. The save is written; from
-        // here the player is back in the campaign and expects the intel screen intact.
-        CoopSessionIntel.ensureRegistered(Global.getSector());
-        CoopSessionStatsIntel.ensureRegistered(Global.getSector());
-        CoopNexerelinOperationsIntel.ensureRegistered(Global.getSector());
-        coop.ui.CoopNexerelinCommandIntel.ensureRegistered(Global.getSector());
-        CoopOptionsPage.ensureRegistered(Global.getSector());
-        // Phase 31: the row that lets the launcher name this save for a co-op invite. Here rather than
-        // in beforeGameSave because the folder exists by now, and because a save that threw took
-        // onGameSaveFailed instead - no row ever claims a save that did not land. The folder name is
-        // read inside this call and never cached: the engine has swapped CampaignEngine.saveDirName
-        // to the folder being written and restores it as soon as the save routine returns.
-        CoopSaveIndex.recordCurrentSave();
-        CoopSaveCheckpoint.notifyLocalGameSaved(CoopSaveCheckpoint.REASON_HOST_SAVE);
+        if (veto.clear()) {
+            coop.save.CoopNativeWrite.fail();
+            CoopLog.warn(CoopModPlugin.class, "Unexpected success after a rejected save. Suppressing checkpoint.");
+            if (publication.active()) publication.complete(Global.getSector(), false, () -> {});
+            return;
+        }
+        // Only the matching engine success may publish. The folder name is valid inside this hook.
+        publication.complete(Global.getSector(), true, () -> {
+            coop.save.CoopNativeWrite.complete(Global.getSector());
+            CoopSaveIndex.recordCurrentSave();
+            if (netPump==null || !netPump.announcePublication())
+                CoopSaveCheckpoint.notifyLocalGameSaved(CoopSaveCheckpoint.REASON_HOST_SAVE);
+        });
     }
 }

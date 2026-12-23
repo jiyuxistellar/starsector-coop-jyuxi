@@ -85,15 +85,47 @@ final class CoopCombatPilotControllers {
         try { previousAI = ship.getShipAI(); }
         catch (RuntimeException | LinkageError ex) { previousAI = null; }
         var replacement = new CoopCombatPilotShipAI(ship, previousAI);
-        try { ship.setShipAI(replacement); }
+        try { replacement.install(); }
         catch (RuntimeException | LinkageError ex) { return null; }
         combatPilotAis.put(entityId, replacement);
         return replacement;
     }
 
+    boolean isPlayerShip(String entity) { return activePilots.containsValue(entity); }
+
+    // A selection can arrive before the controller applies its first automatic input.
+    // This only explains an empty command scope. It never admits a member.
+    boolean pilotNotAutomatic(String entity) {
+        if (closed || !isPlayerShip(entity)) return false;
+        var controller = combatPilotAis.get(entity);
+        return controller == null || !controller.nativePilotEngaged();
+    }
+
+    CoopCombatPilotShipAI installedPilot(String entity, ShipAPI ship) {
+        if (closed || ship == null) return null;
+        var pilot = combatPilotAis.get(entity);
+        return pilot != null && pilot.attached(ship, ship.getShipAI()) ? pilot : null;
+    }
+
+    CoopCombatPilotShipAI tacticalAI(String entity, ShipAPI ship) {
+        if (closed || isPlayerShip(entity) || ship.getShipAI() == null) return null;
+        return ensureController(entity, ship, combatPilotAis.get(entity));
+    }
+
     /** Peer invalidation releases selection only; restoration still belongs to the frame lifecycle. */
     void retainPlayers(Set<String> players) {
         if (!closed) activePilots.keySet().retainAll(players);
+    }
+
+    void releaseOwner(String player) {
+        if (closed) return;
+        activePilots.remove(player);
+        for (var it=combatPilotAis.entrySet().iterator();it.hasNext();) {
+            var entry=it.next();
+            if (!CoopBattleEntityId.belongsToPlayer(entry.getKey(),player)) continue;
+            entry.getValue().restore();
+            it.remove();
+        }
     }
 
     void clearPlayers() {

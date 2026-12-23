@@ -47,7 +47,7 @@ final class NexPirateRecon {
     private final String host;
     private final CareerTransfers transfers;
     private final BooleanSupplier available;
-    private final Map<String, String> orders;
+    private final Map<String, String> orders, reviewPhases;
     private final Map<String, IntelInfoPlugin> targets;
     private final Map<String, IntelInfoPlugin> runs;
     private final Map<String, Map<String, CellOffer>> cellOffers = new LinkedHashMap<>();
@@ -145,6 +145,7 @@ final class NexPirateRecon {
         this.available = available;
         var save = sector.getPersistentData();
         orders = CareerBoard.table(save, "nexPirateRecon");
+        reviewPhases = CareerBoard.table(save, "nexPirateReconReview");
         targets = (Map<String, IntelInfoPlugin>) save.computeIfAbsent(TARGETS, key -> new LinkedHashMap<>());
         runs = (Map<String, IntelInfoPlugin>) save.computeIfAbsent(RUNS, key -> new LinkedHashMap<>());
     }
@@ -169,13 +170,13 @@ final class NexPirateRecon {
                 String title = (order.kind() == Kind.CELL ? "遏制左径 · " : "特工侦察 · ") + marketName;
                 cards.add(CareerBoard.Card.of(PREFIX + "order." + order.id(), 10, title,
                         "合同特工 " + order.id().substring(0, 8) + " · 费用 " + order.cost() + " 信用点" + refund + result,
-                        actor, order.market(), labelState(order.state()), order.version(),
-                        abort ? List.of(new CareerBoard.Choice("ABORT", "终止本人侦察合同")) : List.of()));
+                        actor, order.market(), labelState(order.state()), order.write(),
+                        abort ? List.of(new CareerBoard.Choice("ABORT", "终止本人侦察合同"))
+                                : "REVIEW".equals(order.state()) ? List.of(new CareerBoard.Choice("RECHECK","复核本人侦察和费用")) : List.of()));
             }
-            if (orders.size() >= 4096 || activeOrders.stream().anyMatch(order -> actor.equals(order.player()) && active(order))
+            if (activeOrders.stream().anyMatch(order -> actor.equals(order.player()) && active(order))
                     || sector.getEconomy() == null) return cards;
             for (var market : sector.getEconomy().getMarketsCopy()) {
-                if (cards.size() >= 4096) break;
                 var pirate = quote(actor, market, Kind.PIRATE);
                 if (open(pirate, activeOrders)) cards.add(offer(actor, pirate, ""));
                 var cell = quote(actor, market, Kind.CELL);
@@ -220,7 +221,7 @@ final class NexPirateRecon {
             boolean cell = "START_CELL".equals(option) && card.id().startsWith(PREFIX + "cell.");
             if (cell || "START".equals(option) && card.id().startsWith(PREFIX + "market.")) {
                 var orders = rows();
-                if (orders.size() >= 4096 || orders.stream().anyMatch(order -> actor.equals(order.player()) && active(order)))
+                if (orders.stream().anyMatch(order -> actor.equals(order.player()) && active(order)))
                     return "已有本人侦察合同在执行";
                 var kind = cell ? Kind.CELL : Kind.PIRATE;
                 Quote quote = quote(actor, sector.getEconomy().getMarket(card.target()), kind);
@@ -235,6 +236,7 @@ final class NexPirateRecon {
                 save(order);
                 return "等待本人信用点扣除回执";
             }
+            if ("RECHECK".equals(option) && card.id().startsWith(PREFIX + "order.")) return recheck(actor,card);
             if ("ABORT".equals(option) && card.id().startsWith(PREFIX + "order.")) {
                 String id = card.id().substring((PREFIX + "order.").length());
                 var order = orders.get(id);
@@ -256,6 +258,42 @@ final class NexPirateRecon {
         } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
             return "原生侦察状态无法核对";
         }
+    }
+
+    private String recheck(String actor, CareerBoard.Card card) throws ReflectiveOperationException {
+        var raw=orders.get(card.id().substring((PREFIX+"order.").length()));
+        if (raw==null || !cards(actor).contains(card)) return "侦察回执已变化";
+        var order=Order.read(raw);
+        if (!actor.equals(order.player()) || !"REVIEW".equals(order.state())) return "侦察回执已变化";
+        var payment=transfer(order,false,order.cost());
+        var action=runs.get(order.id());
+        var phase=reviewPhases.get(order.id());
+        if (order.refund()>0 && ("REFUNDING".equals(phase) || transfers.isQueued(transfer(order,true,order.refund()).id()))) {
+            transfers.recheck(transfer(order,true,order.refund()));
+            phase="REFUNDING";
+        } else if ("ABORTING".equals(phase) && action!=null) {
+            phase=invoke(action,"getResult")!=null?"RUNNING":"ABORTING";
+        } else if (action!=null && (action.isEnded() || invoke(action,"getResult")!=null || scriptRegistered(action))) {
+            phase="RUNNING";
+        } else if (action!=null || "STARTING".equals(phase)) {
+            if (action!=null) {
+                if (!"STARTING".equals(phase)) return "缺少原特工活动的执行凭据";
+                runs.remove(order.id());
+            }
+            save(order.as("REFUNDING",order.cost()));
+            return "确认原侦察尚未登记，按原款项结算退款";
+        } else if ("REVIEW".equals(transfers.status(payment.id())) || "PAYING".equals(phase)) {
+            phase="PAYING";
+        } else if ("REFUNDING".equals(phase)) {
+            phase="REFUNDING";
+        } else return "原特工行动及目标凭据暂不完整";
+        transfers.recheck(payment);
+        save(order.as(phase,order.refund()));
+        return "已提交本人侦察合同复核";
+    }
+
+    private boolean scriptRegistered(IntelInfoPlugin action) {
+        return sector.getScripts().stream().anyMatch(script -> script instanceof ReconScript recon && recon.action==action);
     }
 
     void advance() {
@@ -325,7 +363,7 @@ final class NexPirateRecon {
             String state = success && effectConfirmed(order, target) ? "SUCCESS" : "REVIEW";
             if (!success && order.kind() == Kind.CELL) state = "FAILED";
             save(order.as(state, 0));
-            runs.remove(order.id());
+            if (!"REVIEW".equals(state)) runs.remove(order.id());
         } else if (action.isEnding() || action.isEnded()) {
             int refund = ((Number) invoke(action, "getAbortRefund")).intValue();
             if (refund < 0 || refund > order.cost()) save(order.as("REVIEW", 0));
@@ -343,7 +381,7 @@ final class NexPirateRecon {
 
     private void abort(Order order, IntelInfoPlugin action) throws ReflectiveOperationException {
         if (action == null || invoke(action, "getResult") != null) {
-            save(order.as("REVIEW", 0));
+            save(order.as("REVIEW", order.refund()));
             return;
         }
         if (!action.isEnded()) invoke(action, "abort");
@@ -361,7 +399,7 @@ final class NexPirateRecon {
         String paid = transfers.status(debit.id());
         if ("PENDING".equals(paid)) return;
         if (!"APPLIED".equals(paid)) {
-            save(order.as("REVIEW", 0));
+            save(order.as("REVIEW", order.refund()));
             return;
         }
         if (order.refund() == 0) {
@@ -486,7 +524,16 @@ final class NexPirateRecon {
 
     private List<Order> rows() { return orders.values().stream().map(Order::read).toList(); }
 
-    private void save(Order order) { orders.put(order.id(), order.write()); }
+    private void save(Order order) {
+        if ("REVIEW".equals(order.state())) {
+            var raw=orders.get(order.id());
+            if (raw!=null) {
+                var previous=Order.read(raw);
+                if (!"REVIEW".equals(previous.state())) reviewPhases.put(order.id(),previous.state());
+            }
+        } else if (!active(order)) reviewPhases.remove(order.id());
+        orders.put(order.id(), order.write());
+    }
 
     private static CareerTransfers.Effect transfer(Order order, boolean refund, int amount) {
         return new CareerTransfers.Effect("nex-recon." + order.id() + (refund ? ".refund" : ".credits"),

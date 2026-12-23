@@ -28,8 +28,6 @@ final class NexInvasionReceipts {
     private static final String TYPE = "exerelin.campaign.intel.invasion.InvasionIntel";
     private static final String DOMAIN = "NEXPAYINV";
     private static final String LIVE = "coop.nex.paidInvasionReferences.v1";
-    private static final int MAX_LIVE = 64;
-    private static final int MAX_HISTORY = 128;
     private final SectorAPI sector;
     private final String host;
 
@@ -43,7 +41,7 @@ final class NexInvasionReceipts {
         var manager = sector.getIntelManager();
         if (manager == null) return List.of();
         var intels = manager.getIntel();
-        if (intels == null || intels.size() > 4096) return List.of();
+        if (intels == null) return List.of();
         var data = sector.getPersistentData();
         var references = references(data);
         var orders = CareerBoard.table(data, "nex.paidInvasions.orders");
@@ -53,7 +51,7 @@ final class NexInvasionReceipts {
         for (var intel : intels) {
             if (!isStockInvasion(intel)) continue;
             seen.add(intel);
-            if (references.size() >= MAX_LIVE || intel.isEnded()) continue;
+            if (intel.isEnded()) continue;
             try {
                 var terms = terms(intel);
                 if (terms == null) continue;
@@ -84,9 +82,8 @@ final class NexInvasionReceipts {
         }
         seen.addAll(references.values());
         CoopNexStableIds.prune(sector, DOMAIN, seen);
-        while (history.size() > MAX_HISTORY) history.remove(history.keySet().iterator().next());
         var ids = new ArrayList<>(history.keySet());
-        for (int i = ids.size() - 1; i >= 0 && cards.size() < MAX_LIVE; i--) {
+        for (int i = ids.size() - 1; i >= 0; i--) {
             var id = ids.get(i);
             var item = CoopJson.parseObject(history.get(id));
             var order = CoopNexCommandLedger.map(item.get("order"));

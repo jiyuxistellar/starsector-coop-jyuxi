@@ -103,8 +103,10 @@ public final class CoopJumpInteractionHold {
             if (registered != sector || guard != this || !active.getAsBoolean()
                     || !(source instanceof JumpPointAPI)) return null;
             String notice = occupiedNotice.apply(source.getId());
-            return notice == null ? null : new PluginPick<>(new OccupiedDialog(this, notice),
-                    CampaignPlugin.PickPriority.HIGHEST);
+            if (notice != null) return new PluginPick<>(new OccupiedDialog(this, notice),CampaignPlugin.PickPriority.HIGHEST);
+            if (coop.career.CoopCareerIntel.managedWormhole(source))
+                return new PluginPick<>(new CoopWormholeJumpDialog(),CampaignPlugin.PickPriority.HIGHEST);
+            return null;
         }
         @Override public PluginPick<InteractionDialogPlugin> pickInteractionDialogPlugin(Object param, SectorEntityToken source) {
             return pickInteractionDialogPlugin(source);

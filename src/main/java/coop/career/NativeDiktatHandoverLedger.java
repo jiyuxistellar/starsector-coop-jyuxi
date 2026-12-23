@@ -148,7 +148,6 @@ final class NativeDiktatHandoverLedger {
         if (!load()) return false;
         var prior = entry(offer.token());
         if (prior != null) return prior.offer().equals(offer) && prior.stage() != Stage.CANCELLED;
-        if (rows.size() >= 128) return false;
         for (var saved : rows.values()) {
             var current = Entry.read(saved);
             if (current.stage() != Stage.CANCELLED && (current.offer().member().equals(offer.member())

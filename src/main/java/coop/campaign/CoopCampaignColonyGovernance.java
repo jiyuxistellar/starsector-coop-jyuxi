@@ -74,7 +74,7 @@ final class CoopCampaignColonyGovernance {
                     || message.seq() <= receipts.getOrDefault(sender, 0L)) return;
             receiveEdits(message, world(sector), sender);
         } else if (sender.equals(session.remotePlayerId()) && message.seq() > receivedSeq) {
-            received = CoopColonyGovernanceState.decodeSnapshot(message, CoopNetStartupConfig.MAX_GUESTS_V1 + 1);
+            received = CoopColonyGovernanceState.decodeSnapshot(message, CoopNetStartupConfig.MAX_ROOM_PLAYERS_V1);
             receivedSeq = message.seq();
             nextPoll = 0L;
         }

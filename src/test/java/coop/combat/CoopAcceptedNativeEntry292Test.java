@@ -59,6 +59,13 @@ class CoopAcceptedNativeEntry292Test {
     }
     static Object savedOption(Object value) { return CoopStationAcceptedEntry290Test.nativeOption(value); }
 
+    // Stock station tests share NativeUI. Its verified constructor must not link a Nex type.
+    private static final class NexFixture {
+        static FleetInteractionDialogPluginImpl create(FleetInteractionDialogPluginImpl.FIDConfig config) {
+            return new NexFleetInteractionDialogPluginImpl(config);
+        }
+    }
+
     static final class NativeUI implements AutoCloseable {
         final Rig room;
         final End local;
@@ -192,7 +199,7 @@ class CoopAcceptedNativeEntry292Test {
             var config = new FleetInteractionDialogPluginImpl.FIDConfig();
             config.alwaysAttackVsAttack = !retreating; config.showEngageText = false;
             show();
-            nativeDialog = nex ? new NexFleetInteractionDialogPluginImpl(config)
+            nativeDialog = nex ? NexFixture.create(config)
                     : new FleetInteractionDialogPluginImpl(config);
             nativeField(nativeDialog, "dialog", dialog);
             nativeField(nativeDialog, "options", panel);

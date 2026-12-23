@@ -9,10 +9,12 @@ import java.util.function.Predicate;
 import com.fs.starfarer.api.Global;
 import com.fs.starfarer.api.campaign.CampaignFleetAPI;
 import com.fs.starfarer.api.campaign.SectorAPI;
+import com.fs.starfarer.api.campaign.econ.MarketAPI;
 import com.fs.starfarer.api.impl.campaign.missions.ProcurementMission;
 import com.fs.starfarer.api.impl.campaign.rulecmd.CoopProcurementDeliveryGuard.NativeTerms;
 import coop.compat.CoopNexCommandLedger;
 import coop.net.CoopJson;
+import coop.util.CoopLog;
 
 /** Host-canonical fungible procurement at the delivery contact selected by the stock mission. */
 public final class NativeProcurementHandoff {
@@ -109,11 +111,11 @@ public final class NativeProcurementHandoff {
                 terms.commodity(), terms.quantity(), terms.payment(), Float.toHexString(terms.timeLimitDays()));
     }
 
-    private static boolean ready(ProcurementMission mission, Quote quote, NativeTerms terms) {
+    private boolean ready(ProcurementMission mission, Quote quote, NativeTerms terms) {
         return bound(mission, quote, terms) && !terms.contact().getMemoryWithoutUpdate().getBoolean(COMPLETED);
     }
 
-    private static boolean bound(ProcurementMission mission, Quote quote, NativeTerms terms) {
+    private boolean bound(ProcurementMission mission, Quote quote, NativeTerms terms) {
         if (quote == null || mission.getCurrentStage() != ProcurementMission.Stage.TALK_TO_PERSON
                 || mission.isEnding() || mission.isEnded()) return false;
         float elapsed = mission.getElapsedInCurrentStage();
@@ -123,11 +125,15 @@ public final class NativeProcurementHandoff {
         var giverMemory = mission.getPerson().getMemoryWithoutUpdate();
         var directory = market.getCommDirectory();
         var entry = directory == null ? null : directory.getEntryForPerson(contact);
-        if (!market.isInEconomy() || market.isHidden() || market.getPrimaryEntity() == null
-                || entry == null || entry.isHidden()) return false;
+        if (!originalMarket(market) || entry == null || entry.isHidden()) return false;
         var memory = contact.getMemoryWithoutUpdate();
         return giverMemory != null && giverMemory.get(MISSION_REF) == mission
                 && memory != null && memory.get(MISSION_REF) == mission && memory.getBoolean(NEEDS);
+    }
+
+    private boolean originalMarket(MarketAPI market) {
+        return market != null && market.isInEconomy() && !market.isHidden() && market.getPrimaryEntity() != null
+                && sector.getEconomy() != null && sector.getEconomy().getMarket(market.getId()) == market;
     }
 
     List<CareerBoard.Choice> choices(ProcurementMission mission, String id, String actor, CampaignFleetAPI fleet, Predicate<String> docked) {
@@ -214,7 +220,7 @@ public final class NativeProcurementHandoff {
         boolean registered = registered(mission);
         if (row.phase() == Phase.OFFERED || row.phase() == Phase.HELD) {
             if (!registered || mission.getCurrentStage() != ProcurementMission.Stage.TALK_TO_PERSON
-                    || mission.isEnding() || mission.isEnded()
+                    || mission.isEnding() || mission.isEnded() || !originalMarket(NativeTerms.read(mission).market())
                     || mission.getElapsedInCurrentStage() > Float.valueOf(row.quote().deadline())) {
                 put(id, row.with(row.actor(), Phase.CLOSED, ""));
             } else if (row.phase() == Phase.HELD) {
@@ -310,5 +316,57 @@ public final class NativeProcurementHandoff {
         if (sector == null || fleet != sector.getPlayerFleet()) return false;
         var dock = CoopAcademyVipDelivery.localDock(sector);
         return dock != null && effect.payload().equals(dock.market());
+    }
+
+    static String applyDebit(CareerTransfers.Effect effect, String hash, CampaignFleetAPI fleet, Map<String, String> receipts) {
+        var cargo = fleet == null ? null : fleet.getCargo();
+        String id = effect.id();
+        String prior = receipts.get(id);
+        float expected;
+        if (prior == null) {
+            if (cargo == null || fleet.getFleetData() == null) return "WAIT";
+            if (!localDebitAvailable(effect, fleet)) return "REFUSED";
+            float current = cargo.getCommodityQuantity(effect.item());
+            expected = current + effect.quantity();
+            if (!Float.isFinite(current) || !Float.isFinite(expected) || expected < 0f || expected >= current
+                    || Math.round((double) expected) - Math.round((double) current) != effect.quantity()) return "REFUSED";
+        } else {
+            var row = CoopJson.parseObject(prior);
+            if (!hash.equals(row.get("hash"))) return "REVIEW";
+            String state = (String) row.get("state");
+            if ("APPLIED".equals(state) || "REFUSED".equals(state) || "REVIEW".equals(state)) return state;
+            if (!"APPLYING".equals(state) && !"PARTIAL".equals(state)) return "REVIEW";
+            if (cargo == null) return "WAIT";
+            expected = Float.parseFloat((String) row.get("after"));
+            float visible = cargo.getCommodityQuantity(effect.item());
+            if ("APPLYING".equals(state)) return Float.compare(visible, expected) == 0 ? debitApplied(receipts, id, hash) : "REVIEW";
+            if (!Float.isFinite(expected) || expected < 0f
+                    || Float.compare(visible, Float.parseFloat((String) row.get("observed"))) != 0
+                    || visible <= expected || visible - expected > -effect.quantity()) return "REVIEW";
+            if (!localDebitAvailable(effect, fleet)) return "WAIT";
+        }
+
+        float before = cargo.getCommodityQuantity(effect.item());
+        receipts.put(id, CoopNexCommandLedger.json(Map.of("hash", hash, "state", "APPLYING", "after", Float.toHexString(expected))));
+        try { cargo.removeCommodity(effect.item(), before - expected); }
+        catch (RuntimeException | LinkageError failure) {
+            CoopLog.warn(NativeProcurementHandoff.class, "Coop procurement cargo debit interrupted", failure);
+        }
+        float observed = cargo.getCommodityQuantity(effect.item());
+        if (Float.compare(observed, expected) == 0) return debitApplied(receipts, id, hash);
+        if (observed == before) {
+            if (prior == null) receipts.remove(id);
+            else receipts.put(id, prior);
+            return "WAIT";
+        }
+        if (!Float.isFinite(observed) || observed < expected || observed > before) return "REVIEW";
+        receipts.put(id, CoopNexCommandLedger.json(Map.of("hash", hash, "state", "PARTIAL",
+                "after", Float.toHexString(expected), "observed", Float.toHexString(observed))));
+        return "WAIT";
+    }
+
+    private static String debitApplied(Map<String, String> receipts, String id, String hash) {
+        receipts.put(id, CoopNexCommandLedger.json(Map.of("hash", hash, "state", "APPLIED")));
+        return "APPLIED";
     }
 }

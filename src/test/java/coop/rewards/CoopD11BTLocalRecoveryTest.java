@@ -6,9 +6,9 @@ class CoopD11BTLocalRecoveryTest {
  @Test void sameShipLostInAnotherBattleIsNotDeduplicatedAgainstOldRecovery(){try(var r=new CoopSharedRewardServiceTest.Rig()){
   var ship=CoopSharedRewardServiceTest.ship();r.h.setRecoveryOwner(m->new CoopSharedRewardService.RecoveryOwner(r.gs.localPlayerId(),"guest-original"));var calls=new java.util.concurrent.atomic.AtomicInteger();
   java.util.function.Consumer<java.util.List<com.fs.starfarer.api.fleet.FleetMemberAPI>> recover=ships->{calls.incrementAndGet();r.host.ships.addAll(ships);};var players=Set.of(r.hs.localPlayerId(),r.gs.localPlayerId());
-  r.h.inBattle("battle-one",()->r.h.captureShips(List.of(ship),recover,players));String first=r.state().getString("id");r.claim(r.gs.localPlayerId(),first,Set.of());assertTrue(r.state().getBoolean("resolved"));
-  r.h.inBattle("battle-two",()->r.h.captureShips(List.of(ship),recover,players));String second=r.state().getString("id");assertNotEquals(first,second);assertEquals(2,calls.get());assertFalse(r.state().getBoolean("resolved"));
-  r.h.inBattle("battle-two",()->r.h.captureShips(List.of(ship),recover,players));assertEquals(2,calls.get());assertEquals(second,r.state().getString("id"));
+  String one=r.h.authorizeSharedBattle("npc",r.hs.localPlayerId(),players,"battle-one");r.h.inBattle(one,()->r.h.captureShips(List.of(ship),recover,players));String first=r.state().getString("id");r.claim(r.gs.localPlayerId(),first,Set.of());assertTrue(r.state().getBoolean("resolved"));
+  String two=r.h.authorizeSharedBattle("npc",r.hs.localPlayerId(),players,"battle-two");r.h.inBattle(two,()->r.h.captureShips(List.of(ship),recover,players));String second=r.state().getString("id");assertNotEquals(first,second);assertEquals(2,calls.get());assertFalse(r.state().getBoolean("resolved"));
+  r.h.inBattle(two,()->r.h.captureShips(List.of(ship),recover,players));assertEquals(2,calls.get());assertEquals(second,r.state().getString("id"));
  }}
  @Test void localCasualtyWaitsForOwnersChoiceInsteadOfBeingAutomaticallyRestored(){try(var r=new CoopSharedRewardServiceTest.Rig()){
   var ship=CoopSharedRewardServiceTest.ship();r.host.snapshot.add(ship);

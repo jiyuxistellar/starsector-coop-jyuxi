@@ -12,8 +12,10 @@ import java.util.Objects;
  * full {@link CoopFleetSnapshot} {@code CoopFleetMirror.apply} has always taken. The mirror is
  * deliberately untouched by this phase — the split is a wire change, not a semantics change.
  *
- * <p>Capacity is one roster, because v1 is host + one guest. It is a class rather than two fields on
- * the pump so that the multi-guest phase can key it by sender without moving the hold logic.
+ * <p>One instance holds one remote player's roster. Multi-player ownership is provided by
+ * {@link CoopPlayerFleetMirrorRegistry}, which keeps a separate cache for each authenticated sender;
+ * this class remains deliberately single-roster so its hash-mismatch hold logic stays local and
+ * independently testable.
  *
  * <h2>The hash-mismatch window</h2>
  * A roster travels on TCP and a tick on UDP, so a tick describing a roster that has not landed yet is
@@ -41,6 +43,13 @@ public final class CoopRosterCache {
     /** Stores an arrived roster. The next tick applies normally; nothing is synthesized from it here. */
     public void accept(CoopFleetRoster arrived) {
         Objects.requireNonNull(arrived, "arrived");
+        // Old rosters and failed character reads have no header. Retain this owner's last complete
+        // character for subsequent motion ticks and for peers who join through the host relay.
+        if (arrived.commanderLevel() == 0 && arrived.commanderSkills().isEmpty() && roster != null
+                && roster.playerId().equals(arrived.playerId())) {
+            arrived = new CoopFleetRoster(arrived.playerId(), arrived.username(), arrived.factionId(),
+                    arrived.fleetHash16(), arrived.members(), roster.commanderSkills(), roster.commanderLevel());
+        }
         roster = arrived;
         lastStates = null;
         clearMismatch();

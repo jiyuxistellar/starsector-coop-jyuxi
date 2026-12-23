@@ -22,13 +22,13 @@ class CoopBattleFlow308Test {
 
     @Test void entryGatesConsumeAtomicallyAndSessionClearCanBeReused() {
         var state=new CoopBattleEntryState<Object,Object>();
-        Object dialog=new Object(),option=new Object(),other=new Object();
+        Object dialog=new Object(),option=new Object(),other=new Object(),nativeBattle=new Object();
         state.requireInitialStart("initiator");
         assertTrue(state.initialStartRequired());assertEquals("initiator",state.initialStartOwner());
-        state.holdPursuit(dialog,option);
+        state.holdPursuit(dialog,option,nativeBattle);
         assertNull(state.takePursuit(other));assertTrue(state.holdsPursuit(dialog));
         var held=state.takePursuit(dialog);
-        assertSame(dialog,held.dialog());assertSame(option,held.option());
+        assertSame(dialog,held.dialog());assertSame(option,held.option());assertSame(nativeBattle,held.nativeBattle());
         assertFalse(state.holdsPursuit(dialog));assertNull(state.takePursuit(dialog));
         var first = new CoopBattleTransition("room", "first", "battle", "host", "guest", 1);
         var next = new CoopBattleTransition("room", "next", "next-battle", "host", "guest", 1);
@@ -47,18 +47,18 @@ class CoopBattleFlow308Test {
         assertFalse(state.initialStartRequired());assertEquals("",state.initialStartOwner());
         assertFalse(state.approvedNativeDialog(dialog, first, 7));
         assertTrue(state.offer().battle().isEmpty());
-        state.requireInitialStart("next initiator");state.holdPursuit(dialog,option);
+        state.requireInitialStart("next initiator");state.holdPursuit(dialog,option,nativeBattle);
         assertTrue(state.initialStartRequired());assertTrue(state.holdsPursuit(dialog));
     }
 
     @Test void permanentCloseCannotRecreateAnEntryGate() {
         var state=new CoopBattleEntryState<Object,Object>();Object dialog=new Object();
-        state.requireInitialStart("old");state.holdPursuit(dialog,new Object());
+        state.requireInitialStart("old");state.holdPursuit(dialog,new Object(),null);
         var old = new CoopBattleTransition("room", "old", "battle", "host", "guest", 1);
         var late = new CoopBattleTransition("room", "late", "next-battle", "host", "guest", 2);
         state.approveNativeDialog(dialog, old, 7);
         state.close();state.close();state.clear();
-        state.requireInitialStart("late");state.holdPursuit(dialog,new Object());
+        state.requireInitialStart("late");state.holdPursuit(dialog,new Object(),null);
         state.approveNativeDialog(dialog, late, 7);
         state.stageOffer(late.battleId(), "fleet", dialog, 2);
         assertFalse(state.initialStartRequired());assertEquals("",state.initialStartOwner());

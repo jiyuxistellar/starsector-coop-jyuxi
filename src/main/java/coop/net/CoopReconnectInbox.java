@@ -62,6 +62,7 @@ final class CoopReconnectInbox<E> {
         }
         bucket.size++;
     }
+    E pollLast() { return last == null ? null : remove(last); }
     E poll() { return first == null ? null : remove(first); }
     E pollControl() { return pollControl(slot -> true); }
     E pollControl(java.util.function.IntPredicate allowed) {
@@ -84,6 +85,11 @@ final class CoopReconnectInbox<E> {
         }
         size--;
         return node.value;
+    }
+    /** Non-destructive inspection by the FIFO owner. Does not rotate priority or extract a node. */
+    E firstMatching(java.util.function.Predicate<E> test) {
+        for (Node<E> n=first;n!=null;n=n.next) if(test.test(n.value))return n.value;
+        return null;
     }
     int size() { return size; }
     int controlSize(int slot) { return controls.get(slot).size; }

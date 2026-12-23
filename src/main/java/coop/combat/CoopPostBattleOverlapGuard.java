@@ -1,7 +1,10 @@
 package coop.combat;
 
 import com.fs.starfarer.api.campaign.CampaignFleetAPI;
+import coop.fleet.CoopFleetMirror;
+import coop.net.CoopNetStartupConfig;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -14,30 +17,33 @@ final class CoopPostBattleOverlapGuard {
     private static final float SEPARATION_MARGIN = 100f;
 
     private final Map<String, Long> peers = new LinkedHashMap<>();
+    private final Map<String, CampaignFleetAPI> shielded = new LinkedHashMap<>();
     private String session = "";
     private String localPlayer = "";
-    private String lastRound = "";
+    private final Set<String> recentRounds = new LinkedHashSet<>();
 
     void returned(String currentSession, String round, String local, Set<String> roster, long now) {
         if (currentSession == null || currentSession.isBlank() || round == null || round.isBlank()
-                || local == null || !roster.contains(local) || roster.size() < 2 || roster.size() > 4)
+                || local == null || !roster.contains(local) || roster.size() < 2
+                || roster.size() > CoopNetStartupConfig.MAX_BATTLE_PARTICIPANTS)
             return;
         if (!matches(currentSession, local)) {
             clear();
             session = currentSession;
             localPlayer = local;
         }
-        if (round.equals(lastRound)) return;
-        lastRound = round;
+        if (!recentRounds.add(round)) return;
+        if (recentRounds.size() > 256) recentRounds.remove(recentRounds.iterator().next());
         long expiresAt = now <= Long.MAX_VALUE - MAX_WINDOW_MILLIS ? now + MAX_WINDOW_MILLIS : Long.MAX_VALUE;
         // A player may enter a second battle while the first window still covers another pair.
-        // The current room has at most three remote players, so retain at most three live rows.
+        // The local player is not in this map; retain at most the three remote V1 guest rows.
         expire(now);
         for (String remote : roster.stream().filter(id -> !local.equals(id)).sorted().toList()) {
             peers.remove(remote);
             peers.put(remote, expiresAt);
         }
-        while (peers.size() > 3) peers.remove(peers.keySet().iterator().next());
+        while (peers.size() > CoopNetStartupConfig.MAX_GUESTS_V1)
+            peers.remove(peers.keySet().iterator().next());
     }
 
     void advance(String currentSession, String local, CampaignFleetAPI player,
@@ -47,11 +53,26 @@ final class CoopPostBattleOverlapGuard {
             return;
         }
         expire(now);
-        if (player == null) return;
-        peers.keySet().removeIf(peer -> {
+        if (player != null) peers.keySet().removeIf(peer -> {
             CampaignFleetAPI remote = lookup.apply(peer);
             return remote != null && separated(player, remote);
         });
+        shielded.entrySet().removeIf(entry -> {
+            var old=entry.getValue();
+            if (player!=null && peers.containsKey(entry.getKey()) && lookup.apply(entry.getKey())==old
+                    && overlapping(player,old)) return false;
+            CoopFleetMirror.setPostBattleOverlap(old,false);
+            return true;
+        });
+        if (player==null) return;
+        for (String peer : peers.keySet()) {
+            if (shielded.containsKey(peer)) continue;
+            var remote=lookup.apply(peer);
+            if (remote!=null && remote!=player && overlapping(player,remote)) {
+                CoopFleetMirror.setPostBattleOverlap(remote,true);
+                shielded.put(peer,remote);
+            }
+        }
     }
 
     boolean blocks(String currentSession, String local, CampaignFleetAPI player, CampaignFleetAPI target,
@@ -98,10 +119,13 @@ final class CoopPostBattleOverlapGuard {
         return distanceSquared <= range * range ? -1 : 1;
     }
 
-    boolean hasPairs() { return !peers.isEmpty(); }
+    boolean hasPairs() { return !peers.isEmpty() || !shielded.isEmpty(); }
 
     void clear() {
+        for (var mirror:shielded.values()) CoopFleetMirror.setPostBattleOverlap(mirror,false);
+        shielded.clear();
         peers.clear();
-        session = localPlayer = lastRound = "";
+        session = localPlayer = "";
+        recentRounds.clear();
     }
 }

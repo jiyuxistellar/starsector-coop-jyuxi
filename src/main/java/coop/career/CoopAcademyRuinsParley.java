@@ -6,6 +6,7 @@ import com.fs.starfarer.api.campaign.SectorAPI;
 import com.fs.starfarer.api.campaign.ai.ModularFleetAIAPI;
 import com.fs.starfarer.api.impl.campaign.ids.Commodities;
 import com.fs.starfarer.api.impl.campaign.ids.MemFlags;
+import com.fs.starfarer.api.impl.campaign.missions.academy.GADataFromRuins;
 import com.fs.starfarer.api.impl.campaign.missions.academy.GADataFromRuins.Stage;
 import com.fs.starfarer.api.util.Misc;
 import coop.net.CoopJson;
@@ -16,7 +17,7 @@ import java.util.UUID;
 
 import static coop.compat.CoopNexCommandLedger.json;
 
-/** The original DECIV pirate handover and sale, bound to the authentic mission and its spawned fleet. */
+/** The original pirate handover and sale, bound to the authentic mission and its spawned fleet. */
 final class CoopAcademyRuinsParley {
     static final String FREE = "RUINS_PIRATE_TRANSMIT";
     static final String SELL = "RUINS_PIRATE_SELL";
@@ -34,14 +35,14 @@ final class CoopAcademyRuinsParley {
         return CareerBoard.table(sector.getPersistentData(), "academyRuinsParley");
     }
 
-    private static Offer offer(SectorAPI sector, CoopAcademyRuinsMission mission, String id, String player,
+    private static Offer offer(SectorAPI sector, GADataFromRuins mission, String id, String player,
                                CampaignFleetAPI actor, ResearchCustody.Entry custody) {
         if (!usable(actor) || journal(sector).containsKey(id)) return null;
         var current = source(sector, mission, id, player, custody);
         return current != null && actor != current.pirate && NativeCareerMissions.near(actor, current.pirate) ? current : null;
     }
 
-    private static Offer source(SectorAPI sector, CoopAcademyRuinsMission mission, String id, String player,
+    private static Offer source(SectorAPI sector, GADataFromRuins mission, String id, String player,
                                 ResearchCustody.Entry custody) {
         var memory = sector.getMemoryWithoutUpdate();
         if (memory == null || memory.get(CoopAcademyRuinsMission.REFERENCE) != mission
@@ -56,9 +57,9 @@ final class CoopAcademyRuinsParley {
                 || !"BEFORE".equals(custody.state())
                 || !player.equals(CareerBoard.table(sector.getPersistentData(), "owners").get(id))
                 || CoopAcademyRuinsDistraction.pending(sector, id)) return null;
-        int price = mission.originalPiratePayment();
-        var pirate = mission.originalPirate();
-        var planet = mission.originalPlanet();
+        int price = LegacyRuinsRelay.piratePayment(mission);
+        var pirate = CoopAcademyRuinsMission.originalPirate(mission);
+        var planet = LegacyRuinsRelay.originalPlanet(mission);
         if (price < 5_000 || price > 15_000 || !usable(pirate)
                 || Boolean.TRUE.equals(pirate.isDoNotAdvanceAI()) || Misc.isFleetReturningToDespawn(pirate)
                 || pirate.getMemoryWithoutUpdate().getBoolean(IGNORE) || pirate.getMemoryWithoutUpdate().getBoolean(DONE)
@@ -67,7 +68,7 @@ final class CoopAcademyRuinsParley {
         return new Offer(pirate, data, price);
     }
 
-    static List<CareerBoard.Choice> choices(SectorAPI sector, CoopAcademyRuinsMission mission, String id, String actorId,
+    static List<CareerBoard.Choice> choices(SectorAPI sector, GADataFromRuins mission, String id, String actorId,
                                             CampaignFleetAPI actor, ResearchCustody.Entry custody) {
         var offer = offer(sector, mission, id, actorId, actor, custody);
         if (offer == null) return List.of();
@@ -79,7 +80,7 @@ final class CoopAcademyRuinsParley {
 
     static boolean handles(String choice) { return FREE.equals(choice) || SELL.equals(choice) || BLUFF.equals(choice); }
 
-    static String apply(SectorAPI sector, CoopAcademyRuinsMission mission, String id, String player,
+    static String apply(SectorAPI sector, GADataFromRuins mission, String id, String player,
                         CampaignFleetAPI actor, ResearchCustody.Entry custody, CareerTransfers transfers, String choice) {
         var offer = offer(sector, mission, id, player, actor, custody);
         if (offer == null || !handles(choice)) return "原版海盗会谈或资料归属已变化";
@@ -112,10 +113,10 @@ final class CoopAcademyRuinsParley {
         Misc.makeUnimportant(pirate, "gaData");
     }
 
-    private static void settleFleet(CampaignFleetAPI pirate, CoopAcademyRuinsMission mission, boolean coordinates) {
+    private static void settleFleet(CampaignFleetAPI pirate, GADataFromRuins mission, boolean coordinates) {
         makeNonHostile(pirate);
         if (coordinates) {
-            var planet = mission.originalPlanet();
+            var planet = LegacyRuinsRelay.originalPlanet(mission);
             pirate.clearAssignments();
             pirate.addAssignment(FleetAssignment.GO_TO_LOCATION, planet, 1000f);
             pirate.addAssignment(FleetAssignment.ORBIT_PASSIVE, planet, 2f, "retrieving data from the ruins");
@@ -127,7 +128,7 @@ final class CoopAcademyRuinsParley {
         pirate.getMemoryWithoutUpdate().set(DONE, true);
     }
 
-    static void reconcile(SectorAPI sector, CoopAcademyRuinsMission mission, String id,
+    static void reconcile(SectorAPI sector, GADataFromRuins mission, String id,
                           ResearchCustody.Entry custody, CareerTransfers transfers) {
         var entries = journal(sector);
         String saved = entries.get(id);
@@ -155,7 +156,7 @@ final class CoopAcademyRuinsParley {
         }
         if (row.state.equals("BLUFF_APPLYING")) {
             var fleet = sector.getEntityById(row.pirate);
-            if (!(fleet instanceof CampaignFleetAPI pirate) || mission.originalPirate() != pirate
+            if (!(fleet instanceof CampaignFleetAPI pirate) || CoopAcademyRuinsMission.originalPirate(mission) != pirate
                     || !pirate.getMemoryWithoutUpdate().getBoolean(DONE)) {
                 entries.put(id, row.with("BLUFF_REVIEW").wire());
                 return;
@@ -167,6 +168,31 @@ final class CoopAcademyRuinsParley {
             transfers.queue(row.reward(Commodities.SUPPLIES, 100));
             transfers.queue(row.reward(Commodities.FUEL, 200));
         }
+    }
+
+    static boolean reviewable(SectorAPI sector, String id, String actor) {
+        String saved = journal(sector).get(id);
+        if (saved == null) return false;
+        var row = Row.read(saved);
+        return row.player.equals(actor) && ("BLUFF_REVIEW".equals(row.state) || "APPLYING".equals(row.state));
+    }
+
+    static void recheck(SectorAPI sector, GADataFromRuins mission, String id, ResearchCustody.Entry custody, CareerTransfers transfers) {
+        var entries = journal(sector);
+        var row = Row.read(entries.get(id));
+        var pirate = CoopAcademyRuinsMission.originalPirate(mission);
+        boolean exact = pirate != null && row.pirate.equals(pirate.getId())
+                && pirate.getMemoryWithoutUpdate() != null;
+        if ("BLUFF_REVIEW".equals(row.state)) {
+            if ("APPLIED".equals(transfers.status(row.fee().id())) && exact && pirate.getMemoryWithoutUpdate().getBoolean(DONE))
+                entries.put(id, row.with("BLUFF_DONE").wire());
+            else if ("APPLIED".equals(transfers.status(row.fee().id())) && source(sector, mission, id, row.player, custody) != null
+                    || transfers.recheck(row.fee()))
+                entries.put(id, row.with("BLUFF_FEE").wire());
+        } else if ("APPLYING".equals(row.state) && exact && pirate.getMemoryWithoutUpdate().getBoolean(DONE)) {
+            entries.put(id, row.with("DONE").wire());
+        }
+        reconcile(sector, mission, id, custody, transfers);
     }
 
     static boolean pending(SectorAPI sector, String id) {

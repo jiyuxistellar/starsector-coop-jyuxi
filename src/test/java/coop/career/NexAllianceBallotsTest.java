@@ -67,7 +67,9 @@ class NexAllianceBallotsTest {
         f.reopen();
         f.ballots.advance();
         assertEquals("原生结果待核对", f.one("H").state());
-        assertTrue(f.ballots.act("H", f.one("H"), "APPROVE").contains("结束"));
+        assertTrue(f.ballots.act("H", f.one("H"), "RECHECK").contains("原生结局"));
+        assertEquals("原生结果待核对",f.one("H").state());
+        assertTrue(f.ballots.act("H", f.one("H"), "ARCHIVE").contains("保留原票"));
         assertEquals(1, f.epoch);
     }
 

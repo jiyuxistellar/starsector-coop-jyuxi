@@ -17,13 +17,13 @@ import java.util.function.Consumer;
  * the state stream is allowed to go to, and the warn-once flags that keep a hostile peer from writing
  * the log.
  *
- * <p><b>Why this class exists now, while gameplay is still single-guest.</b> Every one of these
- * fields used to be a field on {@link CoopNetService}, which is exactly the shape that makes "add a
- * second guest" a rewrite rather than a change: the service could only ever describe one peer, so
- * every routing decision degenerated into "the peer". With the state extracted, the service holds a
- * table of these and routing becomes a choice — broadcast to the table, or unicast to the one link
- * whose {@link #senderId()} matches. Capacity is still 1 (Phase 27 raises it); what changes here is
- * that raising it later is a constant, not a refactor.
+ * <p><b>Why this class exists.</b> Every one of these fields used to be a field on
+ * {@link CoopNetService}, which made a second guest a transport rewrite: the service could only
+ * describe one peer, so every routing decision degenerated into "the peer". The service now holds a
+ * bounded table of these links and routes by the full player identity (or its wire token for UDP).
+ * The V1 runtime provisions at most three guest links; the four-guest target on
+ * {@link coop.session.CoopPeerSessionRegistry#MAX_GUESTS_TARGET} is a separate future five-player
+ * target and does not increase the shipped V1 capacity.
  *
  * <p><b>Not thread-safe, and deliberately so.</b> Every method is called with the service's
  * lifecycle lock held, from the campaign thread — the sandbox forbids networking threads, so there

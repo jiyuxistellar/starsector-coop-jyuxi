@@ -3,7 +3,7 @@ package coop.combat;
 /** Owns the pending native offer and the local confirmation for one battle entry. */
 final class CoopBattleEntryState<D, O> implements AutoCloseable {
     private record InitialStart(String owner) {}
-    record HeldPursuit<D, O>(D dialog, O option) {}
+    record HeldPursuit<D, O>(D dialog, O option, Object nativeBattle) {}
     record Offer<D>(String battle, String target, D dialog, long renewedAt) {
         long window(CoopBattleTransition transition) {
             return transition != null && battle.equals(transition.battleId())
@@ -47,12 +47,16 @@ final class CoopBattleEntryState<D, O> implements AutoCloseable {
     String initialStartOwner() { return initialStart == null ? "" : initialStart.owner(); }
     void releaseInitialStart() { initialStart = null; }
 
-    void holdPursuit(D dialog, O option) {
-        if (!closed) pursuit = new HeldPursuit<>(dialog, option);
+    void holdPursuit(D dialog, O option, Object nativeBattle) {
+        if (!closed) pursuit = new HeldPursuit<>(dialog, option, nativeBattle);
     }
 
     boolean holdsPursuit(D dialog) {
-        return dialog != null && pursuit != null && pursuit.dialog() == dialog;
+        return heldPursuit(dialog) != null;
+    }
+
+    HeldPursuit<D, O> heldPursuit(D dialog) {
+        return dialog != null && pursuit != null && pursuit.dialog() == dialog ? pursuit : null;
     }
 
     /** Consume before native dispatch, which can synchronously reenter the bridge. */

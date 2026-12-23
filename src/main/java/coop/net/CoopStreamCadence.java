@@ -23,6 +23,7 @@ public final class CoopStreamCadence {
     private long intervalMillis;
 
     private boolean primed;
+    private boolean forced;
     private long lastStreamMillis;
     private long lastWallMillis;
 
@@ -43,6 +44,13 @@ public final class CoopStreamCadence {
      * @param streamFrozen whether stream time is standing still this frame (campaign paused)
      */
     public boolean shouldSend(long streamMillis, long wallMillis, boolean streamFrozen) {
+        if (forced) {
+            forced = false;
+            primed = true;
+            lastStreamMillis = streamMillis;
+            lastWallMillis = wallMillis;
+            return true;
+        }
         if (!primed) {
             primed = true;
             lastStreamMillis = streamMillis;
@@ -78,9 +86,12 @@ public final class CoopStreamCadence {
         return intervalMillis;
     }
 
+    public void forceNext() { forced = true; }
+
     /** Session (re)start: forget the last send so the next poll re-primes. */
     public void reset() {
         primed = false;
+        forced = false;
         lastStreamMillis = 0L;
         lastWallMillis = 0L;
     }

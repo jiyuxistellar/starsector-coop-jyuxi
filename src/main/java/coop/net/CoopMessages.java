@@ -366,7 +366,7 @@ public final class CoopMessages {
          */
         ALLY_BATTLE_RESULT,
         HYPERSPACE_WEATHER,
-        COLONY_GOVERNANCE
+        COLONY_GOVERNANCE, SAVE_CUT_REQUEST, SAVE_CUT_REPLY
     }
 
     /**
@@ -442,7 +442,7 @@ public final class CoopMessages {
                  STATION_STATE, ENCOUNTER_CONTINUATION, DEPLOYMENT_POOL, DELEGATED_BATTLE, REWARD_POOL, BATTLE_BEGIN, BATTLE_TRANSITION, BATTLE_ENTRY, BATTLE_STATUS, COMBAT_INPUT, COMBAT_AUTHORITY_FRAME,
                  FLEET_COMMAND_REQUEST, FLEET_COMMAND_RESULT, BATTLE_INVITE_REQUEST, BATTLE_INVITE_DECLINE, COMBAT_ENTITY_ACK, COMBAT_ENTITY_REQUEST, COMBAT_SYNC, COMBAT_PAUSE, COMBAT_VIDEO_CONTROL, COMBAT_VIDEO_FRAME,
                  BATTLE_END, BATTLE_RESULT, ENGAGE_GUEST,
-                 SAVE_CHECKPOINT, SAVE_CHECKPOINT_RESULT, RESPAWN_PLAYER, STALL_NOTICE,
+                 SAVE_CHECKPOINT, SAVE_CHECKPOINT_RESULT, SAVE_CUT_REQUEST, SAVE_CUT_REPLY, RESPAWN_PLAYER, STALL_NOTICE,
                  SESSION_LEAVE,
                  OPTIONS_SNAPSHOT, OPTIONS_APPLIED, SESSION_STATS, LINK_STATUS,
                  // Phase 33: the announcement half of the ally pair. The result that follows carries
@@ -822,11 +822,14 @@ public final class CoopMessages {
                 "{\"reason\":\"" + escapeJson(reason == null ? "" : reason) + "\"}");
     }
 
+    // The authoritative debit and pursuit journals cannot be mixed with pre-epoch peers.
+    public static final String ROOM_PROTOCOL_MAJOR = "1";
+
     public static Message handshakeManifest(long seq, long sentAtMillis, CoopHandshakeManifest manifest,
                                              boolean ironMode) {
         Objects.requireNonNull(manifest, "manifest");
         return new Message(Type.HANDSHAKE_MANIFEST, null, seq, sentAtMillis,
-                "{\"manifestJson\":\"" + escapeJson(manifest.toJson()) + "\","
+                "{\"protocolMajor\":\"" + ROOM_PROTOCOL_MAJOR + "\",\"manifestJson\":\"" + escapeJson(manifest.toJson()) + "\","
                         + "\"ironMode\":\"" + ironMode + "\"}");
     }
 
@@ -840,7 +843,7 @@ public final class CoopMessages {
         String acceptedSessionId = requireText(sessionId, "sessionId");
         String acceptedPeerSessionId = requireText(peerSessionId, "peerSessionId");
         return new Message(Type.HANDSHAKE_RESULT, acceptedSessionId, seq, sentAtMillis,
-                "{\"accepted\":\"true\","
+                "{\"protocolMajor\":\"" + ROOM_PROTOCOL_MAJOR + "\",\"accepted\":\"true\","
                         + "\"sessionId\":\"" + escapeJson(acceptedSessionId) + "\","
                         + "\"peerSessionId\":\"" + escapeJson(acceptedPeerSessionId) + "\","
                         + "\"diff\":\"\"}");
@@ -1287,15 +1290,39 @@ public final class CoopMessages {
      * delimited blob from {@link coop.colony.CoopColonyManagement.State#encode()} — header line plus
      * one line per industry and per construction-queue entry.
      *
-     * <p>The body is <b>absolute post-close state</b>, not a diff: the diff only decides whether to
-     * send at all. That makes a duplicate delivery, a host rebroadcast and a late arrival all
-     * idempotent, and it is why no ordering guarantee beyond TCP's is needed. Concurrency needs none
-     * either — the Phase 10 interaction gate is a global first-come lockout, so two players are never
-     * inside colony screens at the same time.
+     * <p>Current host snapshots use this absolute form. Guest edits include their previous
+     * observation through {@link #colonyMgmtEdit(String, long, long, String, String, String, String, long)}.
      */
     public static Message colonyMgmt(String sessionId, long seq, long sentAtMillis, String mgmt) {
         return new Message(Type.COLONY_MGMT, requireText(sessionId, "sessionId"), seq, sentAtMillis,
                 "{\"mgmt\":\"" + escapeJson(requireText(mgmt, "mgmt")) + "\"}");
+    }
+
+    public static Message colonyMgmtEdit(String sessionId, long seq, long sentAtMillis, String mgmt,
+                                         String baseline, String planet, String faction, long colonyRevision) {
+        return new Message(Type.COLONY_MGMT, requireText(sessionId, "sessionId"), seq, sentAtMillis,
+                "{\"mgmt\":\"" + escapeJson(requireText(mgmt, "mgmt")) + "\",\"baseline\":\""
+                        + escapeJson(requireText(baseline, "baseline")) + "\",\"planet\":\""
+                        + escapeJson(requireText(planet, "planet")) + "\",\"faction\":\""
+                        + escapeJson(requireText(faction, "faction")) + "\",\"colonyRevision\":" + colonyRevision + "}");
+    }
+
+    public static Message colonyMgmtReceipt(String sessionId, long seq, long sentAtMillis, String mgmt, String editId) {
+        return new Message(Type.COLONY_MGMT, requireText(sessionId, "sessionId"), seq, sentAtMillis,
+                "{\"mgmt\":\"" + escapeJson(requireText(mgmt, "mgmt")) + "\",\"editId\":\""
+                        + escapeJson(requireText(editId, "editId")) + "\"}");
+    }
+
+    public static Message colonyMgmtRejected(String sessionId, long seq, long sentAtMillis, String market, String editId) {
+        return new Message(Type.COLONY_MGMT, requireText(sessionId, "sessionId"), seq, sentAtMillis,
+                "{\"market\":\"" + escapeJson(requireText(market, "market")) + "\",\"rejectedEdit\":\""
+                        + escapeJson(requireText(editId, "editId")) + "\"}");
+    }
+
+    public static Message colonyBuildProgress(String sessionId, long seq, long sentAtMillis, String market, String progress) {
+        return new Message(Type.COLONY_MGMT, requireText(sessionId, "sessionId"), seq, sentAtMillis,
+                "{\"market\":\"" + escapeJson(requireText(market, "market")) + "\",\"buildProgress\":\""
+                        + escapeJson(requireText(progress, "progress")) + "\"}");
     }
 
     /**
@@ -1315,6 +1342,12 @@ public final class CoopMessages {
         return new Message(Type.COLONY_INCOME, requireText(sessionId, "sessionId"), seq, sentAtMillis,
                 "{\"netCredits\":\"" + netCredits + "\","
                         + "\"colonyCount\":" + colonyCount + "}");
+    }
+
+    public static Message colonyIncome(String sessionId,long seq,long sentAtMillis,float netCredits,long colonyCount,
+                                       String period,long share) {
+        var body=Map.of("netCredits",Float.toString(netCredits),"colonyCount",colonyCount,"period",period,"share",share);
+        return new Message(Type.COLONY_INCOME,requireText(sessionId,"sessionId"),seq,sentAtMillis,new org.json.JSONObject(body).toString());
     }
 
     /**
@@ -1378,12 +1411,30 @@ public final class CoopMessages {
      */
     public static Message npcFleetSet(String sessionId, long seq, long sentAtMillis,
                                       long gameTimeMillis, String encodedSet) {
+        return npcFleetSet(sessionId, seq, sentAtMillis, gameTimeMillis, encodedSet, Map.of());
+    }
+
+    public static Message npcFleetSet(String sessionId, long seq, long sentAtMillis, long gameTimeMillis,
+                                      String encodedSet, Map<String, String> distress) {
+        return npcFleetSet(sessionId, seq, sentAtMillis, gameTimeMillis, encodedSet, distress, Map.of());
+    }
+
+    public static Message npcFleetSet(String sessionId, long seq, long sentAtMillis, long gameTimeMillis,
+                                      String encodedSet, Map<String, String> distress, Map<String, String> nearby) {
         // gameTimeMillis is the sender's stream time (CoopStreamClock) at capture, so the guest can
         // feed set positions into the same interpolation buffers the UDP motion sections fill
         // (Phase 29 M1) — a TCP Message has no datagram section stamp to carry it otherwise.
         return new Message(Type.NPC_FLEET_SET, requireText(sessionId, "sessionId"), seq, sentAtMillis,
                 "{\"gameTimeMillis\":" + gameTimeMillis + ","
-                        + "\"set\":\"" + escapeJson(encodedSet == null ? "" : encodedSet) + "\"}");
+                        + "\"set\":\"" + escapeJson(encodedSet == null ? "" : encodedSet) + "\""
+                        + (distress.isEmpty() ? "" : ",\"distressAid\":" + stringMap(distress))
+                        + (nearby.isEmpty() ? "" : ",\"nearbyDistress\":" + stringMap(nearby)) + "}");
+    }
+
+    private static String stringMap(Map<String, String> values) {
+        var fields = new java.util.StringJoiner(",", "{", "}");
+        values.forEach((key, value) -> fields.add("\"" + escapeJson(key) + "\":\"" + escapeJson(value) + "\""));
+        return fields.toString();
     }
 
     /**
@@ -1879,11 +1930,16 @@ public final class CoopMessages {
     /** Versioned fleet-command request; application-level revision/idempotence is handled by the bridge. */
     public static Message fleetCommandRequest(String sessionId, long seq, long sentAtMillis,
                                               coop.combat.CoopFleetCommand.Request request) {
+        return fleetCommandRequest(sessionId, seq, sentAtMillis, request, "", "");
+    }
+
+    public static Message fleetCommandRequest(String sessionId, long seq, long sentAtMillis,
+                                              coop.combat.CoopFleetCommand.Request request, String target, String lease) {
         Objects.requireNonNull(request, "request");
         if (!requireText(sessionId, "sessionId").equals(request.sessionId()))
             throw new IllegalArgumentException("fleet command session does not match envelope");
         return new Message(Type.FLEET_COMMAND_REQUEST, sessionId, seq, sentAtMillis,
-                "{\"body\":\"" + escapeJson(request.encodeBody()) + "\"}");
+                fleetCommandRoute(request.encodeBody(), request.battleId(), target, lease));
     }
 
     public static coop.combat.CoopFleetCommand.Request parseFleetCommandRequest(Message message) {
@@ -1897,11 +1953,21 @@ public final class CoopMessages {
 
     public static Message fleetCommandResult(String sessionId, long seq, long sentAtMillis,
                                              coop.combat.CoopFleetCommand.Result result) {
+        return fleetCommandResult(sessionId, seq, sentAtMillis, result, "", "");
+    }
+
+    public static Message fleetCommandResult(String sessionId, long seq, long sentAtMillis,
+                                            coop.combat.CoopFleetCommand.Result result, String target, String lease) {
         Objects.requireNonNull(result, "result");
         if (!requireText(sessionId, "sessionId").equals(result.sessionId()))
             throw new IllegalArgumentException("fleet result session does not match envelope");
         return new Message(Type.FLEET_COMMAND_RESULT, sessionId, seq, sentAtMillis,
-                "{\"body\":\"" + escapeJson(result.encodeBody()) + "\"}");
+                fleetCommandRoute(result.encodeBody(), result.battleId(), target, lease));
+    }
+
+    private static String fleetCommandRoute(String body, String battle, String target, String lease) {
+        return "{\"body\":\"" + escapeJson(body) + "\",\"battleId\":\"" + escapeJson(battle)
+                + "\",\"target\":\"" + escapeJson(target) + "\",\"lease\":\"" + escapeJson(lease) + "\"}";
     }
 
     public static coop.combat.CoopFleetCommand.Result parseFleetCommandResult(Message message) {
@@ -2026,12 +2092,20 @@ public final class CoopMessages {
     public static Message engageGuest(String sessionId, long seq, long sentAtMillis,
                                       String coopFleetId, String fleetName, String factionId,
                                       boolean hostHandoffHold) {
+        return engageGuest(sessionId,seq,sentAtMillis,coopFleetId,fleetName,factionId,hostHandoffHold,"");
+    }
+
+    public static Message engageGuest(String sessionId, long seq, long sentAtMillis,
+                                      String coopFleetId, String fleetName, String factionId,
+                                      boolean hostHandoffHold, String commissionWar) {
+        String sponsor = commissionWar == null || commissionWar.isBlank() ? ""
+                : ",\"commissionWar\":\"" + escapeJson(commissionWar) + "\"";
         return new Message(Type.ENGAGE_GUEST, requireText(sessionId, "sessionId"), seq, sentAtMillis,
                 "{\"coopFleetId\":\"" + escapeJson(requireText(coopFleetId, "coopFleetId")) + "\","
                         + "\"fleetName\":\"" + escapeJson(fleetName == null ? "" : fleetName) + "\","
                         + "\"factionId\":\"" + escapeJson(factionId == null ? "" : factionId) + "\","
                         + "\"kind\":\"COMBAT\","
-                        + "\"hostHandoffHold\":\"" + hostHandoffHold + "\"}");
+                        + "\"hostHandoffHold\":\"" + hostHandoffHold + "\"" + sponsor + "}");
     }
 
     /**

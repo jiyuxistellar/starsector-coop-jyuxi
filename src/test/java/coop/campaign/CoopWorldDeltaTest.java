@@ -310,14 +310,16 @@ class CoopWorldDeltaTest {
      * and the guest's own saturation bombardment already reaches the host as a RAID_RESULT.
      * COMMISSION is the host's own contract: the guest mirrors the memory flag and nothing else, so
      * a guest-originated one could only be an echo or a desync. DEFENDER_FINALIZED mirrors the
-     * authoritative site's confirmed defeat after host reconciliation.
+     * authoritative site's confirmed defeat after host reconciliation. MARKET_GOVERNMENT carries
+     * the host's final market ownership after a transfer.
      */
     @Test
     void worldAuthorityReceiptsAreHostOnly() {
         for (CoopWorldDelta.Kind kind : CoopWorldDelta.Kind.values()) {
             boolean expected = kind == CoopWorldDelta.Kind.DECIV
                     || kind == CoopWorldDelta.Kind.COMMISSION
-                    || kind == CoopWorldDelta.Kind.DEFENDER_FINALIZED;
+                    || kind == CoopWorldDelta.Kind.DEFENDER_FINALIZED
+                    || kind == CoopWorldDelta.Kind.MARKET_GOVERNMENT;
             assertEquals(expected, kind.hostOnly(), kind.name());
         }
     }

@@ -101,8 +101,17 @@ public final class CoopFleetInteractionCampaignPlugin extends BaseCampaignPlugin
                         return bridge.onGuestFleetEngageSelected(dialog, optionId, optionData, pluginClassName);
                     }
 
+                    @Override public CoopStoryConfirmation.Observer paidChoice(InteractionDialogAPI dialog) {
+                        return bridge.observeForceChoice(dialog);
+                    }
+                    @Override public boolean dispatchForce(InteractionDialogAPI dialog,Runnable nativeCall) {
+                        return bridge.dispatchForce(dialog,nativeCall);
+                    }
                     @Override
-                    public boolean shouldDeferNativeEngage(
+                    public boolean dispatchPursuit(InteractionDialogAPI dialog,Runnable nativeCall) {
+                        return bridge.dispatchPursuit(dialog,nativeCall);
+                    }
+                    @Override public boolean shouldDeferNativeEngage(
                             com.fs.starfarer.api.campaign.InteractionDialogAPI dialog,
                             String optionId, Object optionData, String pluginClassName) {
                         return bridge.shouldDeferNativeEngage(dialog);

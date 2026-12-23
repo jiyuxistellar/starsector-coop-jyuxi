@@ -1,6 +1,7 @@
 package coop.campaign;
 
 import com.fs.starfarer.api.Global;
+import com.fs.starfarer.api.campaign.CampaignClockAPI;
 import com.fs.starfarer.api.campaign.CampaignFleetAPI;
 import com.fs.starfarer.api.campaign.CampaignUIAPI;
 import com.fs.starfarer.api.campaign.CargoAPI;
@@ -12,14 +13,19 @@ import com.fs.starfarer.api.campaign.econ.MarketAPI;
 import com.fs.starfarer.api.campaign.econ.MonthlyReport;
 import com.fs.starfarer.api.campaign.listeners.EconomyTickListener;
 import com.fs.starfarer.api.campaign.listeners.ListenerManagerAPI;
+import com.fs.starfarer.api.campaign.listeners.PlayerColonizationListener;
 import com.fs.starfarer.api.impl.campaign.econ.impl.ConstructionQueue;
 import com.fs.starfarer.api.impl.campaign.shared.SharedData;
 import com.fs.starfarer.api.util.MutableValue;
+import com.thoughtworks.xstream.XStream;
+import com.thoughtworks.xstream.io.xml.DomDriver;
 import coop.colony.CoopColonyManagement;
+import coop.colony.CoopColonyRecovery;
 import coop.colony.CoopExpeditionWarning;
 import coop.net.CoopConnectionRole;
 import coop.net.CoopMessages;
 import coop.net.CoopNetService;
+import coop.seed.CoopSeedSync;
 import coop.session.CoopPlayerInfo;
 import coop.session.CoopSessionState;
 import coop.testing.ApiProxies;
@@ -66,6 +72,166 @@ class CoopColonyMgmtReplicatorTest {
     }
 
     // ---- COLONY_MGMT capture -------------------------------------------------------------------
+
+    @Test void d301LateBMissesFirstReportAndNeedsAFullLeaseBaseline() {
+        try(var room=new ColonyRecoveryFixtures298.Room(3)){
+            String p="system_15b5:planet_2";
+            var b=room.ends.get(2);
+            for(var e:room.ends) {
+                e.world.add(p);e.use();CoopSeedSync.storeCampaignId("campaign298");
+                var m=e.world.planets.get(p);
+                m.nativeFounded("Warmunadoc");
+                m.addIndustry("population");
+                if(e!=b)m.addIndustry("commerce");
+                e.register();
+            }
+            b.net.connected=false;
+            room.host.use();room.host.replicator.tickColonyManagement();room.settle();
+            b.use();b.replicator.tickColonyManagement();room.settle();
+            assertFalse(b.world.planets.get(p).industryData.containsKey("commerce"));
+            var expected=CoopAppliedWorld.colonyDigest(room.host.world.sector,null,null);
+            org.junit.jupiter.api.Assertions.assertNotEquals(expected,CoopAppliedWorld.colonyDigest(b.world.sector,null,null));
+            b.net.connected=true;
+            for(var e:room.ends)e.session.releaseLobby();
+            room.now.addAndGet(5000);
+            room.host.use();room.host.replicator.tickColonyManagement();room.settle();
+            assertTrue(b.world.planets.get(p).industryData.containsKey("commerce"));
+            assertEquals(expected,CoopAppliedWorld.colonyDigest(b.world.sector,null,null));
+            room.now.addAndGet(5000);room.host.use();room.host.replicator.tickColonyManagement();
+            assertTrue(room.host.net.take().stream().noneMatch(w->w.message().type()==CoopMessages.Type.COLONY_MGMT));
+        }
+    }
+
+    @Test
+    void concurrentGuestsCanUpgradeAndDismantleDifferentIndustriesInTheSameColony() {
+        try (var room = new ColonyRecoveryFixtures298.Room(3)) {
+            String planet = "industrial-planet";
+            establishSharedColony(room, planet);
+
+            var a = room.ends.get(1);
+            var b = room.ends.get(2);
+            a.world.planets.get(planet).industryData.get("heavyindustry").api.startUpgrading();
+            var bMarket = b.world.planets.get(planet);
+            bMarket.api.removeIndustry("farming", null, false);
+            bMarket.queue.addToEnd("mining", 14_000);
+            room.now.addAndGet(2_001);
+            for (var end : List.of(a, b)) {
+                end.use();
+                end.replicator.tickColonyManagement();
+            }
+            room.settle();
+            for (var end : room.ends) {
+                var market = end.world.planets.get(planet);
+                assertTrue(market.industryData.get("heavyindustry").upgrading, end.session.localName());
+                assertFalse(market.industries.containsKey("farming"), end.session.localName());
+                assertEquals(List.of(new CoopColonyManagement.QueueItem("mining", 14_000)),
+                        CoopColonyManagement.capture("verify", end.id(), market.api).queue());
+                assertTrue(market.industries.containsKey("population"));
+            }
+        }
+    }
+
+    @Test
+    void aSavedManagementEditRecoversAndItsReceiptSurvivesCancellationAndMarketHandoff() {
+        try (var room = new ColonyRecoveryFixtures298.Room(3)) {
+            String planet = "industrial-recovery";
+            establishSharedColony(room, planet);
+            var buyer = room.ends.get(1);
+            var other = room.ends.get(2);
+            var hostMarket = room.host.world.planets.get(planet);
+
+            buyer.use();
+            buyer.world.planets.get(planet).industryData.get("heavyindustry").api.startUpgrading();
+            room.now.addAndGet(2_001);
+            buyer.replicator.tickColonyManagement();
+            var lost = takeColonyEdit(buyer);
+
+            roundTripColonyJournal(buyer);
+            buyer.replicator.dispose(buyer.world.sector);
+            var returning = new ColonyRecoveryFixtures298.End(buyer.session, buyer.net, buyer.world, room.now);
+            room.ends.set(1, returning);
+            returning.register();
+            returning.replicator.tickColonyManagement();
+            var retry = takeColonyEdit(returning);
+            assertEquals(CoopMessages.requiredPayloadString(lost, "mgmt"), CoopMessages.requiredPayloadString(retry, "mgmt"));
+            room.host.use();
+            assertTrue(room.host.replicator.handle(retry));
+            room.settle();
+            var industry = hostMarket.industryData.get("heavyindustry");
+            assertTrue(industry.upgrading);
+            assertEquals(1, industry.starts);
+
+            room.host.use();
+            industry.api.cancelUpgrade();
+            roundTripColonyJournal(room.host);
+            var reopened = new CoopCampaignReplicator(room.host.net, room.host.session, room.now::get);
+            assertTrue(reopened.handle(lost));
+            room.settle();
+            assertFalse(industry.upgrading);
+            assertEquals(1, industry.starts);
+
+            other.use();
+            var otherMarket = other.world.planets.get(planet);
+            otherMarket.queue.addToEnd("mining", 14_000);
+            room.now.addAndGet(2_001);
+            other.replicator.tickColonyManagement();
+            var beforeHandoff = takeColonyEdit(other);
+            room.host.use();
+            hostMarket.faction = "hegemony";
+            hostMarket.owned = false;
+            assertTrue(reopened.handle(beforeHandoff));
+            var rejection = room.host.net.take().stream().filter(w -> w.to().equals(other.id()))
+                    .map(ColonyRecoveryFixtures298.Wire::message)
+                    .filter(m -> !CoopMessages.payload(m).optionalString("rejectedEdit", "").isEmpty())
+                    .findFirst().orElseThrow();
+            assertTrue(hostMarket.queue.getItems().isEmpty());
+            other.use();
+            assertTrue(other.replicator.handle(rejection));
+            room.now.addAndGet(2_001);
+            other.replicator.tickColonyManagement();
+            assertTrue(other.net.take().stream().map(ColonyRecoveryFixtures298.Wire::message)
+                    .noneMatch(m -> !CoopMessages.payload(m).optionalString("baseline", "").isEmpty()));
+        }
+    }
+
+    private static void establishSharedColony(ColonyRecoveryFixtures298.Room room, String planet) {
+        for (var end : room.ends) {
+            end.world.add(planet);
+            end.use();
+            CoopSeedSync.storeCampaignId("campaign298");
+            end.register();
+            end.tick();
+        }
+        room.settle();
+        var host = room.host.world.planets.get(planet);
+        host.nativeFounded("Shared Industry");
+        host.addIndustry("heavyindustry");
+        host.addIndustry("farming");
+        host.addIndustry("population");
+        room.host.use();
+        room.host.world.listeners.stream().filter(PlayerColonizationListener.class::isInstance)
+                .map(PlayerColonizationListener.class::cast).findFirst().orElseThrow().reportPlayerColonizedPlanet(host.planet);
+        room.host.tick();
+        room.settle();
+        for (var end : room.ends) {
+            end.use();
+            end.world.planets.get(planet).industryData.get("heavyindustry").upgradeTarget = "orbitalworks";
+            end.replicator.tickColonyManagement();
+        }
+        room.settle();
+    }
+
+    private static CoopMessages.Message takeColonyEdit(ColonyRecoveryFixtures298.End end) {
+        return end.net.take().stream().map(ColonyRecoveryFixtures298.Wire::message)
+                .filter(m -> m.type() == CoopMessages.Type.COLONY_MGMT)
+                .filter(m -> !CoopMessages.payload(m).optionalString("baseline", "").isEmpty()).findFirst().orElseThrow();
+    }
+
+    private static void roundTripColonyJournal(ColonyRecoveryFixtures298.End end) {
+        var codec = new XStream(new DomDriver());
+        var saved = end.world.saved;
+        saved.put(CoopColonyRecovery.ROOT, codec.fromXML(codec.toXML(saved.get(CoopColonyRecovery.ROOT))));
+    }
 
     @Test
     void editingAColonyAndClosingItShipsTheWholeState() {
@@ -561,6 +727,33 @@ class CoopColonyMgmtReplicatorTest {
         assertTrue(service.sent.isEmpty());
     }
 
+    @Test
+    void aDatedHostShareWaitsForTheMatchingNativeRolloverAndIsAppliedOnlyOnce() {
+        sector.addColony("market_planet_eos");
+        var settled=ApiProxies.proxy(CampaignClockAPI.class,(method,args)->switch(method) {
+            case "getCycle" -> 207;
+            case "getMonth" -> 4;
+            default -> null;
+        });
+        sector.campaignClock=ApiProxies.proxy(CampaignClockAPI.class,(method,args)->"createClock".equals(method)?settled:null);
+        sector.credits.set(125_000f);
+        settleReport(1_000L,25_000f);
+        var service=new RecordingNetService(CoopConnectionRole.GUEST);
+        var session=activeGuestSession();
+        var runtime=new CoopCampaignReplicator(service,session,()->1_000_000L);
+        runtime.registerOn(sector.proxy());
+        runtime.handle(CoopMessages.colonyIncome(session.sessionId(),1L,0L,25_000f,1L,"207-4",99_999L)
+                .withSenderId("unrelated-guest"));
+        var grant=CoopMessages.colonyIncome(session.sessionId(),2L,0L,25_000f,1L,"207-4",6_250L)
+                .withSenderId(session.remotePlayerId());
+        runtime.handle(grant);
+        assertEquals(125_000f,sector.credits.get());
+        sector.listenerOfType(EconomyTickListener.class).reportEconomyMonthEnd();
+        assertEquals(106_250f,sector.credits.get());
+        runtime.handle(grant);
+        assertEquals(106_250f,sector.credits.get());
+    }
+
     /** Banners are queued, so a month that ends on a frame with no campaign UI is not lost. */
     @Test
     void aBannerSurvivesAFrameWithNoCampaignUi() {
@@ -684,6 +877,61 @@ class CoopColonyMgmtReplicatorTest {
                 CoopExpeditionWarning.encodeSet(List.of(warnings)));
     }
 
+    @Test
+    void signedGrantSurvivesRolloverAndRejectsWrongSessionAndDuplicate() {
+        sector.addColony("market_planet_eos");
+        long now=-55658736000000L;
+        var settled=ApiProxies.proxy(CampaignClockAPI.class,(method,args)->switch(method) {
+            case "getCycle" -> 206;
+            case "getMonth" -> 4;
+            default -> null;
+        });
+        sector.campaignClock=ApiProxies.proxy(CampaignClockAPI.class,(method,args)->switch(method) {
+            case "getTimestamp" -> now;
+            case "getElapsedDaysSince" -> (float)(now-(long)args[0]);
+            case "createClock" -> settled;
+            default -> null;
+        });
+        sector.credits.set(125_000f);
+        settleReport(now,25_000f);
+        var service=new RecordingNetService(CoopConnectionRole.GUEST);
+        var session=activeGuestSession();
+        var runtime=new CoopCampaignReplicator(service,session,()->1_000_000L);
+        runtime.registerOn(sector.proxy());
+        runtime.handle(CoopMessages.colonyIncome("different",1L,0L,43_110f,1L,"206-4",50_000L)
+                .withSenderId(session.remotePlayerId()));
+        var listener=sector.listenerOfType(EconomyTickListener.class);
+        listener.reportEconomyMonthEnd();
+        assertEquals(125_000f,sector.credits.get());
+        var grant=CoopMessages.colonyIncome(session.sessionId(),2L,0L,43_110f,1L,"206-4",14_370L)
+                .withSenderId(session.remotePlayerId());
+        runtime.handle(grant);
+        assertEquals(114_370f,sector.credits.get());
+        runtime.handle(grant);
+        listener.reportEconomyMonthEnd();
+        assertEquals(114_370f,sector.credits.get());
+    }
+
+    @Test
+    void unreadableSignedOrFutureDateCannotTriggerALegacyHalfPayment() {
+        sector.addColony("market_planet_eos");
+        sector.credits.set(100_000f);
+        var service=new RecordingNetService(CoopConnectionRole.GUEST);
+        var runtime=new CoopCampaignReplicator(service,activeGuestSession(),()->1_000_000L);
+        runtime.registerOn(sector.proxy());
+        long now=-55658736000000L;
+        settleReport(now,25_000f);
+        var listener=sector.listenerOfType(EconomyTickListener.class);
+        listener.reportEconomyMonthEnd();
+        assertEquals(100_000f,sector.credits.get());
+        sector.campaignClock=ApiProxies.proxy(CampaignClockAPI.class,(method,args)->
+                "getTimestamp".equals(method)?now:null);
+        settleReport(now+1,25_000f);
+        listener.reportEconomyMonthEnd();
+        assertEquals(100_000f,sector.credits.get());
+        assertTrue(service.sent.isEmpty());
+    }
+
     private void settleReport(long timestamp, float income) {
         MonthlyReport report = new MonthlyReport();
         report.setTimestamp(timestamp);
@@ -796,6 +1044,7 @@ class CoopColonyMgmtReplicatorTest {
         private final List<Object> listeners = new ArrayList<>();
         private final List<String> messages = new ArrayList<>();
         private final MutableValue credits = new MutableValue(0f);
+        private CampaignClockAPI campaignClock;
         private boolean hasCampaignUi = true;
         private SectorAPI cached;
 
@@ -888,6 +1137,7 @@ class CoopColonyMgmtReplicatorTest {
                         case "getListenerManager" -> listenerManager;
                         case "getEconomy" -> economy;
                         case "getPersistentData" -> persistentData;
+                        case "getClock" -> campaignClock;
                         case "getPlayerFleet" -> fleet;
                         case "getCampaignUI" -> hasCampaignUi ? campaignUi : null;
                         case "getAllLocations" -> List.of();

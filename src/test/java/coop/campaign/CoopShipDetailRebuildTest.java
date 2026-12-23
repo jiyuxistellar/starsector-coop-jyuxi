@@ -3,17 +3,33 @@ package coop.campaign;
 import com.fs.starfarer.api.FactoryAPI;
 import com.fs.starfarer.api.Global;
 import com.fs.starfarer.api.SettingsAPI;
+import com.fs.starfarer.api.campaign.CampaignFleetAPI;
+import com.fs.starfarer.api.campaign.CargoAPI;
 import com.fs.starfarer.api.campaign.FleetDataAPI;
+import com.fs.starfarer.api.campaign.PlayerMarketTransaction;
+import com.fs.starfarer.api.campaign.SectorAPI;
+import com.fs.starfarer.api.campaign.econ.EconomyAPI;
+import com.fs.starfarer.api.campaign.econ.MarketAPI;
+import com.fs.starfarer.api.campaign.econ.SubmarketAPI;
 import com.fs.starfarer.api.combat.ShipHullSpecAPI;
 import com.fs.starfarer.api.combat.ShipVariantAPI;
 import com.fs.starfarer.api.fleet.FleetMemberAPI;
 import com.fs.starfarer.api.fleet.FleetMemberStatusAPI;
 import com.fs.starfarer.api.fleet.RepairTrackerAPI;
+import com.fs.starfarer.api.impl.campaign.ids.Submarkets;
 import com.fs.starfarer.api.loading.VariantSource;
 import com.fs.starfarer.api.loading.WeaponGroupSpec;
 import com.fs.starfarer.api.loading.WeaponGroupType;
+import com.fs.starfarer.api.util.MutableValue;
 import coop.campaign.CoopShipDetail.WeaponGroup;
+import coop.net.CoopConnectionRole;
+import coop.net.CoopMessages;
+import coop.net.CoopReliableTextParts;
+import coop.session.CoopPlayerInfo;
+import coop.session.CoopSessionState;
 import coop.testing.LogCapture;
+import coop.testing.RecordingNetService;
+import coop.testing.TestSessions;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -29,6 +45,7 @@ import java.util.List;
 import java.util.Map;
 
 import static coop.testing.ProxyDefaults.defaultValue;
+import static coop.testing.ApiProxies.proxy;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -56,6 +73,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * the stock-variant, empty-hull and unresolvable-hull branches are all reachable.
  */
 class CoopShipDetailRebuildTest {
+    private static final String TRADE_PORT = "ship-market";
+    private static final String SHIP_SHOP = Submarkets.SUBMARKET_OPEN;
 
     private FakeSettings settings;
 
@@ -70,6 +89,240 @@ class CoopShipDetailRebuildTest {
     void clearSettings() {
         Global.setSettings(null);
         Global.setFactory(null);
+    }
+
+    @Test
+    void marketRaceReturnsTheBatteredModularHullByIdAndTheNextBuyerGetsItsExactRefit() {
+        var oldSector = Global.getSector();
+        try {
+            var base = new FakeVariant("station_player", "station", "");
+            var module = new FakeVariant("station_battery", "battery", "");
+            base.modules.put("BATTERY", module);
+            settings.variants.put(base.hullVariantId, base);
+            settings.variants.put(module.hullVariantId, module);
+            var previous = base.copy();
+            var refitted = module.copy();
+            refitted.addedMods.add("fluxdistributor");
+            refitted.sModdedBuiltIns.add("ground_support");
+            previous.modules.put("BATTERY", refitted);
+            previous.sModdedBuiltIns.add("auxiliarythrusters");
+            previous.permaMods.add("heavyarmor");
+            previous.sMods.add("heavyarmor");
+            var original = new FakeMember("original", "ISS Tessera", previous);
+            original.cr = .48f;
+            original.hullFraction = .71f;
+            original.indexedHull.put(1, .23f);
+            var condition = CoopCampaignReplicator.captureShipDetail(original.proxy());
+
+            var hs = new CoopSessionState(TestSessions.sequencedIds("lobby", "host", "room", "lease-a", "lease-b"));
+            hs.startHost("Host");
+            var host = new TradeEndpoint(hs, CoopConnectionRole.HOST);
+            var a = TradeEndpoint.join(host, "A");
+            var b = TradeEndpoint.join(host, "B");
+            hs.recordSeedLock(2, "seed", "sector");
+            host.shopHulls.added.add(new FakeMember("one", "First", base));
+            host.shopHulls.added.add(new FakeMember("two", "Second", base));
+            b.fleetHulls.added.add(original);
+
+            host.stockFor(a);
+            host.stockFor(b);
+            assertEquals(List.of("c_host_one", "c_host_two"), b.shopHulls.ids());
+            var aBuy = a.trade("c_host_one", null, -100f);
+            var bAttempt = b.trade("c_host_one", "original", -65f);
+            aBuy.forEach(host::receive);
+            host.deliverTo(a, host.net.take());
+            bAttempt.forEach(host::receive);
+            var lost = host.net.take();
+            assertEquals(1, lost.size());
+            assertEquals("B", lost.get(0).to());
+            assertEquals(List.of("two"), host.shopHulls.ids());
+            assertEquals(List.of("c_host_one"), a.fleetHulls.ids());
+            assertEquals(List.of("c_host_one"), b.fleetHulls.ids());
+            assertEquals(435f, b.wallet.get());
+
+            host.resetRuntime();
+            b.resetRuntime();
+            b.bind();
+            b.rep.tickMarketSyncGate();
+            host.receive(b.onlySend());
+            var refund = host.net.take();
+            host.deliverTo(b, refund);
+            host.deliverTo(b, refund);
+            var restored = b.fleetHulls.only();
+            assertEquals("original", restored.getId());
+            assertTrue(condition.sameShip(CoopCampaignReplicator.captureShipDetail(restored)));
+            assertEquals(500f, b.wallet.get());
+
+            host.stockFor(b);
+            b.trade("c_host_two", "original", -75f).forEach(host::receive);
+            var sold = host.net.take();
+            host.deliverTo(b, sold);
+            assertEquals(List.of("c_host_two"), b.fleetHulls.ids());
+            assertEquals(List.of("c_B_original"), host.shopHulls.ids());
+            assertTrue(condition.withMemberId("c_B_original")
+                    .sameShip(CoopCampaignReplicator.captureShipDetail(host.shopHulls.only())));
+
+            host.stockFor(a);
+            a.trade("c_B_original", null, -90f).forEach(host::receive);
+            host.deliverTo(a, host.net.take());
+            assertEquals(List.of("c_host_one", "c_B_original"), a.fleetHulls.ids());
+            assertTrue(condition.withMemberId("c_B_original").sameShip(
+                    CoopCampaignReplicator.captureShipDetail(a.fleetHulls.added.get(1).proxy())));
+            assertTrue(host.shopHulls.ids().isEmpty());
+            assertEquals(310f, a.wallet.get());
+        } finally {
+            Global.setSector(oldSector);
+        }
+    }
+
+    @Test
+    void largeHullTransactionsMapTheMarketBeforeSplittingAndRecoverTheCompleteDetail() {
+        String detail = "多层 module refit / ".repeat(24_000);
+        var index = new CoopWorldWire299.Index() {
+            @Override public String toWireEntity(String local) { return local; }
+            @Override public String toLocalEntity(String wire) { return wire; }
+            @Override public String toWireMarket(String local) { return "world-" + local; }
+            @Override public String toLocalMarket(String wire) { return wire.substring("world-".length()); }
+            @Override public String toWireLocation(String local) { return local; }
+            @Override public String toLocalLocation(String wire) { return wire; }
+        };
+        var recorded = new RecordingNetService(CoopConnectionRole.GUEST);
+        var transport = CoopWorldWire299.outboundTransport(recorded, () -> index);
+        var source = CoopMessages.marketTxn("room", transport.nextSeq(), 900L,
+                TRADE_PORT, SHIP_SHOP, "SHIP", "hull", -1, 0f, "A", detail);
+        transport.send(source);
+        assertTrue(recorded.sent.size() > 1);
+        var parts = new CoopReliableTextParts();
+        CoopMessages.Message joined = null;
+        for (var part : recorded.sent) joined = parts.accept("A", part, 900L);
+        assertNotNull(joined);
+        assertEquals("world-" + TRADE_PORT, CoopMessages.requiredPayloadString(joined, "marketId"));
+        var local = CoopWorldWire299.inbound(joined, index);
+        assertEquals(TRADE_PORT, CoopMessages.requiredPayloadString(local, "marketId"));
+        assertEquals(detail, CoopMessages.requiredPayloadString(local, "detail"));
+    }
+
+    private static CargoAPI marketCargo(FakeFleetData roster, MutableValue wallet) {
+        return proxy(CargoAPI.class, (method, args) -> switch (method) {
+            case "getMothballedShips" -> roster == null ? null : roster.proxy();
+            case "getCredits" -> wallet;
+            case "getStacksCopy" -> List.of();
+            default -> null;
+        });
+    }
+
+    private static final class TradeEndpoint {
+        final CoopSessionState session;
+        final CoopConnectionRole role;
+        final SectorAPI sector;
+        final MarketAPI market;
+        final SubmarketAPI shop;
+        final FakeFleetData shopHulls = new FakeFleetData();
+        final FakeFleetData fleetHulls = new FakeFleetData();
+        final MutableValue wallet = new MutableValue(500f);
+        CoopCampaignReplicator rep;
+        ColonyRecoveryFixtures298.Transport net;
+
+        TradeEndpoint(CoopSessionState session, CoopConnectionRole role) {
+            this.session = session;
+            this.role = role;
+            var shelf = marketCargo(shopHulls, null);
+            shop = proxy(SubmarketAPI.class, (method, args) -> switch (method) {
+                case "getSpecId" -> SHIP_SHOP;
+                case "getCargo", "getCargoNullOk" -> shelf;
+                default -> null;
+            });
+            market = proxy(MarketAPI.class, (method, args) -> switch (method) {
+                case "getId" -> TRADE_PORT;
+                case "isInEconomy" -> true;
+                case "getSubmarketsCopy" -> List.of(shop);
+                case "hasSubmarket" -> SHIP_SHOP.equals(args[0]);
+                case "getSubmarket" -> SHIP_SHOP.equals(args[0]) ? shop : null;
+                default -> null;
+            });
+            var hold = marketCargo(null, wallet);
+            var fleet = proxy(CampaignFleetAPI.class, (method, args) -> switch (method) {
+                case "getCargo" -> hold;
+                case "getFleetData" -> fleetHulls.proxy();
+                default -> null;
+            });
+            var economy = proxy(EconomyAPI.class, (method, args) ->
+                    method.equals("getMarket") && TRADE_PORT.equals(args[0]) ? market : null);
+            var save = new LinkedHashMap<String, Object>();
+            sector = proxy(SectorAPI.class, (method, args) -> switch (method) {
+                case "getPlayerFleet" -> fleet;
+                case "getEconomy" -> economy;
+                case "getPersistentData" -> save;
+                default -> null;
+            });
+            resetRuntime();
+        }
+
+        static TradeEndpoint join(TradeEndpoint host, String actor) {
+            var guest = new CoopSessionState(() -> actor);
+            guest.startGuest(actor);
+            host.session.hostAcceptGuest(new CoopPlayerInfo(actor, actor), 2);
+            String room = host.session.hostAcceptHandshakeForPeer(actor);
+            var peer = host.session.peerRegistry().find(actor).orElseThrow();
+            host.session.peerRegistry().recordSeedLock(actor, 2, "seed", "sector");
+            guest.guestAcceptLobby(host.session.provisionalLobbyId(), new CoopPlayerInfo("host", "Host"));
+            guest.guestAcceptHandshake(room, peer.peerSessionId());
+            guest.recordSeedLock(2, "seed", "sector");
+            var endpoint = new TradeEndpoint(guest, CoopConnectionRole.GUEST);
+            host.net.connectedPeerIds.add(actor);
+            endpoint.net.connectedPeerIds.add("host");
+            return endpoint;
+        }
+
+        void resetRuntime() {
+            var transport = new ColonyRecoveryFixtures298.Transport(role, session.localPlayerId(), 2);
+            if (net != null) transport.connectedPeerIds.addAll(net.connectedPeerIds);
+            net = transport;
+            rep = new CoopCampaignReplicator(net, session, () -> 15500L);
+        }
+
+        void bind() {
+            Global.setSector(sector);
+        }
+
+        void receive(CoopMessages.Message message) {
+            bind();
+            rep.handle(message);
+        }
+
+        CoopMessages.Message onlySend() {
+            var messages = net.take();
+            assertEquals(1, messages.size());
+            return messages.get(0).message();
+        }
+
+        void stockFor(TradeEndpoint guest) {
+            bind();
+            receive(CoopMessages.marketOpen(session.sessionId(), net.nextSeq(), 15500L, TRADE_PORT,
+                    SHIP_SHOP, guest.net.local).withSenderId(guest.net.local));
+            deliverTo(guest, net.take());
+        }
+
+        void deliverTo(TradeEndpoint guest, List<ColonyRecoveryFixtures298.Wire> messages) {
+            for (var wire : messages) if (guest.net.local.equals(wire.to())) guest.receive(wire.message());
+        }
+
+        List<CoopMessages.Message> trade(String boughtId, String soldId, float credits) {
+            bind();
+            var sale = new PlayerMarketTransaction(market, shop, null);
+            var bought = shopHulls.take(boughtId);
+            fleetHulls.added.add(bought);
+            sale.getShipsBought().add(new PlayerMarketTransaction.ShipSaleInfo(bought.proxy(), 100f));
+            if (soldId != null) {
+                var sold = fleetHulls.take(soldId);
+                shopHulls.added.add(sold);
+                sale.getShipsSold().add(new PlayerMarketTransaction.ShipSaleInfo(sold.proxy(), 100f + credits));
+            }
+            wallet.add(credits);
+            sale.setCreditValue(credits);
+            rep.onPlayerMarketTransaction(sale);
+            return net.take().stream().map(ColonyRecoveryFixtures298.Wire::message).toList();
+        }
     }
 
     // ---- Capture -------------------------------------------------------------------------------
@@ -277,7 +530,7 @@ class CoopShipDetailRebuildTest {
         assertEquals(2, applied.groups.size());
         assertEquals(WeaponGroupType.ALTERNATING, applied.groups.get(0).getType());
         assertEquals(List.of("dmod_engine"), applied.permaMods);
-        assertEquals(List.of("dmod_engine"), applied.sMods, "the s-mod flag has to ride the wire");
+        assertEquals(java.util.Set.of("dmod_engine"), applied.sMods, "the s-mod flag has to ride the wire");
         assertEquals(List.of("solar_shielding"), applied.addedMods);
         assertEquals(List.of("safetyoverrides"), applied.suppressedMods);
         assertEquals(Arrays.asList("talon_wing", "dagger_wing"), applied.wings,
@@ -443,11 +696,9 @@ class CoopShipDetailRebuildTest {
                         List.of(), List.of(), Map.of(), Map.of()));
 
         FakeVariant applied = pristine.lastClone;
-        assertEquals(List.of("heavyarmor", "ground_support"), applied.sMods,
-                "both an s-modded refit mod and an s-modded built-in have to set the flag");
-        assertTrue(applied.permaMods.contains("ground_support"),
-                "addPermaMod is the only public setter for the s-mod flag, so the built-in lands in"
-                        + " permaMods too - the accepted drift-by-one documented on CoopShipDetail");
+        assertEquals(java.util.Set.of("heavyarmor"), applied.sMods);
+        assertEquals(java.util.Set.of("ground_support"), applied.sModdedBuiltIns);
+        assertEquals(List.of("heavyarmor"), applied.permaMods);
     }
 
     @Test
@@ -720,6 +971,7 @@ class CoopShipDetailRebuildTest {
                             }
                             yield new FakeMember("factory-id", "", variant).proxy();
                         }
+                        case "createCargo" -> marketCargo(null, null);
                         case "toString" -> "FakeFactory";
                         case "hashCode" -> System.identityHashCode(p);
                         case "equals" -> p == args[0];
@@ -731,6 +983,22 @@ class CoopShipDetailRebuildTest {
     /** A {@link FleetDataAPI} that records what the storage fallback hands it. */
     private static final class FakeFleetData {
         final List<FakeMember> added = new ArrayList<>();
+        FleetMemberAPI flagship;
+
+        List<String> ids() {
+            return added.stream().map(member -> member.id).toList();
+        }
+
+        FleetMemberAPI only() {
+            assertEquals(1, added.size());
+            return added.get(0).proxy();
+        }
+
+        FakeMember take(String id) {
+            var member = added.stream().filter(candidate -> id.equals(candidate.id)).findFirst().orElseThrow();
+            added.remove(member);
+            return member;
+        }
 
         FleetDataAPI proxy() {
             return (FleetDataAPI) Proxy.newProxyInstance(
@@ -739,6 +1007,16 @@ class CoopShipDetailRebuildTest {
                     (p, method, args) -> switch (method.getName()) {
                         case "addFleetMember" -> {
                             added.add(FakeMember.of((FleetMemberAPI) args[0]));
+                            yield null;
+                        }
+                        case "removeFleetMember" -> { added.remove(FakeMember.of((FleetMemberAPI) args[0])); yield null; }
+                        case "getMembersListCopy" -> added.stream().map(FakeMember::proxy).toList();
+                        case "clear" -> { added.clear(); yield null; }
+                        case "getFlagship" -> flagship;
+                        case "setFlagship" -> { flagship = (FleetMemberAPI) args[0]; yield null; }
+                        case "ensureHasFlagship" -> {
+                            if (flagship == null || !added.contains(FakeMember.of(flagship)))
+                                flagship = added.isEmpty() ? null : added.get(0).proxy();
                             yield null;
                         }
                         case "toString" -> "FakeFleetData";
@@ -766,8 +1044,8 @@ class CoopShipDetailRebuildTest {
         final Map<String, FakeVariant> modules = new LinkedHashMap<>();
         final List<String> addedMods = new ArrayList<>();
         final List<String> permaMods = new ArrayList<>();
-        final List<String> sMods = new ArrayList<>();
-        final List<String> sModdedBuiltIns = new ArrayList<>();
+        final LinkedHashSet<String> sMods = new LinkedHashSet<>();
+        final LinkedHashSet<String> sModdedBuiltIns = new LinkedHashSet<>();
         final List<String> suppressedMods = new ArrayList<>();
         final List<String> wings = new ArrayList<>();
         final List<String> builtInWings = new ArrayList<>();
@@ -871,6 +1149,8 @@ class CoopShipDetailRebuildTest {
                 case "getModuleSlots":
                     return new ArrayList<>(modules.keySet());
                 case "getModuleVariant": {
+                    var installed = installedModules.get((String) args[0]);
+                    if (installed != null) return installed;
                     FakeVariant module = modules.get((String) args[0]);
                     return module == null ? null : module.proxy();
                 }
@@ -908,9 +1188,9 @@ class CoopShipDetailRebuildTest {
                 case "getPermaMods":
                     return new LinkedHashSet<>(permaMods);
                 case "getSMods":
-                    return new LinkedHashSet<>(sMods);
+                    return sMods;
                 case "getSModdedBuiltIns":
-                    return new LinkedHashSet<>(sModdedBuiltIns);
+                    return sModdedBuiltIns;
                 case "getSuppressedMods":
                     return new LinkedHashSet<>(suppressedMods);
                 case "getNonBuiltInHullmods": {
@@ -1011,7 +1291,7 @@ class CoopShipDetailRebuildTest {
                                 shipName = (String) args[0];
                                 yield null;
                             }
-                            case "getVariant" -> variant.proxy();
+                            case "getVariant" -> installedVariant == null ? variant.proxy() : installedVariant;
                             case "setVariant" -> {
                                 installedVariant = (ShipVariantAPI) args[0];
                                 yield null;
@@ -1034,6 +1314,7 @@ class CoopShipDetailRebuildTest {
                     new Class<?>[]{RepairTrackerAPI.class},
                     (p, method, args) -> switch (method.getName()) {
                         case "getBaseCR" -> cr;
+                        case "isMothballed" -> mothballed;
                         case "setCR" -> {
                             cr = (Float) args[0];
                             yield null;

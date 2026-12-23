@@ -574,7 +574,7 @@ class CoopNativeMarketReturn113Test {
 
         private boolean nativeMarketExists() {
             try {
-                var expression = Class.forName("com.fs.starfarer.campaign.rules.oOOO",
+                var expression = Class.forName(coop.Rc8Fixture.EXPRESSION,
                         true, CoopBarReturnMemory297Test.nativeLoader);
                 return (boolean) expression.getMethod("isTrueFor", String.class, InteractionDialogAPI.class, Map.class)
                         .invoke(expression.getConstructor(String.class).newInstance("$hasMarket"),

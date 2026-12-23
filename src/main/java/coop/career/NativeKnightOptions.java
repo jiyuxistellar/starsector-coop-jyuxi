@@ -48,7 +48,7 @@ final class NativeKnightOptions {
     private NativeKnightOptions() { }
 
     static boolean isBranchInput(String option) {
-        return option != null && (TRANSITIONS.containsKey(option) || ALTERNATIVE_INPUT.contains(option));
+        return option != null && (TRANSITIONS.containsKey(option) || ALTERNATIVE_INPUT.contains(option) || NativeKnightField.guards(option));
     }
 
     static boolean permits(LuddicKnightErrant mission, SectorAPI sector, SectorEntityToken target, String option) {

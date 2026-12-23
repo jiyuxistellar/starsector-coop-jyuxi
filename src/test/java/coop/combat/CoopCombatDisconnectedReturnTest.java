@@ -166,8 +166,14 @@ class CoopCombatDisconnectedReturnTest {
         return IntStream.range(0, 3).mapToObj(index -> DynamicTest.dynamicTest("resumed guest " + index, () -> {
             try (var f = new FourPlayer()) {
                 End resumed = f.guests.get(index);
+                var peer = f.room.h.session.peerRegistry().find(resumed.id()).orElseThrow();
+                f.host.observeDelegatedDrop(f.room.h.session.sessionId(),resumed.id(),peer.peerSessionId(),10L);
                 f.disconnect(resumed, false);
+                f.room.now.set(9);
+                invoke(f.host, "finishExpiredSeats", new Class<?>[]{CombatEngineAPI.class,long.class}, f.nativeHost.engine,9L);
+                assertTrue(f.model(f.host).isParticipant(resumed.id()));
                 f.room.now.set(10);
+                invoke(f.host, "finishExpiredSeats", new Class<?>[]{CombatEngineAPI.class,long.class}, f.nativeHost.engine,10L);
                 invoke(f.host, "pruneDisconnectedBattleGuests", new Class<?>[]{long.class}, 10L);
                 assertFalse(f.model(f.host).isParticipant(resumed.id()));
                 assertEquals(3, f.model(f.host).committedParticipantPlayerIds().size());

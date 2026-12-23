@@ -186,13 +186,26 @@ public final class CoopRaidOutcomeSync {
      *                         one-directional.
      * @param decivilized      the act decivilized the colony. Everything else in this record is then
      *                         meaningless and is not applied; the DECIV delta owns the transition.
+     * @param protectionOrder the exact protection agreement at the market when an overt act occurred.
      */
     public record Outcome(String outcomeId, Kind kind, String marketId, String actingPlayerId,
                           int marketSize, int unrestPenalty, String unrestReason,
                           boolean pollutionAdded, boolean solarArrayRemoved, boolean decivilized,
-                          List<IndustryState> industries, List<CommodityDeficit> deficits) {
+                          List<IndustryState> industries, List<CommodityDeficit> deficits, String protectionOrder) {
+
+        public Outcome(String outcomeId,Kind kind,String marketId,String actingPlayerId,
+                       int marketSize,int unrestPenalty,String unrestReason,
+                       boolean pollutionAdded,boolean solarArrayRemoved,boolean decivilized,
+                       List<IndustryState> industries,List<CommodityDeficit> deficits) {
+            this(outcomeId,kind,marketId,actingPlayerId,marketSize,unrestPenalty,unrestReason,
+                    pollutionAdded,solarArrayRemoved,decivilized,industries,deficits,"");
+        }
 
         public Outcome {
+            if (protectionOrder == null || !protectionOrder.isEmpty()
+                    && !protectionOrder.matches("[a-f0-9-]{36}")) {
+                throw new IllegalArgumentException("Invalid raid protection agreement");
+            }
             outcomeId = requireText(outcomeId, "outcomeId");
             kind = Objects.requireNonNull(kind, "kind");
             marketId = requireText(marketId, "marketId");
@@ -221,6 +234,7 @@ public final class CoopRaidOutcomeSync {
                     .append(FIELD_SEPARATOR).append(pollutionAdded)
                     .append(FIELD_SEPARATOR).append(solarArrayRemoved)
                     .append(FIELD_SEPARATOR).append(decivilized);
+            if (!protectionOrder.isEmpty()) out.append(FIELD_SEPARATOR).append(protectionOrder);
             for (IndustryState industry : industries) {
                 out.append(RECORD_SEPARATOR).append(industry.encode());
             }
@@ -238,7 +252,7 @@ public final class CoopRaidOutcomeSync {
             throw new IllegalArgumentException("Empty raid outcome payload");
         }
         List<String> header = CoopDelimited.split(lines[0]);
-        if (header.size() != 11 || !HEADER_TAG.equals(header.get(0))) {
+        if ((header.size()!=11 && header.size()!=12) || !HEADER_TAG.equals(header.get(0))) {
             throw new IllegalArgumentException("Malformed raid outcome header");
         }
         List<IndustryState> industries = new ArrayList<>();
@@ -257,7 +271,7 @@ public final class CoopRaidOutcomeSync {
                 (int) parseFloat(header.get(6), "unrestPenalty"),
                 header.get(7), Boolean.parseBoolean(header.get(8)),
                 Boolean.parseBoolean(header.get(9)), Boolean.parseBoolean(header.get(10)),
-                industries, deficits);
+                industries, deficits, header.size()==12 ? header.get(11) : "");
     }
 
     private static Kind parseKind(String raw) {
@@ -330,23 +344,16 @@ public final class CoopRaidOutcomeSync {
      * <p>{@code reportRaidToDisruptFinished} fires once <em>per disrupted industry</em>
      * ({@code MarketCMD.java:1903-1906}) while the other three fire once per act. Since a single
      * outcome already carries every industry the act touched, consecutive disrupt calls carrying the
-     * same {@code TempData} instance are collapsed into one outcome.
-     *
-     * <p><b>The collapse is scoped to that one case on purpose.</b> Vanilla keeps a single
-     * {@code TempData} per market in memory under {@code $MarketCMD_temp} with a 0-day expiry
-     * ({@code MarketCMD.java:288-298}), and an interaction dialog holds the sector paused, so the
-     * instance survives for a whole <em>visit</em>, not just one act. Collapsing on identity alone
-     * therefore swallowed the second hostile act of a visit — raid a colony, then bombard it, and only
-     * the raid was ever replicated. Requiring both sides to be {@code RAID_DISRUPT} keeps the N-per-act
-     * suppression and lets a genuine second act through.
+     * same selected objectives are collapsed into one outcome. The market dialog retains its
+     * {@code TempData} during the visit and gives each confirmed raid its own objectives list.
      */
     public static final class HostileActCapture implements ColonyPlayerHostileActListener {
         private final Sink sink;
-        private long counter;
         /** Identity of the act last captured; vanilla reuses one TempData for a whole visit. */
         private Object lastActionData;
         /** Which kind that last capture was, so only repeated disrupt calls collapse. */
         private Kind lastKind;
+        private List<GroundRaidObjectivePlugin> lastDisruptObjectives;
 
         public HostileActCapture(Sink sink) {
             this.sink = Objects.requireNonNull(sink, "sink");
@@ -357,7 +364,7 @@ public final class CoopRaidOutcomeSync {
                                                                    MarketAPI market,
                                                                    MarketCMD.TempData actionData,
                                                                    CargoAPI cargo) {
-            capture(Kind.RAID_VALUABLES, market, actionData, null);
+            capture(Kind.RAID_VALUABLES, market, actionData, null, cargo!=null && !cargo.isEmpty());
         }
 
         @Override
@@ -380,31 +387,36 @@ public final class CoopRaidOutcomeSync {
 
         /** Test seam and the real path both land here. */
         void capture(Kind kind, MarketAPI market, MarketCMD.TempData actionData, Industry fallback) {
+            capture(kind,market,actionData,fallback,false);
+        }
+
+        private void capture(Kind kind,MarketAPI market,MarketCMD.TempData actionData,Industry fallback,boolean tookLoot) {
             if (market == null || !sink.shouldCaptureRaidOutcome()) {
                 return;
             }
             if (kind == Kind.RAID_DISRUPT && lastKind == Kind.RAID_DISRUPT
-                    && actionData != null && actionData == lastActionData) {
+                    && actionData != null && actionData == lastActionData && actionData.objectives == lastDisruptObjectives) {
                 return;
             }
             lastActionData = actionData;
             lastKind = kind;
+            lastDisruptObjectives = kind == Kind.RAID_DISRUPT && actionData != null ? actionData.objectives : null;
             try {
                 String actingPlayerId = sink.raidActingPlayerId();
                 String outcomeId = (actingPlayerId == null || actingPlayerId.isBlank()
-                        ? "local" : actingPlayerId) + ":" + (++counter);
+                        ? "local" : actingPlayerId) + ":" + java.util.UUID.randomUUID();
                 sink.onRaidOutcomeCaptured(
-                        captureOutcome(outcomeId, actingPlayerId, kind, market, actionData, fallback));
+                        captureOutcome(outcomeId, actingPlayerId, kind, market, actionData, fallback,tookLoot));
             } catch (RuntimeException | LinkageError ex) {
                 CoopLog.warn(CoopRaidOutcomeSync.class, "Failed to capture coop raid outcome", ex);
             }
         }
 
-        /** Session teardown: ids restart and the collapse guard must not pin a stale act. */
+        /** Session teardown releases the previous dialog's collapse guard. */
         public void reset() {
-            counter = 0;
             lastActionData = null;
             lastKind = null;
+            lastDisruptObjectives = null;
         }
     }
 
@@ -419,6 +431,11 @@ public final class CoopRaidOutcomeSync {
     public static Outcome captureOutcome(String outcomeId, String actingPlayerId, Kind kind,
                                          MarketAPI market, MarketCMD.TempData actionData,
                                          Industry fallback) {
+        return captureOutcome(outcomeId,actingPlayerId,kind,market,actionData,fallback,false);
+    }
+
+    private static Outcome captureOutcome(String outcomeId,String actingPlayerId,Kind kind,MarketAPI market,
+                                          MarketCMD.TempData actionData,Industry fallback,boolean tookLoot) {
         boolean decivilized = kind == Kind.BOMBARD_SATURATION && market.isPlanetConditionMarketOnly();
         List<IndustryState> industries = new ArrayList<>();
         List<CommodityDeficit> deficits = new ArrayList<>();
@@ -446,7 +463,8 @@ public final class CoopRaidOutcomeSync {
                         }
                     }
                 }
-                add(touched, fallback);
+                // RC8 also calls its disrupt listener for objectives with zero marines assigned.
+                if (kind != Kind.RAID_DISRUPT || objectives == null || objectives.isEmpty()) add(touched, fallback);
             }
             for (Industry industry : touched.values()) {
                 SpecialItemData special = industry.getSpecialItem();
@@ -459,7 +477,9 @@ public final class CoopRaidOutcomeSync {
         return new Outcome(outcomeId, kind, market.getId(), actingPlayerId,
                 market.getSize(), RecentUnrest.getPenalty(market), defaultReason(kind),
                 kind.isBombardment() && market.hasCondition(Conditions.POLLUTION),
-                solarArrayRemoved, decivilized, industries, deficits);
+                solarArrayRemoved, decivilized, industries, deficits,
+                actionData!=null && !actionData.secret && (kind!=Kind.RAID_VALUABLES || tookLoot)
+                        ? coop.career.CoopCareerIntel.pirateProtectionOrder(market) : "");
     }
 
     /**
@@ -505,14 +525,25 @@ public final class CoopRaidOutcomeSync {
      * dropped rather than thrown (colony lifecycle replication is milestone 2).
      */
     public static void applyToEngine(Outcome outcome) {
+        var market = raidMarket(outcome);
+        if (market != null) applyToMarket(market, outcome);
+    }
+
+    public static boolean tryApplyToEngine(Outcome outcome) {
+        var market = raidMarket(outcome);
+        if (market == null || !outcome.decivilized() && !applyMarketState(market, outcome)) return false;
+        applyMemoryFlags(market, outcome);
+        return true;
+    }
+
+    private static MarketAPI raidMarket(Outcome outcome) {
         Objects.requireNonNull(outcome, "outcome");
         MarketAPI market = resolveMarket(outcome.marketId());
         if (market == null) {
             CoopLog.warn(CoopRaidOutcomeSync.class,
-                    "Coop RAID_RESULT for unknown market " + outcome.marketId() + "; dropped");
-            return;
+                    "Coop RAID_RESULT for unknown market " + outcome.marketId());
         }
-        applyToMarket(market, outcome);
+        return market;
     }
 
     private static MarketAPI resolveMarket(String marketId) {
@@ -555,32 +586,39 @@ public final class CoopRaidOutcomeSync {
         applyMemoryFlags(market, outcome);
     }
 
-    private static void applyMarketState(MarketAPI market, Outcome outcome) {
+    private static boolean applyMarketState(MarketAPI market, Outcome outcome) {
+        boolean applied = true;
         try {
             reduceSizeTo(market, outcome.marketSize());
         } catch (RuntimeException | LinkageError ex) {
+            applied = false;
             CoopLog.warn(CoopRaidOutcomeSync.class, "Failed to apply coop raid market size", ex);
         }
         try {
             applyUnrest(market, outcome.unrestPenalty(), outcome.unrestReason());
         } catch (RuntimeException | LinkageError ex) {
+            applied = false;
             CoopLog.warn(CoopRaidOutcomeSync.class, "Failed to apply coop raid unrest", ex);
         }
         try {
             applyConditions(market, outcome);
         } catch (RuntimeException | LinkageError ex) {
+            applied = false;
             CoopLog.warn(CoopRaidOutcomeSync.class, "Failed to apply coop raid conditions", ex);
         }
         try {
             applyIndustries(market, outcome);
         } catch (RuntimeException | LinkageError ex) {
+            applied = false;
             CoopLog.warn(CoopRaidOutcomeSync.class, "Failed to apply coop raid industry state", ex);
         }
         try {
             applyDeficits(market, outcome);
         } catch (RuntimeException | LinkageError ex) {
+            applied = false;
             CoopLog.warn(CoopRaidOutcomeSync.class, "Failed to apply coop raid commodity deficits", ex);
         }
+        return applied;
     }
 
     /**

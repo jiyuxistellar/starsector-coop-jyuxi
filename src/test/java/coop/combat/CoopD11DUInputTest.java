@@ -10,7 +10,7 @@ import static org.junit.jupiter.api.Assertions.*;
 class CoopD11DUInputTest {
  static <T>T raw(Class<T> type)throws Exception{var f=sun.misc.Unsafe.class.getDeclaredField("theUnsafe");f.setAccessible(true);return (T)((sun.misc.Unsafe)f.get(null)).allocateInstance(type);}
  @Test void suppliedRealInputImplementationRejectsTheOldControlName()throws Exception{
-  var event=(InputEventAPI)raw(Class.forName("com.fs.starfarer.util.A.C"));var ex=assertThrows(IllegalArgumentException.class,()->event.isControlDownEvent("SHOW_REINFORCEMENTS"));assertTrue(ex.getMessage().contains("SHOW_REINFORCEMENTS"));
+  var event=(InputEventAPI)raw(Class.forName(coop.Rc8Fixture.name("com.fs.starfarer.util.A.C","com.fs.starfarer.util.super.Object")));var ex=assertThrows(IllegalArgumentException.class,()->event.isControlDownEvent("SHOW_REINFORCEMENTS"));assertTrue(ex.getMessage().contains("SHOW_REINFORCEMENTS"));
   var ui=api(CombatUIAPI.class,(m,a)->m.equals("isShowingCommandUI")?true:null);var engine=api(CombatEngineAPI.class,(m,a)->m.equals("getCombatUI")?ui:null);
   assertDoesNotThrow(()->new CoopReinforcementButton().capture(engine,List.of(event),()->fail("keyboard event must remain native")));assertFalse(event.isConsumed());
  }

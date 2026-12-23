@@ -76,12 +76,12 @@ class CoopColonyStorageSafety298Test {
         }
     }
 
-    @Test void anAlreadyMatchingHostGuestColonyWithStoredCargoAcceptsMetadataThenRetainsOrdinaryStorageAndManagementSync(){
+    @Test void anAlreadyMatchingColonyWithAProvenEmptyGuestLockerAcceptsSharedStorageAndManagement(){
         try(var r=new Rig()){
             r.host().model.nativeFounded("原有共享殖民");r.guest().model.nativeFounded("原有共享殖民");
-            r.host().locker.stack("supplies",12f,false);r.guest().locker.stack("supplies",12f,false);
-            r.tick(r.h());r.tick(r.g());r.route();
-            assertEquals(0,r.sent(r.g(),"LEGACY"),"a nonempty normal shared colony is not an orphan import");
+            r.host().locker.stack("supplies",12f,false);
+            r.tick(r.h());r.route();r.tick(r.g());r.route();
+            assertEquals(0,r.sent(r.g(),"LEGACY"),"the matching colony is already recognized by the host");
             r.snapshot(List.of(new CoopMarketSync.StockItem(CoopMarketSync.ItemKind.COMMODITY,"supplies",37,0f)));
             assertEquals(37f,r.guest().locker.quantity("supplies"),0f,"matching H STATE must release the initial safety wait");
             assertTrue(r.guest().locker.writes>0);
@@ -92,17 +92,32 @@ class CoopColonyStorageSafety298Test {
         }
     }
 
+    @Test void theSameCommodityCountInAnUnverifiedOldLockerStillRequiresIsolation() {
+        try (var r = new Rig()) {
+            r.host().model.nativeFounded("同名殖民地");
+            r.guest().model.nativeFounded("同名殖民地");
+            r.host().locker.stack("supplies", 12.5f, false);
+            r.guest().locker.stack("supplies", 12.5f, false);
+            r.tick(r.h());
+            r.route();
+            r.snapshot(List.of(new CoopMarketSync.StockItem(CoopMarketSync.ItemKind.COMMODITY, "supplies", 37, 0f)));
+            assertEquals(12.5f, r.guest().locker.quantity("supplies"));
+            assertEquals(0, r.guest().locker.writes);
+            assertTrue(r.guest().notices.stream().anyMatch(text -> text.contains("旧仓")));
+        }
+    }
+
     @Test void aBlockedStorageSnapshotIsRequestedOnceAfterMetadataAndKeepsTheOriginalBatchCountWithoutRefreshingAfterTimeout(){
         // Both bounded orders matter: retry first must not release a 3-part gate early, while
         // two ordinary parts received first must allow the storage retry to complete it.
         for(int ordinaryAlreadyResolved:List.of(0,2))try(var r=new Rig()){
             r.host().model.nativeFounded("原有共享殖民");r.guest().model.nativeFounded("原有共享殖民");
-            r.host().locker.stack("supplies",37f,false);r.guest().locker.stack("supplies",12f,false);
+            r.host().locker.stack("supplies",37f,false);
             r.guest().use();r.g().replicator.onPlayerOpenedMarket(r.guest().market,false);
             var gate=r.g().replicator.marketSyncGate();gate.onOpenRequested(MARKET,r.room.now.get());
             r.deliver(CoopMessages.marketSnapshot(r.g().session.sessionId(),960,r.room.now.get(),MARKET,Submarkets.SUBMARKET_STORAGE,3,
                     CoopMarketSync.encodeStock(List.of(new CoopMarketSync.StockItem(CoopMarketSync.ItemKind.COMMODITY,"supplies",99,0f)))).withSenderId(r.h().id()));
-            assertEquals(12f,r.guest().locker.quantity("supplies"),0f);assertTrue(gate.isBlocking(r.room.now.get()));
+            assertEquals(0f,r.guest().locker.quantity("supplies"),0f);assertTrue(gate.isBlocking(r.room.now.get()));
             assertTrue(r.g().replicator.marketSync().contents(MARKET,Submarkets.SUBMARKET_STORAGE).isEmpty(),"the blocked payload is neither applied nor cached as canonical stock");
             if(ordinaryAlreadyResolved==2)for(var shop:List.of(Submarkets.SUBMARKET_OPEN,Submarkets.SUBMARKET_BLACK))
                 r.deliver(CoopMessages.marketSnapshot(r.g().session.sessionId(),961,r.room.now.get(),MARKET,shop,3,CoopMarketSync.encodeStock(List.of())).withSenderId(r.h().id()));
@@ -128,14 +143,15 @@ class CoopColonyStorageSafety298Test {
         }
         try(var r=new Rig()){
             r.host().model.nativeFounded("原有共享殖民");r.guest().model.nativeFounded("原有共享殖民");
-            r.host().locker.stack("supplies",37f,false);r.guest().locker.stack("supplies",12f,false);
+            r.host().locker.stack("supplies",37f,false);
             r.guest().use();r.g().replicator.onPlayerOpenedMarket(r.guest().market,false);
             var gate=r.g().replicator.marketSyncGate();gate.onOpenRequested(MARKET,r.room.now.get());
             r.deliver(CoopMessages.marketSnapshot(r.g().session.sessionId(),970,r.room.now.get(),MARKET,Submarkets.SUBMARKET_STORAGE,3,CoopMarketSync.encodeStock(List.of())).withSenderId(r.h().id()));
-            r.room.now.addAndGet(CoopMarketSyncGate.TIMEOUT_MILLIS+1);r.guest().locker.change("supplies",4f);
+            r.room.now.addAndGet(CoopMarketSyncGate.TIMEOUT_MILLIS+1);
             assertFalse(gate.isBlocking(r.room.now.get()));
             r.tick(r.h());var authority=r.h().net.take().stream().map(Wire::message).filter(m->CoopMessages.payload(m).optionalString("colonyRecovery","").equals("STATE")).findFirst().orElseThrow();
             r.deliver(authority);r.tick(r.g());r.deliver(authority);
+            r.guest().locker.change("supplies",16f);
             assertEquals(0,r.g().net.wire.stream().map(Wire::message).filter(m->m.type()==CoopMessages.Type.MARKET_OPEN
                     &&CoopMessages.payload(m).requiredString("submarketId").equals(Submarkets.SUBMARKET_STORAGE)).count(),"after timeout metadata must not request a late inventory replacement under trading");
             assertEquals(16f,r.guest().locker.quantity("supplies"),0f);assertEquals(0,r.guest().locker.writes);
@@ -146,7 +162,7 @@ class CoopColonyStorageSafety298Test {
     @Test void closingOneDockCannotCarryItsBlockedThreePartCountIntoTheNextTwoPartDock(){
         try(var r=new Rig()){
             r.host().model.nativeFounded("既有共享殖民");r.guest().model.nativeFounded("既有共享殖民");
-            r.host().locker.stack("supplies",37f,false);r.guest().locker.stack("supplies",12f,false);
+            r.host().locker.stack("supplies",37f,false);
             r.guest().use();r.g().replicator.onPlayerOpenedMarket(r.guest().market,false);
             r.deliver(CoopMessages.marketSnapshot(r.g().session.sessionId(),980,r.room.now.get(),MARKET,Submarkets.SUBMARKET_STORAGE,3,CoopMarketSync.encodeStock(List.of())).withSenderId(r.h().id()));
             r.guest().use();r.g().replicator.onPlayerClosedMarket(r.guest().market);

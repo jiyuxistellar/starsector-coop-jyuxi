@@ -110,6 +110,18 @@ public final class CoopSaveCheckpoint {
      * had to be announced does not need to announce that it stopped being announced.
      */
     private boolean deferralReported;
+    private boolean receiptRequired;
+    public boolean acceptBound(long id, long now) {
+        if (id <= 0 || autosavePending || id <= lastHandledCheckpointId) return false;
+        onCheckpointReceived(id,REASON_HOST_SAVE,now);
+        receiptRequired = true;
+        return true;
+    }
+    // A distinct, published cut is not a duplicate callback, even during rapid F5 retries.
+    public void announcePublishedCut() {
+        lastSentAtMillis = Long.MIN_VALUE;
+        onLocalGameSaved(REASON_HOST_SAVE,System.currentTimeMillis());
+    }
     private long lastHandledCheckpointId = Long.MIN_VALUE;
 
     /** The instance the {@code ModPlugin} save callbacks route to; the newest pump wins. */
@@ -203,7 +215,7 @@ public final class CoopSaveCheckpoint {
      * autosave already parked from a real host save — that one still pairs with a save that exists.
      */
     public void onCheckpointReceived(long checkpointId, String reason, long nowMillis) {
-        if (checkpointId == lastHandledCheckpointId) {
+        if (receiptRequired || checkpointId <= lastHandledCheckpointId) {
             CoopLog.debug(CoopSaveCheckpoint.class,
                     "Coop save checkpoint " + checkpointId + " already handled, ignoring the repeat");
             return;
@@ -250,6 +262,7 @@ public final class CoopSaveCheckpoint {
      * nobody left to report to and a report queued against a dying socket is worse than none.
      */
     public void cancel() {
+        receiptRequired=false;
         autosavePending = false;
         pendingReason = "";
         pendingCheckpointId = 0L;
@@ -279,7 +292,8 @@ public final class CoopSaveCheckpoint {
                 String reason = pendingReason;
                 long checkpointId = pendingCheckpointId;
                 long waited = Math.max(0L, nowMillis - pendingSinceMillis);
-                boolean owedAReport = deferralReported;
+                boolean owedAReport = deferralReported || receiptRequired;
+                receiptRequired=false;
                 autosavePending = false;
                 pendingReason = "";
                 pendingCheckpointId = 0L;
@@ -291,13 +305,15 @@ public final class CoopSaveCheckpoint {
                 CoopSaveIndex.beginCoopAutosave();
                 try {
                     target.autosave();
+                } catch (RuntimeException | LinkageError failed) {
+                    report(checkpointId, coop.net.CoopMessages.CHECKPOINT_RESULT_ABANDONED, waited);
+                    throw failed;
                 } finally {
                     CoopSaveIndex.endCoopAutosave();
                 }
                 CoopLog.info(CoopSaveCheckpoint.class,
                         "Coop coordinated autosave performed (" + reason + ")");
-                // Only if the host was told to expect a wait. An autosave that ran on the frame it
-                // was ordered is the ordinary case, and the ordinary case says nothing.
+                // A bound cut needs a receipt even when the screen was clear on arrival.
                 if (owedAReport) {
                     report(checkpointId, coop.net.CoopMessages.CHECKPOINT_RESULT_SAVED, waited);
                 }
@@ -326,6 +342,9 @@ public final class CoopSaveCheckpoint {
             }
             return false;
         } catch (RuntimeException | LinkageError ex) {
+            if (autosavePending && receiptRequired)
+                report(pendingCheckpointId, coop.net.CoopMessages.CHECKPOINT_RESULT_ABANDONED,
+                        Math.max(0L, nowMillis-pendingSinceMillis));
             cancel();
             CoopLog.warn(CoopSaveCheckpoint.class, "Coop coordinated autosave failed", ex);
             return false;
@@ -364,6 +383,7 @@ public final class CoopSaveCheckpoint {
         return new AutosaveTarget() {
             @Override
             public boolean canAutosaveNow() {
+                if (sector != null && CoopDebrisCargo.localHold(sector.getPersistentData())) return false;
                 CampaignUIAPI ui = uiOrNull();
                 if (ui == null) {
                     return false;
@@ -375,9 +395,8 @@ public final class CoopSaveCheckpoint {
             @Override
             public void autosave() {
                 CampaignUIAPI ui = uiOrNull();
-                if (ui != null) {
-                    ui.autosave();
-                }
+                if (ui == null) throw new IllegalStateException("保存界面已失效");
+                CoopNativeWrite.run(sector, ui::autosave);
             }
 
             private CampaignUIAPI uiOrNull() {

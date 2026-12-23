@@ -9,6 +9,7 @@ import com.fs.starfarer.api.campaign.SectorAPI;
 import com.fs.starfarer.api.campaign.rules.MemKeys;
 import com.fs.starfarer.api.campaign.rules.MemoryAPI;
 import com.fs.starfarer.api.characters.MutableCharacterStatsAPI;
+import com.fs.starfarer.api.characters.PersonAPI;
 import com.fs.starfarer.api.impl.campaign.ids.Factions;
 import com.fs.starfarer.api.impl.campaign.ids.Ranks;
 import com.fs.starfarer.api.impl.campaign.missions.academy.GAProjectZiggurat;
@@ -18,9 +19,14 @@ import com.fs.starfarer.api.util.Misc;
 import com.fs.starfarer.api.util.Misc.Token;
 import coop.net.CoopJson;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.function.BiPredicate;
 import java.util.function.Predicate;
 
 import static coop.compat.CoopNexCommandLedger.json;
@@ -35,10 +41,20 @@ public final class CoopZigguratBlackmail extends BaseCommandPlugin {
     private static final String SOLD = "$gaPZ_soldBlackmail";
     private static final String ACTIVE = "$gaPZ_inProgress";
     private static final String PRICE = "$gaPZ_paymentForCommFakesHigh";
-    private static final int CAPACITY = 4096;
+    private static final VarHandle STOCK_LOW_QUOTE = quoteField("paymentForCommFakes");
+    private static final VarHandle STOCK_HIGH_QUOTE = quoteField("paymentForCommFakesHigh");
 
     record Offer(String market, String contact, int price) {
         String choice() { return CHOICE + ":" + CareerBoard.hash(json(List.of(market, contact, price))); }
+
+        private boolean storyPayment() { return price >= 40_000; }
+
+        CareerBoard.Choice option() {
+            String label = price == 0 ? "免费传输伪造档案"
+                    : storyPayment() ? "坚持索取 " + price + " 信用点（消耗 1 剧情点，100% 奖励经验）"
+                    : "以舰队实力施压，收取 " + price + " 信用点";
+            return new CareerBoard.Choice(choice(), label);
+        }
     }
 
     private enum Phase { FEE, COMMIT, REVIEW }
@@ -89,7 +105,7 @@ public final class CoopZigguratBlackmail extends BaseCommandPlugin {
 
     static Offer available(SectorAPI sector, GAProjectZiggurat mission, String id, CampaignFleetAPI actor,
                            InteractionDialogAPI dialog) {
-        if (!before(sector, mission) || ledger(sector).containsKey(id) || ledger(sector).size() >= CAPACITY
+        if (!before(sector, mission) || ledger(sector).containsKey(id)
                 || actor == null || !actor.isAlive() || dialog == null || sector.getCampaignUI() == null
                 || sector.getCampaignUI().getCurrentInteractionDialog() != dialog
                 || !(dialog.getPlugin() instanceof RuleBasedDialog rules)) return null;
@@ -111,6 +127,44 @@ public final class CoopZigguratBlackmail extends BaseCommandPlugin {
         var local = memory == null ? null : memory.get(MemKeys.LOCAL);
         int credits = local == null ? 0 : originalPrice(local.get(PRICE));
         return credits > 0 ? new Offer(market.getId(), person.getId(), credits) : null;
+    }
+
+    static List<Offer> guestOffers(SectorAPI sector, GAProjectZiggurat mission, String id, String player,
+                                   CampaignFleetAPI actor, BiPredicate<String, String> docked) {
+        if (!before(sector, mission) || ledger(sector).containsKey(id) || actor == null || !actor.isAlive()
+                || actor.isDespawning() || actor.getBattle() != null || sector.getEconomy() == null) return List.of();
+        for (var market : sector.getEconomy().getMarketsCopy()) {
+            if (!AcademyGateJourney.atPort(sector, docked, player, actor, market) || market.getCommDirectory() == null) continue;
+            var person = market.getPeopleCopy().stream().filter(p -> p.getId() != null && p.getMarket() == market
+                    && p.getFaction() != null && Factions.PIRATES.equals(p.getFaction().getId()) && eligiblePost(p.getPostId()))
+                    .filter(p -> {
+                        var entry = market.getCommDirectory().getEntryForPerson(p);
+                        return entry != null && !entry.isHidden();
+                    }).min(Comparator.comparing(PersonAPI::getId)).orElse(null);
+            if (person == null) continue;
+            var offers = new ArrayList<Offer>(3);
+            offers.add(new Offer(market.getId(), person.getId(), 0));
+            int low = nativeQuote(STOCK_LOW_QUOTE, mission, 10_000, 15_000);
+            if (low > 0 && actor.getFleetPoints() >= 100) offers.add(new Offer(market.getId(), person.getId(), low));
+            int high = nativeQuote(STOCK_HIGH_QUOTE, mission, 40_000, 60_000);
+            if (high > 0) offers.add(new Offer(market.getId(), person.getId(), high));
+            return offers;
+        }
+        return List.of();
+    }
+
+    private static VarHandle quoteField(String field) {
+        try {
+            return MethodHandles.privateLookupIn(GAProjectZiggurat.class, MethodHandles.lookup())
+                    .findVarHandle(GAProjectZiggurat.class, field, int.class);
+        } catch (ReflectiveOperationException unavailable) {
+            return null;
+        }
+    }
+
+    private static int nativeQuote(VarHandle field, GAProjectZiggurat mission, int min, int max) {
+        int amount = field == null ? 0 : (int) field.get(mission);
+        return amount >= min && amount <= max ? amount : 0;
     }
 
     private static boolean eligiblePost(String post) {
@@ -139,10 +193,23 @@ public final class CoopZigguratBlackmail extends BaseCommandPlugin {
                          CampaignFleetAPI actor, InteractionDialogAPI dialog, CareerTransfers transfers) {
         Offer offer = available(sector, mission, id, actor, dialog);
         if (offer == null || !offer.choice().equals(choice)) return false;
-        var sale = new Sale("ziggurat-blackmail." + UUID.randomUUID(), player, offer, Phase.FEE);
+        return start(sector, mission, id, player, offer, transfers);
+    }
+
+    static boolean beginGuest(SectorAPI sector, GAProjectZiggurat mission, String id, String player, String choice,
+                              CampaignFleetAPI actor, BiPredicate<String, String> docked, CareerTransfers transfers) {
+        return guestOffers(sector, mission, id, player, actor, docked).stream().filter(offer -> offer.choice().equals(choice))
+                .findFirst().map(offer -> start(sector, mission, id, player, offer, transfers)).orElse(false);
+    }
+
+    private static boolean start(SectorAPI sector, GAProjectZiggurat mission, String id, String player, Offer offer,
+                                 CareerTransfers transfers) {
+        var sale = new Sale("ziggurat-blackmail." + UUID.randomUUID(), player, offer,
+                offer.storyPayment() ? Phase.FEE : Phase.COMMIT);
         ledger(sector).put(id, sale.encode());
         updateNativeMenu(sector, false);
-        transfers.queue(sale.fee());
+        if (offer.storyPayment()) transfers.queue(sale.fee());
+        else advance(sector, mission, id, transfers);
         return true;
     }
 
@@ -179,9 +246,28 @@ public final class CoopZigguratBlackmail extends BaseCommandPlugin {
         }
         if (memory.getBoolean(SOLD) && mission.getCurrentStage() instanceof Stage now
                 && now.ordinal() >= Stage.SOLD_BLACKMAIL_MATERIAL.ordinal()) {
-            transfers.queue(sale.payment());
+            if (sale.offer().price() > 0) transfers.queue(sale.payment());
             journal.remove(id);
         }
+    }
+
+    static boolean reviewable(SectorAPI sector, String id, String player) {
+        var row = sale(sector, id);
+        return row != null && row.payer().equals(player) && row.phase() == Phase.REVIEW;
+    }
+
+    static void recheck(SectorAPI sector, GAProjectZiggurat mission, String id, CareerTransfers transfers) {
+        var row = sale(sector, id);
+        var memory = sector.getMemoryWithoutUpdate();
+        if (row == null || memory == null || memory.get(REF) != mission) return;
+        if ("APPLIED".equals(transfers.status(row.fee().id()))) {
+            // A free sale after an earlier ambiguous transaction is not proof of the paid quote.
+            if (!before(sector, mission)) return;
+            ledger(sector).put(id, row.with(Phase.COMMIT).encode());
+        } else if (transfers.recheck(row.fee())) {
+            ledger(sector).put(id, row.with(Phase.FEE).encode());
+        }
+        advance(sector, mission, id, transfers);
     }
 
     private static void review(SectorAPI sector, Map<String, String> journal, String id, Sale sale) {

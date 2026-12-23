@@ -85,11 +85,12 @@ class CoopWorldReceiveEquivalence311Test {
             for(int bits=0;bits<16;bits++) {
                 final int flags=bits;
                 tests.add(test("gate/"+role+"/flags-"+flags,()->{
+                    // Guests report the local scan only. Global switches are host publications.
                     Rig r=new Rig(role,"normal");r.trace.clear();r.gate(flags);
                     assertEquals((flags&1)!=0,Boolean.TRUE.equals(r.entityMemory.values.get(GateEntityPlugin.GATE_SCANNED)));
-                    assertEquals((flags&2)!=0,Boolean.TRUE.equals(r.sectorMemory.values.get(GateEntityPlugin.GATES_ACTIVE)));
-                    assertEquals((flags&4)!=0,Boolean.TRUE.equals(r.sectorMemory.values.get(GateEntityPlugin.PLAYER_CAN_USE_GATES)));
-                    assertEquals((flags&8)!=0,Boolean.TRUE.equals(r.sectorMemory.values.get(GateEntityPlugin.CAN_SCAN_GATES)));
+                    assertEquals(role==CoopConnectionRole.GUEST && (flags&2)!=0,Boolean.TRUE.equals(r.sectorMemory.values.get(GateEntityPlugin.GATES_ACTIVE)));
+                    assertEquals(role==CoopConnectionRole.GUEST && (flags&4)!=0,Boolean.TRUE.equals(r.sectorMemory.values.get(GateEntityPlugin.PLAYER_CAN_USE_GATES)));
+                    assertEquals(role==CoopConnectionRole.GUEST && (flags&8)!=0,Boolean.TRUE.equals(r.sectorMemory.values.get(GateEntityPlugin.CAN_SCAN_GATES)));
                     emit("gate/"+role+"/flags-"+flags,r.result("target","GATE_ACTIVATED"));
                 }));
             }
@@ -100,7 +101,7 @@ class CoopWorldReceiveEquivalence311Test {
                     r.trace.clear();r.gate(15);
                     assertFalse(r.rep.replayGuard().isReplaying());
                     if(mode.equals("notify-fails"))assertTrue(Boolean.TRUE.equals(r.entityMemory.values.get(GateEntityPlugin.GATE_SCANNED)));
-                    if(mode.equals("missing-entity"))assertTrue(Boolean.TRUE.equals(r.sectorMemory.values.get(GateEntityPlugin.GATES_ACTIVE)));
+                    if(mode.equals("missing-entity"))assertEquals(role==CoopConnectionRole.GUEST,Boolean.TRUE.equals(r.sectorMemory.values.get(GateEntityPlugin.GATES_ACTIVE)));
                     emit("gate/"+role+"/"+mode,r.result("target","GATE_ACTIVATED"));
                 }));
             for(String kind:List.of("DECIV","COMMISSION","STORAGE_UNLOCK","SPAWN"))
@@ -122,9 +123,11 @@ class CoopWorldReceiveEquivalence311Test {
         return tests.stream();
     }
 
-    @TestFactory Stream<DynamicTest> threeAndFourPlayerReportsRemainOrderedAndIdempotent() {
+    @TestFactory Stream<DynamicTest> threeAndFourPlayerReportsRemainOrderedAndIdempotent() { return threeAndFourPlayerReportsRemainOrderedAndIdempotent(4); }
+    @TestFactory Stream<DynamicTest> smallWorld() { return threeAndFourPlayerReportsRemainOrderedAndIdempotent(3); }
+    private Stream<DynamicTest> threeAndFourPlayerReportsRemainOrderedAndIdempotent(int max) {
         var tests=new ArrayList<DynamicTest>();
-        for(int players=2;players<=4;players++) {
+        for(int players=2;players<=max;players++) {
             final int count=players;
             tests.add(test("multiplayer/"+count,()->{
                 Rig r=new Rig(CoopConnectionRole.HOST,"normal");

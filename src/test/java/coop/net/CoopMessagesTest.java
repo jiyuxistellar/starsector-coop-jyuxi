@@ -50,7 +50,7 @@ class CoopMessagesTest {
 
         assertEquals(CoopMessages.Type.LOBBY_HELLO, decoded.type());
         assertNull(decoded.sessionId());
-        assertEquals("{\"playerId\":\"guest-player\",\"playerName\":\"Guest\"}", decoded.payloadJson());
+        assertEquals("{\"rosterFlow\":\"2\",\"playerId\":\"guest-player\",\"playerName\":\"Guest\"}", decoded.payloadJson());
     }
 
     @Test
@@ -60,7 +60,7 @@ class CoopMessagesTest {
 
         assertEquals(
                 "{\"type\":\"LOBBY_HELLO\",\"sessionId\":null,\"seq\":3,\"sentAtMillis\":4000,"
-                        + "\"payloadJson\":\"{\\\"playerId\\\":\\\"guest-player\\\",\\\"playerName\\\":\\\"Guest\\\"}\",\"senderId\":null}",
+                        + "\"payloadJson\":\"{\\\"rosterFlow\\\":\\\"2\\\",\\\"playerId\\\":\\\"guest-player\\\",\\\"playerName\\\":\\\"Guest\\\"}\",\"senderId\":null}",
                 CoopMessages.encode(hello));
 
         Map<String, Object> payload = CoopMessages.decodePayload(hello);

@@ -28,7 +28,11 @@ class CoopUncommittedSceneCancel293Test {
                     () -> cancel(host, committed)));
         return cases;
     }
-    void cancel(boolean host, boolean committed) throws Exception {
+    @Test void f38SessionExpiredInDeploymentClosesOnlyItsOwnUncommittedEngine() throws Exception {
+        cancel(true,false,true);cancel(false,false,true);
+    }
+    void cancel(boolean host, boolean committed) throws Exception {cancel(host,committed,false);}
+    void cancel(boolean host, boolean committed,boolean expired) throws Exception {
         try (var room = new Rig()) {
             End local = host ? room.h : room.a;
             try (var view = new CoopInvitationLifecycle293Test.View(local, room)) {
@@ -80,7 +84,12 @@ class CoopUncommittedSceneCancel293Test {
                     public void onLocalBattleBegun(List<String> ids) { }
                     public void onBattleConcluded(List<String> ids, boolean localBattle) { concluded.incrementAndGet(); }
                 });
-                call(view.bridge, "abortSharedTransition", new Class<?>[]{String.class}, "origin preparation timed out");
+                if(expired){
+                    set(view.bridge,"deploymentEntryOwner",local.id());
+                    local.session.reset();
+                    assertEquals(false,call(view.bridge,"maintainCancelledDelegatedScene",new Class<?>[]{CombatEngineAPI.class},foreign));
+                    assertEquals(true,call(view.bridge,"maintainCancelledDelegatedScene",new Class<?>[]{CombatEngineAPI.class},engine));
+                } else call(view.bridge, "abortSharedTransition", new Class<?>[]{String.class}, "origin preparation timed out");
                 if (committed) {
                     assertEquals(CoopBattleTransition.Phase.ACTIVE, model.phase());
                     assertNull(get(view.bridge, "cancelledDelegatedScene")); assertEquals(0, ended.get());
@@ -138,9 +147,9 @@ class CoopUncommittedSceneCancel293Test {
             set(view.bridge, "deploymentEntryNativeBattle", original);
             set(view.bridge, "deploymentEntrySession", model.sessionId());
             set(view.bridge, "deploymentEntryBattle", id);
-            var signature = new Class<?>[]{CoopDelegatedBattleCoordinator.Binding.class, boolean.class};
-            assertEquals(false, call(view.bridge, "leaveDelegatedScene", signature, binding, false));
-            assertEquals(true, call(view.bridge, "leaveDelegatedScene", signature, binding, true));
+            var signature = new Class<?>[]{CoopDelegatedBattleCoordinator.Binding.class, CoopDelegatedExit.class};
+            assertEquals(false, call(view.bridge, "leaveDelegatedScene", signature, binding, CoopDelegatedExit.WITHDRAWAL));
+            assertEquals(true, call(view.bridge, "leaveDelegatedScene", signature, binding, CoopDelegatedExit.AUTHORITY_EXPIRED));
             assertEquals(1, calls.get());
             room.now.addAndGet(1001);
             call(view.bridge, "maintainCancelledDelegatedScene", new Class<?>[]{CombatEngineAPI.class}, engine);

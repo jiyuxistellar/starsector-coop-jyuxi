@@ -28,7 +28,7 @@ import static org.junit.jupiter.api.Assertions.*;
  * Only guard debug settings and the campaign-service boundary are supplied by the harness.
  */
 class CoopBountyEnrollmentScriptLoader116Test {
-    private static final String GUARD = "com.fs.starfarer.loading.scripts.B";
+    private static final String GUARD = coop.Rc8Fixture.name("com.fs.starfarer.loading.scripts.B","com.fs.starfarer.loading.scripts.new");
     private static final String SETTINGS = "com.fs.starfarer.settings.StarfarerSettings";
     private static final String WATCHER = "coop.campaign.CoopBarAcceptanceWatcher";
 

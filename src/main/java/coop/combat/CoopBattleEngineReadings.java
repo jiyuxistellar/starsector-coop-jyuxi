@@ -103,12 +103,12 @@ final class CoopBattleEngineReadings {
 
     /** The guest's local mirror of a host fleet, matched on the {@code $coopNpcFleetId} tag. */
     static CampaignFleetAPI findNpcMirror(SectorAPI sector, String coopFleetId) {
-        var station=CoopStationFleetIdentity.resolve(sector,coopFleetId);if(station!=null)return station;
-        if (coopFleetId == null || coopFleetId.isEmpty()) {
-            return null;
-        }
+        if (sector == null || coopFleetId == null || coopFleetId.isEmpty()) return null;
+        var station=CoopStationFleetIdentity.resolve(sector,coopFleetId);
+        if(station!=null)return station;
         try {
-            for (LocationAPI location : sector.getAllLocations()) {
+            var locations=sector.getAllLocations();
+            if (locations!=null) for (LocationAPI location : locations) {
                 if (location == null) {
                     continue;
                 }
@@ -123,7 +123,9 @@ final class CoopBattleEngineReadings {
     }
 
     private static CampaignFleetAPI mirrorInLocation(LocationAPI location, String id) {
-        for (CampaignFleetAPI fleet : location.getFleets()) {
+        var fleets=location.getFleets();
+        if(fleets==null)return null;
+        for (CampaignFleetAPI fleet : fleets) {
             if (fleet != null && id.equals(mirrorCoopFleetId(fleet))) return fleet;
         }
         return null;

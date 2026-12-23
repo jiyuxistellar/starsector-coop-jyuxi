@@ -3,8 +3,11 @@ package coop.compat;
 import com.fs.starfarer.api.Global;
 import com.fs.starfarer.api.campaign.*;
 import com.fs.starfarer.api.campaign.econ.CommoditySpecAPI;
+import com.fs.starfarer.api.characters.PersonAPI;
 import com.fs.starfarer.api.impl.campaign.ids.Commodities;
 import com.fs.starfarer.api.ui.TooltipMakerAPI;
+import coop.campaign.CoopPersonalReputation;
+import coop.campaign.CoopStoryChainGate;
 import coop.career.CareerTradeReceipts;
 import coop.seed.CoopSeedSync;
 import coop.util.CoopLog;
@@ -30,31 +33,42 @@ public final class CoopAICoreTurnInDialog {
             public void showCargoPickerDialog(String title, String ok, String cancel, boolean exit, float width,
                                               CargoAPI initial, CargoPickerListener callback) {
                 super.showCargoPickerDialog(title, ok, cancel, exit, width, initial,
-                        receiptObserver(sector, player, faction, wallet, callback));
+                        receiptObserver(sector, player, dialog, entity, person, faction, wallet, callback));
             }
         };
     }
 
-    private static CargoPickerListener receiptObserver(SectorAPI sector, String player, FactionAPI payor,
-            CargoAPI wallet, CargoPickerListener nativePicker) {
+    private static CargoPickerListener receiptObserver(SectorAPI sector, String player, InteractionDialogAPI dialog,
+            SectorEntityToken target, PersonAPI officer, FactionAPI payor, CargoAPI wallet, CargoPickerListener nativePicker) {
         return new CargoPickerListener() {
             private final String receipt = UUID.randomUUID().toString();
             private boolean completed;
 
             @Override public void pickedCargo(CargoAPI selected) {
                 if (completed) return;
-                if (Global.getSector() != sector || !player.equals(CoopSeedSync.currentLocalPlayerId())
-                        || sector.getPlayerFleet() == null || sector.getPlayerFleet().getCargo() != wallet) return;
                 completed = true;
+                var ui = sector.getCampaignUI();
+                if (Global.getSector() != sector || !player.equals(CoopSeedSync.currentLocalPlayerId())
+                        || sector.getPlayerFleet() == null || sector.getPlayerFleet().getCargo() != wallet
+                        || ui == null || !CoopFleetInteractionDialogWrapper.matchesNativeCallback(ui.getCurrentInteractionDialog(), dialog)
+                        || dialog.getInteractionTarget() != target || target.getActivePerson() != officer || officer.getFaction() != payor
+                        || !validSelection(selected)) return;
                 var amounts = CareerTradeReceipts.selectedCores(selected);
                 var before = new TreeMap<String, Float>();
                 amounts.forEach((id, quantity) -> before.put(id, wallet.getCommodityQuantity(id)));
                 float balance = wallet.getCredits().get();
-                if (amounts.entrySet().stream().anyMatch(item -> before.get(item.getKey()) < item.getValue())) return;
+                if (amounts.entrySet().stream().anyMatch(item -> {
+                    float stock = before.get(item.getKey());
+                    return !Float.isFinite(stock) || stock < item.getValue() || stock - item.getValue() == stock;
+                })) return;
                 // Exact native rate. The observed credit and commodity delta is still the receipt.
-                float expectedCredits = expectedCredits(selected, payor);
+                float expectedCredits = Math.max(0f, expectedCredits(selected, payor));
+                if (!Float.isFinite(expectedCredits) || !Float.isFinite(balance + expectedCredits)) return;
                 try {
-                    nativePicker.pickedCargo(selected);
+                    var memory = sector.getMemoryWithoutUpdate();
+                    if (memory != null && memory.getBoolean(CoopStoryChainGate.GUEST_MEMORY_FLAG)) {
+                        CoopPersonalReputation.captureNativeCoreTurnIn(sector, player, officer, () -> nativePicker.pickedCargo(selected));
+                    } else nativePicker.pickedCargo(selected);
                 } finally {
                     try {
                         boolean debited = amounts.entrySet().stream().allMatch(item -> Float.compare(
@@ -82,6 +96,14 @@ public final class CoopAICoreTurnInDialog {
                 nativePicker.recreateTextPanel(panel, selected, picked, from, combined);
             }
         };
+    }
+
+    private static boolean validSelection(CargoAPI selected) {
+        return selected != null && !selected.isEmpty() && selected.getStacksCopy().stream().allMatch(stack -> {
+            var spec = stack.getResourceIfResource();
+            return stack.isCommodityStack() && spec != null && Commodities.AI_CORES.equals(spec.getDemandClass())
+                    && spec.getId().equals(stack.getData()) && Float.isFinite(stack.getSize()) && stack.getSize() > 0f;
+        });
     }
 
     private static float expectedCredits(CargoAPI selected, FactionAPI payor) {

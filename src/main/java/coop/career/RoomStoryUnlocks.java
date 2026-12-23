@@ -1,6 +1,7 @@
 package coop.career;
 
 import com.fs.starfarer.api.Global;
+import com.fs.starfarer.api.campaign.PersistentUIDataAPI.AbilitySlotAPI;
 import com.fs.starfarer.api.campaign.SectorAPI;
 import com.fs.starfarer.api.impl.campaign.ids.Abilities;
 import com.fs.starfarer.api.impl.campaign.ids.People;
@@ -24,8 +25,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
-/** Earned campaign knowledge is stored with the host's sector. Every recipient repairs its own character sheet. */
-final class RoomStoryUnlocks {
+/** The host records earned campaign knowledge, and each recipient saves and restores its awards locally. */
+public final class RoomStoryUnlocks {
     private static final String TABLE = "roomStoryUnlocks";
     private enum Kind { ACADEMY_ABILITY, STRANDED_ABILITY, EXPLORATION_ABILITY, SPECIMEN_HULLMOD }
 
@@ -79,6 +80,11 @@ final class RoomStoryUnlocks {
         if (!campaign(save).isBlank() && ability != null && BY_ID.containsKey(ability)) facts(save).putIfAbsent(ability, "earned");
     }
 
+    public static boolean permitsSlipsurge(SectorAPI sector) {
+        return sector != null && sector.getPersistentData() != null
+                && earned(sector.getPersistentData()).contains(Abilities.GENERATE_SLIPSURGE);
+    }
+
     static List<String> earned(Map<String, Object> save) {
         if (campaign(save).isBlank()) return List.of();
         var facts = facts(save);
@@ -90,7 +96,13 @@ final class RoomStoryUnlocks {
         var save = sector.getPersistentData();
         if (campaign(save).isBlank()) return;
         for (String id : localFindings(sector, owner)) record(save, id);
+        restoreEarned(sector);
+    }
+
+    static void restoreEarned(SectorAPI sector) {
         if (!canApply(sector)) return;
+        var save = sector.getPersistentData();
+        if (save == null || campaign(save).isBlank()) return;
         var known = facts(save);
         for (var unlock : UNLOCKS) {
             if ("earned".equals(known.get(unlock.id))) grant(sector, unlock);
@@ -113,8 +125,16 @@ final class RoomStoryUnlocks {
     }
 
     static void applyRemoteSnapshot(SectorAPI sector, Map<String, Object> body) {
-        String current = campaign(sector.getPersistentData());
-        if (!current.isBlank() && current.equals(body.get("campaign"))) apply(sector, body.get("knowledge"));
+        if (sector == null || sector != Global.getSector()) return;
+        var save = sector.getPersistentData();
+        if (save == null) return;
+        String current = campaign(save);
+        if (current.isBlank() || !current.equals(body.get("campaign"))) return;
+        var earned = validatedUnlocks(body.get("knowledge"), false);
+        if (earned == null) return;
+        // Keep the host's award even if the local fleet or the ability bar is still loading.
+        for (var unlock : earned) record(save, unlock.id);
+        restoreEarned(sector);
     }
 
     static void observeHost(SectorAPI sector) {
@@ -247,7 +267,7 @@ final class RoomStoryUnlocks {
     }
 
     private static boolean canApply(SectorAPI sector) {
-        return Global.getSector() == sector && sector.getPlayerFleet() != null
+        return sector != null && Global.getSector() == sector && sector.getPlayerFleet() != null
                 && sector.getCharacterData() != null && sector.getCharacterData().getAbilities() != null;
     }
 
@@ -269,28 +289,24 @@ final class RoomStoryUnlocks {
 
     private static void grantHyperspace(SectorAPI sector, Unlock unlock) {
         String id = unlock.id;
-        var memory = sector.getMemoryWithoutUpdate();
-        if (!sector.getPlayerFleet().hasAbility(id) && memory != null
-                && memory.get(HyperspaceTopographyEventIntel.KEY) instanceof HyperspaceTopographyEventIntel event) {
-            event.addAbility(id);
-            return;
-        }
-        // A teammate can earn the ability before this character has even opened the exploration Intel.
-        // Keep the stock hyperspace alternate on the original button and preserve their selected bar.
+        // Use the stock ability grant even before this character opens the exploration Intel.
+        // Put the hyperspace alternate on an available original button and preserve the selected bar.
         new AddAbility().execute(null, null, Misc.tokenize(id + " -1"), Map.of());
         String base = unlock.alternateTo;
         var slots = sector.getUIData().getAbilitySlotsAPI();
         int original = slots.getCurrBarIndex();
         try {
+            AbilitySlotAPI replacement = null;
             for (int i = 0; i < 5; i++) {
                 slots.setCurrBarIndex(i);
                 for (var slot : slots.getCurrSlotsCopy()) {
-                    if (base.equals(slot.getAbilityId())) {
-                        slot.setInHyperAbilityId(id);
-                        return;
-                    }
+                    String alternate = slot.getInHyperAbilityId();
+                    if (id.equals(alternate)) return;
+                    if (replacement == null && base.equals(slot.getAbilityId())
+                            && (alternate == null || alternate.isBlank())) replacement = slot;
                 }
             }
+            if (replacement != null) replacement.setInHyperAbilityId(id);
         } finally {
             slots.setCurrBarIndex(original);
         }

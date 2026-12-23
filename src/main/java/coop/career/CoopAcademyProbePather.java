@@ -28,6 +28,8 @@ import coop.fleet.CoopMirrorTags;
 import coop.net.CoopJson;
 import coop.seed.CoopSeedSync;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -46,6 +48,21 @@ final class CoopAcademyProbePather {
     private static final String REFERENCE = "$gaProbe_ref";
     private static final String FINISHED = "$gaProbe_finishedEncounter";
     private static final String PREFIX = "PROBE_PATHER:";
+    private static final VarHandle PROBE_TERRAIN = field(GAProbePackage.class, "object", CampaignTerrainAPI.class);
+    private static final VarHandle FLEET_REF_KEY = field(HubMissionWithTriggers.SetFleetMissionRefAction.class, "key", String.class);
+    private static final VarHandle IMPORTANCE_FLAG = field(HubMissionWithTriggers.FleetMakeImportantAction.class, "flag", String.class);
+
+    private static VarHandle field(Class<?> owner, String name, Class<?> type) {
+        try {
+            return MethodHandles.privateLookupIn(owner, MethodHandles.lookup()).findVarHandle(owner, name, type);
+        } catch (ReflectiveOperationException ex) {
+            return null;
+        }
+    }
+
+    private static CampaignTerrainAPI originalTerrain(GAProbePackage mission) {
+        return PROBE_TERRAIN == null ? null : (CampaignTerrainAPI) PROBE_TERRAIN.get(mission);
+    }
 
     private enum Response {
         POLITE("gaProbe_endPolite", "礼貌道谢并结束通讯"),
@@ -59,24 +76,29 @@ final class CoopAcademyProbePather {
         boolean requiresReceipt() { return this == AID || this == ATTACK; }
     }
 
-    private record Deal(String owner, String fleet, String token, String response, int phase, Float before) {
-        Deal next(int state) { return new Deal(owner, fleet, token, response, state, null); }
-        Deal before(float value) { return new Deal(owner, fleet, token, response, phase, value); }
+    private record Deal(String owner, String fleet, String token, String response, int phase, Float before, int reviewFrom) {
+        Deal next(int state) {
+            return state == REVIEW ? new Deal(owner, fleet, token, response, REVIEW, before, phase)
+                    : new Deal(owner, fleet, token, response, state, null, -1);
+        }
+        Deal resume(int state) { return new Deal(owner, fleet, token, response, state, before, -1); }
+        Deal before(float value) { return new Deal(owner, fleet, token, response, phase, value, reviewFrom); }
         CareerTransfers.Effect fee() { return new CareerTransfers.Effect(token, owner, KIND, response, fleet, 1); }
+        CareerTransfers.Effect refund() { return new CareerTransfers.Effect(token + ".refund", owner, KIND, response, fleet, -1); }
 
         String wire() { return json(Map.of("owner", owner, "fleet", fleet, "token", token, "response", response,
-                "phase", phase, "before", before == null ? "" : Float.toString(before))); }
+                "phase", phase, "before", before == null ? "" : Float.toString(before), "reviewFrom", reviewFrom)); }
 
         static Deal read(String raw) {
             if (raw == null) return null;
             var row = CoopJson.parseObject(raw);
             String before = (String) row.get("before");
             return new Deal((String) row.get("owner"), (String) row.get("fleet"), (String) row.get("token"),
-                    (String) row.get("response"), ((Number) row.get("phase")).intValue(), before.isEmpty() ? null : Float.parseFloat(before));
+                    (String) row.get("response"), ((Number) row.get("phase")).intValue(), before.isEmpty() ? null : Float.parseFloat(before), ((Number) row.getOrDefault("reviewFrom", -1)).intValue());
         }
     }
 
-    private static final int FEE = 0, PERSON = 1, FACTION = 2, NATIVE = 3, REVIEW = 4;
+    private static final int FEE = 0, PERSON = 1, FACTION = 2, NATIVE = 3, REVIEW = 4, REFUND = 5;
 
     private static Map<String, String> deals(SectorAPI sector) { return CareerBoard.table(sector.getPersistentData(), "academyProbePather"); }
 
@@ -90,21 +112,33 @@ final class CoopAcademyProbePather {
             if (!trigger.getStages().equals(Set.of(Stage.GO_TO_PROBE))) continue;
             var condition = trigger.getCondition();
             if (condition instanceof PatherRange) return trigger;
-            if (!(condition instanceof BaseHubMission.InHyperRangeOfEntityChecker range) || range.rangeLY != 1f
-                    || range.requirePlayerInHyperspace || !(range.entity instanceof CampaignTerrainAPI)) continue;
+            if (range(mission, condition) == null) continue;
             int index = CoopKallichorePatrol.uniqueAction(trigger, HubMissionWithTriggers.CreateFleetAction.class);
             if (index < 0) continue;
             var create = (HubMissionWithTriggers.CreateFleetAction) trigger.getActions().get(index);
+            int ref = CoopKallichorePatrol.uniqueAction(trigger, HubMissionWithTriggers.SetFleetMissionRefAction.class);
+            int importance = CoopKallichorePatrol.uniqueAction(trigger, HubMissionWithTriggers.FleetMakeImportantAction.class);
             if (create.params == null || !Factions.LUDDIC_PATH.equals(create.params.factionId)
                     || create.fSize != HubMissionWithTriggers.FleetSize.TINY
                     || CoopKallichorePatrol.uniqueAction(trigger, HubMissionWithTriggers.OrderFleetInterceptPlayerAction.class) < 0
                     || CoopKallichorePatrol.uniqueAction(trigger, HubMissionWithTriggers.SpawnFleetAtPickedLocationAction.class) < 0
-                    || CoopKallichorePatrol.uniqueAction(trigger, HubMissionWithTriggers.FleetMakeImportantAction.class) < 0
-                    || CoopKallichorePatrol.uniqueAction(trigger, HubMissionWithTriggers.SetFleetMissionRefAction.class) < 0) continue;
+                    || FLEET_REF_KEY == null || ref < 0 || !REFERENCE.equals(FLEET_REF_KEY.get(trigger.getActions().get(ref)))
+                    || IMPORTANCE_FLAG == null || importance < 0 || !IMPORTANT.equals(IMPORTANCE_FLAG.get(trigger.getActions().get(importance)))) continue;
             if (selected != null) return null;
             selected = trigger;
         }
         return selected;
+    }
+
+    private static BaseHubMission.InHyperRangeOfEntityChecker range(GAProbePackage mission, BaseHubMission.ConditionChecker condition) {
+        var terrain = originalTerrain(mission);
+        if (condition instanceof BaseHubMission.InHyperRangeOfEntityChecker stock
+                && stock.rangeLY == 1f && !stock.requirePlayerInHyperspace
+                && stock.entity instanceof CampaignTerrainAPI found && (terrain == null || terrain == found)) return stock;
+        // The native mission retains its actual terrain even when an older save no longer has
+        // the stock condition. Only its uniquely identified spawn and intercept actions may use this.
+        return terrain != null && terrain.getContainingLocation() != null && terrain.getLocationInHyperspace() != null
+                ? new BaseHubMission.InHyperRangeOfEntityChecker(terrain, 1f, false) : null;
     }
 
     static void bind(GAProbePackage mission, String initial) {
@@ -113,7 +147,9 @@ final class CoopAcademyProbePather {
             rebindSpawned(mission, initial);
             return;
         }
-        if (!(trigger.getCondition() instanceof BaseHubMission.InHyperRangeOfEntityChecker stock)) return;
+        if (trigger.getCondition() instanceof PatherRange) return;
+        var stock = range(mission, trigger.getCondition());
+        if (stock == null) return;
         int index = CoopKallichorePatrol.uniqueAction(trigger, HubMissionWithTriggers.OrderFleetInterceptPlayerAction.class);
         var actions = trigger.getActions();
         actions.set(index, new PatherIntercept(initial, actions.get(index)));
@@ -128,12 +164,15 @@ final class CoopAcademyProbePather {
                 || fleet.getMemoryWithoutUpdate().get(OWNER) != null) return;
         var actor = CoopKallichorePatrol.mirror(owner);
         var assignment = fleet.getCurrentAssignment();
-        if (actor == null || assignment == null || assignment.getAssignment() != FleetAssignment.INTERCEPT
-                || assignment.getTarget() != sector.getPlayerFleet()) return;
-        float remaining = assignment.getMaxDurationInDays() - assignment.getElapsedDays();
-        if (remaining <= 0f) return;
-        fleet.removeFirstAssignment();
-        fleet.addAssignmentAtStart(FleetAssignment.INTERCEPT, actor, remaining, assignment.getOnCompletion());
+        if (actor == null) return;
+        if (assignment != null && assignment.getAssignment() == FleetAssignment.INTERCEPT) {
+            if (assignment.getTarget() != sector.getPlayerFleet()) return;
+            float remaining = assignment.getMaxDurationInDays() - assignment.getElapsedDays();
+            if (remaining > 0f) {
+                fleet.removeFirstAssignment();
+                fleet.addAssignmentAtStart(FleetAssignment.INTERCEPT, actor, remaining, assignment.getOnCompletion());
+            }
+        }
         fleet.getMemoryWithoutUpdate().set(OWNER, owner);
         protectObservers(sector, fleet, actor);
     }
@@ -214,6 +253,17 @@ final class CoopAcademyProbePather {
             if (exact != null && exact != fleet) return null;
             exact = fleet;
         }
+        if (exact != null) return exact;
+        var terrain = originalTerrain(mission);
+        var location = terrain == null ? null : terrain.getContainingLocation();
+        if (location == null || location.getFleets() == null) return null;
+        for (var fleet : location.getFleets()) {
+            if (fleet.getFaction() == null || !Factions.LUDDIC_PATH.equals(fleet.getFaction().getId())) continue;
+            var memory = fleet.getMemoryWithoutUpdate();
+            if (memory == null || !memory.getBoolean(FLEET) || memory.get(REFERENCE) != mission) continue;
+            if (exact != null && exact != fleet) return null;
+            exact = fleet;
+        }
         return exact;
     }
 
@@ -249,11 +299,11 @@ final class CoopAcademyProbePather {
     static boolean begin(SectorAPI sector, GAProbePackage mission, String id, String owner, CampaignFleetAPI actor,
                          String choice, CareerTransfers transfers) {
         var fleet = available(sector, mission, id, owner, actor);
-        if (fleet == null || fleet.getId() == null || deals(sector).size() >= 4096) return false;
+        if (fleet == null || fleet.getId() == null) return false;
         for (var response : Response.values()) {
             if (!choice.equals(token(id, owner, fleet.getId(), response))) continue;
             var deal = new Deal(owner, fleet.getId(), "probe-pather." + UUID.randomUUID(), response.stock,
-                    response.requiresReceipt() ? FEE : NATIVE, null);
+                    response.requiresReceipt() ? FEE : NATIVE, null, -1);
             deals(sector).put(id, deal.wire());
             if (response.requiresReceipt()) transfers.queue(deal.fee());
             else advance(sector, mission, id, transfers);
@@ -266,6 +316,11 @@ final class CoopAcademyProbePather {
         var journal = deals(sector);
         var deal = Deal.read(journal.get(id));
         if (deal == null || deal.phase() == REVIEW || !id.equals(NativeCareerMissions.savedIdentity(sector, mission))) return;
+        if (CoopAcademyProbe.failed(sector, mission, id)) {
+            refundFailed(mission, id, deal, journal, transfers);
+            return;
+        }
+        if (deal.phase() == REFUND) return;
         boolean aid = Response.AID.stock.equals(deal.response());
         if (deal.phase() == FEE) {
             switch (transfers.status(deal.fee().id())) {
@@ -312,6 +367,66 @@ final class CoopAcademyProbePather {
         journal.remove(id);
     }
 
+    private static void refundFailed(GAProbePackage mission, String id, Deal deal, Map<String,String> journal,
+                                     CareerTransfers transfers) {
+        var fee = deal.fee();
+        String paid = transfers.status(fee.id());
+        var fleet = original(mission);
+        var memory = fleet == null || !deal.fleet().equals(fleet.getId()) ? null : fleet.getMemoryWithoutUpdate();
+        boolean sameFleet = memory != null && deal.owner().equals(memory.get(OWNER));
+        if (!transfers.belongsTo(fee) || "REFUSED".equals(paid) || sameFleet && memory.getBoolean(FINISHED)) {
+            journal.remove(id);
+            return;
+        }
+        if ("PENDING".equals(paid)) return;
+        boolean aid = Response.AID.stock.equals(deal.response());
+        boolean unapplied = deal.phase() == FEE || deal.phase() == REFUND
+                || aid && deal.phase() == PERSON && deal.before() == null
+                || !aid && deal.phase() == NATIVE && sameFleet
+                && !Misc.flagHasReason(memory, MemFlags.MEMORY_KEY_MAKE_HOSTILE, "generic")
+                && !Misc.flagHasReason(memory, MemFlags.MEMORY_KEY_MAKE_AGGRESSIVE, "generic");
+        if (!unapplied || !"APPLIED".equals(paid)) {
+            store(journal, id, deal.next(REVIEW));
+            return;
+        }
+        deal = store(journal, id, deal.next(REFUND));
+        var refund = deal.refund();
+        transfers.queue(refund);
+        switch (transfers.status(refund.id())) {
+            case "APPLIED" -> journal.remove(id);
+            case "PENDING" -> { }
+            default -> store(journal, id, deal.next(REVIEW));
+        }
+    }
+
+    static boolean reviewable(SectorAPI sector, String id, String player) {
+        var row = Deal.read(deals(sector).get(id));
+        return row != null && row.phase() == REVIEW && row.owner().equals(player);
+    }
+
+    static void recheck(SectorAPI sector, GAProbePackage mission, String id, CareerTransfers transfers) {
+        var journal = deals(sector);
+        var row = Deal.read(journal.get(id));
+        var fleet = original(mission);
+        if (fleet != null && row.fleet().equals(fleet.getId()) && row.owner().equals(fleet.getMemoryWithoutUpdate().get(OWNER))
+                && fleet.getMemoryWithoutUpdate().getBoolean(FINISHED)) {
+            journal.remove(id);
+            return;
+        }
+        int resume = row.reviewFrom();
+        if (resume == -1 && transfers.isQueued(row.fee().id()) && !"APPLIED".equals(transfers.status(row.fee().id()))) resume = FEE;
+        if (resume == REFUND && CoopAcademyProbe.failed(sector, mission, id)) {
+            transfers.recheck(row.refund());
+            store(journal, id, row.resume(REFUND));
+            advance(sector, mission, id, transfers);
+            return;
+        }
+        if (resume < FEE || resume > NATIVE) return;
+        if (resume == FEE) transfers.recheck(row.fee());
+        store(journal, id, row.resume(resume));
+        advance(sector, mission, id, transfers);
+    }
+
     private static void reevaluate(CampaignFleetAPI fleet) {
         if (fleet.getAI() instanceof ModularFleetAIAPI ai && ai.getTacticalModule() != null) ai.getTacticalModule().forceTargetReEval();
     }
@@ -344,6 +459,11 @@ final class CoopAcademyProbePather {
                 && target != null && !target.isBlank() && target.length() <= 160 && quantity == 1;
     }
 
+    static boolean validEffect(String id, String item, String target, int quantity) {
+        return valid(item, target, 1) && (quantity == 1 && id.matches("probe-pather\\.[a-f0-9-]{36}")
+                || quantity == -1 && id.matches("probe-pather\\.[a-f0-9-]{36}\\.refund"));
+    }
+
     private record Change(String name, float amount, boolean cargo) {}
     private static final List<Change> AID_CHANGES = List.of(new Change(Commodities.FUEL, -50f, true),
             new Change(Commodities.SUPPLIES, -20f, true), new Change("$ethosHumanitarian", 1f, false), new Change("$ethosMercy", 1f, false));
@@ -355,14 +475,26 @@ final class CoopAcademyProbePather {
         var player = sector.getCharacterData().getMemoryWithoutUpdate();
         if (player == null) return "WAIT";
         var changes = Response.AID.stock.equals(effect.item()) ? AID_CHANGES : ATTACK_CHANGES;
+        boolean returning = effect.quantity() < 0;
         String raw = receipts.get(effect.id());
         var record = raw == null ? new HashMap<String, Object>() : new HashMap<>(CoopJson.parseObject(raw));
         if (raw == null) {
-            if (!localContact(actor, effect.payload())) return finish(receipts, effect, hash, "REFUSED");
+            if (returning) {
+                String original = effect.id().substring(0, effect.id().length() - ".refund".length());
+                String charged = receipts.get(original);
+                var debit = new CareerTransfers.Effect(original, effect.player(), KIND, effect.item(), effect.payload(), 1);
+                if (charged == null) return "REVIEW";
+                var proof = CoopJson.parseObject(charged);
+                if (!"APPLIED".equals(proof.get("state")) || !CareerBoard.hash(json(debit.wire())).equals(proof.get("hash")))
+                    return "REVIEW";
+            } else if (!localContact(actor, effect.payload())) {
+                return finish(receipts, effect, hash, "REFUSED");
+            }
             for (var change : changes) {
                 float before = read(actor, player, change);
-                if (!Float.isFinite(before) || before + change.amount() < 0f || before + change.amount() - before != change.amount())
-                    return finish(receipts, effect, hash, "REFUSED");
+                float amount = change.amount() * effect.quantity();
+                if (!Float.isFinite(before) || before + amount < 0f || before + amount - before != amount)
+                    return returning ? "REVIEW" : finish(receipts, effect, hash, "REFUSED");
                 record.put(change.name(), Float.toString(before));
             }
             record.put("hash", hash);
@@ -375,12 +507,14 @@ final class CoopAcademyProbePather {
         for (int i = ((Number) record.get("next")).intValue(); i < changes.size(); i++) {
             var change = changes.get(i);
             float before = Float.parseFloat((String) record.get(change.name()));
-            float after = before + change.amount();
+            float amount = change.amount() * effect.quantity();
+            float after = before + amount;
             if (Float.compare(read(actor, player, change), before) == 0) {
-                if (change.cargo()) actor.getCargo().removeCommodity(change.name(), -change.amount());
+                if (change.cargo() && returning) actor.getCargo().addCommodity(change.name(), amount);
+                else if (change.cargo()) actor.getCargo().removeCommodity(change.name(), -amount);
                 else player.set(change.name(), after);
             }
-            if (Float.compare(read(actor, player, change), after) != 0) return finish(receipts, effect, hash, "REVIEW");
+            if (Float.compare(read(actor, player, change), after) != 0) return "REVIEW";
             record.put("next", i + 1);
             receipts.put(effect.id(), json(record));
         }

@@ -87,16 +87,14 @@ final class CoopLobbyAdmission {
             return;
         }
 
-        // Phase 20.2 + the Phase 21 live smoke. A hello arriving mid-grace used to be answered
-        // "session in reconnect grace" on the theory that a returning guest should retry rather than
-        // be adopted. It cannot retry its way in: a relaunched guest holds neither the session id nor
-        // the player id a SESSION_RESUME_REQUEST is matched on (the id is minted per session at lobby
-        // accept, and its save predates the held one), so LOBBY_HELLO is the only thing it can say.
-        // With the dialog's "wait longer" option in the host player's hands, that was a loop with no
-        // exit: the partner knocked every 20 s and was refused every 20 s while the host extended the
-        // wait. So an authenticated hello ends the wait instead, and this frame goes on to serve it.
-        if (port.hostWaiting()) {
-            port.endHostWaitForReturningPartner();
+        // A shared lobby password does not establish the identity of a live campaign member.
+        // Before play starts the lobby can still be rebuilt after a process restart.
+        if (port.hostWaiting() && session().lobbyReleased()) {
+            var reject = CoopMessages.lobbyReject(network().nextSeq(), clockMillis.getAsLong(),
+                    CoopReconnectCoordinator.LOBBY_REJECT_IN_GRACE);
+            port.replyToInboundConnection(message, reject);
+            port.outbound(reject);
+            return;
         }
 
         CoopMessages.Payload payload = CoopMessages.payload(message);
@@ -115,8 +113,18 @@ final class CoopLobbyAdmission {
             return;
         }
 
+        if(port.hostWaiting() && (network().peerCapacity()>1 || session().peerRegistry().size()>1)) {
+            // A pre-release multi-guest HELLO is not a proof of ownership of any reserved seat.
+            // Leave the room and countdown intact. Only the authenticated resume can claim it.
+            var retry=CoopMessages.lobbyReject(network().nextSeq(),clockMillis.getAsLong(),
+                    CoopReconnectCoordinator.LOBBY_REJECT_IN_GRACE);
+            port.replyToInboundConnection(message,retry);
+            port.outbound(retry);
+            return;
+        }
+        if (port.hostWaiting()) port.endHostWaitForReturningPartner();
         int peerCapacity = network().peerCapacity();
-        if (!session().canAcceptGuest(guest.playerId(), peerCapacity)) {
+        if (!session().canAcceptLobbyHello(guest.playerId(), peerCapacity)) {
             String reason = session().rejectReasonForGuest(guest, peerCapacity);
             CoopMessages.Message reject = CoopMessages.lobbyReject(
                     network().nextSeq(),
@@ -363,14 +371,7 @@ final class CoopLobbyAdmission {
      * host's answer can change without either side relaunching. Those keep the retry loop but back it
      * off to 5 s; a plain TCP drop with no reject still retries at 500 ms.
      *
-     * <p>{@code LOBBY_REJECT_IN_GRACE} is no longer sent by a host on this build — an authenticated
-     * hello ends the wait instead of being turned away — but it stays retryable here on purpose. It
-     * arrives before the handshake that would have caught a version skew, so a host on an older build
-     * is exactly the peer that still sends it, and the correct answer to it has always been "ask
-     * again in 5 s": that host's window does expire on its own. The related v1 limitation lives on
-     * the host side and cannot be fixed from here: a relaunched process mints a new player id, so the
-     * host cannot tell the returning partner from a different guest who knows the password, and on a
-     * passwordless host it cannot tell it from anyone at all.
+     * <p>A fresh process without a lease must wait for the campaign reservation to expire.
      */
     void handleLobbyReject(CoopMessages.Message message) {
         // Parse once: the second parse used to run after guestRejectLobby had already changed state,

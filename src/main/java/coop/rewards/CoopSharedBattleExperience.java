@@ -4,6 +4,7 @@ import com.fs.starfarer.api.Global;
 import com.fs.starfarer.api.GameState;
 import coop.net.CoopConnectionRole;
 import coop.net.CoopMessageTransport;
+import coop.net.CoopNetStartupConfig;
 import coop.session.CoopSessionState;
 import coop.util.CoopLog;
 import coop.rewards.CoopRewardJson.*;
@@ -31,14 +32,21 @@ final class CoopSharedBattleExperience {
     private ObjectValue receipt(String id){var raw=store(RECEIPTS).get(key(id));return raw==null?new ObjectValue().put("credited","0").put("state","APPLIED"):new ObjectValue(raw);}
     private void receipt(String id,ObjectValue p){store(RECEIPTS).put(key(id),p.toString());}
     private static long amount(ObjectValue p,String field){long value=Long.parseLong(p.getString(field));if(value<0||value>MAX)throw new IllegalArgumentException("battle XP bounds");return value;}
-    private static Set<String> players(ObjectValue p){var rows=p.getJSONArray("players");if(rows.length()<1||rows.length()>4)throw new IllegalArgumentException("XP participant cap");return CoopRewardCampaignLedger.strings(rows);}
-    private void scope(Set<String> players){if(players.isEmpty()||players.size()>4)throw new IllegalArgumentException("battle XP participants");for(String player:players)if(!player.equals(session.localPlayerId())&&session.peerRegistry().find(player).isEmpty())throw new IllegalArgumentException("unknown battle XP participant");}
+    private static Set<String> players(ObjectValue p){var rows=p.getJSONArray("players");if(rows.length()<1||rows.length()>CoopNetStartupConfig.MAX_BATTLE_PARTICIPANTS)throw new IllegalArgumentException("XP participant cap");var ids=CoopRewardCampaignLedger.strings(rows);
+        if(ids.size()!=rows.length()||ids.stream().anyMatch(String::isBlank))throw new IllegalArgumentException("XP participant identity");
+        return ids;}
+    private void scope(Set<String> players){if(players.isEmpty()||players.size()>CoopNetStartupConfig.MAX_BATTLE_PARTICIPANTS)throw new IllegalArgumentException("battle XP participants");for(String player:players)if(!player.equals(session.localPlayerId())&&session.peerRegistry().find(player).isEmpty())throw new IllegalArgumentException("unknown battle XP participant");}
     private void capacity(Map<String,String> map,String id){if(map.size()>=2048&&!map.containsKey(id))throw new IllegalStateException("battle XP journal full; retain save");}
 
     /** Called only around a native encounter callback. delta excludes unrelated campaign time. */
     void nativeGain(String encounter,String permit,Set<String> participants,long delta){
+        nativeGain(encounter,permit,participants,delta,null);
+    }
+    void nativeGain(String encounter,String permit,Set<String> participants,long delta,CoopEncounterRecovery.Round round){
+        boolean sealed=host() && round!=null && round.outcomes!=null && round.permit.isEmpty()
+                && round.eligible().equals(participants) && permit.isEmpty();
         if(Global.getSector()==null||delta<=0||delta>MAX||!participants.contains(session.localPlayerId()))return;
-        if(host())scope(participants);else {
+        if(host()){if(!sealed)scope(participants);}else {
             var authorized=permits.permit(permit);
             if(authorized==null||!players(authorized).equals(participants))throw new IllegalArgumentException("unscoped native XP participant");
         }
@@ -48,11 +56,11 @@ final class CoopSharedBattleExperience {
         capacity(store(RECEIPTS),key(id));
         credit.put("credited",Long.toString(cumulative));receipt(id,credit); // Native XP already exists: never add it twice.
         var report=new ObjectValue().put("action","XP_REPORT").put("id",id).put("authority",authority()).put("permit",permit).put("players",new ArrayValue(participants)).put("amount",Long.toString(cumulative));
-        if(host())accept(report,session.localPlayerId());else{capacity(store(REPORTS),key(id));store(REPORTS).put(key(id),report.toString());send.accept("",report);}
+        if(host())accept(report,session.localPlayerId(),sealed);else{capacity(store(REPORTS),key(id));store(REPORTS).put(key(id),report.toString());send.accept("",report);}
         CoopLog.info(getClass(),"Coop battle XP native id="+id+" owner="+session.localPlayerId()+" nativeDelta="+delta+" encounterCredit="+cumulative);
         nextRetry=0;
     }
-    private void accept(ObjectValue report,String sender){
+    private void accept(ObjectValue report,String sender,boolean sealed){
         if(!host()||!session.localPlayerId().equals(report.getString("authority")))throw new IllegalArgumentException("foreign battle XP authority");
         String id=report.getString("id"),permit=report.getString("permit");long earned=amount(report,"amount");var participants=players(report);
         if(id.isBlank()||id.length()>128||earned==0)throw new IllegalArgumentException("battle XP identity");
@@ -63,7 +71,9 @@ final class CoopSharedBattleExperience {
             if(p==null||!players(p).equals(participants)||!participants.contains(sender))throw new IllegalArgumentException("unauthorized battle XP report");
             if(old==null)permits.validateProducer(permit,sender,participants);
             permits.requireReady(permit);
-        }else scope(participants);
+            participants=permits.payable(permit);
+            if(participants.isEmpty())return;
+        }else if(!sealed)scope(participants);
         if(old==null){capacity(store(JOURNAL),key(id));old=new ObjectValue().put("id",id).put("authority",authority()).put("permit",permit).put("players",new ArrayValue(participants)).put("amount","0").put("acks",new ObjectValue());}
         if(!players(old).equals(participants)||!old.getString("permit").equals(permit))throw new IllegalArgumentException("changed XP participants/permit");
         if(earned>amount(old,"amount"))old.put("amount",Long.toString(earned));
@@ -78,7 +88,7 @@ final class CoopSharedBattleExperience {
     }
     private void ack(ObjectValue p,String player){p.getJSONObject("acks").put(player,p.getString("amount"));save(p);}
     private boolean apply(ObjectValue p){
-        if(combat()||!players(p).contains(session.localPlayerId()))return false;
+        if(!permits.currentAward(p)||combat()||!players(p).contains(session.localPlayerId()))return false;
         var sector=Global.getSector();var stats=sector==null?null:sector.getPlayerStats();if(stats==null)return false;
         String id=p.getString("id");var r=receipt(id);long credited=amount(r,"credited"),target=amount(p,"amount");
         if(!r.getString("state").equals("APPLIED"))return false;
@@ -111,6 +121,7 @@ final class CoopSharedBattleExperience {
         }
         if(host())for(String raw:new ArrayList<>(store(JOURNAL).values())){
             var p=new ObjectValue(raw);if(!authority().equals(p.getString("authority")))continue;
+            if(!permits.currentAward(p))continue;
             var a=p.getJSONObject("acks");for(String player:players(p))if(!player.equals(session.localPlayerId())&&(!a.has(player)||amount(a,player)<amount(p,"amount")))send.accept(player,state(p));
         }else for(String raw:store(REPORTS).values()){var p=new ObjectValue(raw);if(authority().equals(p.getString("authority")))send.accept("",p);}
     }
@@ -123,7 +134,7 @@ final class CoopSharedBattleExperience {
         if(!action.startsWith("XP_"))return false;
         if(Global.getSector()==null)return true;
         if(host()){
-            if(action.equals("XP_REPORT")){accept(body,sender);return true;}
+            if(action.equals("XP_REPORT")){accept(body,sender,false);return true;}
             if(action.equals("XP_ACK")){
                 var p=row(body.getString("id"));if(p==null||!players(p).contains(sender))return true;
                 long acknowledged=amount(body,"amount");if(acknowledged>amount(p,"amount"))throw new IllegalArgumentException("future XP ack");
@@ -133,7 +144,8 @@ final class CoopSharedBattleExperience {
             }
         }else if(action.equals("XP_STATE")&&authority().equals(sender)&&sender.equals(body.getString("authority"))){
             String id=body.getString("id");var participants=players(body);long earned=amount(body,"amount");
-            if(id.isBlank()||id.length()>128||participants.size()>4||!participants.contains(session.localPlayerId()))throw new IllegalArgumentException("XP grant scope");
+            if(id.isBlank()||id.length()>128||participants.size()>CoopNetStartupConfig.MAX_BATTLE_PARTICIPANTS||!participants.contains(session.localPlayerId()))throw new IllegalArgumentException("XP grant scope");
+            if(!permits.currentAward(body))return true;
             var previous=row(id);if(previous!=null&&(!players(previous).equals(participants)||!previous.getString("permit").equals(body.getString("permit"))))throw new IllegalArgumentException("changed XP grant scope");
             if(previous==null||earned>=amount(previous,"amount")){capacity(store(JOURNAL),key(id));save(body);}
             var report=store(REPORTS).get(key(id));if(report!=null&&earned>=amount(new ObjectValue(report),"amount"))store(REPORTS).remove(key(id));

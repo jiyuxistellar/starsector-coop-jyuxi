@@ -149,6 +149,32 @@ class CoopRepairRoundMembership295Test {
         for(int i=0;i<rows.length();i++)owners.add(rows.getJSONObject(i).getString("fixedOwner"));return owners;
     }
 
+    @org.junit.jupiter.api.Test void f29CancelledChildOffersOriginalRepairsOnlyOnce(){
+        try(var s=new Scene(2)){
+            var roster=s.roster(1);String parent=s.round(1220);
+            s.bind(parent,roster,false);s.finish();
+            var cancel=s.room.host.rewards.repairsOnAbort(s.battle,parent);
+            assertTrue(s.pools().isEmpty());cancel.run();cancel.run();
+            assertEquals(1,s.pools().size());
+            assertEquals("round:"+parent,s.pools().get(0).getString("repairEncounter"));
+        }
+    }
+
+    @org.junit.jupiter.api.Test void f35RepairMustFollowTheExactLossEvenWithoutLocalPermit(){
+        try(var scene=new Scene(2)){
+            var seats=scene.roster(1);String battle=scene.round(1022);
+            scene.bind(battle,seats,false);scene.capture(seats);
+            var pool=scene.pools().get(0);var guest=scene.room.a;
+            var saved=new HashSet<String>();guest.rewards.setLossReady(saved::contains);
+            saved.add("shared:"+scene.round(1023)+":"+guest.id());
+            scene.selectOwners(pool);
+            assertEquals(0,scene.original.get(guest).repairs);
+            saved.add("shared:"+battle+":"+guest.id());
+            scene.use(guest);guest.rewards.tick();guest.rewards.tick();
+            assertEquals(1,scene.original.get(guest).repairs);
+        }
+    }
+
     @TestFactory Collection<DynamicTest> aNewAcceptedRoundOnTheSameNativeBattleOffersNewDamageAgain(){
         var tests=new ArrayList<DynamicTest>();
         for(int count:List.of(2,3,4))for(int mask=0;mask<(1<<(count-1));mask++){

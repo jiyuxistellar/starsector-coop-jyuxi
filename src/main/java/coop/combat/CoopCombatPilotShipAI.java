@@ -18,11 +18,23 @@ import com.fs.starfarer.api.combat.ShipwideAIFlags;
 final class CoopCombatPilotShipAI implements ShipAIPlugin {
     private final ShipAPI ship;
     private final ShipAIPlugin previousAI;
+    // RC8 returns an engine wrapper from getShipAI(), not necessarily the
+    // plugin passed to setShipAI(). Bind its identity at our own installation.
+    private ShipAIPlugin installed;
+    void install() {
+        ship.setShipAI(this);
+        ShipAIPlugin visible = ship.getShipAI();
+        installed = visible == previousAI ? null : visible;
+    }
+    boolean attached(ShipAPI candidate, ShipAIPlugin visible) {
+        return candidate == ship && visible != null && (visible == this || visible == installed);
+    }
     private final ShipAIConfig fallbackConfig = new ShipAIConfig();
     private final ShipwideAIFlags fallbackFlags = new ShipwideAIFlags();
     private CoopCombatInputCommand input;
     private boolean fleetCommandAIEnabled;
     private boolean fleetCommandTargetSet;
+    private CoopTacticalOrder tacticalOrder;
     private final java.util.ArrayDeque<CoopCombatInputCommand> discreteActions=new java.util.ArrayDeque<>();
     private String actionLease="";
     private long processedActions;
@@ -45,6 +57,7 @@ final class CoopCombatPilotShipAI implements ShipAIPlugin {
         if (input != null) {
             fleetCommandAIEnabled = false;
             clearFleetCommandTarget(); // resumed piloting revokes the previous tactical target too
+            setTacticalOrder(null);
         }
     }
 
@@ -59,16 +72,26 @@ final class CoopCombatPilotShipAI implements ShipAIPlugin {
         setTargetOverride(null);
     }
 
+    boolean nativePilotEngaged(){ return input!=null && input.autopilot() && previousAI!=null; }
     boolean canAcceptFleetCommand() { return input == null && previousAI != null; }
 
     void enableFleetCommandAI() {
         if (canAcceptFleetCommand()) fleetCommandAIEnabled = true;
     }
 
+    void setTacticalOrder(CoopTacticalOrder order) {
+        if (order != null && !canAcceptFleetCommand()) throw new IllegalStateException("ship is being piloted");
+        if (tacticalOrder != null && tacticalOrder.action() == CoopFleetCommand.Action.ASSAULT_OWNED)
+            getAIFlags().unsetFlag(ShipwideAIFlags.AIFlags.DO_NOT_BACK_OFF);
+        tacticalOrder = order;
+        if (order != null) enableFleetCommandAI();
+    }
+
     void restore() {
         input = null;discreteActions.clear();
         fleetCommandAIEnabled = false;
         clearFleetCommandTarget();
+        setTacticalOrder(null);
         try {
             if (ship != null) {
                 if (previousAI != null) ship.setShipAI(previousAI);
@@ -87,7 +110,13 @@ final class CoopCombatPilotShipAI implements ShipAIPlugin {
             if (ship == null || !ship.isAlive() || ship.isHulk()) return;
             var all=ship.getAllWeapons();if(all!=null)for(var weapon:all)if(weapon!=null)weapon.setForceFireOneFrame(false);
             if (current == null) {
-                if (fleetCommandAIEnabled && previousAI != null) advanceNativeAI(amount);
+                if (fleetCommandAIEnabled && previousAI != null) {
+                    if (tacticalOrder != null && !tacticalOrder.validFor(ship)) setTacticalOrder(null);
+                    if (tacticalOrder != null && tacticalOrder.action() == CoopFleetCommand.Action.ASSAULT_OWNED)
+                        getAIFlags().setFlag(ShipwideAIFlags.AIFlags.DO_NOT_BACK_OFF, .35f);
+                    advanceNativeAI(amount);
+                    if (tacticalOrder != null) tacticalOrder.steer(ship);
+                }
                 return;
             }
             if(current.autopilot()){discreteActions.clear();if(previousAI!=null)advanceNativeAI(amount);return;}
@@ -142,7 +171,7 @@ final class CoopCombatPilotShipAI implements ShipAIPlugin {
         if(previousAI==null)return;
         ship.setShipAI(previousAI);
         try { previousAI.advance(amount); }
-        finally { ship.setShipAI(this); }
+        finally { install(); }
     }
 
     private static boolean samePilot(CoopCombatInputCommand a,CoopCombatInputCommand b){return a.sessionId().equals(b.sessionId())&&a.battleId().equals(b.battleId())&&a.playerId().equals(b.playerId())&&a.peerSessionId().equals(b.peerSessionId())&&a.controlledEntityId().equals(b.controlledEntityId());}

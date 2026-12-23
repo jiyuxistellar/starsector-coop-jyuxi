@@ -14,8 +14,7 @@ import java.util.Objects;
  * cannot be put back together, because a fresh same-seed re-roll fails the Phase 6b fingerprint check
  * once host campaign state has drifted. So every host save embeds the guest's fleet, cargo, credits
  * and officers under {@link CoopGuestSnapshotStore#PERSISTENT_KEY}. It is
- * <b>deliberately write-only in v1</b> — disaster-recovery raw material, not live state. Nothing
- * reads it back, and that is a decision (2026-06-10), not an oversight.
+ * used by the authenticated recovery menu. Archives lacking the optional refit image remain viewable.
  *
  * <p><b>Why it is a hand-written POJO.</b> It is serialized by Starsector's bundled XStream 1.4.10,
  * through the sector's persistent-data map, so: no records (1.4.10 predates them), a public no-arg
@@ -48,6 +47,18 @@ public class CoopGuestSnapshot {
     private String locationId = "";
     private String factionId = "";
     private double credits;
+    // Optional extension. Earlier readers stop after the last declared officer.
+    private String fleetImage = "";
+    private String walletImage = "";
+    private String artifactProof = "";
+    public static final int MAX_ARTIFACT_PROOF_CHARS=8192;
+    public String getFleetImage() { return fleetImage == null ? "" : fleetImage; }
+    public void setFleetImage(String value) { fleetImage = value == null ? "" : value; }
+    public String getWalletImage() { return walletImage==null?"":walletImage; }
+    public void setWalletImage(String value) { walletImage=value==null?"":value; }
+    public String getArtifactProof() {return artifactProof==null?"":artifactProof;}
+    public void setArtifactProof(String value) {artifactProof=value==null?"":value;}
+
     private List<CargoStack> cargo = new ArrayList<>();
     private List<Ship> ships = new ArrayList<>();
     private List<Officer> officers = new ArrayList<>();
@@ -427,6 +438,9 @@ public class CoopGuestSnapshot {
                     .append('|').append(officer.getLevel())
                     .append('|').append(CoopDelimited.field(officer.getSkills()));
         }
+        if (!getFleetImage().isEmpty()) out.append('\n').append("F2|").append(getFleetImage());
+        if (!getWalletImage().isEmpty()) out.append('\n').append("W1|").append(getWalletImage());
+        if (!getArtifactProof().isEmpty()) out.append('\n').append("P1|").append(getArtifactProof());
         return out.toString();
     }
 
@@ -454,7 +468,11 @@ public class CoopGuestSnapshot {
         int cargoCount = Integer.parseInt(header.get(10).trim());
         int shipCount = Integer.parseInt(header.get(11).trim());
         int officerCount = Integer.parseInt(header.get(12).trim());
-        int declared = cargoCount + shipCount + officerCount;
+        long declared = (long) cargoCount + shipCount + officerCount;
+        if (cargoCount > CoopGuestSnapshotRecoveryExecutor.MAX_CARGO_STACKS
+                || shipCount > CoopGuestSnapshotRecoveryExecutor.MAX_SHIPS
+                || officerCount > CoopGuestSnapshotRecoveryExecutor.MAX_OFFICERS)
+            throw new IllegalArgumentException("Recovery record limit exceeded");
         if (cargoCount < 0 || shipCount < 0 || officerCount < 0 || lines.length - 1 < declared) {
             throw new IllegalArgumentException("Guest snapshot declares " + declared
                     + " record(s) but only " + (lines.length - 1) + " line(s) are present");
@@ -478,6 +496,22 @@ public class CoopGuestSnapshot {
             snapshot.officers.add(new Officer(fields.get(0), fields.get(1),
                     Integer.parseInt(fields.get(2).trim()), fields.get(3)));
         }
+        if (line < lines.length && lines[line].startsWith("F2|")) {
+            if (lines[line].length() > CoopGuestFleetImage.MAX_WIRE + 3)
+                throw new IllegalArgumentException("Invalid fleet image");
+            snapshot.setFleetImage(lines[line++].substring(3));
+        }
+        if (line < lines.length && lines[line].startsWith("W1|")) {
+            if (lines[line].length()>CoopGuestFleetImage.MAX_PORTABLE_ASSET_CHARS+3) throw new IllegalArgumentException("Invalid wallet image");
+            snapshot.setWalletImage(lines[line++].substring(3));
+        }
+        if (line<lines.length && lines[line].startsWith("P1|")) {
+            if (lines[line].length()>MAX_ARTIFACT_PROOF_CHARS+3) throw new IllegalArgumentException("Invalid artifact proof");
+            snapshot.setArtifactProof(lines[line++].substring(3));
+        }
+        if (line<lines.length && (!snapshot.getFleetImage().isEmpty() || !snapshot.getWalletImage().isEmpty()
+                || !snapshot.getArtifactProof().isEmpty()))
+            throw new IllegalArgumentException("Unexpected recovery extension");
         return snapshot;
     }
 

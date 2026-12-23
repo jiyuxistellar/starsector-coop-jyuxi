@@ -4,6 +4,7 @@ import com.fs.starfarer.api.FactoryAPI;
 import com.fs.starfarer.api.Global;
 import com.fs.starfarer.api.campaign.CampaignFleetAPI;
 import com.fs.starfarer.api.campaign.CargoAPI;
+import com.fs.starfarer.api.campaign.CargoStackAPI;
 import com.fs.starfarer.api.campaign.FleetDataAPI;
 import com.fs.starfarer.api.campaign.InteractionDialogAPI;
 import com.fs.starfarer.api.campaign.SectorAPI;
@@ -22,6 +23,7 @@ import org.lwjgl.util.vector.Vector2f;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.function.BiFunction;
 
@@ -113,6 +115,7 @@ class NativePlanetkillerCacheTest {
         boolean expired;
         float cargoCount;
         int nativeAdds;
+        CargoStackAPI stock;
         final StarSystemAPI system = proxy(StarSystemAPI.class, (method, args) -> switch (method) {
             case "getId" -> "old-cache-system";
             case "getAllEntities" -> entities;
@@ -123,10 +126,18 @@ class NativePlanetkillerCacheTest {
         final MemoryAPI global = memory(flags);
         final CargoAPI cargo = proxy(CargoAPI.class, (method, args) -> switch (method) {
             case "getQuantity" -> cargoCount;
+            case "getStacksCopy" -> stock == null ? List.of() : List.of(stock);
             case "addSpecial" -> {
                 assertEquals(new SpecialItemData(Items.PLANETKILLER, null), args[0]);
                 cargoCount += (Float) args[1];
                 nativeAdds++;
+                stock = proxy(CargoStackAPI.class, (name, values) -> switch (name) {
+                    case "isSpecialStack" -> true;
+                    case "getSpecialDataIfSpecial" -> args[0];
+                    case "getSize" -> cargoCount;
+                    case "getCargo" -> cargoIdentity();
+                    default -> null;
+                });
                 yield null;
             }
             default -> null;
@@ -149,6 +160,8 @@ class NativePlanetkillerCacheTest {
         final CareerTransfers hostTransfers = new CareerTransfers(save, "host");
         final CareerEntitlements personal = new CareerEntitlements(save, hostTransfers, new NativeJanusConclusion(sector));
         final NativePlanetkillerCache adapter = new NativePlanetkillerCache(sector, personal);
+
+        private CargoAPI cargoIdentity() { return cargo; }
 
         Fixture() {
             save.put("$core_pkSystem", system);

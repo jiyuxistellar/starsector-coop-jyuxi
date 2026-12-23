@@ -8,11 +8,15 @@ import java.util.Map;
 
 import static coop.compat.CoopNexCommandLedger.json;
 
-/** Personal effects of the ungated stock initiate replies at Hesperus. */
+/** Personal attitude changes from the original Hesperus initiate conversation. */
 enum NativeHesperusReply {
     AGNOSTIC("$luddicAttitudeAgnostic", "潜入并告诉新兵，我来寻求答案"),
     FAITHFUL("$luddicAttitudeFaithful", "潜入并告诉新兵，我是朝圣者"),
-    ATHEISTIC("$luddicAttitudeAtheistic", "潜入并告诉新兵，我只是来看圣地");
+    ATHEISTIC("$luddicAttitudeAtheistic", "潜入并告诉新兵，我只是来看圣地"),
+    CYNICAL("$luddicAttitudeCynical", "潜入并揶揄新兵（须已有愤世态度）", 1),
+    PATHER("$luddicAttitudePather", "潜入并谈论科顿（须已有左径态度）", 1),
+    PATHER_APPROVE("$luddicAttitudePather", "潜入并认同科顿（须已有左径态度）", 2),
+    PATHER_REJECT("$luddicAttitudePather", "潜入并拒绝追随科顿（须已有左径态度）", 0);
 
     static final String KIND = "LPP_HESPERUS_REPLY";
     static final String BRIBE = "HESPERUS_BAR_BRIBE";
@@ -21,10 +25,22 @@ enum NativeHesperusReply {
 
     private final String flag;
     final String label;
+    private final int change;
+    private final int required;
 
     NativeHesperusReply(String flag, String label) {
+        this(flag, label, 1, 0);
+    }
+
+    NativeHesperusReply(String flag, String label, int change) {
+        this(flag, label, change, 1);
+    }
+
+    NativeHesperusReply(String flag, String label, int change, int required) {
         this.flag = flag;
         this.label = label;
+        this.change = change;
+        this.required = required;
     }
 
     String choice() {
@@ -71,11 +87,17 @@ enum NativeHesperusReply {
                 receipts.put(effect.id(), json(Map.of("hash", hash, "state", "REFUSED")));
                 return "REFUSED";
             }
+        } else if (fleet.getBattle() != null || !fleet.isAlive() || fleet.isDespawning()) {
+            return "WAIT";
         }
 
         int before = memory.getInt(flag);
-        if (before == Integer.MAX_VALUE) return "REFUSED";
-        int after = before + 1;
+        int adjustment = reply == null ? 1 : reply.change;
+        if ((reply != null && reply.required > 0 && before < reply.required) || before > Integer.MAX_VALUE - adjustment) {
+            receipts.put(effect.id(), json(Map.of("hash", hash, "state", "REFUSED")));
+            return "REFUSED";
+        }
+        int after = before + adjustment;
         receipts.put(effect.id(), json(Map.of("hash", hash, "state", "APPLYING", "after", after)));
         memory.set(flag, after);
         return memory.getInt(flag) == after ? finish(receipts, effect.id(), hash) : "REVIEW";

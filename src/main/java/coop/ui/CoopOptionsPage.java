@@ -67,6 +67,7 @@ public class CoopOptionsPage extends BaseIntelPlugin {
 
     /** Heading of the credit-transfer block. */
     static final String CREDITS_HEADING = "转账信用点";
+    private final CoopOfflineFleetRecoveryPanel offlineFleet = new CoopOfflineFleetRecoveryPanel();
 
     /**
      * Characters the amount field takes. {@code 1,000,000,000} is thirteen, which is the largest
@@ -472,6 +473,7 @@ public class CoopOptionsPage extends BaseIntelPlugin {
             }
         }
         addCreditsBlock(info, buttonWidth);
+        offlineFleet.render(info, role(), buttonWidth);
         addResetButton(info, buttonWidth);
     }
 
@@ -744,6 +746,7 @@ public class CoopOptionsPage extends BaseIntelPlugin {
     @Override
     public boolean doesButtonHaveConfirmDialog(Object buttonId) {
         try {
+            if (offlineFleet.accepts(buttonId)) return offlineFleet.confirm(buttonId);
             if (buttonId == BUTTON_RESET) {
                 return true;
             }
@@ -777,7 +780,9 @@ public class CoopOptionsPage extends BaseIntelPlugin {
     public void createConfirmationPrompt(Object buttonId, TooltipMakerAPI prompt) {
         try {
             String text;
-            if (buttonId == BUTTON_RESET) {
+            if (offlineFleet.confirm(buttonId)) {
+                text = offlineFleet.prompt();
+            } else if (buttonId == BUTTON_RESET) {
                 text = CoopOptionsView.resetPrompt(role() == CoopConnectionRole.GUEST);
             } else if (buttonId == BUTTON_SEND_CREDITS) {
                 if(creditIntent==null)creditIntent=currentCreditIntent();
@@ -803,7 +808,9 @@ public class CoopOptionsPage extends BaseIntelPlugin {
     @Override
     public void buttonPressConfirmed(Object buttonId, IntelUIAPI ui) {
         try {
-            if (buttonId == BUTTON_RESET) {
+            if (offlineFleet.accepts(buttonId)) {
+                offlineFleet.press(buttonId, role());
+            } else if (buttonId == BUTTON_RESET) {
                 resetToDefaults();
             } else if (buttonId == BUTTON_SEND_CREDITS) {
                 sendTypedCredits();

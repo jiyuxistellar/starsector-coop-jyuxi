@@ -1,13 +1,17 @@
 package coop.campaign;
 
 import com.fs.starfarer.api.Global;
+import com.fs.starfarer.api.campaign.CampaignFleetAPI;
 import com.fs.starfarer.api.campaign.SectorAPI;
 import com.fs.starfarer.api.campaign.SectorEntityToken;
 import com.fs.starfarer.api.campaign.econ.MarketAPI;
 import com.fs.starfarer.api.campaign.econ.MarketConditionAPI;
 import com.fs.starfarer.api.campaign.rules.MemoryAPI;
+import com.fs.starfarer.api.campaign.listeners.ListenerUtil;
 import com.fs.starfarer.api.impl.campaign.GateEntityPlugin;
+import com.fs.starfarer.api.impl.campaign.CampaignObjective;
 import com.fs.starfarer.api.impl.campaign.ids.MemFlags;
+import com.fs.starfarer.api.impl.campaign.ids.Tags;
 import com.fs.starfarer.api.impl.campaign.rulecmd.missions.GateCMD;
 import com.fs.starfarer.api.util.Misc;
 import coop.util.CoopLog;
@@ -24,10 +28,14 @@ final class CoopSkeletonNativeWrites {
     }
 
     void apply(CoopWorldDelta delta) {
+        apply(delta, null);
+    }
+
+    void apply(CoopWorldDelta delta, CampaignFleetAPI capturingGuest) {
         var sector = Global.getSector();
         if (sector == null) return;
         switch (delta.kind()) {
-            case OBJECTIVE_OWNERSHIP -> applyObjectiveOwnership(sector, delta);
+            case OBJECTIVE_OWNERSHIP -> applyObjectiveOwnership(sector, delta, capturingGuest);
             case GATE_ACTIVATED -> applyGateState(sector, delta);
             case SURVEY -> applySurveyLevel(sector, delta);
             case RUINS_EXPLORED -> applyRuinsExplored(sector, delta);
@@ -41,15 +49,10 @@ final class CoopSkeletonNativeWrites {
      * lines 304-312). Runs on both roles since Phase 12c: host&rarr;guest for a war-sim flip, and
      * guest&rarr;host for an objective the guest captured in its own dialog.
      *
-     * <p>Deliberately <em>not</em> mirrored: {@code ListenerUtil.reportObjectiveChangedHands}. Its
-     * only core implementor is {@code WarSimScript} ({@code command/WarSimScript.java:314}), which
-     * answers by spawning response fleets — the exact simulation the guest suppresses. Skipping it on
-     * the host too means a guest capture draws no war-sim retaliation where the host's own capture
-     * would; that is the conservative side of the trade (a missing response fleet, not a phantom one)
-     * and stays consistent with the guest, whose sim could not mirror the spawn anyway. The
-     * dialog-only reputation hit and the comm-sniffer unhack are likewise player-local concerns.
+     * The host also reports a witnessed guest seizure to the stock war simulation. Replayed
+     * world state on guests carries no capture witness.
      */
-    private void applyObjectiveOwnership(SectorAPI sector, CoopWorldDelta delta) {
+    private void applyObjectiveOwnership(SectorAPI sector, CoopWorldDelta delta, CampaignFleetAPI capturingGuest) {
         String factionId = delta.newStateJson().trim();
         if (factionId.isEmpty()) {
             return;
@@ -70,8 +73,25 @@ final class CoopSkeletonNativeWrites {
         if (memory != null) {
             memory.unset(MemFlags.OBJECTIVE_NON_FUNCTIONAL);
         }
+        var next = objective.getFaction();
+        if (next != null && next.isPlayerFaction() && !objective.hasTag(Tags.COMM_RELAY)
+                && objective.getCustomPlugin() instanceof CampaignObjective plugin) plugin.setHacked(false);
+        if (current != null && next != null && factionId.equals(next.getId()) && sector.getListenerManager() != null
+                && witnessed(capturingGuest, objective) && !delta.consumed()) {
+            ListenerUtil.reportObjectiveChangedHands(objective, current, next);
+        }
         CoopLog.info(CoopSkeletonNativeWrites.class, "Coop applied OBJECTIVE_OWNERSHIP entity="
                 + delta.entityId() + " faction=" + factionId);
+    }
+
+    static boolean witnessed(CampaignFleetAPI guest, SectorEntityToken objective) {
+        if (guest == null || objective == null || !guest.isAlive() || guest.isDespawning() || guest.getBattle() != null || !objective.hasTag(Tags.OBJECTIVE)
+                || guest.getContainingLocation() == null || guest.getContainingLocation() != objective.getContainingLocation()
+                || guest.getLocation() == null || objective.getLocation() == null) return false;
+        float dx = guest.getLocation().x - objective.getLocation().x;
+        float dy = guest.getLocation().y - objective.getLocation().y;
+        float range = Math.max(250, guest.getRadius() + objective.getRadius() + 100);
+        return dx * dx + dy * dy <= range * range;
     }
 
     /**
@@ -142,6 +162,7 @@ final class CoopSkeletonNativeWrites {
                     + delta.entityId() + ": GateCMD.notifyScanned threw; the gate is flagged"
                     + " scanned but may be missing from the Gates intel tab", ex);
         }
+        coop.career.AcademyGateSurvey.afterSharedScan(Global.getSector(), gate);
     }
 
     /**

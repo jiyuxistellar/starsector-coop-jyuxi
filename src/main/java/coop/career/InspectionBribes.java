@@ -21,7 +21,6 @@ import static coop.compat.CoopNexCommandLedger.json;
 final class InspectionBribes {
     static final String CARD_PREFIX = "inspection-bribe.";
     private static final String STORY_LOG = "为霸主 AI 核心检查安排贿赂";
-    private static final int MAX_CLAIMS = 4096;
 
     private enum Phase {
         PAY("等待本人费用回执"), APPLYING("正在下达原生命令"), INVESTED("正在下达原生命令"),
@@ -65,16 +64,17 @@ final class InspectionBribes {
     private final SectorAPI sector;
     private final InspectionOrders orders;
     private final CareerTransfers transfers;
-    private final Map<String, String> claims;
+    private final Map<String, String> claims, reviewPhases;
 
     InspectionBribes(SectorAPI sector, InspectionOrders orders, CareerTransfers transfers) {
         this.sector = sector;
         this.orders = orders;
         this.transfers = transfers;
         claims = CareerBoard.table(sector.getPersistentData(), "inspectionBribes");
+        reviewPhases = CareerBoard.table(sector.getPersistentData(), "inspectionBribesReview");
     }
 
-    List<Card> cards(Map<String, ?> live) {
+    List<Card> cards(String viewer,Map<String, ?> live) {
         var rows = new ArrayList<Card>();
         for (var entry : live.entrySet()) {
             var intel = nativeInspection(entry.getValue());
@@ -83,9 +83,10 @@ final class InspectionBribes {
             var quote = quote(intel);
             var claim = Claim.read(claims.get(event));
             if (quote == null && claim == null) continue;
-            if (claim != null && !matchesEvent(claim, intel)) continue;
+            if (claim != null && !matchesEvent(claim, intel) && claim.phase()!=Phase.REVIEW) continue;
             boolean available = quote != null && mayClaim(claim);
-            List<Choice> choices = available ? List.of(new Choice("BRIBE", "支付 " + quote.credits() + " 信用点和 1 故事点")) : List.of();
+            List<Choice> choices = available ? List.of(new Choice("BRIBE", "支付 " + quote.credits() + " 信用点和 1 故事点"))
+                    : claim!=null && claim.phase()==Phase.REVIEW && viewer.equals(claim.payer()) ? reviewChoices() : List.of();
             String owner = claim == null ? "" : claim.payer();
             String market = quote != null ? quote.order().market() : claim.market();
             String state = claim == null ? "可下达贿赂命令" : claim.phase().label;
@@ -94,13 +95,47 @@ final class InspectionBribes {
             rows.add(Card.of(CARD_PREFIX + event, 8, "贿赂霸主 AI 核心检查", "原生检查仍会抵达。费用由提出者本人支付。",
                     owner, market, state, revision, choices));
         }
+        for (var entry:claims.entrySet()) {
+            var claim=Claim.read(entry.getValue());
+            if (nativeInspection(live.get(entry.getKey()))!=null || !viewer.equals(claim.payer()) || claim.phase()!=Phase.REVIEW) continue;
+            rows.add(Card.of(CARD_PREFIX+entry.getKey(),8,"霸主检查贿赂回执","核对原检查和本人的两种费用",viewer,
+                    claim.market(),claim.phase().label,claim.serialize(),reviewChoices()));
+        }
         return rows;
+    }
+
+    private static List<Choice> reviewChoices() {
+        return List.of(new Choice("RECHECK","复核原贿赂、信用点和故事点"));
+    }
+
+    String recheck(String event,String payer,Object original) {
+        var row=Claim.read(claims.get(event));
+        if (row==null || !payer.equals(row.payer()) || row.phase()!=Phase.REVIEW) return "贿赂回执已变化";
+        var intel=nativeInspection(original);
+        var money=credits(row);
+        var point=story(row);
+        var moneyBack=reversal(row,money,"refund-credits");
+        var pointBack=reversal(row,point,"refund-story");
+        String prior=reviewPhases.get(row.id());
+        Phase resume;
+        if (transfers.isQueued(moneyBack.id()) || transfers.isQueued(pointBack.id()) || "REFUNDING".equals(prior))
+            resume=Phase.REFUNDING;
+        else if ("INVESTED".equals(prior) && matchesEvent(row,intel)) resume=Phase.INVESTED;
+        else if (row.matches(quote(intel))) resume="APPLYING".equals(prior)?Phase.APPLYING:Phase.PAY;
+        else if ("PAY".equals(prior)) resume=Phase.REFUNDING;
+        else return "等待原检查命令的执行凭据";
+        transfers.recheck(money);
+        transfers.recheck(point);
+        transfers.recheck(moneyBack);
+        transfers.recheck(pointBack);
+        save(event,row.with(resume));
+        return "已提交原检查及本人两笔费用复核";
     }
 
     String request(String event, String payer, Object nativeIntel) {
         var quote = quote(nativeInspection(nativeIntel));
         var claim = Claim.read(claims.get(event));
-        if (quote == null || !mayClaim(claim) || (claim == null && claims.size() >= MAX_CLAIMS))
+        if (quote == null || !mayClaim(claim))
             return "当前检查无法受理新的贿赂";
         save(event, new Claim(UUID.randomUUID().toString(), payer, quote.route(), quote.order().market(),
                 quote.order().context(), quote.order().current(), quote.credits(), Phase.PAY));
@@ -169,6 +204,7 @@ final class InspectionBribes {
     }
 
     private void refund(String event, Claim claim) {
+        save(event,claim.with(Phase.REFUNDING));
         String credits = refundStatus(claim, credits(claim), "refund-credits");
         String story = refundStatus(claim, story(claim), "refund-story");
         Phase phase = "PENDING".equals(credits) || "PENDING".equals(story) ? Phase.REFUNDING
@@ -181,9 +217,13 @@ final class InspectionBribes {
         String status = transfers.status(debit.id());
         if ("REFUSED".equals(status)) return "APPLIED";
         if (!"APPLIED".equals(status)) return status;
-        var undo = new CareerTransfers.Effect(claim.effectId(id), debit.player(), debit.kind(), "", "", -debit.quantity());
+        var undo = reversal(claim,debit,id);
         transfers.queue(undo);
         return transfers.status(undo.id());
+    }
+
+    private static CareerTransfers.Effect reversal(Claim claim,CareerTransfers.Effect debit,String id) {
+        return new CareerTransfers.Effect(claim.effectId(id),debit.player(),debit.kind(),"","",-debit.quantity());
     }
 
     private Quote quote(HegemonyInspectionIntel intel) {
@@ -219,7 +259,13 @@ final class InspectionBribes {
         return new CareerTransfers.Effect(claim.effectId("story"), claim.payer(), "STORY", "", STORY_LOG, -1);
     }
 
-    private void save(String event, Claim claim) { claims.put(event, claim.serialize()); }
+    private void save(String event, Claim claim) {
+        var previous=Claim.read(claims.get(event));
+        if (claim.phase()==Phase.REVIEW && previous!=null && previous.phase()!=Phase.REVIEW)
+            reviewPhases.put(claim.id(),previous.phase().name());
+        if (claim.phase()==Phase.REFUNDED || claim.phase()==Phase.APPLIED) reviewPhases.remove(claim.id());
+        claims.put(event, claim.serialize());
+    }
 
     private static final class NativeQuote extends HIOrdersInteractionDialogPluginImpl {
         NativeQuote(HegemonyInspectionIntel intel) { super(intel, null); }

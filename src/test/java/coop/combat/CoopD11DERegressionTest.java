@@ -142,7 +142,13 @@ class CoopD11DERegressionTest {
             var battle=api(BattleAPI.class,(m,a)->m.equals("getNonPlayerSide")?List.of(enemy):null);
             var context=api(FleetEncounterContextPlugin.class,(m,a)->m.equals("getBattle")?battle:null);
             var plugin=new CoopD11BFContinuationTest.Menu(context);
-            var dialog=api(InteractionDialogAPI.class,(m,a)->m.equals("getPlugin")?plugin:null);
+            var options=api(OptionPanelAPI.class,(m,a)->m.equals("hasOption")?a[0]==OptionId.PURSUE:null);
+            var dialog=api(InteractionDialogAPI.class,(m,a)->m.equals("getOptionPanel")?options:m.equals("getPlugin")?plugin:null);
+            assertFalse(bridge.onHostFleetEngageSelected(dialog,"追击",OptionId.PURSUE,"native"),"no native witness yet");
+            ((Map<BattleAPI,String>)get(bridge,"encounterInitiators")).put(battle,r.a.id());
+            set(bridge,"witnessedNativeReturnDialog",dialog);set(bridge,"witnessedNativeReturnScene",prior);
+            var continuation=CoopBattleBridge.class.getDeclaredMethod("continuation");continuation.setAccessible(true);
+            set(continuation.invoke(bridge),"dispatchVersion","handoff|token|"+r.h.session.peerRegistry().peerSessionId(r.a.id()));
             ((Map<InteractionDialogAPI,String>)get(bridge,"encounterDialogInitiators")).put(dialog,r.a.id());
             ((Map<InteractionDialogAPI,Set<String>>)get(bridge,"encounterDialogPlayers")).put(dialog,Set.of(r.h.id(),r.a.id(),r.b.id(),r.c.id()));
             // The remembered offer included B/C, but only A actually participated.

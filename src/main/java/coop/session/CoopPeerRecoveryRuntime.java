@@ -25,7 +25,7 @@ public final class CoopPeerRecoveryRuntime {
                 || !peer.handshakeValidated() || !peer.seedLocked() || context.sessionId() == null
                 || !context.sessionId().equals(peer.sessionId())
                 || peer.peerSessionId() == null || peer.peerSessionId().isBlank()) return null;
-        return registry.begin(playerId, context.sessionId(), peer.peerSessionId(), disconnectedAt, generation).orElse(null);
+        return registry.recordDrop(playerId, context.sessionId(), peer.peerSessionId(), disconnectedAt, generation);
     }
 
     public void expire(Supplier<Context> contexts, long now,

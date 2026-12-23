@@ -18,10 +18,12 @@ public final class NativeJanusConclusion implements CareerEntitlements.NativeCho
     private static final String TRIGGERS_DONE = "$gaATG_missionCompleted";
     private static final String NATIVE_OPTION = "gaATG_conclusion";
     private static final String NODE = "at-the-gates.baird-conclusion";
-    private static final String STATION = "station_galatia_academy";
+    private static final String STATION = AcademyMainStory.STATION;
     private static final String SOURCE = "银河学院 · 星门之际";
     private static final String PROOF = "0.98a-rc8.ZAL_TO_GALATIA.gaATG_conclusion";
-    private static final CareerBoard.Choice CONCLUDE = new CareerBoard.Choice("CONCLUDE", "完成拜尔德的结尾对话");
+    static final String JANUS_AWARD = "at-the-gates.janus";
+    static final String CONCLUDE = "CONCLUDE";
+    private static final CareerBoard.Choice CHOICE = new CareerBoard.Choice(CONCLUDE, "找拜尔德结束星门会谈");
     private final SectorAPI sector;
     private final Map<String, String> appliedChoices;
 
@@ -37,8 +39,22 @@ public final class NativeJanusConclusion implements CareerEntitlements.NativeCho
                 || !CoopNativeOptionConfirmation.canRelay(dialog.getOptionPanel(), NATIVE_OPTION)) return;
         var target = dialog.getInteractionTarget();
         if (target == null || !STATION.equals(target.getId())) return;
+        offerAtAcademy(entitlements, mission, player, intel);
+    }
+
+    static void offerAtAcademy(CareerEntitlements entitlements, String mission, String player, GAAtTheGates intel) {
+        if (entitlements.hasChoice(mission, NODE) || intel.getCurrentStage() != GAAtTheGates.Stage.ZAL_TO_GALATIA
+                || intel.isEnding() || intel.isEnded()) return;
         entitlements.reserveChoice(mission, NODE, SOURCE, "拜尔德的未决剧情", STATION,
-                player, PROOF, List.of(CONCLUDE));
+                player, PROOF, List.of(CHOICE));
+    }
+
+    static boolean isConclusion(CareerBoard.Card card, String choice) {
+        return CONCLUDE.equals(choice) && card.id().startsWith(CareerEntitlements.CARD_PREFIX) && STATION.equals(card.target());
+    }
+
+    static boolean awaitingOutcome(CareerEntitlements entitlements, String mission) {
+        return entitlements.awaitingChoiceResult(mission, NODE);
     }
 
     /** Used by the additive native option guard. An ordinary host or solo conclusion stays vanilla. */
@@ -58,35 +74,59 @@ public final class NativeJanusConclusion implements CareerEntitlements.NativeCho
             return CareerEntitlements.NativeState.INVALID;
         var memory = sector.getMemoryWithoutUpdate();
         if (memory == null) return CareerEntitlements.NativeState.UNKNOWN;
-        boolean authorized = CONCLUDE.id().equals(decision.selected())
+        boolean authorized = CONCLUDE.equals(decision.selected())
                 && actionProof(decision).equals(appliedChoices.get(decision.id()));
-        boolean finished = memory.getBoolean(TRIGGERS_DONE) && memory.getBoolean(COMPLETE);
+        boolean finished = memory.getBoolean(TRIGGERS_DONE);
+        boolean legacyCompletion = memory.getBoolean(COMPLETE);
         Object intel = memory.get(REFERENCE);
         if (intel == null) {
-            // Native cleanup may remove the exact reference after confirming this one-time chapter.
+            // RC8 clears the live reference and stage flag during successful mission cleanup.
+            var saved = savedMission(decision.mission());
+            if (nativeSuccess(saved)) return completedState(authorized, finished);
             if (!finished) return CareerEntitlements.NativeState.UNKNOWN;
-            return authorized ? CareerEntitlements.NativeState.CONFIRMED : CareerEntitlements.NativeState.INVALID;
+            return authorized && !legacyCompletion ? CareerEntitlements.NativeState.UNKNOWN : completedState(authorized, true);
         }
         if (!(intel instanceof GAAtTheGates mission)
                 || !decision.mission().equals(NativeCareerMissions.savedIdentity(sector, intel)))
             return CareerEntitlements.NativeState.INVALID;
-        if (mission.getCurrentStage() == GAAtTheGates.Stage.COMPLETED)
-            return authorized && finished
-                    ? CareerEntitlements.NativeState.CONFIRMED : CareerEntitlements.NativeState.INVALID;
+        if (mission.getCurrentStage() == GAAtTheGates.Stage.COMPLETED) {
+            if (nativeSuccess(mission)) return completedState(authorized, finished);
+            return legacyCompletion && finished ? completedState(authorized, true) : CareerEntitlements.NativeState.INVALID;
+        }
         if (mission.getCurrentStage() != GAAtTheGates.Stage.ZAL_TO_GALATIA || mission.isEnding() || mission.isEnded())
             return CareerEntitlements.NativeState.INVALID;
-        if (!memory.getBoolean(COMPLETE)) return CareerEntitlements.NativeState.AVAILABLE;
+        if (finished) return CareerEntitlements.NativeState.INVALID;
+        if (!legacyCompletion) return CareerEntitlements.NativeState.AVAILABLE;
         return authorized ? CareerEntitlements.NativeState.INCOMPLETE : CareerEntitlements.NativeState.INVALID;
+    }
+
+    private GAAtTheGates savedMission(String id) {
+        Object saved = sector.getPersistentData().get(NativeCareerMissions.REFERENCES);
+        return saved instanceof Map<?, ?> identities && identities.get(id) instanceof GAAtTheGates mission ? mission : null;
+    }
+
+    private static boolean nativeSuccess(GAAtTheGates mission) {
+        return mission != null && mission.getCurrentStage() == GAAtTheGates.Stage.COMPLETED
+                && mission.getResult() != null && mission.getResult().success;
+    }
+
+    private static CareerEntitlements.NativeState completedState(boolean authorized, boolean finished) {
+        if (!authorized) return CareerEntitlements.NativeState.INVALID;
+        return finished ? CareerEntitlements.NativeState.CONFIRMED : CareerEntitlements.NativeState.INCOMPLETE;
     }
 
     @Override
     public void apply(CareerEntitlements.Decision decision) {
-        if (!CONCLUDE.id().equals(decision.selected())) throw new IllegalArgumentException("unexpected Janus choice");
+        if (!CONCLUDE.equals(decision.selected())) throw new IllegalArgumentException("unexpected Janus choice");
         var memory = sector.getMemoryWithoutUpdate();
-        var mission = (GAAtTheGates) memory.get(REFERENCE);
         String proof = actionProof(decision);
         String previous = appliedChoices.putIfAbsent(decision.id(), proof);
         if (previous != null && !previous.equals(proof)) throw new IllegalStateException("Janus action changed");
+        var mission = memory.get(REFERENCE) instanceof GAAtTheGates live ? live : savedMission(decision.mission());
+        if (nativeSuccess(mission)) {
+            mission.runStageTriggersReturnFleets(GAAtTheGates.Stage.COMPLETED);
+            return;
+        }
         // RC8 gaATGconclusion: the original grant commands target the local fleet/stats.
         // Those commands are handled by the recipient's personal claim instead.
         memory.set(GateEntityPlugin.GATES_ACTIVE, true);
@@ -115,7 +155,7 @@ public final class NativeJanusConclusion implements CareerEntitlements.NativeCho
     @Override
     public List<CareerEntitlements.Award> awards(CareerEntitlements.Decision decision) {
         return List.of(
-                new CareerEntitlements.Award("at-the-gates.janus", "领取雅努斯装置", "SPECIAL", Items.JANUS, "", 1),
+                new CareerEntitlements.Award(JANUS_AWARD, "领取雅努斯装置", "SPECIAL", Items.JANUS, "", 1),
                 new CareerEntitlements.Award("at-the-gates.story-point", "领取星门剧情故事点", "STORY", "", "", 1));
     }
 }

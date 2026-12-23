@@ -22,6 +22,8 @@ class CoopFleetCommandScopeBridgeTest {
         boolean alive = true, hulk, inPlay = true, fighter, station, module, ally;
         boolean deployedNow = true, orders = true, retreat = true, mismatchMember;
         ShipAIPlugin ai;
+        boolean publicAdapter;
+        CoopCombatPilotShipAI installed;
         final List<ShipAPI> targets = new ArrayList<>();
         final ShipAPI ship;
         final DeployedFleetMemberAPI deployed;
@@ -43,7 +45,19 @@ class CoopFleetCommandScopeBridgeTest {
                 case "isStation" -> station;
                 case "isStationModule" -> module;
                 case "getShipAI" -> ai;
-                case "setShipAI" -> { ai = (ShipAIPlugin) args[0]; yield null; }
+                case "setShipAI" -> {
+                    ai = (ShipAIPlugin) args[0];
+                    if (publicAdapter && ai instanceof CoopCombatPilotShipAI pilot) {
+                        // RC8 installs a public delegating AI. getShipAI returns that
+                        // object's identity, never the plugin passed to setShipAI.
+                        installed=pilot;
+                        ai=proxy(ShipAIPlugin.class,(k,v)->{
+                            if ("advance".equals(k)) pilot.advance((Float)v[0]);
+                            return null;
+                        });
+                    }
+                    yield null;
+                }
                 default -> null;
             });
             deployed = proxy(DeployedFleetMemberAPI.class, (name, args) -> switch (name) {
@@ -66,7 +80,7 @@ class CoopFleetCommandScopeBridgeTest {
         final List<String> calls = new ArrayList<>();
         AtomicInteger mutations = new AtomicInteger();
         final CombatTaskManagerAPI normalTasks = tasks(false), allyTasks = tasks(true);
-        boolean failRead, paused;
+        boolean failRead, paused, nativeRetreat;
         final MutableStat normalPoints = new MutableStat(100);
         final MutableStat allyPoints = new MutableStat(100);
         String failingMember;
@@ -101,7 +115,8 @@ class CoopFleetCommandScopeBridgeTest {
         CombatTaskManagerAPI tasks(boolean ally) {
             return proxy(CombatTaskManagerAPI.class, (name, args) -> {
                 if (name.equals("getCommandPointsStat")) return ally ? allyPoints : normalPoints;
-                if (name.equals("getCommandPointsLeft")) return (ally ? allyPoints : normalPoints).getModifiedInt();
+                if (name.equals("isInFullRetreat")) return nativeRetreat;
+                if (name.equals("getCommandPointsLeft")) return nativeRetreat ? 0 : (ally ? allyPoints : normalPoints).getModifiedInt();
                 if (name.equals("setFullAssault") || name.equals("orderFullRetreat")
                         || (name.equals("orderSearchAndDestroy") && (args == null || args.length == 0))) {
                     fail("side-wide task-manager mutation: " + name);
@@ -147,6 +162,24 @@ class CoopFleetCommandScopeBridgeTest {
         f.queue(CoopFleetCommand.Action.SEARCH_AND_DESTROY); f.apply();
         assertEquals(CoopFleetCommand.Code.APPLIED, f.code());
         assertEquals(List.of("ally:orderSearchAndDestroy:ally-own", "normal:orderSearchAndDestroy:own"), f.world.calls);
+    }
+    @Test void existingNativeFullWithdrawalIncludesOwnedShipsWithoutBuyingASecondOrder() {
+        var f = new Fixture();
+        f.world.add(GUEST,"wing",true);f.world.add(OTHER,"other",false);
+        f.world.nativeRetreat=true;
+        f.queue(CoopFleetCommand.Action.FULL_RETREAT);f.apply();
+        assertEquals(CoopFleetCommand.Code.APPLIED,f.code());
+        assertEquals(List.of("normal:orderRetreat:own","ally:orderRetreat:wing"),f.world.calls);
+        assertEquals(100,f.world.normalPoints.getModifiedInt());
+        assertEquals(100,f.world.allyPoints.getModifiedInt());
+    }
+    @Test void existingRetreatDoesNotAuthorizeAttacksOrRestoreExhaustedCommandPoints() {
+        var f = new Fixture();f.world.nativeRetreat=true;
+        f.queue(CoopFleetCommand.Action.SEARCH_AND_DESTROY);f.apply();
+        assertEquals(CoopFleetCommand.Code.NO_COMMAND_POINTS,f.code());assertTrue(f.world.calls.isEmpty());
+        var exhausted = new Fixture();exhausted.world.normalPoints.modifyFlat("spent",-100);
+        exhausted.queue(CoopFleetCommand.Action.FULL_RETREAT);exhausted.apply();
+        assertEquals(CoopFleetCommand.Code.NO_COMMAND_POINTS,exhausted.code());assertTrue(exhausted.world.calls.isEmpty());
     }
     @Test void retreatOrdersOnlyAdmittedMembersWithoutSideWideRetreat() {
         Fixture f = new Fixture(); f.world.add(OTHER, "other", true);
@@ -277,6 +310,48 @@ class CoopFleetCommandScopeBridgeTest {
         pilot.setInput(input()); pilot.advance(.1f); assertEquals(1, advances.get());
         pilot.setInput(null); pilot.advance(.1f); assertEquals(1, advances.get(), "expired piloting stays neutral");
     }
+
+    @Test void newOrdersFollowOwnReinforcementAndLeaveOtherSeatsAndThePilotedShipAlone() {
+        Fixture fixture = new Fixture();
+        fixture.world.add(OTHER, "other-guest", true);
+        fixture.world.add(HOST, "host-wingmate", false);
+        AtomicInteger nativeAdvances = new AtomicInteger();
+        ShipAIPlugin originalAi = proxy(ShipAIPlugin.class, (name, args) -> {
+            if (name.equals("advance")) nativeAdvances.incrementAndGet();
+            return null;
+        });
+        CoopCombatPilotShipAI pilot = new CoopCombatPilotShipAI(fixture.own.ship, originalAi);
+        fixture.own.ai = pilot;
+
+        var initial = fixture.request(CoopFleetCommand.Action.SEARCH_AND_DESTROY, "", "");
+        fixture.receive(GUEST, initial);
+        fixture.world.add(GUEST, "reinforcement", true);
+        fixture.apply();
+        assertEquals(CoopFleetCommand.Code.APPLIED, fixture.code());
+        assertEquals(List.of("normal:orderSearchAndDestroy:own"), fixture.world.calls);
+        pilot.advance(.1f);
+        assertEquals(1, nativeAdvances.get());
+
+        fixture.world.calls.clear();
+        fixture.receive(GUEST, new CoopFleetCommand.Request(initial.sessionId(), initial.battleId(), GUEST,
+                2, 1, initial.action(), "", ""));
+        fixture.apply();
+        assertEquals(CoopFleetCommand.Code.APPLIED, fixture.code());
+        assertEquals(List.of("normal:orderSearchAndDestroy:own", "ally:orderSearchAndDestroy:reinforcement"),
+                fixture.world.calls);
+
+        fixture.world.calls.clear();
+        pilot.setInput(input());
+        fixture.receive(GUEST, new CoopFleetCommand.Request(initial.sessionId(), initial.battleId(), GUEST,
+                3, 2, initial.action(), "", ""));
+        fixture.apply();
+        assertEquals(CoopFleetCommand.Code.APPLIED, fixture.code());
+        assertEquals(List.of("ally:orderSearchAndDestroy:reinforcement"), fixture.world.calls);
+        assertEquals(List.of(GUEST, GUEST, GUEST), fixture.service.recipients);
+        pilot.advance(.1f);
+        assertEquals(1, nativeAdvances.get());
+    }
+
     @Test void subsequentSearchClearsOnlyCoopsEarlierTargetOverride() {
         Fixture f = new Fixture(); Vessel target = f.world.add(null, "enemy", false); target.side = 1;
         f.receive(GUEST, f.request(CoopFleetCommand.Action.ENGAGE_TARGET, f.own.entityId(),
@@ -306,6 +381,55 @@ class CoopFleetCommandScopeBridgeTest {
         assertNull(f.own.targets.get(1));
         invoke(f.bridge, "resetOptionalCombatFeatures", new Class<?>[]{});
         assertEquals(2, f.own.targets.size(), "cleanup must not clear an override already released to piloting");
+    }
+    private static CoopCombatPilotShipAI selectPilot(Fixture f, boolean auto) {
+        f.own.publicAdapter=true;
+        var pilots=(CoopCombatPilotControllers)field(f.bridge,"combatPilots");
+        var pilot=pilots.tacticalAI(f.own.entityId(),f.own.ship);
+        var cmd=new CoopCombatInputCommand("s","b",GUEST,1,1,f.own.entityId(),0,0,0,0,-1,false,false,"").withAutopilot(auto);
+        pilots.accepted(cmd);
+        pilot.setInput(cmd);
+        assertSame(pilot,f.own.installed);
+        assertNotSame(pilot,f.own.ship.getShipAI());
+        return pilot;
+    }
+    @Test void rc8WrappedNativePilotRetreatIncludesBothFlagshipAndEscortsOnce(){
+        Fixture f=new Fixture();f.world.nativeRetreat=true;
+        f.world.add(GUEST,"escort",true);f.world.add(OTHER,"other",true);
+        selectPilot(f,true);
+        f.own.ai.advance(.05f);
+        f.queue(CoopFleetCommand.Action.FULL_RETREAT);f.apply();
+        assertEquals(List.of("ally:orderRetreat:escort","normal:orderRetreat:own"),f.world.calls);
+        assertEquals(CoopFleetCommand.Code.APPLIED,f.code());
+        assertEquals(100,f.world.normalPoints.getModifiedInt());
+    }
+    @Test void rc8WrappedPilotAllowsOnlyNativeAutomaticRetreat(){
+        Fixture f=new Fixture();selectPilot(f,true);
+        f.queue(CoopFleetCommand.Action.SEARCH_AND_DESTROY);f.apply();
+        assertTrue(f.world.calls.isEmpty());
+        f=new Fixture();selectPilot(f,false);f.queue(CoopFleetCommand.Action.FULL_RETREAT);f.apply();
+        assertTrue(f.world.calls.isEmpty());
+    }
+    @Test void rc8WrappedAutomaticOrderCannotOverrideManualControlDuringQueue(){
+        Fixture f=new Fixture();var pilot=selectPilot(f,true);
+        f.queue(CoopFleetCommand.Action.FULL_RETREAT);
+        pilot.setInput(input());f.apply();assertTrue(f.world.calls.isEmpty());
+    }
+    @Test void rc8CannotUsePriorRegistryAfterAiReplacementUnderSameId(){
+        Fixture f=new Fixture();selectPilot(f,true);
+        f.queue(CoopFleetCommand.Action.FULL_RETREAT);
+        f.own.ai=proxy(ShipAIPlugin.class,(n,args)->null);
+        f.apply();assertTrue(f.world.calls.isEmpty());
+    }
+    @Test void rc8IdleWrappedControllerCanFollowDirectOrderWithoutAssumingThePilot(){
+        Fixture f=new Fixture();var advances=new AtomicInteger();
+        f.own.ai=proxy(ShipAIPlugin.class,(name,a)->{if(name.equals("advance"))advances.incrementAndGet();return null;});
+        f.own.publicAdapter=true;
+        var pilots=(CoopCombatPilotControllers)field(f.bridge,"combatPilots");
+        pilots.tacticalAI(f.own.entityId(),f.own.ship);
+        f.queue(CoopFleetCommand.Action.FULL_RETREAT);f.apply();
+        f.own.ai.advance(.1f);
+        assertEquals(1,advances.get());
     }
     static CoopCombatInputCommand input() {
         return new CoopCombatInputCommand("s", "b", GUEST, 1, 1, "entity", 0, 0, 0, 0, -1, false, false, "");

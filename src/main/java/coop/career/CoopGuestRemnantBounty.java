@@ -18,7 +18,6 @@ import java.util.UUID;
 public final class CoopGuestRemnantBounty {
     private static final String ENTRIES = "remnantGuestReceipts";
     private static final String REFS = "coop.career.remnantGuestOriginalIntels.v1";
-    private static final int MAX_RECEIPTS = 128;
 
     private CoopGuestRemnantBounty() {}
 
@@ -33,7 +32,7 @@ public final class CoopGuestRemnantBounty {
         if (scope.isEmpty() || !nativeContract(bounty) || bounty.getCurrentStage() != BaseCustomBounty.Stage.BOUNTY) return;
         var entries = CareerBoard.table(save, ENTRIES);
         var refs = refs(save, true);
-        if (entries.size() >= MAX_RECEIPTS || refs.values().stream().anyMatch(old -> old == bounty)) return;
+        if (refs.values().stream().anyMatch(old -> old == bounty)) return;
         var fleet = NexRemnantBountyTarget.exactFleet(bounty);
         if (fleet == null || !fleet.isStationMode()) return;
         String mission = "guest-remnant." + UUID.randomUUID();

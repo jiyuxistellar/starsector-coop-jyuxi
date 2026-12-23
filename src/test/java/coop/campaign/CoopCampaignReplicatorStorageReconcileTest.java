@@ -365,30 +365,30 @@ class CoopCampaignReplicatorStorageReconcileTest {
                 "and the loss is named: " + appender.messages());
     }
 
-    // ---- No chunking: an oversized snapshot is refused, loudly --------------------------------------
-
     @Test
-    void anOversizedSnapshotIsNotSentAndThePlayerIsTold() {
-        // P2-8: past the transport's 1 MB frame cap the frame is dropped inside CoopNetService and
-        // nothing above it learns the snapshot never went. There is no chunking, so the send is
-        // refused here instead and the host's player is told which inventory did not go.
+    void aSnapshotLargerThanOneFrameOnlyReplacesTheLockerAfterAllPartsArrive() {
         FakeMarket market = storageMarket().storageUnlocked();
-        market.storage().commodities.put("x".repeat(1_200_000), 1);
+        String stockId = "x".repeat(1_200_000);
+        market.storage().commodities.put(stockId, 1);
         Global.setSector(market.sector());
         RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
-        attachAppender();
-
         hostReplicator(service).handle(CoopMessages.marketOpen("session-a", 7L, 5000L, "jangala",
                 CoopMessages.SUBMARKET_ALL, "guest-player"));
 
-        assertEquals(List.of(), service.sent.stream()
-                        .filter(m -> m.type() == CoopMessages.Type.MARKET_SNAPSHOT).toList(),
-                "a frame the transport would silently drop must not be handed to it");
-        assertTrue(market.feed.stream().anyMatch(m ->
-                        m.startsWith("联机：市场“Jangala”的“storage”库存过大，无法共享（")),
-                "the host's player has to be told: " + market.feed);
-        assertTrue(appender.messages().stream().anyMatch(m -> m.contains("MARKET_SNAPSHOT refused")),
-                appender.messages().toString());
+        var parts = service.sent.stream().filter(m -> m.type() == CoopMessages.Type.MARKET_SNAPSHOT).toList();
+        assertTrue(parts.size() > 1);
+        assertTrue(parts.stream().allMatch(coop.net.CoopReliableTextParts::isPart));
+        assertTrue(parts.stream().allMatch(m -> CoopMessages.utf8Length(m.payloadJson()) < 1024 * 1024));
+
+        FakeMarket guest = storageMarket().storageUnlocked();
+        guest.storage().commodities.put("supplies", 8);
+        Global.setSector(guest.sector());
+        var receiver = guestReplicator();
+        for (var part : parts.subList(0, parts.size() - 1)) assertTrue(receiver.handle(part));
+        assertEquals(Map.of("supplies", 8), guest.storage().commodities);
+        assertTrue(receiver.handle(parts.get(parts.size() - 1)));
+        assertEquals(0, guest.storage().commodities.getOrDefault("supplies", 0));
+        assertEquals(1, guest.storage().commodities.get(stockId));
     }
 
     // ---- Harness -----------------------------------------------------------------------------------

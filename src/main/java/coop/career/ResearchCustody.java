@@ -1,5 +1,6 @@
 package coop.career;
 
+import com.fs.starfarer.api.impl.campaign.missions.academy.GADataFromRuins;
 import com.fs.starfarer.api.impl.campaign.missions.academy.GADeliverVIP;
 import com.fs.starfarer.api.impl.campaign.missions.academy.GADerelictArtifact;
 import com.fs.starfarer.api.impl.campaign.missions.academy.GAProbePackage;
@@ -42,13 +43,13 @@ final class ResearchCustody {
         return put(id,new Entry(stage,acquired?actor:p.holder,acquired?actor:p.executor,acquired?"HELD":p.state,p.version+1,p.absent,p.deliveryPending));
     }
     Entry presence(String id,boolean connected,long now){
-        var p=get(id);if(p==null||!p.state.equals("HELD"))return p;
+        var p=get(id);if(p==null||!carries(p)||p.deliveryPending)return p;
         long next=absentSince(p.absent,connected,now);
         if(next==p.absent)return p;
         return put(id,new Entry(p.stage,p.holder,p.executor,p.state,p.version+1,next,p.deliveryPending));
     }
     boolean canTake(Entry p,String actor,long now,long grace){
-        return p!=null&&p.state.equals("HELD")&&!p.deliveryPending&&!actor.equals(p.holder)&&graceElapsed(p.absent,now,grace);
+        return p!=null&&carries(p)&&!p.deliveryPending&&!actor.isBlank()&&!actor.equals(p.executor)&&graceElapsed(p.absent,now,grace);
     }
 
     static long absentSince(long previous,boolean connected,long now){
@@ -61,6 +62,19 @@ final class ResearchCustody {
     boolean take(String id,long version,String actor,long now,long grace){
         var p=get(id);if(p==null||version!=p.version||!canTake(p,actor,now,grace))return false;
         put(id,new Entry(p.stage,p.holder,actor,"ESCROW",version+1,0,false));return true;
+    }
+
+    Entry confirmAcquisition(String id, String stage, String actor) {
+        var prior = get(id);
+        if (actor.isBlank() || prior != null && !("BEFORE".equals(prior.state()) || "UNKNOWN".equals(prior.state()))) return prior;
+        return put(id, new Entry(stage, actor, actor, "HELD", prior == null ? 1 : prior.version() + 1, 0, false));
+    }
+
+    boolean transfer(String id, long version, String sender, String recipient) {
+        var prior = get(id);
+        if (!deliverable(prior, sender) || prior.version() != version || sender.equals(recipient) || recipient.isBlank()) return false;
+        put(id, new Entry(prior.stage(), recipient, recipient, "HELD", version + 1, 0, false));
+        return true;
     }
 
     boolean deliverable(Entry p,String actor) {
@@ -92,7 +106,12 @@ final class ResearchCustody {
                 && (prior.stage.equals("DELIVER_VIP") || prior.stage.equals("COMPLETED"));
         boolean probe = mission instanceof GAProbePackage && nativeStage == GAProbePackage.Stage.COMPLETED
                 && (prior.stage.equals("RETURN_TO_ACADEMY") || prior.stage.equals("COMPLETED"));
-        if (!artifact && !vip && !probe) return;
+        boolean ruins = mission instanceof GADataFromRuins data && LegacyRuinsRelay.managed(data)
+                && nativeStage == GADataFromRuins.Stage.COMPLETED
+                && (prior.stage.equals("GET_IN_COMMS_RANGE") || prior.stage.equals("COMPLETED"));
+        boolean contact = !AcademyAdvances.family(mission).isEmpty() && "COMPLETED".equals(String.valueOf(nativeStage))
+                && (prior.stage.equals("RETURN_TO_ACADEMY") || prior.stage.equals("COMPLETED"));
+        if (!artifact && !vip && !probe && !ruins && !contact) return;
         var result = mission.getResult();
         // RC8 sets the stage and success result before paying out. Ending follows the payout.
         if (result != null && result.success && (mission.isEnding() || mission.isEnded())) {
@@ -120,7 +139,7 @@ final class ResearchCustody {
         }
     }
 
-    private static boolean carries(Entry entry) {
+    static boolean carries(Entry entry) {
         return "HELD".equals(entry.state) || "ESCROW".equals(entry.state);
     }
 }

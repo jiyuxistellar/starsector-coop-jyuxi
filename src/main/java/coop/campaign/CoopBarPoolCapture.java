@@ -1,9 +1,13 @@
 package coop.campaign;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
+import com.fs.starfarer.api.Global;
+import com.fs.starfarer.api.campaign.SectorAPI;
 import com.fs.starfarer.api.campaign.econ.MarketAPI;
 import com.fs.starfarer.api.impl.campaign.intel.bar.PortsideBarData;
 import com.fs.starfarer.api.impl.campaign.intel.bar.PortsideBarEvent;
@@ -53,6 +57,8 @@ public final class CoopBarPoolCapture {
 
     /** Signature of the last broadcast pool; {@code null} re-arms a full rebroadcast. */
     private String lastSignature;
+    private static final String PERSONAL_QUOTES = "coop.bar.personalQuotes.v1";
+    record PersonalQuote(CoopMissionBoardSync.Entry entry, long observed, long days) { }
 
     /** Re-arm the rebroadcast (session start, so a rejoining guest gets a warm pool). */
     public void reset() {
@@ -83,11 +89,51 @@ public final class CoopBarPoolCapture {
                     entries.add(entry);
                 }
             }
-            return entries;
+            return personalQuotes(Global.getSector(), entries);
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopBarPoolCapture.class, "Failed to capture portside bar pool", ex);
             return null;
         }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static List<CoopMissionBoardSync.Entry> personalQuotes(SectorAPI sector, List<CoopMissionBoardSync.Entry> live) {
+        if (sector == null || sector.getClock() == null || sector.getPersistentData() == null) return live;
+        var quotes = (Map<String, String>) sector.getPersistentData().computeIfAbsent(PERSONAL_QUOTES, key -> new LinkedHashMap<>());
+        var entries = new LinkedHashMap<String, PersonalQuote>();
+        quotes.forEach((id, raw) -> {
+            var row = coop.net.CoopJson.parseObject(raw);
+            var offered = CoopMissionBoardSync.decodePool((String) row.get("entry"));
+            if (offered.size() == 1 && id.equals(offered.get(0).missionId()) && CoopPersonalBarOffer.isKind(id))
+                entries.put(id, new PersonalQuote(offered.get(0), ((Number) row.get("at")).longValue(), ((Number) row.get("days")).longValue()));
+        });
+        var clock = sector.getClock();
+        var all = personalQuotes(live, entries, clock.getTimestamp(), clock::getElapsedDaysSince);
+        quotes.clear();
+        entries.forEach((id, quote) -> quotes.put(id, coop.compat.CoopNexCommandLedger.json(Map.of("entry",
+                CoopMissionBoardSync.encodePool(List.of(quote.entry())), "at", quote.observed(), "days", quote.days()))));
+        return all;
+    }
+
+    static List<CoopMissionBoardSync.Entry> personalQuotes(List<CoopMissionBoardSync.Entry> live,
+            Map<String, PersonalQuote> quotes, long timestamp, java.util.function.LongToDoubleFunction elapsed) {
+        var out = new ArrayList<>(live);
+        var liveIds = new java.util.HashSet<String>();
+        for (var entry : live) {
+            liveIds.add(entry.missionId());
+            if (CoopPersonalBarOffer.isKind(entry.eventKind()) && entry.missionId().equals(entry.eventKind())
+                    && entry.contentSeed() != 0 && entry.expiresAtDay() > 0)
+                quotes.put(entry.missionId(), new PersonalQuote(entry, timestamp, entry.expiresAtDay()));
+            else quotes.remove(entry.missionId());
+        }
+        quotes.entrySet().removeIf(entry -> {
+            double days = elapsed.applyAsDouble(entry.getValue().observed());
+            return !Double.isFinite(days) || days < 0 || days >= entry.getValue().days();
+        });
+        quotes.forEach((id, quote) -> {
+            if (!liveIds.contains(id)) out.add(quote.entry());
+        });
+        return out;
     }
 
     private CoopMissionBoardSync.Entry captureOne(PortsideBarEvent event,

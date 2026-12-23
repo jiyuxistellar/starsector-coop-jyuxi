@@ -51,7 +51,7 @@ class CoopD11CCNativeMarketMemoryTest {
   try {
    nativeExpression=Class.forName("com.fs.starfarer.campaign.rules.A",false,nativeLoader);
   } catch (ClassNotFoundException chineseBuild) {
-   nativeExpression=Class.forName("com.fs.starfarer.campaign.rules.oOOO",false,nativeLoader);
+   nativeExpression=Class.forName(coop.Rc8Fixture.EXPRESSION,false,nativeLoader);
   }
   expression=nativeExpression.asSubclass(com.fs.starfarer.api.campaign.rules.ExpressionAPI.class).getConstructor(String.class);
   isTrueFor=nativeExpression.getMethod("isTrueFor",String.class,InteractionDialogAPI.class,Map.class);

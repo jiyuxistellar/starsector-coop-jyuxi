@@ -14,6 +14,7 @@ import com.fs.starfarer.api.campaign.listeners.ColonyDecivListener;
 import com.fs.starfarer.api.campaign.listeners.ListenerManagerAPI;
 import com.fs.starfarer.api.campaign.rules.MemoryAPI;
 import com.fs.starfarer.api.impl.campaign.GateEntityPlugin;
+import com.fs.starfarer.api.impl.campaign.rulecmd.missions.GateCMD;
 import coop.net.CoopConnectionRole;
 import coop.net.CoopMessages;
 import coop.net.CoopNetService;
@@ -29,6 +30,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import coop.testing.RecordingNetService;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -428,6 +430,31 @@ class CoopSkeletonMutationReplicatorTest {
         assertEquals(3, sent.size(), "the star has no survey state of its own");
     }
 
+    @Test
+    void savedSurveysReplayInBatchesWithoutMarkingUnvisitedSystems() {
+        var sector = new FakeSector();
+        for (int i = 0; i < 51; i++) sector.addPlanet("old-" + i).level = MarketAPI.SurveyLevel.PRELIMINARY;
+        sector.addPlanet("visited").level = MarketAPI.SurveyLevel.SEEN;
+        sector.addPlanet("unknown");
+        Global.setSector(sector.proxy());
+        var service = new RecordingNetService(CoopConnectionRole.HOST);
+        var clock = new MutableClock(1_000_000L);
+        var sync = new CoopCampaignReplicator(service, activeHostSession(), clock);
+
+        sync.tickWorldDeltas();
+        assertEquals(48, payloadsOfKind(service.sent, "SURVEY").size());
+        clock.advance(CoopCampaignReplicator.SKELETON_POLL_INTERVAL_MILLIS);
+        sync.tickWorldDeltas();
+        assertEquals(java.util.Collections.nCopies(51, "PRELIMINARY"), payloadsOfKind(service.sent, "SURVEY"));
+        clock.advance(CoopCampaignReplicator.SKELETON_POLL_INTERVAL_MILLIS);
+        sync.tickWorldDeltas();
+        assertEquals(51, payloadsOfKind(service.sent, "SURVEY").size(), "steady maps need no replay traffic");
+        sync.rearmSessionBaselines();
+        clock.advance(CoopCampaignReplicator.SKELETON_POLL_INTERVAL_MILLIS);
+        sync.tickWorldDeltas();
+        assertEquals(99, payloadsOfKind(service.sent, "SURVEY").size());
+    }
+
     /** Both players survey, so the guest polls and reports its own surveys upward. */
     @Test
     void guestReportsItsOwnSurveyAndSwallowsTheHostsEcho() {
@@ -589,6 +616,41 @@ class CoopSkeletonMutationReplicatorTest {
     }
 
     @Test
+    void newlyJoinedSeatsReceiveOldExcavationsWithoutReopeningTheRuins() {
+        FakeSector host = new FakeSector();
+        FakePlanet old = host.addPlanet("old-ruins");
+        old.hasRuins = true;
+        old.marketMemory.set(CoopSkeletonMutationWatcher.RUINS_EXPLORED_FLAG, true);
+        host.addPlanet("untouched-ruins").hasRuins = true;
+        Global.setSector(host.proxy());
+        RecordingNetService outgoing = new RecordingNetService(CoopConnectionRole.HOST);
+        MutableClock clock = new MutableClock(1_000_000L);
+        CoopCampaignReplicator sender = new CoopCampaignReplicator(outgoing, activeHostSession(), clock);
+        sender.tickWorldDeltas();
+        assertEquals(List.of("true"), payloadsOfKind(outgoing.sent, "RUINS_EXPLORED"));
+
+        outgoing.sent.clear();
+        clock.advance(CoopCampaignReplicator.SKELETON_POLL_INTERVAL_MILLIS);
+        sender.tickWorldDeltas();
+        assertTrue(outgoing.sent.isEmpty());
+        sender.rearmSessionBaselines();
+        clock.advance(CoopCampaignReplicator.SKELETON_POLL_INTERVAL_MILLIS);
+        sender.tickWorldDeltas();
+        assertEquals(List.of("true"), payloadsOfKind(outgoing.sent, "RUINS_EXPLORED"));
+
+        FakeSector guest = new FakeSector();
+        FakePlanet oldReplica = guest.addPlanet("old-ruins");
+        oldReplica.hasRuins = true;
+        FakePlanet untouched = guest.addPlanet("untouched-ruins");
+        untouched.hasRuins = true;
+        Global.setSector(guest.proxy());
+        var receiver = new CoopCampaignReplicator(new RecordingNetService(CoopConnectionRole.GUEST), activeGuestSession(), clock);
+        outgoing.sent.forEach(receiver::handle);
+        assertTrue(oldReplica.marketMemory.getBoolean(CoopSkeletonMutationWatcher.RUINS_EXPLORED_FLAG));
+        assertFalse(untouched.marketMemory.getBoolean(CoopSkeletonMutationWatcher.RUINS_EXPLORED_FLAG));
+    }
+
+    @Test
     void ruinsExplorationApplyIsOneWay() {
         FakeSector sector = new FakeSector();
         FakePlanet ruins = sector.addPlanet("planet-ruins");
@@ -729,6 +791,85 @@ class CoopSkeletonMutationReplicatorTest {
     }
 
     @Test
+    void threePilotsInSeparateSystemsPublishOneSharedGateCatalogAcrossAReconnect() {
+        var hostSession = activeHostSession();
+        hostSession.hostAcceptGuest(new CoopPlayerInfo("guest-b", "Second guest"), 3);
+        hostSession.hostAcceptHandshakeForPeer("guest-b");
+        hostSession.recordHostSeedLockOfferForPeer("guest-b", 123L, "seed-a", "fingerprint-a");
+        assertTrue(hostSession.confirmPeerSeedLock("guest-b"));
+        var second = new CoopSessionState(() -> "guest-b");
+        second.startGuest("Second guest");
+        second.guestAcceptLobby("lobby-a", new CoopPlayerInfo("host-player", "Host"));
+        second.guestAcceptHandshake("session-a");
+        second.recordSeedLock(123L, "seed-a", "fingerprint-a");
+        var pilots = List.of(new GateSurveySeat(hostSession, CoopConnectionRole.HOST),
+                new GateSurveySeat(activeGuestSession(), CoopConnectionRole.GUEST), new GateSurveySeat(second, CoopConnectionRole.GUEST));
+        var host = pilots.get(0);
+        var a = pilots.get(1);
+        var b = pilots.get(2);
+
+        host.scan("galatia");
+        a.scan("arcadia");
+        b.scan("tia");
+        assertEquals(1, skeletonSends(host.service.sent).size());
+        assertEquals(1, skeletonSends(a.service.sent).size());
+        assertEquals(1, skeletonSends(b.service.sent).size());
+        Global.setSector(host.sector.proxy());
+        for (var visitor : List.of(a, b)) {
+            var outgoing = skeletonSends(visitor.service.sent).get(0).withSenderId(visitor.session.localPlayerId());
+            host.replicator.handle(outgoing);
+            host.replicator.handle(outgoing);
+        }
+        var published = List.copyOf(skeletonSends(host.service.sent));
+        for (var pilot : pilots) {
+            Global.setSector(pilot.sector.proxy());
+            var rejoined = new CoopCampaignReplicator(pilot.service, pilot.session, pilot.clock);
+            if (pilot != host) {
+                for (var message : published) {
+                    var delivery = message.withSenderId(hostSession.localPlayerId());
+                    pilot.replicator.handle(delivery);
+                    rejoined.handle(delivery);
+                }
+            }
+            assertEquals(3, GateEntityPlugin.getNumGatesScanned());
+            var catalog = GateEntityPlugin.getGateData().scanned;
+            assertEquals(3, catalog.size());
+            assertEquals(Set.of("galatia", "arcadia", "tia"), catalog.stream().map(SectorEntityToken::getId)
+                    .collect(java.util.stream.Collectors.toSet()));
+            assertTrue(pilot.sector.surveyGates.values().stream().allMatch(GateEntityPlugin::isScanned));
+        }
+    }
+
+    private static final class GateSurveySeat {
+        final CoopSessionState session;
+        final FakeSector sector = new FakeSector();
+        final RecordingNetService service;
+        final MutableClock clock = new MutableClock(1_000_000L);
+        final CoopCampaignReplicator replicator;
+
+        GateSurveySeat(CoopSessionState session, CoopConnectionRole role) {
+            this.session = session;
+            service = new RecordingNetService(role);
+            for (String system : List.of("galatia", "arcadia", "tia")) sector.addSurveyGate(system);
+            Global.setSector(sector.proxy());
+            replicator = new CoopCampaignReplicator(service, session, clock);
+            replicator.tickWorldDeltas();
+            assertTrue(skeletonSends(service.sent).isEmpty());
+        }
+
+        void scan(String system) {
+            Global.setSector(sector.proxy());
+            var gate = sector.surveyGates.get(system);
+            sector.currentSurveySystem = gate.getContainingLocation();
+            gate.getMemoryWithoutUpdate().set(GateEntityPlugin.GATE_SCANNED, true);
+            GateEntityPlugin.addGateScanned();
+            GateCMD.notifyScanned(gate);
+            clock.advance(CoopCampaignReplicator.SKELETON_POLL_INTERVAL_MILLIS);
+            replicator.tickWorldDeltas();
+        }
+    }
+
+    @Test
     void guestToleratesGateActivationForAnUnknownGateAndStillTakesTheGlobalFlags() {
         FakeSector sector = new FakeSector();
         Global.setSector(sector.proxy());
@@ -848,6 +989,7 @@ class CoopSkeletonMutationReplicatorTest {
                         case "get" -> values.get((String) args[0]);
                         case "contains" -> values.containsKey((String) args[0]);
                         case "getBoolean" -> getBoolean((String) args[0]);
+                        case "getInt" -> values.get(args[0]) instanceof Number number ? number.intValue() : 0;
                         case "toString" -> "Memory" + values;
                         case "hashCode" -> System.identityHashCode(proxy);
                         case "equals" -> proxy == args[0];
@@ -965,11 +1107,13 @@ class CoopSkeletonMutationReplicatorTest {
         }
     }
 
-    /** One location holding tagged objectives and gates, plus sector memory and a listener manager. */
+    /** Locations holding tagged objectives and gates, plus sector memory and listeners. */
     private static final class FakeSector {
         private final Map<String, Object> persistentData = new LinkedHashMap<>();
         private final Map<String, FakeEntity> objectives = new LinkedHashMap<>();
         private final Map<String, FakeEntity> gates = new LinkedHashMap<>();
+        private final Map<String, SectorEntityToken> surveyGates = new LinkedHashMap<>();
+        private LocationAPI currentSurveySystem;
         private final Map<String, FakePlanet> planets = new LinkedHashMap<>();
         private final FakeMemory memory = new FakeMemory();
         private final List<Object> listeners = new ArrayList<>();
@@ -986,6 +1130,26 @@ class CoopSkeletonMutationReplicatorTest {
             FakeEntity entity = new FakeEntity(id, null);
             gates.put(id, entity);
             return entity;
+        }
+
+        void addSurveyGate(String id) {
+            var flags = new FakeMemory().proxy();
+            var plugin = new GateEntityPlugin() { @Override public void advance(float amount) { } };
+            var system = ApiProxies.proxy(LocationAPI.class, (name, args) -> switch (name) {
+                case "getId" -> id;
+                case "getEntityById" -> id.equals(args[0]) ? surveyGates.get(id) : null;
+                case "getEntitiesWithTag" -> "gate".equals(args[0]) ? List.of(surveyGates.get(id)) : List.of();
+                case "getPlanets", "getAllEntities" -> List.of();
+                default -> null;
+            });
+            surveyGates.put(id, ApiProxies.proxy(SectorEntityToken.class, (name, args) -> switch (name) {
+                case "getId" -> id;
+                case "getContainingLocation" -> system;
+                case "getMemoryWithoutUpdate" -> flags;
+                case "getCustomPlugin" -> plugin;
+                case "isAlive" -> true;
+                default -> null;
+            }));
         }
 
         FakePlanet addPlanet(String id) {
@@ -1032,6 +1196,7 @@ class CoopSkeletonMutationReplicatorTest {
         }
 
         private SectorEntityToken byId(String id) {
+            if (surveyGates.containsKey(id)) return surveyGates.get(id);
             FakePlanet planet = planets.get(id);
             if (planet != null) {
                 return planet.proxy();
@@ -1087,7 +1252,9 @@ class CoopSkeletonMutationReplicatorTest {
                     new Class<?>[]{SectorAPI.class},
                     (proxy, method, args) -> switch (method.getName()) {
                         case "getPersistentData" -> persistentData;
-                        case "getAllLocations" -> List.of(location);
+                        case "getAllLocations" -> java.util.stream.Stream.concat(java.util.stream.Stream.of(location),
+                                surveyGates.values().stream().map(SectorEntityToken::getContainingLocation)).toList();
+                        case "getCurrentLocation" -> currentSurveySystem == null ? location : currentSurveySystem;
                         case "getHyperspace" -> location;
                         case "getClock" -> clock;
                         case "getEntityById" -> byId((String) args[0]);

@@ -96,6 +96,7 @@ class CoopD11AUBountyTest {
         var unsafeField=sun.misc.Unsafe.class.getDeclaredField("theUnsafe");unsafeField.setAccessible(true);
         var unsafe=(sun.misc.Unsafe)unsafeField.get(null);
         var bounty=(BountyFixture)unsafe.allocateInstance(BountyFixture.class);bounty.fleet=fleet;bounty.clue=clue;
+        bounty.setPlayerVisibleTimestamp(1L);
         var manager=api(com.fs.starfarer.api.campaign.comm.IntelManagerAPI.class,(m,a)->m.equals("getIntel")?List.of(bounty):null);
         var sector=api(SectorAPI.class,(m,a)->m.equals("getIntelManager")?manager:null);
         var row=CoopHostBountySync.capture(sector).get(0);

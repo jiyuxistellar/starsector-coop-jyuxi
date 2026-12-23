@@ -146,6 +146,18 @@ public final class CoopGuestMirrorHandle {
         return fleet;
     }
 
+    /** Campaign-thread visit without allocating a per-frame snapshot. Visitors do not change the registry. */
+    static void visitLiveFleets(java.util.function.Consumer<CampaignFleetAPI> visitor) {
+        boolean any = false;
+        for (CampaignFleetAPI fleet : playerMirrors.values()) {
+            if (isInWorld(fleet)) {
+                visitor.accept(fleet);
+                any = true;
+            }
+        }
+        if (!any && isInWorld(legacyMirror)) visitor.accept(legacyMirror);
+    }
+
     /** Immutable live snapshot for consumers that need to walk every accepted remote player. */
     public static Map<String, CampaignFleetAPI> allCurrent() {
         List<String> stale = new ArrayList<>();

@@ -34,7 +34,7 @@ final class NexAutomaticAllianceBallots implements CoopNativeAllianceVoteHook.Ga
 
     private enum State {
         OPEN("等待联盟成员表决"), APPLYING("原版正在表决"), DONE("原版表决已提交"),
-        STALE("原版议案已失效"), REVIEW("原版结算待核对");
+        STALE("原版议案已失效"), ARCHIVED("保留原选票，已释放议题"), REVIEW("原版结算待核对");
         final String label;
         State(String label) { this.label = label; }
     }
@@ -46,6 +46,8 @@ final class NexAutomaticAllianceBallots implements CoopNativeAllianceVoteHook.Ga
     interface Native {
         Snapshot snapshot(String source, String target, boolean war, Set<String> room) throws ReflectiveOperationException;
         void commit(String source, String target, boolean war, Map<String, String> ballots);
+        default void commit(String id,String source,String target,boolean war,Map<String,String> ballots) {commit(source,target,war,ballots);}
+        default boolean confirmed(String id) {return false;}
     }
 
     private record Pending(String id, String source, String target, boolean war, Snapshot snapshot,
@@ -142,11 +144,18 @@ final class NexAutomaticAllianceBallots implements CoopNativeAllianceVoteHook.Ga
     }
 
     String act(String actor, CareerBoard.Card offered, String choice) {
-        if (!active.getAsBoolean() || !room.get().contains(actor) || !CHOICES.contains(choice)) return "当前无法表决";
+        if (!active.getAsBoolean() || !room.get().contains(actor)) return "当前无法表决";
         String raw = ledger.get(offered.id().substring(PREFIX.length()));
         if (raw == null) return "表决已结束";
         var row = Pending.decode(raw);
-        if (!current(row, actor) || !card(actor, row).revision().equals(offered.revision())) return "表决权限或版本已变化";
+        var live=card(actor,row);
+        if (row.state==State.REVIEW && host.equals(actor) && live.revision().equals(offered.revision())
+                && live.choices().stream().anyMatch(option->choice.equals(option.id()))) {
+            if ("ARCHIVE".equals(choice)) {save(row.next(State.ARCHIVED,row.choices));return State.ARCHIVED.label;}
+            if (nativeVote.confirmed(row.id)) {save(row.next(State.DONE,row.choices));return State.DONE.label;}
+            return "原议案暂缺结算凭据";
+        }
+        if (!CHOICES.contains(choice) || !current(row, actor) || !live.revision().equals(offered.revision())) return "表决权限或版本已变化";
         var ballots = new TreeMap<>(row.choices);
         ballots.put(row.faction(actor), choice);
         save(row.next(State.OPEN, ballots));
@@ -159,7 +168,10 @@ final class NexAutomaticAllianceBallots implements CoopNativeAllianceVoteHook.Ga
 
     private void advance(boolean finish) {
         for (var motion : entries()) {
-            if (motion.state == State.APPLYING) save(motion.next(State.REVIEW, motion.choices));
+            if (motion.state==State.APPLYING || motion.state==State.REVIEW) {
+                if (nativeVote.confirmed(motion.id)) save(motion.next(State.DONE,motion.choices));
+                else if (motion.state==State.APPLYING) save(motion.next(State.REVIEW,motion.choices));
+            }
             if (motion.state != State.OPEN) continue;
             try {
                 var current = nativeVote.snapshot(motion.source, motion.target, motion.war, eligibleRoom(motion));
@@ -177,7 +189,7 @@ final class NexAutomaticAllianceBallots implements CoopNativeAllianceVoteHook.Ga
                     }
                 }
                 save(motion.next(State.APPLYING, votes));
-                nativeVote.commit(motion.source, motion.target, motion.war, votes);
+                nativeVote.commit(motion.id,motion.source, motion.target, motion.war, votes);
                 save(motion.next(State.DONE, votes));
             } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
                 save(motion.next(State.REVIEW, motion.choices));
@@ -208,6 +220,9 @@ final class NexAutomaticAllianceBallots implements CoopNativeAllianceVoteHook.Ga
 
     private CareerBoard.Card card(String actor, Pending row) {
         List<CareerBoard.Choice> choices = current(row, actor) ? OPTIONS : List.of();
+        if (row.state==State.REVIEW && host.equals(actor)) choices=List.of(
+                new CareerBoard.Choice("RECHECK","核对原生结算和原选票"),
+                new CareerBoard.Choice("ARCHIVE","保留原选票并释放议题"));
         String detail = "已记录玩家势力选票 " + row.choices.size() + " / " + row.snapshot.seats.size();
         if (row.state == State.DONE) detail += " · " + new TreeMap<>(row.choices);
         String revision = CareerBoard.hash(json(List.of(row.id, row.snapshot.key, actor, row.faction(actor),

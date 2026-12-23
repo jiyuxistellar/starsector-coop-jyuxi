@@ -57,6 +57,37 @@ class CoopD11BPDirectedCreditsTest {
   for(String id:r.ids)r.create(id);r.tick();assertEquals(9500,r.wallets.get("a").credits);assertEquals(10500,r.wallets.get("b").credits);
   assertTrue(r.wallets.get("a").journal.values().stream().anyMatch(s->s.contains("COMMITTED")));
  }
+ @Test
+ void aDisconnectedSameNamedRecipientDoesNotBlockOtherGiftsOrReceiveTwiceOnRejoin() {
+  var room = new Room();
+  assertEquals(CoopCreditTransfer.Result.SENT, room.nodes.get("a").send("b", 500));
+  var firstRequest = room.packets.remove();
+  room.deliver(firstRequest);
+  var interruptedDelivery = room.packets.remove();
+  assertEquals("b", interruptedDelivery.to());
+  room.online.remove("b");
+  room.deliver(firstRequest);
+
+  assertEquals(CoopCreditTransfer.Result.SENT, room.nodes.get("c").send("a", 700));
+  assertEquals(CoopCreditTransfer.Result.SENT, room.nodes.get("host").send("c", 400));
+  room.drain();
+  for (String player : room.ids) room.create(player);
+  room.tick();
+  assertEquals(1, room.nodes.get("a").pendingCount());
+  assertEquals(0, room.nodes.get("c").pendingCount());
+  assertEquals(0, room.nodes.get("host").pendingCount());
+  assertEquals(List.of(9_600L, 10_200L, 10_000L, 9_700L),
+          room.ids.stream().map(player -> room.wallets.get(player).credits).toList());
+
+  room.online.add("b");
+  room.deliver(interruptedDelivery);
+  room.deliver(interruptedDelivery);
+  room.deliver(firstRequest);
+  room.tick();
+  assertEquals(0, room.nodes.get("a").pendingCount());
+  assertEquals(List.of(9_600L, 10_200L, 10_500L, 9_700L),
+          room.ids.stream().map(player -> room.wallets.get(player).credits).toList());
+ }
  @Test void missingRecipientWalletIsNotAcknowledgedUntilItCanActuallyCredit(){
   var r=new Room();r.wallets.get("b").writable=false;r.nodes.get("a").send("b",500);r.drain();assertEquals(10000,r.wallets.get("b").credits);
   r.wallets.get("b").writable=true;r.tick();assertEquals(10500,r.wallets.get("b").credits);

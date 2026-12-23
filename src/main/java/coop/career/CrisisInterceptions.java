@@ -1,17 +1,22 @@
 package coop.career;
 
 import com.fs.starfarer.api.campaign.CampaignFleetAPI;
+import com.fs.starfarer.api.campaign.LocationAPI;
 import com.fs.starfarer.api.campaign.SectorAPI;
 import com.fs.starfarer.api.campaign.SectorEntityToken.VisibilityLevel;
 import com.fs.starfarer.api.campaign.comm.IntelInfoPlugin;
 import com.fs.starfarer.api.campaign.econ.MarketAPI;
 import com.fs.starfarer.api.impl.campaign.fleets.RouteManager;
 import com.fs.starfarer.api.impl.campaign.intel.group.GenericRaidFGI;
+import com.fs.starfarer.api.impl.campaign.intel.events.TriTachyonHostileActivityFactor;
+import com.fs.starfarer.api.impl.campaign.intel.events.ttcr.TriTachyonCommerceRaiding;
 import com.fs.starfarer.api.impl.campaign.intel.inspection.HegemonyInspectionIntel;
 import com.fs.starfarer.api.impl.campaign.intel.punitive.PunitiveExpeditionIntel;
 import com.fs.starfarer.api.impl.campaign.intel.raid.BaseRaidStage;
 import com.fs.starfarer.api.impl.campaign.intel.raid.RaidIntel;
+import coop.colony.CoopColonyProvenance;
 import coop.combat.CoopBattleBridge;
+import coop.compat.CoopNexCrisisTarget;
 import coop.fleet.CoopMirrorTags;
 
 import java.util.LinkedHashMap;
@@ -35,8 +40,8 @@ final class CrisisInterceptions {
         var rows = new LinkedHashMap<String, CareerBoard.Card>();
         for (var item : active.entrySet()) {
             IntelInfoPlugin intel = item.getValue();
-            if (intel.isEnded() || intel.isEnding()) continue;
-            for (var fleet : liveFleets(intel, routes)) {
+            if (intel.isHidden() || intel.isEnded() || intel.isEnding()) continue;
+            for (var fleet : liveFleets(sector, intel, routes, owner, actor.getContainingLocation())) {
                 if (!available(actor) || !canReach(actor, fleet)) continue;
                 var visibility = fleet.getVisibilityLevelTo(actor);
                 if (visibility == null || visibility == VisibilityLevel.NONE) continue;
@@ -48,16 +53,22 @@ final class CrisisInterceptions {
                 if (name.length() > 380) name = name.substring(0, 380);
                 rows.putIfAbsent(target, CareerBoard.Card.of(PREFIX + CareerBoard.hash(target), 8,
                         "危机舰队拦截", name, owner, target, "可接触", item.getKey(), List.of(CONTACT)));
-                if (rows.size() == 32) return List.copyOf(rows.values());
             }
         }
         return List.copyOf(rows.values());
     }
 
-    private static List<CampaignFleetAPI> liveFleets(IntelInfoPlugin intel, RouteManager routes) {
+    private static List<CampaignFleetAPI> liveFleets(SectorAPI sector,IntelInfoPlugin intel,RouteManager routes,String owner,
+                                                   LocationAPI actorLocation) {
+        if (intel instanceof TriTachyonCommerceRaiding raiding) return commerceRaiders(sector, raiding, actorLocation);
         if (intel instanceof GenericRaidFGI raid && !raid.isAborted() && !raid.isFailed() && !raid.isSucceeded()
-                && raid.getParams() != null && raid.getParams().playerTargeted) {
-            return raid.getFleets();
+                && raid.getParams() != null) {
+            if (!CoopNexCrisisTarget.isBlockade(raid)) return raid.getParams().playerTargeted ? raid.getFleets() : List.of();
+            var target=CoopNexCrisisTarget.blockadeMarket(sector,raid);
+            if (target==null) return List.of();
+            if (raid.getParams().playerTargeted || owner.equals(CoopColonyProvenance.owner(target))
+                    || target.getFactionId().equals(PersonalCommissions.forPlayer(sector,owner))) return raid.getFleets();
+            return List.of();
         }
         if (routes == null || !(intel instanceof RaidIntel raid) || raid.isFailed()) return List.of();
         MarketAPI market;
@@ -65,13 +76,30 @@ final class CrisisInterceptions {
             market = expedition.getTarget();
         } else if (raid instanceof HegemonyInspectionIntel inspection && inspection.getOutcome() == null) {
             market = inspection.getTarget();
+            var economy = sector.getEconomy();
+            if (market == null || economy == null || economy.getMarket(market.getId()) != market) return List.of();
         } else {
-            return List.of();
+            market = CoopNexCrisisTarget.market(raid);
+            if (market==null || sector.getEconomy()==null || sector.getEconomy().getMarket(market.getId())!=market) return List.of();
         }
         if (market == null || !market.isInEconomy() || !market.isPlayerOwned()) return List.of();
         return routes.getRoutesForSource(raid.getRouteSourceId()).stream()
                 .filter(route -> route.getSpawner() == raid && !BaseRaidStage.STRAGGLER.equals(route.getCustom()))
                 .map(RouteManager.RouteData::getActiveFleet).toList();
+    }
+
+    private static List<CampaignFleetAPI> commerceRaiders(SectorAPI sector, TriTachyonCommerceRaiding raiding,
+                                                         LocationAPI actorLocation) {
+        var memory = sector.getMemoryWithoutUpdate();
+        var player = sector.getPlayerMemoryWithoutUpdate();
+        if (actorLocation == null || memory == null || memory.get(TriTachyonCommerceRaiding.KEY) != raiding
+                || player == null || player.getBoolean(TriTachyonHostileActivityFactor.COUNTER_RAIDED_TRITACH))
+            return List.of();
+        // Unlike the mercenary expedition, commerce raiders are independent fleets in each system.
+        return actorLocation.getFleets().stream()
+                .filter(fleet -> fleet != null && fleet.getMemoryWithoutUpdate() != null)
+                .filter(TriTachyonHostileActivityFactor::isCommerceRaider)
+                .toList();
     }
 
     static boolean isContact(CareerBoard.Card card, String choice) {

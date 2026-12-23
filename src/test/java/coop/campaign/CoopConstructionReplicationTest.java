@@ -2,11 +2,16 @@ package coop.campaign;
 
 import com.fs.starfarer.api.Global;
 import com.fs.starfarer.api.campaign.CampaignFleetAPI;
+import com.fs.starfarer.api.campaign.CargoAPI;
+import com.fs.starfarer.api.campaign.CargoStackAPI;
+import com.fs.starfarer.api.campaign.CoreInteractionListener;
 import com.fs.starfarer.api.campaign.CustomCampaignEntityAPI;
 import com.fs.starfarer.api.campaign.FactionAPI;
+import com.fs.starfarer.api.campaign.InteractionDialogAPI;
 import com.fs.starfarer.api.campaign.LocationAPI;
 import com.fs.starfarer.api.campaign.SectorAPI;
 import com.fs.starfarer.api.campaign.SectorEntityToken;
+import com.fs.starfarer.api.campaign.VisualPanelAPI;
 import com.fs.starfarer.api.campaign.rules.MemoryAPI;
 import com.fs.starfarer.api.impl.campaign.ids.Entities;
 import com.fs.starfarer.api.impl.campaign.ids.Tags;
@@ -16,6 +21,7 @@ import coop.net.CoopNetService;
 import coop.session.CoopPlayerInfo;
 import coop.session.CoopSessionState;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Proxy;
@@ -23,10 +29,12 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 import coop.testing.RecordingNetService;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static coop.testing.ProxyDefaults.defaultValue;
@@ -45,9 +53,16 @@ import static coop.testing.TestSessions.activeHostSession;
  * same-faction market in that system.
  */
 class CoopConstructionReplicationTest {
+    private final com.fs.starfarer.api.SettingsAPI previousSettings = Global.getSettings();
+
+    @BeforeEach
+    void configureNativeSettings() {
+        Global.setSettings(coop.testing.ApiProxies.whiteSettings());
+    }
 
     @AfterEach
     void clearSector() {
+        Global.setSettings(previousSettings);
         Global.setSector(null);
     }
 
@@ -200,12 +215,74 @@ class CoopConstructionReplicationTest {
     void aCargoPodStillGetsItsPodOnlyTweaks() {
         Fixture f = new Fixture(CoopConnectionRole.HOST);
 
-        f.replicator.handle(spawnMessage(new CoopWorldEntitySpawn(
-                "guest-player:pod-1", Entities.CARGO_PODS, "loc-1", 40f, 50f, 1f, 2f, Map.of())));
+        var delta = spawnMessage(new CoopWorldEntitySpawn(
+                "guest-player:pod-1", Entities.CARGO_PODS, "loc-1", 40f, 50f, 1f, 2f,
+                Map.of("COMMODITY:fuel", .1f, "COMMODITY:supplies", 2.75f)));
+        f.replicator.handle(delta);
+        f.replicator.handle(delta);
 
         FakeEntity created = f.location.onlyCreated();
         assertEquals(1f, created.sensorProfile, 0.01f);
         assertEquals("neutral", created.createdFaction);
+        assertEquals(Map.of("fuel", .1f, "supplies", 2.75f), created.commodities);
+        assertNotEquals("guest-player:pod-1", created.proxy().getId());
+        assertEquals("guest-player:pod-1", coop.time.CoopMarketTradePolicy.interactionEntityId(created.proxy()));
+    }
+
+    @Test
+    void aPartialPickupRemovesTheOldContentsForLaterSeatsAndRejectsOldReplays() {
+        String old = "host-player:dropped-pod";
+        var initial = spawnMessage(new CoopWorldEntitySpawn(old, Entities.CARGO_PODS, "loc-1",
+                40f, 50f, 1f, 2f, Map.of("COMMODITY:fuel", .1f, "COMMODITY:supplies", 2.75f)));
+        var picker = new Fixture(CoopConnectionRole.GUEST);
+        picker.replicator.handle(initial);
+        var localPod = picker.location.onlyCreated();
+        var before = picker.replicator.cargoPodContents(localPod.proxy());
+        var visualCallback = new AtomicReference<CoreInteractionListener>();
+        var visual = coop.testing.ApiProxies.proxy(VisualPanelAPI.class, (method, args) -> {
+            assertEquals("showLoot", method);
+            assertEquals(localPod.commodities, Map.of("fuel", .1f, "supplies", 2.75f));
+            visualCallback.set((CoreInteractionListener) args[args.length - 1]);
+            return null;
+        });
+        var dialog = coop.testing.ApiProxies.proxy(InteractionDialogAPI.class, (method, args) ->
+                "getVisualPanel".equals(method) ? visual : null);
+        var watched = coop.compat.CoopRewardUiGuard.afterLoot(dialog,
+                () -> picker.replicator.reportCargoPodRemainder(localPod.proxy(), old, before));
+        watched.getVisualPanel().showLoot("Cargo Pods", localPod.cargo(), true, false, false,
+                () -> localPod.commodities.remove("fuel"));
+        assertTrue(picker.spawns().isEmpty());
+        visualCallback.get().coreUIDismissed();
+        visualCallback.get().coreUIDismissed();
+        var remainder = picker.onlySpawn();
+        assertEquals(old, remainder.consumedEntityId());
+        assertEquals(Map.of("COMMODITY:supplies", 2.75f), remainder.contents());
+        assertTrue(picker.replicator.worldLedger().isConsumed(old));
+
+        var host = new Fixture(CoopConnectionRole.HOST);
+        host.replicator.handle(initial);
+        var prior = host.location.onlyCreated();
+        var report = picker.ofKind("SPAWN").get(0).withSenderId("guest-player");
+        host.replicator.handle(report);
+        assertTrue(host.location.removed.isEmpty(), "the host must recognize the current claim");
+        host.replicator.setCargoPodClaim((player, id) -> "guest-player".equals(player) && old.equals(id));
+        host.replicator.handle(spawnMessage(remainder).withSenderId("another-seat"));
+        var inflated = new CoopWorldEntitySpawn(remainder.coopEntityId(), Entities.CARGO_PODS, "loc-1",
+                40f, 50f, 1f, 2f, Map.of("COMMODITY:supplies", 3.75f), "", old, CoopWorldEntitySpawn.Orbit.NONE);
+        host.replicator.handle(spawnMessage(inflated).withSenderId("guest-player"));
+        assertTrue(host.location.removed.isEmpty(), "another seat and an inflated report have no effect");
+        host.replicator.handle(report);
+        host.replicator.handle(initial);
+        host.replicator.handle(report);
+        assertEquals(List.of(prior), host.location.removed);
+        assertEquals(2, host.location.created.size());
+        assertEquals(Map.of("supplies", 2.75f), host.location.created.get(1).commodities);
+
+        var later = new Fixture(CoopConnectionRole.GUEST);
+        later.replicator.handle(spawnMessage(remainder).withSenderId("host-player"));
+        later.replicator.handle(initial);
+        later.replicator.handle(report);
+        assertEquals(Map.of("supplies", 2.75f), later.location.onlyCreated().commodities);
     }
 
     // ---- Ownership keying ------------------------------------------------------------------------
@@ -421,13 +498,33 @@ class CoopConstructionReplicationTest {
                             sensorProfile = (Float) args[0];
                             yield null;
                         }
-                        case "getCargo" -> null;
+                        case "getCargo" -> Entities.CARGO_PODS.equals(customType) ? cargo() : null;
                         case "toString" -> "Entity[" + id + "]";
                         case "hashCode" -> System.identityHashCode(proxy);
                         case "equals" -> proxy == args[0];
                         default -> defaultValue(method.getReturnType());
                     });
             return cached;
+        }
+
+        final Map<String, Float> commodities = new HashMap<>();
+
+        private CargoAPI cargo() {
+            return coop.testing.ApiProxies.proxy(CargoAPI.class, (method, args) -> switch (method) {
+                case "addCommodity" -> {
+                    commodities.merge((String) args[0], (Float) args[1], Float::sum);
+                    yield null;
+                }
+                case "isEmpty" -> commodities.isEmpty();
+                case "getStacksCopy" -> commodities.entrySet().stream().map(stack ->
+                        coop.testing.ApiProxies.proxy(CargoStackAPI.class, (property, ignored) -> switch (property) {
+                            case "isCommodityStack" -> true;
+                            case "getCommodityId" -> stack.getKey();
+                            case "getSize" -> stack.getValue();
+                            default -> null;
+                        })).toList();
+                default -> null;
+            });
         }
     }
 

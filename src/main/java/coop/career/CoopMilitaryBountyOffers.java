@@ -13,7 +13,7 @@ import com.fs.starfarer.api.impl.campaign.intel.bar.PortsideBarData;
 import com.fs.starfarer.api.impl.campaign.intel.bar.events.BarEventManager;
 import com.fs.starfarer.api.impl.campaign.intel.contacts.ContactIntel;
 import com.fs.starfarer.api.impl.campaign.missions.cb.BaseCustomBounty.DifficultyChoice;
-import com.fs.starfarer.api.impl.campaign.missions.cb.MilitaryCustomBounty;
+import com.fs.starfarer.api.impl.campaign.missions.cb.BaseCustomBounty;
 import com.fs.starfarer.api.impl.campaign.missions.hub.BaseHubMissionCreator;
 import com.fs.starfarer.api.impl.campaign.missions.hub.BaseMissionHub;
 import com.fs.starfarer.api.impl.campaign.missions.hub.HubMissionBarEventWrapper;
@@ -23,9 +23,12 @@ import coop.fleet.CoopGuestMirrorHandle;
 import coop.util.CoopLog;
 
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.BiPredicate;
 import java.util.function.LongSupplier;
@@ -35,46 +38,48 @@ final class CoopMilitaryBountyOffers {
     static final String PREFIX = "military-bounty.";
     private static final String PREVIEW = "coop.career.guestMilitaryBountyPreview.v1";
     static final String PREVIEW_FLEET = "$coopMilitaryBountyPreview";
-    private static final String REF = "$mcb_ref";
-    private static final String DIFFICULTY = "$mcb_difficulty";
     private static final String ACCEPT = "ACCEPT_MCB";
     private static final String DECLINE = "DECLINE_MCB";
     private static final long MAX_AGE = 120_000;
 
-    record Query(String id, String market, String person, String creator, DifficultyChoice difficulty, long seed) {
+    record Query(String id, String market, String person, String missionType, String creator, DifficultyChoice difficulty, long seed) {
         Query {
             UUID.fromString(id);
             CareerBoard.word(market, 200);
             CareerBoard.bounded(person, 200);
-            if (!List.of("CBRemnant", "CBRemnantPlus", "CBDerelict").contains(creator) || difficulty == null)
+            if (!CoopVanillaRemnantBounty.knownCreatorId(missionType,creator) || difficulty == null)
                 throw new IllegalArgumentException("invalid military bounty request");
         }
 
         boolean bar() { return person.isEmpty(); }
 
+        String reservation() { return PREVIEW + "." + CareerBoard.hash(coop.compat.CoopNexCommandLedger.json(List.of(market, person, missionType))); }
+
+        String ref() { return "$" + missionType + "_ref"; }
+        String difficultyKey() { return "$" + missionType + "_difficulty"; }
+
         Map<String, Object> wire() {
-            return Map.of("id", id, "market", market, "person", person, "creator", creator,
+            return Map.of("id", id, "market", market, "person", person, "missionType", missionType, "creator", creator,
                     "difficulty", difficulty.name(), "seed", Long.toString(seed));
         }
 
         static Query read(Map<String, Object> body) {
             return new Query((String) body.get("id"), (String) body.get("market"), (String) body.get("person"),
-                    (String) body.get("creator"), DifficultyChoice.valueOf((String) body.get("difficulty")),
+                    (String) body.getOrDefault("missionType","mcb"), (String) body.get("creator"), DifficultyChoice.valueOf((String) body.get("difficulty")),
                     Long.parseLong((String) body.get("seed")));
         }
     }
 
     private record Preview(String player, Query query, CampaignFleetAPI actor, MarketAPI market, long time,
-                           MilitaryCustomBounty mission, CoopVanillaRemnantBounty.Quote quote,
+                           BaseCustomBounty mission, CoopVanillaRemnantBounty.Quote quote,
                            HubMissionBarEventWrapper bar, BaseMissionHub hub) {}
 
     private final SectorAPI sector;
     private final String host;
     private final LongSupplier now;
     private final BiPredicate<String, String> docked;
-    private Preview preview;
-    private HubMissionBarEventWrapper clearingBar;
-    private Object reportedCleanup;
+    private final Map<String, Preview> previews = new HashMap<>();
+    private final HashSet<String> reportedCleanup = new HashSet<>();
 
     CoopMilitaryBountyOffers(SectorAPI sector, String host, LongSupplier now, BiPredicate<String, String> docked) {
         this.sector = sector;
@@ -88,13 +93,14 @@ final class CoopMilitaryBountyOffers {
         var giver = site == null ? null : site.getActivePerson();
         var local = memory == null ? null : memory.get(MemKeys.LOCAL);
         if (giver == null || site.getMarket() == null || local == null || local != giver.getMemoryWithoutUpdate()
-                || memory.get(MemKeys.ENTITY) != site.getMemoryWithoutUpdate()
-                || !"mcb".equals(local.getString("$missionId"))
-                || !(local.get(REF) instanceof MilitaryCustomBounty mission)
+                || memory.get(MemKeys.ENTITY) != site.getMemoryWithoutUpdate()) return null;
+        String missionType = local.getString("$missionId");
+        if (missionType == null || !Set.of("mcb","ucb").contains(missionType)
+                || !(local.get("$" + missionType + "_ref") instanceof BaseCustomBounty mission)
                 || mission.getPerson() != giver || mission.isBarEvent() != bar) return null;
         DifficultyChoice difficulty;
         try {
-            difficulty = DifficultyChoice.valueOf(local.getString(DIFFICULTY));
+            difficulty = DifficultyChoice.valueOf(local.getString("$" + missionType + "_difficulty"));
         } catch (RuntimeException unreadable) {
             return null;
         }
@@ -103,51 +109,53 @@ final class CoopMilitaryBountyOffers {
         String market = site.getMarket().getId();
         if (bar) {
             if (!(site.getMemoryWithoutUpdate().get("$BarCMD") instanceof BarCMD command)) return null;
-            var wrapper = command.getWrapperFor("mcb");
+            var wrapper = command.getWrapperFor(missionType);
             if (wrapper == null || wrapper.getMission() != mission) return null;
             Long seed = CoopBarSync.readEventSeed(wrapper);
-            return seed == null ? null : new Query(UUID.randomUUID().toString(), market, "", quote.creator(), difficulty, seed);
+            return seed == null ? null : new Query(UUID.randomUUID().toString(), market, "", missionType, quote.creator(), difficulty, seed);
         }
         var hub = BaseMissionHub.get(giver);
         if (!(hub instanceof BaseMissionHub base) || mission.getHub() != hub) return null;
         var offers = base.getOfferedMissions();
         if (offers == null || !offers.contains(mission)) return null;
-        return new Query(UUID.randomUUID().toString(), market, giver.getId(), quote.creator(), difficulty, 0);
+        return new Query(UUID.randomUUID().toString(), market, giver.getId(), missionType, quote.creator(), difficulty, 0);
     }
 
     String prepare(String player, CampaignFleetAPI actor, Query query) {
         advance();
-        if (preview != null) return preview.player().equals(player) && preview.query().equals(query)
-                ? "已核对原版赏金，请在生涯情报中确认" : "另一个原版赏金正在确认，请稍后再试";
-        if (sector.getPersistentData().containsKey(PREVIEW)) return "正在清理上一份原版报价，请稍后再试";
+        var previous = previews.get(player);
+        if (previous != null && previous.query().equals(query)) return "已核对原版赏金，请在生涯情报中确认";
+        if (sector.getPersistentData().containsKey(query.reservation())) return "此处的原版赏金正在确认，请稍后再试";
         if (CoopGuestMilitaryBounty.contracts(sector, player).stream().anyMatch(contract -> query.id().equals(contract.id())))
             return "此原版赏金已登记";
         var market = nearbyMarket(actor, query);
         if (market == null || !docked.test(player, market.getId())
-                || nativeDialogOpen() || !CoopGuestMilitaryBounty.hasCapacity(sector))
+                || nativeSourceBusy(query) || !CoopGuestMilitaryBounty.hasCapacity(sector))
             return "暂无法核对当前原版赏金，请在同一市场稍后重试";
         HubMissionBarEventWrapper bar = null;
         BaseMissionHub hub = null;
-        MilitaryCustomBounty mission = null;
+        BaseCustomBounty mission = null;
         boolean retained = false;
         try {
             if (query.bar()) {
-                bar = liveBar(market, query.seed());
-                if (bar == null || bar.getMission() != null) return "酒馆的原版赏金已变化";
-                if (!bar.shouldShowAtMarket(market) || !(bar.getMission() instanceof MilitaryCustomBounty nativeMission)) {
-                    bar.abortMission();
+                bar = liveBar(query.missionType(),query.seed());
+                if (bar == null) return "酒馆的原版赏金已变化";
+                var separateOffer = new HubMissionBarEventWrapper(query.missionType());
+                if (!CoopBarSync.writeEventSeed(separateOffer, query.seed()) || !separateOffer.shouldShowAtMarket(market)
+                        || !(separateOffer.getMission() instanceof BaseCustomBounty nativeMission)) {
+                    separateOffer.abortMission();
                     return "这一市场当前没有原版军事赏金";
                 }
                 mission = nativeMission;
                 mission.createAndAbortIfFailed(market, true);
             } else {
                 var person = contact(market, query.person());
-                if (person == null || person.getMemoryWithoutUpdate().contains(REF)) return "原版军事联系人暂不可用";
-                hub = new MilitaryHub(person);
+                if (person == null || person.getMemoryWithoutUpdate().contains(query.ref())) return "原版军事联系人暂不可用";
+                hub = new MilitaryHub(person,query.missionType());
                 hub.updateOfferedMissions(null, Map.of(MemKeys.LOCAL, Global.getFactory().createMemory(),
                         MemKeys.ENTITY, market.getPrimaryEntity().getMemoryWithoutUpdate()));
                 var offered = hub.getOfferedMissions();
-                if (offered.size() != 1 || !(offered.get(0) instanceof MilitaryCustomBounty nativeMission))
+                if (offered.size() != 1 || !(offered.get(0) instanceof BaseCustomBounty nativeMission))
                     return "原版联系人当前没有可接取的军事赏金";
                 mission = nativeMission;
             }
@@ -157,9 +165,10 @@ final class CoopMilitaryBountyOffers {
             if (quote == null)
                 return "房主当前的原版报价已变化，请重新打开赏金列表";
             var fleets = CoopVanillaRemnantBounty.offeredFleets(mission);
-            if (fleets.size() != 3 || !fleets.contains(quote.data().fleet) || !reserve(mission, query.id(), fleets))
+            if (fleets.size() != 3 || !fleets.contains(quote.data().fleet) || !reserve(query.reservation(), mission, query.id(), fleets))
                 return "原版目标暂不可用";
-            preview = new Preview(player, query, actor, market, now.getAsLong(), mission, quote, bar, hub);
+            if (previous != null) clearOffer(previous);
+            previews.put(player, new Preview(player, query, actor, market, now.getAsLong(), mission, quote, bar, hub));
             retained = true;
             return "已核对原版赏金，请在生涯情报中确认";
         } catch (RuntimeException | LinkageError unavailable) {
@@ -167,25 +176,31 @@ final class CoopMilitaryBountyOffers {
             CoopLog.warn(getClass(), "Original military bounty is unavailable", unavailable);
             return "暂无法核对原版军事赏金";
         } finally {
-            if (!retained && mission != null) {
-                if (sector.getPersistentData().get(PREVIEW) instanceof List<?> row && row.size() == 3 && row.get(0) == mission
-                        && query.id().equals(row.get(1))) {
-                    clearingBar = bar;
-                    clear();
-                } else {
-                    abortUnaccepted(mission, bar);
-                }
-            }
+            if (!retained) discardFailedPreview(query, mission, hub);
         }
     }
 
-    boolean reserve(MilitaryCustomBounty mission, String query, List<CampaignFleetAPI> fleets) {
-        if (fleets.stream().anyMatch(fleet -> fleet.hasTag(Tags.NON_CLICKABLE)
+    private void discardFailedPreview(Query query, BaseCustomBounty mission, BaseMissionHub hub) {
+        if (mission == null && hub != null && hub.getPerson().getMemoryWithoutUpdate().get(query.ref()) instanceof BaseCustomBounty orphan
+                && orphan.getHub() == hub) mission = orphan;
+        if (mission == null) return;
+        if (sector.getPersistentData().get(query.reservation()) instanceof List<?> row && row.size() == 3
+                && row.get(0) == mission && query.id().equals(row.get(1))) {
+            clearReservation(query.reservation());
+        } else {
+            abortUnaccepted(mission);
+        }
+    }
+
+    boolean reserve(String reservation, BaseCustomBounty mission, String query, List<CampaignFleetAPI> fleets) {
+        if (fleets.stream().anyMatch(fleet -> (!fleet.isStationMode() && fleet.hasTag(Tags.NON_CLICKABLE))
                 || fleet.getMemoryWithoutUpdate().contains(PREVIEW_FLEET))) return false;
         var data = sector.getPersistentData();
-        if (data.putIfAbsent(PREVIEW, List.of(mission, query, new ArrayList<>(fleets))) != null) return false;
+        if (data.putIfAbsent(reservation, List.of(mission, query, new ArrayList<>(fleets))) != null) return false;
         // Record the ownership before touching the native fleet so rollback can be repeated.
         for (var fleet : fleets) {
+            // Native station bounties point to existing world entities. A preview must not disable docking or combat.
+            if (fleet.isStationMode()) continue;
             fleet.getMemoryWithoutUpdate().set(PREVIEW_FLEET, query);
             fleet.addTag(Tags.NON_CLICKABLE);
         }
@@ -194,7 +209,8 @@ final class CoopMilitaryBountyOffers {
 
     List<CareerBoard.Card> cards(String player) {
         var cards = new ArrayList<CareerBoard.Card>();
-        if (preview != null && preview.player().equals(player) && valid(preview)) cards.add(card(preview));
+        var offer = previews.get(player);
+        if (offer != null && valid(offer)) cards.add(card(offer));
         for (var contract : CoopGuestMilitaryBounty.contracts(sector, player)) {
             String state = switch (contract.state()) {
                 case "ACTIVE" -> "已接取";
@@ -213,59 +229,84 @@ final class CoopMilitaryBountyOffers {
         var fleet = offer.quote().data().fleet;
         String description = fleet.getName() + " · " + offer.quote().data().system.getName() + " · "
                 + offer.quote().credits() + " 星币";
-        return CareerBoard.Card.of(PREFIX + offer.query().id(), 5, "原版军事赏金", description, offer.player(),
+        return CareerBoard.Card.of(PREFIX + offer.query().id(), 5, "ucb".equals(offer.query().missionType()) ? "原版地下赏金" : "原版军事赏金", description, offer.player(),
                 fleet.getId(), "待本人确认", offer.query().id(), List.of(
-                        new CareerBoard.Choice(ACCEPT, "接取这份军事赏金"), new CareerBoard.Choice(DECLINE, "拒绝")));
+                        new CareerBoard.Choice(ACCEPT, "接取这份赏金"), new CareerBoard.Choice(DECLINE, "拒绝")));
     }
 
     String select(String player, CareerBoard.Card card, String choice) {
-        var offer = preview;
-        if (offer == null || !offer.player().equals(player) || !valid(offer) || !card(offer).equals(card)
+        var offer = previews.get(player);
+        if (offer == null || !valid(offer) || !card(offer).equals(card)
                 || !List.of(ACCEPT, DECLINE).contains(choice)) return "原版报价已变化，请刷新";
         if (DECLINE.equals(choice)) {
-            clear();
+            clearOffer(offer);
             return "已拒绝报价";
+        }
+        var selectedTarget = offer.quote().data().fleet;
+        if ((selectedTarget.isStationMode() && !selectedTarget.isAlive()) || selectedTarget.getFlagship() == null
+                || CoopGuestMilitaryBounty.authoredTarget(sector, host, selectedTarget.getId())) {
+            clearOffer(offer);
+            return "目标已被接取或失效，请刷新";
         }
         var mission = offer.mission();
         var person = mission.getPerson();
-        if (nativeDialogOpen() || Global.getFactory() == null || person.getMarket() != offer.market()
+        if (nativeSourceBusy(offer.query()) || Global.getFactory() == null || person.getMarket() != offer.market()
                 || !CoopGuestMilitaryBounty.hasCapacity(sector)) return "原版赏金暂不可接取，请稍后重试";
         var local = Global.getFactory().createMemory();
-        local.set(DIFFICULTY, offer.query().difficulty().name());
+        local.set(offer.query().difficultyKey(), offer.query().difficulty().name());
         var memory = Map.of(MemKeys.LOCAL, local, MemKeys.ENTITY, offer.market().getPrimaryEntity().getMemoryWithoutUpdate());
         boolean registered = false;
         try {
             if (offer.bar() != null) mission.accept(null, memory);
-            else offer.hub().accept(null, memory, "mcb");
+            else offer.hub().accept(null, memory, offer.query().missionType());
             registered = CoopGuestMilitaryBounty.register(sector, offer.query().id(), host, player, mission, offer.quote());
-            if (registered && offer.bar() != null) BarEventManager.getInstance().notifyWasInteractedWith(offer.bar());
+            if (registered && offer.bar() != null && liveBar(offer.query().missionType(),offer.query().seed()) == offer.bar())
+                BarEventManager.getInstance().notifyWasInteractedWith(offer.bar());
         } catch (RuntimeException | LinkageError unreadable) {
             CoopLog.warn(getClass(), "Original military bounty acceptance requires readback", unreadable);
         } finally {
             if (mission.getCurrentStage() != null && !registered) CoopGuestMilitaryBounty.disableHostAwards(mission);
-            clear();
+            clearOffer(offer);
         }
         return registered ? "已接取原版军事赏金" : "原版接取状态待核对";
     }
 
     void advance() {
-        if (preview != null && !valid(preview)) clear();
-        else if (preview == null && sector.getPersistentData().containsKey(PREVIEW)) clear();
+        for (var offer : List.copyOf(previews.values())) {
+            if (!valid(offer)) clearOffer(offer);
+        }
+        var active = new HashSet<String>();
+        previews.values().forEach(offer -> active.add(offer.query().reservation()));
+        for (String reservation : List.copyOf(sector.getPersistentData().keySet())) {
+            if (isReservation(reservation) && !active.contains(reservation)) clearReservation(reservation);
+        }
     }
 
     void clear() {
-        var prior = preview;
-        preview = null;
+        previews.clear();
+        for (String reservation : List.copyOf(sector.getPersistentData().keySet())) {
+            if (isReservation(reservation)) clearReservation(reservation);
+        }
+    }
+
+    private static boolean isReservation(String key) {
+        return PREVIEW.equals(key) || key.startsWith(PREVIEW + ".");
+    }
+
+    private void clearOffer(Preview offer) {
+        previews.remove(offer.player(), offer);
+        clearReservation(offer.query().reservation());
+    }
+
+    private void clearReservation(String reservation) {
         if (Global.getSector() != sector) return;
-        if (prior != null) clearingBar = prior.bar();
         var data = sector.getPersistentData();
-        var saved = data.get(PREVIEW);
+        var saved = data.get(reservation);
         if (!(saved instanceof List<?> row) || row.size() != 3
-                || !(row.get(0) instanceof MilitaryCustomBounty mission) || !(row.get(1) instanceof String query)
+                || !(row.get(0) instanceof BaseCustomBounty mission) || !(row.get(1) instanceof String query)
                 || !(row.get(2) instanceof List<?> fleets)) {
-            data.remove(PREVIEW, saved);
-            clearingBar = null;
-            reportedCleanup = null;
+            data.remove(reservation, saved);
+            reportedCleanup.remove(reservation);
             return;
         }
         try {
@@ -277,31 +318,48 @@ final class CoopMilitaryBountyOffers {
                     memory.unset(PREVIEW_FLEET);
                 }
             }
-            abortUnaccepted(mission, clearingBar);
-            data.remove(PREVIEW, saved);
-            clearingBar = null;
-            reportedCleanup = null;
+            abortUnaccepted(mission);
+            data.remove(reservation, saved);
+            reportedCleanup.remove(reservation);
         } catch (RuntimeException | LinkageError unavailable) {
-            if (reportedCleanup == saved) return;
-            reportedCleanup = saved;
-            CoopLog.warn(getClass(), "Original military bounty preview cleanup will retry", unavailable);
+            if (reportedCleanup.add(reservation))
+                CoopLog.warn(getClass(), "Original military bounty preview cleanup will retry", unavailable);
         }
     }
 
-    private static void abortUnaccepted(MilitaryCustomBounty mission, HubMissionBarEventWrapper bar) {
+    private static void abortUnaccepted(BaseCustomBounty mission) {
         if (mission.getCurrentStage() != null || mission.isMissionCreationAborted()) return;
-        if (bar != null && bar.getMission() == mission) bar.abortMission();
-        else mission.abort();
+        var giver = mission.getPerson();
+        var memory = giver == null ? null : giver.getMemoryWithoutUpdate();
+        String ref = "$" + mission.getMissionId() + "_ref";
+        Object newer = memory == null ? null : memory.get(ref);
+        if (newer == null || newer == mission) {
+            mission.abort();
+            return;
+        }
+        float expires = memory.getExpire(ref);
+        try {
+            mission.abort();
+        } finally {
+            if (!memory.contains(ref)) {
+                if (expires > 0) memory.set(ref, newer, expires);
+                else memory.set(ref, newer);
+            }
+        }
     }
 
     private boolean valid(Preview offer) {
         long elapsed = now.getAsLong() - offer.time();
         return elapsed >= 0 && elapsed < MAX_AGE && CoopGuestMirrorHandle.current(offer.player()) == offer.actor()
-                && !nativeDialogOpen()
                 && nearbyMarket(offer.actor(), offer.query()) == offer.market()
-                && (offer.bar() == null || liveBar(offer.market(), offer.query().seed()) == offer.bar()
-                    && offer.bar().getMission() == offer.mission())
+                && sourceStillAvailable(offer)
                 && offer.quote().equals(CoopVanillaRemnantBounty.quote(offer.mission(), offer.query().difficulty()));
+    }
+
+    private boolean sourceStillAvailable(Preview offer) {
+        var query = offer.query();
+        return query.bar() ? liveBar(query.missionType(), query.seed()) == offer.bar()
+                : contact(offer.market(), query.person()) == offer.mission().getPerson();
     }
 
     private MarketAPI nearbyMarket(CampaignFleetAPI actor, Query query) {
@@ -310,12 +368,12 @@ final class CoopMilitaryBountyOffers {
         return port != null && port.isInEconomy() && NativeCareerMissions.near(actor, port.getPrimaryEntity()) ? port : null;
     }
 
-    private HubMissionBarEventWrapper liveBar(MarketAPI market, long seed) {
+    private HubMissionBarEventWrapper liveBar(String missionType,long seed) {
         var pool = PortsideBarData.getInstance();
         if (pool == null) return null;
         for (var event : pool.getEvents()) {
             if (event.getClass() == HubMissionBarEventWrapper.class && event instanceof HubMissionBarEventWrapper bar
-                    && "mcb".equals(bar.getSpecId()) && (bar.getShownAt() == null || bar.getShownAt() == market)
+                    && missionType.equals(bar.getSpecId())
                     && Objects.equals(CoopBarSync.readEventSeed(bar), seed)) return bar;
         }
         return null;
@@ -332,15 +390,26 @@ final class CoopMilitaryBountyOffers {
                 ? person : null;
     }
 
-    private boolean nativeDialogOpen() {
-        return sector.getCampaignUI() == null || sector.getCampaignUI().getCurrentInteractionDialog() != null;
+    private boolean nativeSourceBusy(Query query) {
+        var ui = sector.getCampaignUI();
+        var dialog = ui == null ? null : ui.getCurrentInteractionDialog();
+        var target = dialog == null ? null : dialog.getInteractionTarget();
+        var market = target == null ? null : target.getMarket();
+        if (market == null || !query.market().equals(market.getId())) return false;
+        if (query.bar()) return target.getMemoryWithoutUpdate().get("$BarCMD") instanceof BarCMD;
+        var person = target.getActivePerson();
+        return person != null && query.person().equals(person.getId());
     }
 
     private static final class MilitaryHub extends BaseMissionHub {
-        private MilitaryHub(PersonAPI person) { super(person); }
+        private final String missionType;
+        private MilitaryHub(PersonAPI person, String missionType) {
+            super(person);
+            this.missionType = missionType;
+        }
 
         @Override public void updateMissionCreatorsFromSpecs() {
-            var spec = getMissionsForPerson(getPerson()).stream().filter(item -> "mcb".equals(item.getMissionId())).findFirst();
+            var spec = getMissionsForPerson(getPerson()).stream().filter(item -> missionType.equals(item.getMissionId())).findFirst();
             if (spec.isEmpty()) {
                 creators.forEach(creator -> creator.setActive(false));
             } else if (creators.isEmpty()) {

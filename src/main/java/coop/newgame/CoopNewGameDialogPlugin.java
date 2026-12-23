@@ -113,6 +113,7 @@ public class CoopNewGameDialogPlugin extends NewGameDialogPluginImpl {
         if(("exerelinNGCOptionsDone".equals(optionData)||quick)&&!applyNexInvitation())return;
         if (coopLaunch && isContinueOption(optionData)) {
             pin("continue");
+            coop.compat.CoopNexOpeningGrants.schedule(data,config.role());
         }
         super.optionSelected(text, optionData);
         if(nexRootVisible())refreshNexInvitation();

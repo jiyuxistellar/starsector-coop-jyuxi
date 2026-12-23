@@ -132,6 +132,24 @@ class CoopKallichorePatrolDialogTest {
         }
     }
 
+    @Test void sealedArchivePursuitKeepsItsOriginalMissionActorAndFleet() {
+        withCampaign(f->{
+            f.patrolMemory.set(CoopKallichorePatrol.OWNER,"A");
+            assertEquals("",CoopKallichorePatrol.delegatedIdentity(f.sector,"patrol","A",false));
+            String id=CoopKallichorePatrol.delegatedIdentity(f.sector,"patrol","A",true);
+            assertFalse(id.isBlank());
+            assertEquals(id,CoopKallichorePatrol.delegatedIdentity(f.sector,"patrol","A",false));
+            assertEquals("",CoopKallichorePatrol.delegatedIdentity(f.sector,"patrol","B",true));
+            f.save.put(NativeCareerMissions.REFERENCES,Map.of("archive",new GAKallichore()));
+            assertEquals("",CoopKallichorePatrol.delegatedIdentity(f.sector,"patrol","A",false));
+            f.save.put(NativeCareerMissions.REFERENCES,Map.of("archive",f.mission));
+            f.patrolMemory.set("$coopOriginalArchivePatrol","replacement");
+            assertNotEquals(id,CoopKallichorePatrol.delegatedIdentity(f.sector,"patrol","A",false));
+            f.mission.setCurrentStage(GAKallichore.Stage.RETRIEVE_ARCHIVE,null,null);
+            assertEquals("",CoopKallichorePatrol.delegatedIdentity(f.sector,"patrol","A",false));
+        });
+    }
+
     private static final class Fixture {
         final Map<String, Object> save = new HashMap<>();
         final MemoryAPI memory = ApiProxies.memory(new HashMap<>());
@@ -172,7 +190,7 @@ class CoopKallichorePatrolDialogTest {
         }
 
         CampaignFleetAPI fleet(MemoryAPI mem, float x) {
-            return proxy(CampaignFleetAPI.class, Map.of("getContainingLocation", hyperspace, "getLocation", new Vector2f(x, 0),
+            return proxy(CampaignFleetAPI.class, Map.of("getId",x==0f?"patrol":"actor","getContainingLocation", hyperspace, "getLocation", new Vector2f(x, 0),
                     "isAlive", true, "getMemoryWithoutUpdate", mem));
         }
 

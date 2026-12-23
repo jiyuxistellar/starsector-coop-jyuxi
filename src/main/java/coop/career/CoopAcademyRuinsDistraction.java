@@ -5,6 +5,7 @@ import com.fs.starfarer.api.campaign.CampaignFleetAPI;
 import com.fs.starfarer.api.campaign.SectorAPI;
 import com.fs.starfarer.api.campaign.SectorEntityToken;
 import com.fs.starfarer.api.impl.campaign.ids.Commodities;
+import com.fs.starfarer.api.impl.campaign.missions.academy.GADataFromRuins;
 import com.fs.starfarer.api.impl.campaign.missions.academy.GADataFromRuins.Stage;
 import coop.net.CoopJson;
 
@@ -19,6 +20,7 @@ final class CoopAcademyRuinsDistraction {
     static final String CHOICE = "DISTRACT_DECIV_RUINS";
     static final String KIND = "ACADEMY_RUINS_DISTRACTION";
     private static final String OPTION = "gaData_avoidCombat";
+    static final String DATA_SWAP_OPTION = "rdsm_avoidCombat";
     private static final String DATA = "$gaData_gotData";
     private static final String COORDINATES_GIVEN = "$gaData_gaveCoordsToPirates";
     private static final int SUPPLIES = 10;
@@ -58,35 +60,35 @@ final class CoopAcademyRuinsDistraction {
         return owner.equals(CareerBoard.table(sector.getPersistentData(), "owners").get(id));
     }
 
-    private static SectorEntityToken target(SectorAPI sector, CoopAcademyRuinsMission mission) {
+    private static SectorEntityToken target(SectorAPI sector, GADataFromRuins mission) {
         var global = sector.getMemoryWithoutUpdate();
         if (global == null || global.get(CoopAcademyRuinsMission.REFERENCE) != mission || global.getBoolean(DATA)
                 || global.getBoolean(COORDINATES_GIVEN)
                 || mission.isEnding() || mission.isEnded()) return null;
-        var site = mission.distractionTarget();
+        var site = LegacyRuinsRelay.distractionTarget(mission);
         return site != null && site.isAlive() && valid(OPTION, site.getId(), -1)
                 && sector.getEntityById(site.getId()) == site ? site : null;
     }
 
-    static boolean available(SectorAPI sector, CoopAcademyRuinsMission mission, String id, String owner,
+    static boolean available(SectorAPI sector, GADataFromRuins mission, String id, String owner,
                              CampaignFleetAPI actor, ResearchCustody.Entry entry) {
         return entry != null && "BEFORE".equals(entry.state()) && owns(sector, id, owner)
                 && id.equals(NativeCareerMissions.savedIdentity(sector, mission)) && !attempts(sector).containsKey(id)
                 && !CoopAcademyRuinsParley.pending(sector, id)
                 && !CoopAcademyRuinsGroundRaid.pending(sector, id)
-                && attempts(sector).size() < 4096 && usable(actor) && NativeCareerMissions.near(actor, target(sector, mission));
+                && usable(actor) && NativeCareerMissions.near(actor, target(sector, mission));
     }
 
-    static boolean begin(SectorAPI sector, CoopAcademyRuinsMission mission, String id, String owner,
+    static boolean begin(SectorAPI sector, GADataFromRuins mission, String id, String owner,
                          CampaignFleetAPI actor, ResearchCustody custody, CareerTransfers transfers) {
         if (!available(sector, mission, id, owner, actor, custody.get(id))) return false;
-        var row = new Attempt("academy-deciv." + UUID.randomUUID(), owner, mission.distractionTarget().getId(), Phase.FEE);
+        var row = new Attempt("academy-deciv." + UUID.randomUUID(), owner, LegacyRuinsRelay.distractionTarget(mission).getId(), Phase.FEE);
         attempts(sector).put(id, row.save());
         transfers.queue(row.fee());
         return true;
     }
 
-    static void advance(SectorAPI sector, CoopAcademyRuinsMission mission, String id, ResearchCustody custody, CareerTransfers transfers) {
+    static void advance(SectorAPI sector, GADataFromRuins mission, String id, ResearchCustody custody, CareerTransfers transfers) {
         var row = read(sector, id);
         if (row == null || row.phase() == Phase.REVIEW || !id.equals(NativeCareerMissions.savedIdentity(sector, mission))) return;
         var journal = attempts(sector);
@@ -106,7 +108,7 @@ final class CoopAcademyRuinsDistraction {
             }
         }
         var global = sector.getMemoryWithoutUpdate();
-        var site = mission.originalPlanet();
+        var site = LegacyRuinsRelay.originalPlanet(mission);
         if (global == null || global.get(CoopAcademyRuinsMission.REFERENCE) != mission || site == null
                 || !row.target().equals(site.getId()) || sector.getEntityById(row.target()) != site || !site.isAlive()) return;
         if (mission.getCurrentStage() == Stage.GO_TO_RUINS) {
@@ -121,8 +123,27 @@ final class CoopAcademyRuinsDistraction {
         if (row.owner().equals(entry.holder())) journal.remove(id);
     }
 
+    static boolean reviewable(SectorAPI sector, String id, String player) {
+        var row = read(sector, id);
+        return row != null && row.phase() == Phase.REVIEW && row.owner().equals(player);
+    }
+
+    static void recheck(SectorAPI sector, GADataFromRuins mission, String id, ResearchCustody custody, CareerTransfers transfers) {
+        var row = read(sector, id);
+        if ("APPLIED".equals(transfers.status(row.fee().id())) && owns(sector, id, row.owner())) {
+            var site = LegacyRuinsRelay.originalPlanet(mission);
+            var memory = sector.getMemoryWithoutUpdate();
+            if (site == null || !row.target().equals(site.getId()) || memory.get(CoopAcademyRuinsMission.REFERENCE) != mission
+                    || target(sector, mission) != site && !memory.getBoolean(DATA)) return;
+            attempts(sector).put(id, row.with(Phase.RECOVER).save());
+            advance(sector, mission, id, custody, transfers);
+        } else if (transfers.recheck(row.fee())) {
+            attempts(sector).put(id, row.with(Phase.FEE).save());
+        }
+    }
+
     static boolean valid(String item, String target, int quantity) {
-        return OPTION.equals(item) && target != null && !target.isBlank() && target.length() <= 160 && quantity == -1;
+        return (OPTION.equals(item) || DATA_SWAP_OPTION.equals(item)) && target != null && !target.isBlank() && target.length() <= 160 && quantity == -1;
     }
 
     private static boolean usable(CampaignFleetAPI actor) {
@@ -144,7 +165,11 @@ final class CoopAcademyRuinsDistraction {
         }
         if (transaction == null) {
             var site = sector.getEntityById(effect.payload());
-            if (!usable(actor) || site == null || !site.isAlive() || !NativeCareerMissions.near(actor, site))
+            boolean swap=DATA_SWAP_OPTION.equals(effect.item());
+            if (!usable(actor) || site == null || !site.isAlive() || !NativeCareerMissions.near(actor, site)
+                    || swap && (!(site instanceof com.fs.starfarer.api.campaign.PlanetAPI planet)
+                            || !planet.hasCondition(com.fs.starfarer.api.impl.campaign.ids.Conditions.DECIVILIZED)
+                            || CoopAcademyRuinsMission.adjacentThreat(actor)))
                 return finish(effect, hash, "REFUSED", receipts);
             float before = cargo.getCommodityQuantity(Commodities.SUPPLIES);
             float after = before - SUPPLIES;
@@ -152,12 +177,15 @@ final class CoopAcademyRuinsDistraction {
                 return finish(effect, hash, "REFUSED", receipts);
             var settings = Global.getSettings();
             if (settings == null || settings.getLevelupPlugin() == null) return "WAIT";
-            float fraction = settings.getBonusXP(OPTION);
-            if (Float.compare(fraction, 1f) != 0) return finish(effect, hash, "REFUSED", receipts);
-            var story = CoopZigguratBlackmail.expectedStorySpend(stats, settings, fraction);
+            float fraction = settings.getBonusXP(effect.item());
+            if (!Float.isFinite(fraction) || fraction < 0f || fraction > 1f || !swap && Float.compare(fraction,1f)!=0)
+                return finish(effect, hash, "REFUSED", receipts);
+            var story = fraction==0f ? Map.<String,Object>of("points",stats.getStoryPoints()-1,
+                    "bonus",stats.getBonusXp(),"deferred",stats.getDeferredBonusXp())
+                    : CoopZigguratBlackmail.expectedStorySpend(stats, settings, fraction);
             if (story == null) return finish(effect, hash, "REVIEW", receipts);
             transaction = new HashMap<>(Map.of("hash", hash, "state", "PREPARED", "suppliesBefore", Float.toString(before),
-                    "suppliesAfter", Float.toString(after), "storyBefore", Map.of("points", stats.getStoryPoints(),
+                    "suppliesAfter", Float.toString(after), "fraction",Float.toString(fraction),"storyBefore", Map.of("points", stats.getStoryPoints(),
                             "bonus", stats.getBonusXp(), "deferred", stats.getDeferredBonusXp()), "storyAfter", story));
             receipts.put(effect.id(), json(transaction));
         }
@@ -167,20 +195,23 @@ final class CoopAcademyRuinsDistraction {
         var storyBefore = (Map<?, ?>) transaction.get("storyBefore");
         var storyAfter = (Map<?, ?>) transaction.get("storyAfter");
         if ("PREPARED".equals(transaction.get("state"))) {
-            if (!CoopZigguratBlackmail.expected(stats, storyBefore)) return finish(effect, hash, "REVIEW", receipts);
+            if (CoopZigguratBlackmail.expected(stats, storyAfter) && Float.compare(supplies, after) == 0)
+                return finish(effect, hash, "APPLIED", receipts);
+            if (!CoopZigguratBlackmail.expected(stats, storyBefore)) return "REVIEW";
             if (Float.compare(supplies, before) == 0) cargo.removeCommodity(Commodities.SUPPLIES, SUPPLIES);
             if (Float.compare(cargo.getCommodityQuantity(Commodities.SUPPLIES), after) != 0)
-                return finish(effect, hash, "REVIEW", receipts);
+                return "REVIEW";
             transaction.put("state", "SUPPLIES");
             receipts.put(effect.id(), json(transaction));
         }
         if (Float.compare(cargo.getCommodityQuantity(Commodities.SUPPLIES), after) != 0)
-            return finish(effect, hash, "REVIEW", receipts);
+            return "REVIEW";
         if (CoopZigguratBlackmail.expected(stats, storyBefore))
-            stats.spendStoryPoints(1, false, null, false, 1f, "使用补给引开遗迹居民并为银河学院回收资料");
+            stats.spendStoryPoints(1, false, null, false, Float.parseFloat((String)transaction.getOrDefault("fraction","1.0")),
+                    DATA_SWAP_OPTION.equals(effect.item())?"用补给引开遗迹居民并取回交易数据":"使用补给引开遗迹居民并为银河学院回收资料");
         boolean complete = CoopZigguratBlackmail.expected(stats, storyAfter)
                 && Float.compare(cargo.getCommodityQuantity(Commodities.SUPPLIES), after) == 0;
-        return finish(effect, hash, complete ? "APPLIED" : "REVIEW", receipts);
+        return complete ? finish(effect, hash, "APPLIED", receipts) : "REVIEW";
     }
 
     private static String finish(CareerTransfers.Effect effect, String hash, String state, Map<String, String> receipts) {

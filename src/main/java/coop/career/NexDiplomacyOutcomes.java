@@ -22,7 +22,6 @@ final class NexDiplomacyOutcomes {
     static final String TYPE = "exerelin.campaign.intel.diplomacy.DiplomacyIntel";
     private static final String STRINGS = "exerelin.utilities.StringHelper";
     private static final String PREFIX = "nex-diplomacy-result.";
-    private static final int HISTORY_LIMIT = 1024;
     private final SectorAPI sector;
     private final String host;
     private final Map<String, String> saved;
@@ -47,7 +46,7 @@ final class NexDiplomacyOutcomes {
     }
 
     void observe(String id, IntelInfoPlugin intel) throws ReflectiveOperationException {
-        if (saved.containsKey(id) || saved.size() >= HISTORY_LIMIT || !TYPE.equals(intel.getClass().getName())
+        if (saved.containsKey(id) || !TYPE.equals(intel.getClass().getName())
                 || intel.getPlayerVisibleTimestamp() == null || !supported()) return;
         Object reputation = CoopNexPublicAccess.invoke(intel, "getReputation");
         if (reputation == null) return;
@@ -73,7 +72,7 @@ final class NexDiplomacyOutcomes {
         String alignment = faction;
         return saved.values().stream().map(Result::parse)
                 .filter(result -> host.equals(player) || alignment.equals(result.first) || alignment.equals(result.second))
-                .sorted(Comparator.comparingLong(Result::visibleAt).reversed().thenComparing(Result::id)).limit(32)
+                .sorted(Comparator.comparingLong(Result::visibleAt).reversed() .thenComparing(Result::id))
                 .map(result -> CareerBoard.Card.of(PREFIX + result.id, 9, result.war ? "原生宣战结果" : "原生议和结果",
                         result.first + " / " + result.second, "", "", result.war ? "已转为敌对" : "敌对已解除",
                         CareerBoard.hash(result.encode()), List.of())).toList();

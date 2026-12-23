@@ -23,7 +23,7 @@ import org.junit.jupiter.api.DynamicTest;
 import org.junit.jupiter.api.TestFactory;
 import static org.junit.jupiter.api.Assertions.*;
 
-/** Same baseline-109 entry points and compiled fixture run against the two actual launcher JARs.
+/** Validate incomplete-install preflight, then separately exercise config through settings write only.
  * Swing lightweight controls work headlessly. A dialog is an observed HeadlessException, not a
  * simulated YES. The fake game file has no executable bit: no native game/process is launched.
  * The status pane's wall-clock decoration is excluded at capture; its entire business text remains.
@@ -62,8 +62,8 @@ class CoopLauncherEquivalence310Test {
     private record Scenario(String id, boolean host, String port, String seed, String campaign, String mode) { }
 
     private static void launch(Scenario s) throws Exception {
-        Path dir = Path.of(".launcher-equivalence-310", s.id).toAbsolutePath();
-        remove(dir); Files.createDirectories(dir);
+        Path dir = Files.createTempDirectory("coop-launcher-" + s.id + "-").toAbsolutePath();
+
         var trace = new ArrayList<String>();
         var app = new CoopLauncherApp();
         CoopInstallLayout layout = install(dir, s.mode);
@@ -124,12 +124,42 @@ class CoopLauncherEquivalence310Test {
             out.put(Files.isRegularFile(options) ? Files.readString(options) : Files.isDirectory(options) ? "directory" : "absent");
             out.put(get(app, "checkGeneration")).put(get(app, "checkTimer") == null).put(get(app, "mappingRenewalTimer") == null);
             out.put(get(app, "gameProcess") == null).put(get(app, "gameRunning"));
-            boolean reachedLaunch = trace.stream().anyMatch(v -> v.contains("无法启动 starsector.exe"));
+            if (s.mode.equals("no-layout")) {
+                assertNull(get(app,"gameProcess"));assertEquals(7,get(app,"checkGeneration"));
+                assertTrue(trace.stream().noneMatch(v->v.startsWith("read:")));
+                emit("no-layout/"+s.id,out);return;
+            }
+            assertTrue(trace.stream().anyMatch(v->v.startsWith("log:WARN:启动被阻止")));
+            assertTrue(trace.stream().noneMatch(v->v.startsWith("read:")));
+            assertNull(get(app,"gameProcess"));
+            assertEquals(7,get(app,"checkGeneration"));
+            if (s.mode.equals("missing-exe") || s.mode.equals("invalid-settings")) {
+                emit("install-reject/"+s.id,out);
+                return;
+            }
+            for(String missing:List.of("starfarer_obf.jar","data/campaign/abilities.csv","游戏原生库"))
+                assertTrue(trace.stream().anyMatch(v->v.contains("[FAIL]")&&v.contains(missing)),missing);
+            trace.clear();
+            // An empty game tree must not reach handoff. Exercise the isolated configuration
+            // stages with the original Swing controls, stopping before any process creation.
+            boolean saved=false;
+            var owned=new LinkedHashMap<String,String>();
+            try {
+                for(String method:List.of("collectLaunchConnection","prepareLaunchCampaign","collectLaunchOptions","saveLaunchSettings")){
+                    var stage=CoopLauncherApp.class.getDeclaredMethod(method,boolean.class,Map.class);
+                    stage.setAccessible(true);
+                    Object result=stage.invoke(app,s.host,owned);
+                    if(Boolean.FALSE.equals(result))break;
+                    if(method.equals("saveLaunchSettings"))saved=Boolean.TRUE.equals(result);
+                }
+            } catch(InvocationTargetException problem){assertInstanceOf(HeadlessException.class,problem.getCause());}
+            out.put(new JSONArray(trace)).put(saved);
             boolean validPort;
             try { int port = Integer.parseInt(s.port.trim()); validPort = port >= 1 && port <= 65535; } catch (NumberFormatException ex) { validPort = false; }
             boolean expectedLaunch = validPort && CoopSeeds.validate(s.seed.replace('\n', ' ').trim()) == null
                     && !s.campaign.isEmpty() && List.of("", "nex-valid", "flags-off", "bridge-explicit").contains(s.mode);
-            assertEquals(expectedLaunch, reachedLaunch, "the fixture must reach its intended stage");
+            assertEquals(expectedLaunch,saved,"configuration write boundary");
+            if(saved)assertTrue(Files.readString(options).contains("custom-preserved"));
             if (s.mode.equals("write-failure"))
                 assertTrue(trace.stream().anyMatch(v -> v.startsWith("status:无法将设置保存至 ")), "exercise the actual save failure exit");
             if (s.mode.equals("nex-mismatch"))
@@ -138,15 +168,7 @@ class CoopLauncherEquivalence310Test {
                 assertTrue(trace.stream().anyMatch(v -> v.contains("请粘贴房主的邀请链接，或手动输入房主地址。")));
                 assertFalse(trace.stream().anyMatch(v -> v.startsWith("read:guestPort:")), "address check precedes port reading");
             }
-            if (s.mode.equals("missing-exe") || s.mode.equals("invalid-settings")) {
-                assertTrue(trace.stream().anyMatch(v -> v.startsWith("log:WARN:启动被阻止")));
-                assertFalse(trace.stream().anyMatch(v -> v.startsWith("read:")), "installation check precedes all role fields");
-            }
-            if (reachedLaunch) {
-                assertEquals(8, get(app, "checkGeneration"));
-                assertFalse(Files.readString(options).contains(CoopLauncherConfig.ADOPT_CAMPAIGN_ID), "failed process must consume the one-shot consent");
-                assertTrue(trace.indexOf("timer-stop:check") < trace.indexOf("timer-stop:mapping"));
-            } else assertEquals(7, get(app, "checkGeneration"), "preflight/confirmation/write failures leave the connection owner intact");
+            assertNull(get(app,"gameProcess"));assertEquals(7,get(app,"checkGeneration"));
             emit("launch/" + s.id, out);
         } finally {
             logger.removeAppender(appender);

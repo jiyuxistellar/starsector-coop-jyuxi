@@ -41,10 +41,11 @@ final class CoopSharedDeploymentRuntime {
  /** Bind presentation before the first simulation callback. No network, selection scan or charge. */
  boolean prepare(CombatEngineAPI engine,String battle,boolean authority,String authorityId,Set<String> players,Function<ShipAPI,String> remoteKey,Function<String,FleetMemberAPI> remoteMember){
   if(engine==null||battle==null||battle.isBlank()||players.size()<2||!players.contains(session.localPlayerId())||!players.contains(authorityId))return false;
+  if(players.size()>CoopNetStartupConfig.MAX_BATTLE_PARTICIPANTS)throw new IllegalArgumentException("deployment participant limit");
   if(!pool.battle().equals(battle)){clear();pool.begin(battle);}
   if(this.engine!=null&&this.engine!=engine)return false;
   var admitted=new LinkedHashSet<>(ledgerPlayers);admitted.addAll(players);
-  if(admitted.size()>4)throw new IllegalArgumentException("deployment participant limit");
+  if(admitted.size()>CoopNetStartupConfig.MAX_BATTLE_PARTICIPANTS)throw new IllegalArgumentException("deployment participant limit");
   this.engine=engine;this.authority=authority;this.authorityId=authorityId;this.players=Set.copyOf(players);this.remoteKey=remoteKey;this.remoteMember=remoteMember;
   ledgerPlayers.addAll(players);return true;
  }
@@ -119,7 +120,7 @@ final class CoopSharedDeploymentRuntime {
     if(authority||!authorityId.equals(message.senderId())||message.seq()<=lastStateSequence)return;
     var owners=new LinkedHashSet<>(ledgerPlayers);
     if(p.has("players")){
-     var roster=p.getJSONArray("players");if(roster.length()<2||roster.length()>4)throw new IllegalArgumentException("deployment roster size");owners.clear();
+     var roster=p.getJSONArray("players");if(roster.length()<2||roster.length()>CoopNetStartupConfig.MAX_BATTLE_PARTICIPANTS)throw new IllegalArgumentException("deployment roster size");owners.clear();
      for(int i=0;i<roster.length();i++){String id=roster.getString(i);if(id.isBlank()||id.length()>128||!id.equals(id.trim())||!owners.add(id))throw new IllegalArgumentException("deployment roster identity");}
      if(!owners.contains(authorityId)||!owners.contains(session.localPlayerId())||!owners.containsAll(ledgerPlayers))throw new IllegalArgumentException("deployment roster scope");
     }

@@ -121,18 +121,113 @@ final class NexGuestStrategicNative implements NexGuestStrategicFleets.Native {
                 ? null : system.getCenter();
     }
 
+    private static SpecialForcesIntel commandable(RouteView view){
+        if(view.actor()==null || view.route()==null || view.route().getCurrent()!=view.segment()
+                || view.route().getActiveFleet()!=view.fleet() || view.fleet()!=null && held(view.fleet())
+                || !(view.route().getSpawner() instanceof SpecialForcesIntel intel) || intel.isPlayer()
+                || intel.getRoute()!=view.route() || intel.getRouteAI().getCurrentTask()!=view.task())return null;
+        return intel;
+    }
+    @Override public boolean canRebuild(RouteView view){
+        var intel=commandable(view);
+        var extra=intel==null?null:view.route().getExtra();
+        return extra!=null && extra.damage!=null && extra.damage>0f && intel.getRouteAI().getCurrentTaskType()!=TaskType.REBUILD;
+    }
+    @Override public boolean canRelease(RouteView view){
+        var intel=commandable(view);
+        var home=view.home();
+        return intel!=null && home!=null && home.getMarket()!=null && home.getMarket().isInEconomy()
+                && home.getMarket().getFaction()==intel.getFaction() && view.fleet()!=null
+                && view.fleet()!=view.actor() && view.fleet().isAlive() && !view.fleet().isDespawning()
+                && SpecialForcesIntel.getIntelFromMemory(view.fleet())==intel && NativeCareerMissions.near(view.fleet(),home);
+    }
+    @Override public boolean release(MarketAPI port,IntelInfoPlugin pinned,CampaignFleetAPI fleet){
+        if(!(pinned instanceof SpecialForcesIntel intel) || intel.isPlayer() || port==null || fleet==null
+                || fleet==Global.getSector().getPlayerFleet() || intel.getRoute()==null || intel.getRoute().getSpawner()!=intel)return false;
+        var route=intel.getRoute();var router=RouteManager.getInstance();
+        if(router==null || route.getActiveFleet()!=null && route.getActiveFleet()!=fleet)return false;
+        if(!intel.isEnding() && !intel.isEnded()){
+            if(!port.isInEconomy() || port.getFaction()!=intel.getFaction() || held(fleet)
+                    || !NativeCareerMissions.near(fleet,port.getPrimaryEntity()) || SpecialForcesIntel.getIntelFromMemory(fleet)!=intel)return false;
+            // Mirrors the stock NPC endEvent and preserves the faction's native respawn delay.
+            intel.getRouteAI().resetRoute(route);
+            intel.endAfterDelay();
+            intel.sendUpdateIfPlayerHasIntel(SpecialForcesIntel.ENDED_UPDATE,false,false);
+        }
+        if(fleet.isAlive() && !fleet.isDespawning()){
+            if(held(fleet) || !NativeCareerMissions.near(fleet,port.getPrimaryEntity()))return false;
+            fleet.despawn(com.fs.starfarer.api.campaign.CampaignEventListener.FleetDespawnReason.REACHED_DESTINATION,port.getPrimaryEntity());
+        }
+        if(fleet.isAlive() && !fleet.isDespawning())return false;
+        if(router.getRoutesForSource(route.getSource()).contains(route))router.removeRoute(route);
+        return (intel.isEnding() || intel.isEnded()) && !router.getRoutesForSource(route.getSource()).contains(route);
+    }
+    @Override public List<Raid> raids(RouteView view){
+        var intel=commandable(view);if(intel==null)return List.of();
+        var ai=intel.getRouteAI();
+        var result=new java.util.ArrayList<Raid>();
+        for(boolean offensive:List.of(false,true)){
+            var events=offensive?ai.getActiveEventsFriendly():ai.getActiveRaidsHostile();
+            for(var event:events){
+                if(!(event instanceof com.fs.starfarer.api.impl.campaign.intel.raid.RaidIntel || event instanceof com.fs.starfarer.api.impl.campaign.intel.group.FleetGroupIntel)
+                        || event.isEnding() || event.isEnded() || !Global.getSector().getIntelManager().hasIntel(event))continue;
+                var site=event.getMapLocation(null);
+                var description=site==null || site.getName()==null?event.getSortString():site.getName();
+                if(description==null || description.isBlank())continue;
+                result.add(new Raid(event,offensive,(offensive?"支援进攻 · ":"协防 · ")+description.substring(0,Math.min(100,description.length()))));
+            }
+        }
+        result.sort(java.util.Comparator.comparing(Raid::label));
+        return result;
+    }
+    @Override public boolean join(RouteView view,Raid raid){
+        var intel=commandable(view);
+        if(intel==null || !raids(view).contains(raid))return false;
+        var ai=intel.getRouteAI();
+        var task=raid.offensive()?ai.generateRaidAssistTask(raid.intel(),ai.getEventAttackPriority(raid.intel()))
+                :ai.generateRaidDefenseTask(raid.intel(),ai.getEventDefendPriority(raid.intel()));
+        if(task==null || task.getEntity()==null && task.getMarket()==null && task.system==null)return false;
+        ai.assignTask(task);
+        return ai.getCurrentTask()==task && task.raid==raid.intel();
+    }
     @Override public boolean assign(RouteView view, Action action) {
-        if (view.actor() == null || view.destination(action) == null || view.route().getCurrent() != view.segment()
-                || view.route().getActiveFleet() != view.fleet() || view.fleet() != null && held(view.fleet())
-                || !(view.route().getSpawner() instanceof SpecialForcesIntel intel) || intel.getRoute() != view.route()
-                || intel.getRouteAI().getCurrentTask() != view.task()) return false;
-        SectorEntityToken destination = view.destination(action);
-        var stock = new Nex_SpecialForcesCommands();
-        var task = stock.generateTask(action == Action.PATROL ? "patrol" : "wait_orbit", destination);
-        if (action == Action.RECALL) task.time = 100_000f;
-        intel.getRouteAI().assignTask(task);
-        return intel.getRouteAI().getCurrentTask() == task
-                && view.route().getSegments().stream().anyMatch(segment -> segment.getDestination() == destination);
+        return assignAt(view, action, view.destination(action));
+    }
+
+    @Override public boolean assignAt(RouteView view, Action action, SectorEntityToken site) {
+        var intel=commandable(view);
+        if(intel==null)return false;
+        if(action==Action.REBUILD){
+            if(!canRebuild(view))return false;
+            intel.orderFleetRebuild(true);
+            return intel.getRouteAI().getCurrentTaskType()==TaskType.REBUILD;
+        }
+        var ai = intel.getRouteAI();
+        if (action == Action.AUTO) {
+            var next = ai.pickTask(false);
+            if (next == null) return false;
+            ai.assignTask(next);
+            return ai.getCurrentTask() == next;
+        }
+        String type = switch (action) {
+            case FOLLOW -> "follow_player";
+            case PATROL -> "patrol";
+            default -> "wait_orbit";
+        };
+        if (action == Action.FOLLOW) site = view.actor();
+        if (action == Action.HOLD) {
+            var fleet = view.actor();
+            if (fleet.getContainingLocation() == null || fleet.getLocation() == null) return false;
+            site = fleet.getContainingLocation().createToken(fleet.getLocation());
+            site.addTag("nex_player_location_token");
+        }
+        if (site == null) return false;
+        final SectorEntityToken destination = site;
+        var task = new Nex_SpecialForcesCommands().generateTask(type, destination);
+        if (action != Action.PATROL) task.time = 100_000f;
+        ai.assignTask(task);
+        return ai.getCurrentTask() == task && view.route().getSegments().stream()
+                .anyMatch(segment -> segment.getDestination() == destination);
     }
 
     private static boolean held(CampaignFleetAPI fleet) {

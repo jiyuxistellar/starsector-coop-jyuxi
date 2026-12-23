@@ -12,7 +12,7 @@ import java.lang.reflect.*;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.jupiter.api.Assertions.*;
-class CoopSharedRewardServiceTest {
+public class CoopSharedRewardServiceTest {
  interface Call{Object get(String name,Object[] args);}
  @SuppressWarnings("unchecked") static <T>T api(Class<T> type,Call action){return (T)Proxy.newProxyInstance(type.getClassLoader(),new Class[]{type},(p,m,a)->{if(m.getDeclaringClass()==Object.class)return switch(m.getName()){case "equals"->p==a[0];case "hashCode"->System.identityHashCode(p);default->type.getSimpleName();};Object v=action.get(m.getName(),a==null?new Object[0]:a);if(v!=null||!m.getReturnType().isPrimitive())return v;if(m.getReturnType()==boolean.class)return false;if(m.getReturnType()==float.class)return 0f;if(m.getReturnType()==int.class)return 0;if(m.getReturnType()==long.class)return 0L;return null;});}
  static class Net extends CoopNetService{final CoopConnectionRole r;final String sender;final List<CoopMessages.Message> sent=new ArrayList<>();Net(CoopConnectionRole role,String s){r=role;sender=s;}public CoopConnectionRole role(){return r;}public boolean isConnected(){return true;}public void send(CoopMessages.Message m){sent.add(new CoopMessages.Message(m.type(),m.sessionId(),m.seq(),m.sentAtMillis(),m.payloadJson(),sender));}public boolean sendToPeerIfConnected(String p,CoopMessages.Message m){send(m);return true;}}
@@ -65,13 +65,26 @@ class CoopSharedRewardServiceTest {
  @Test void sealedClaimCannotBeChangedAndNonParticipantDoesNotReceiveAnAward(){try(var r=new Rig()){r.h.captureCargo(loot(new ArrayList<>(List.of(stack("supplies",20)))),()->{},Set.of(r.hs.localPlayerId(),r.gs.localPlayerId()));String id=r.state().getString("id");r.claim("stranger",id,Set.of("cargo-0"));r.claim(r.hs.localPlayerId(),id,Set.of());assertThrows(IllegalStateException.class,()->r.claim(r.hs.localPlayerId(),id,Set.of("cargo-0")));r.claim(r.gs.localPlayerId(),id,Set.of());assertTrue(r.state().getBoolean("resolved"));assertEquals(0,r.state().getJSONArray("awards").length());}}
  @Test void nativeGeneratedCreditsAreDebitedToEscrowAndGrantedExactlyOnce(){try(var r=new Rig()){r.host.credits.set(500);r.h.captureGeneratedCredits(100,Set.of(r.hs.localPlayerId(),r.gs.localPlayerId()));assertEquals(400,r.host.credits.get());String id=r.state().getString("id");r.claim(r.hs.localPlayerId(),id,Set.of());r.claim(r.gs.localPlayerId(),id,Set.of("credits"));Global.setSector(r.guest.sector);var msg=r.hn.sent.get(r.hn.sent.size()-1);r.g.handle(msg);r.g.handle(msg);assertEquals(100,r.guest.credits.get());assertEquals(400,r.host.credits.get());}}
  @Test void unsupportedModCargoNeverClearsNativeStockOrInvokesDismissCallback(){try(var r=new Rig()){var bad=api(CargoStackAPI.class,(m,a)->switch(m){case "getSize"->1f;case "getType"->CargoAPI.CargoItemType.RESOURCES;case "getDisplayName"->"unsupported";case "getData"->new Object();default->null;});var stock=new ArrayList<>(List.of(bad));var callback=new AtomicInteger();assertThrows(IllegalArgumentException.class,()->r.h.captureCargo(loot(stock),callback::incrementAndGet,Set.of(r.hs.localPlayerId(),r.gs.localPlayerId())));assertEquals(1,stock.size());assertEquals(0,callback.get());}}
- static FleetMemberAPI ship(){
+ static ShipVariantAPI rewardVariant(ShipHullSpecAPI hull){
+  var groups=new ArrayList<com.fs.starfarer.api.loading.WeaponGroupSpec>();
+  return api(ShipVariantAPI.class,(m,a)->switch(m){
+   case "clone"->rewardVariant(hull);
+   case "getSMods"->new LinkedHashSet<>();
+   case "getHullMods"->Set.of();
+   case "getWings","getNonBuiltInWeaponSlots"->new ArrayList<>();
+   case "getWeaponGroups"->groups;
+   case "getHullSpec"->hull;
+   default->null;
+  });
+ }
+
+ public static FleetMemberAPI ship(){
   var hull=api(ShipHullSpecAPI.class,(m,a)->m.equals("getHullId")?"wolf":m.equals("getHullName")?"Wolf":null);
-  var variant=api(ShipVariantAPI.class,(m,a)->switch(m){case "getSMods"->new LinkedHashSet<>();case "getHullMods"->Set.of();case "getWings","getWeaponGroups","getNonBuiltInWeaponSlots"->new ArrayList<>();case "getHullSpec"->hull;default->null;});
+  var variant=new java.util.concurrent.atomic.AtomicReference<>(rewardVariant(hull));
   var hp=new java.util.concurrent.atomic.AtomicReference<>(.33f);var cr=new java.util.concurrent.atomic.AtomicReference<>(.2f);
   var status=api(FleetMemberStatusAPI.class,(m,a)->switch(m){case "getHullFraction"->hp.get();case "setHullFraction"->{hp.set(((Number)a[a.length-1]).floatValue());yield null;}case "repairFully","repairFullyNoNewFighters"->{hp.set(1f);yield null;}case "needsRepairs"->hp.get()<.9999f;default->null;});
   var repair=api(RepairTrackerAPI.class,(m,a)->switch(m){case "getCR","getBaseCR"->cr.get();case "getMaxCR"->.7f;case "setCR"->{cr.set((float)a[0]);yield null;}default->null;});
-  return api(FleetMemberAPI.class,(m,a)->switch(m){case "getId"->"captured-ship";case "getShipName"->"缴获舰";case "getHullSpec"->hull;case "getVariant"->variant;case "getStatus"->status;case "getRepairTracker"->repair;default->null;});
+  return api(FleetMemberAPI.class,(m,a)->switch(m){case "getId"->"captured-ship";case "getShipName"->"缴获舰";case "getHullSpec"->hull;case "getVariant"->variant.get();case "setVariant"->{variant.set((ShipVariantAPI)a[0]);yield null;}case "getStatus"->status;case "getRepairTracker"->repair;default->null;});
  }
  @Test void nativeRecoveredShipIsEscrowedAndGrantedToGuestOnlyOnce(){var factory=Global.getFactory();var settings=Global.getSettings();try(var r=new Rig()){var ship=ship();Global.setFactory(api(FactoryAPI.class,(m,a)->m.equals("createFleetMember")?ship:null));Global.setSettings(api(SettingsAPI.class,(m,a)->m.equals("createEmptyVariant")?ship.getVariant():m.equals("getHullSpec")?ship.getHullSpec():null));var calls=new AtomicInteger();java.util.function.Consumer<List<FleetMemberAPI>> recover=chosen->{calls.incrementAndGet();r.host.ships.addAll(chosen);};r.h.captureShips(List.of(ship),recover,Set.of(r.hs.localPlayerId(),r.gs.localPlayerId()));assertTrue(r.host.ships.isEmpty());String id=r.state().getString("id");r.h.captureShips(List.of(ship),recover,Set.of(r.hs.localPlayerId(),r.gs.localPlayerId()));assertEquals(1,calls.get());r.claim(r.hs.localPlayerId(),id,Set.of());r.claim(r.gs.localPlayerId(),id,Set.of("ship-captured-ship"));Global.setSector(r.guest.sector);var message=r.hn.sent.get(r.hn.sent.size()-1);r.g.handle(message);r.g.handle(message);assertEquals(1,r.guest.ships.size());assertEquals("captured-ship",r.guest.ships.get(0).getId());assertTrue(r.host.ships.isEmpty());}finally{Global.setFactory(factory);Global.setSettings(settings);}}
  @Test void resolvedRewardsWaitForCampaignBeforeMutatingCargo(){var old=Global.getSettings();try(var r=new Rig()){r.h.captureCargo(loot(new ArrayList<>(List.of(stack("supplies",20)))),()->{},Set.of(r.hs.localPlayerId(),r.gs.localPlayerId()));String id=r.state().getString("id");r.claim(r.hs.localPlayerId(),id,Set.of());r.claim(r.gs.localPlayerId(),id,Set.of("cargo-0"));Global.setSector(r.guest.sector);Global.setSettings(api(SettingsAPI.class,(m,a)->m.equals("getCurrentState")?GameState.COMBAT:null));r.g.handle(r.hn.sent.get(r.hn.sent.size()-1));assertTrue(r.guest.cargoItems.isEmpty());Global.setSettings(api(SettingsAPI.class,(m,a)->m.equals("getCurrentState")?GameState.CAMPAIGN:null));r.g.tick();assertEquals(20,r.guest.cargoItems.get("supplies"));r.g.tick();assertEquals(20,r.guest.cargoItems.get("supplies"));}finally{Global.setSettings(old);}}

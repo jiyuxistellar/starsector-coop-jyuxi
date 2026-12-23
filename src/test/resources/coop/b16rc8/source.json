@@ -1,0 +1,27 @@
+{
+  "save_zip": "dd98092546f6e7a19091f47651883a7ae1017c4dff2329cf645578a91f34d936",
+  "xml": {
+    "campaign.xml": "a27f4064e4b662a9ae00460f015d64c5d12726d154eea59729e8e2ff92e7117a",
+    "campaign.xml.bak": "7ffda1b40b1540530a5a7e5dd66f3f5e56a40dbd9fbbc249752a9033fb5a6262",
+    "descriptor.xml": "15527c62fc573c27972f55c6599051502e1a4a9a10fe0d4ae67080ee3cb224f0"
+  },
+  "config": {
+    "commodities.csv": "d0410899b486a8b935722eba44849c3b39b0c25c814566d666a938c53c0e08e4",
+    "procgen/drop_groups.csv": "0841f287683d08d30cffde36c3a73a679330f94b1e1207fe66d323c2cb965f48"
+  },
+  "version": "RC8 / coop 0.2.97",
+  "records": 110,
+  "backup_records": 110,
+  "same_parameters_as_backup": 110,
+  "branches": {
+    "SPECIAL": 44,
+    "ORDINARY": 58,
+    "TAKEN": 3,
+    "XP": 5
+  },
+  "special": 44,
+  "xp": 7,
+  "extra": 1,
+  "scavenged": 3,
+  "new_operation_rows_present": false
+}

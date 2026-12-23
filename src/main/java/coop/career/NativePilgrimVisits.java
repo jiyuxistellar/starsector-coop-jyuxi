@@ -11,12 +11,15 @@ import com.fs.starfarer.api.impl.campaign.intel.misc.LuddicShrineIntel;
 import com.fs.starfarer.api.impl.campaign.missions.luddic.LuddicPilgrimsPath;
 import coop.compat.CoopNativeOptionConfirmation;
 import coop.net.CoopJson;
+import coop.seed.CoopWorldIdentityRegistry;
 import coop.util.CoopLog;
 
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 
 import static coop.compat.CoopNexCommandLedger.json;
 
@@ -28,6 +31,10 @@ final class NativePilgrimVisits {
     private static final String HESPERUS_STEALTH = "$lpp_snuckIntoHesperusShrine";
     private static final String HESPERUS_ATTEMPT = "$lpp_didHesperusFirstShrineAttempt";
     private static final String HESPERUS_WAIT = "$lpp_hesperusWait";
+    private static final String HESPERUS_DENIED = "$lpp_deniedHesperusShrineAccess";
+    private static final String HESPERUS_DELAYED = "$lpp_madeToWaitForHesperus";
+    private static final String HESPERUS_ALLOWED = "$allowedToVisitShrine";
+    static final String REMOTE_SELECTION = "pilgrimageSelection";
 
     enum Shrine {
         BEHOLDER("beholder_station", "$lpp_visitedShrineBeholderStation", "参访观测者空间站圣地", false,
@@ -72,17 +79,19 @@ final class NativePilgrimVisits {
                 || option.equals("lpp_hesperusShrineSneakBribe");
     }
 
-    private record Visit(String actor, Shrine shrine, int previous, int xp, String bookAction, String reply, boolean bribed) {
+    private record Visit(String actor, Shrine shrine, int previous, int xp, String bookAction, String reply, String replyReceipt,
+                         boolean bribed) {
         String encode() {
             return json(Map.of("actor", actor, "shrine", shrine.name(), "previous", previous, "xp", xp,
-                    "book", bookAction, "reply", reply, "bribed", bribed ? 1 : 0));
+                    "book", bookAction, "reply", reply, "replyReceipt", replyReceipt, "bribed", bribed ? 1 : 0));
         }
         static Visit decode(String raw) {
             var data = CoopJson.parseObject(raw);
             return new Visit((String) data.get("actor"), Shrine.valueOf((String) data.getOrDefault("shrine", "BEHOLDER")),
                     ((Number) data.get("previous")).intValue(), ((Number) data.get("xp")).intValue(),
                     (String) data.getOrDefault("book", NativeGileadBook.CONTINUE),
-                    (String) data.getOrDefault("reply", ""), ((Number) data.getOrDefault("bribed", 0)).intValue() == 1);
+                    (String) data.getOrDefault("reply", ""), (String) data.getOrDefault("replyReceipt", ""),
+                    ((Number) data.getOrDefault("bribed", 0)).intValue() == 1);
         }
     }
 
@@ -129,6 +138,7 @@ final class NativePilgrimVisits {
     final NativeHesperusBribes bribes;
     private final Map<String, String> pending;
     private final Map<String, String> marketSelections;
+    private final Map<String, String> hesperusJudgments;
 
     NativePilgrimVisits(SectorAPI sector, CareerEntitlements entitlements, CareerTransfers transfers) {
         this.sector = sector;
@@ -137,6 +147,7 @@ final class NativePilgrimVisits {
         bribes = new NativeHesperusBribes(sector, transfers);
         pending = CareerBoard.table(sector.getPersistentData(), "pilgrimageBeholder");
         marketSelections = CareerBoard.table(sector.getPersistentData(), "pilgrimageJangalaSelection");
+        hesperusJudgments = CareerBoard.table(sector.getPersistentData(), "pilgrimageHesperusJudgments");
     }
 
     boolean hasPendingVisit(String identity) { return pending.containsKey(identity); }
@@ -200,7 +211,78 @@ final class NativePilgrimVisits {
             if (!shrine.market || !eligible(identity, mission, shrine) || !visible(dialog, shrine)
                     || shrine == Shrine.HESPERUS && !hasApprovedHesperusAccess()) continue;
             String key = selectionKey(identity, shrine);
-            if (marketSelections.size() < 4096 || marketSelections.containsKey(key)) marketSelections.put(key, owner);
+            marketSelections.put(key, owner);
+        }
+    }
+
+    static void writeGuestSelection(SectorAPI sector, Map<String, Object> body) {
+        var ui = sector.getCampaignUI();
+        var dialog = ui == null ? null : ui.getCurrentInteractionDialog();
+        var site = dialog == null ? null : dialog.getInteractionTarget();
+        var options = dialog == null ? null : dialog.getOptionPanel();
+        if (site == null || options == null) return;
+        String key = CoopWorldIdentityRegistry.entityKey(site);
+        if (key == null || key.isBlank()) return;
+        var market = site.getMarket();
+        String marketId = market == null ? "" : market.getId();
+        String judgment = Shrine.HESPERUS.site.equals(marketId) ? localHesperusJudgment(sector, market) : "";
+        for (var shrine : Shrine.values()) {
+            if (!shrine.site.equals(shrine.market ? marketId : site.getId())) continue;
+            for (String option : shrine.nativeOptions) {
+                if (options.hasOption(option) && CoopNativeOptionConfirmation.canRelay(options, option)) {
+                    body.put(REMOTE_SELECTION, List.of(key, option, judgment));
+                    return;
+                }
+            }
+        }
+        if (NativePilgrimFinale.MARKET.equals(marketId)
+                && options.hasOption(NativePilgrimFinale.OPTION) && CoopNativeOptionConfirmation.canRelay(options, NativePilgrimFinale.OPTION))
+            body.put(REMOTE_SELECTION, List.of(key, NativePilgrimFinale.OPTION, ""));
+        else if (!judgment.isEmpty()) body.put(REMOTE_SELECTION, List.of(key, "", judgment));
+    }
+
+    private static String localHesperusJudgment(SectorAPI sector, MarketAPI market) {
+        var world = sector.getMemoryWithoutUpdate();
+        var place = market.getMemoryWithoutUpdate();
+        if (world == null || place == null || !world.getBoolean(HESPERUS_ATTEMPT)
+                || world.getBoolean(HESPERUS_STEALTH) || world.getBoolean(NativeHesperusBribes.MARKER)) return "";
+        if (place.getBoolean(HESPERUS_ALLOWED)) return "ALLOWED";
+        if (world.getBoolean(HESPERUS_DENIED)) return "DENIED";
+        return world.getBoolean(HESPERUS_DELAYED) ? "WAIT" : "ATTEMPT";
+    }
+
+    void rememberGuestHesperus(String id, LuddicPilgrimsPath mission, SectorEntityToken reported, String judgment) {
+        var market = hesperus();
+        if (!List.of("ATTEMPT", "WAIT", "DENIED", "ALLOWED").contains(judgment)
+                || !eligible(id, mission, Shrine.HESPERUS) || market == null || market != reported.getMarket()
+                || !market.hasTag(Tags.LUDDIC_SHRINE) || bribes.blocksTransfer(id)) return;
+        var world = sector.getMemoryWithoutUpdate();
+        var place = market.getMemoryWithoutUpdate();
+        if (world.getBoolean(HESPERUS_STEALTH) || world.getBoolean(NativeHesperusBribes.MARKER)
+                || place.getBoolean("$snuckIntoHesperus") || place.getBoolean("$bribedIntoHesperus")) return;
+        world.set(HESPERUS_ATTEMPT, true);
+        if (place.getBoolean(HESPERUS_ALLOWED)) return;
+        if ("ALLOWED".equals(judgment) && !world.getBoolean(HESPERUS_WAIT)) {
+            place.set(HESPERUS_ALLOWED, true);
+            world.unset(HESPERUS_DENIED);
+            world.unset(HESPERUS_DELAYED);
+        } else if ("WAIT".equals(judgment) && hesperusJudgments.putIfAbsent(id + ".wait", "STARTED") == null
+                && !world.getBoolean(HESPERUS_DELAYED) && !world.getBoolean(HESPERUS_DENIED)) {
+            world.set(HESPERUS_DELAYED, true);
+            world.set(HESPERUS_WAIT, true, 7f);
+        } else if ("DENIED".equals(judgment)) {
+            world.set(HESPERUS_DENIED, true);
+        }
+    }
+
+    void rememberGuestVisit(String id, LuddicPilgrimsPath mission, String owner, SectorEntityToken shownAt, String option) {
+        for (var shrine : Shrine.values()) {
+            if (!shrine.nativeOptions.contains(option) || !eligible(id, mission, shrine)
+                    || shrine == Shrine.HESPERUS && !hasApprovedHesperusAccess()) continue;
+            var canonical = site(shrine);
+            if (canonical == shownAt || shrine.market && canonical != null && canonical.getMarket() != null
+                    && canonical.getMarket() == shownAt.getMarket())
+                marketSelections.put(selectionKey(id, shrine), owner);
         }
     }
 
@@ -210,7 +292,7 @@ final class NativePilgrimVisits {
             // The market lock permits one dialog. The authorized guest docks after the host closes theirs.
             return actor.equals(marketSelections.get(selectionKey(identity, shrine))) && site(shrine) != null;
         }
-        return visible(dialog, shrine);
+        return visible(dialog, shrine) || actor.equals(marketSelections.get(selectionKey(identity, shrine))) && site(shrine) != null;
     }
 
     boolean begin(String identity, LuddicPilgrimsPath mission, String actor, InteractionDialogAPI dialog,
@@ -222,7 +304,7 @@ final class NativePilgrimVisits {
 
     boolean permitsHesperusStealth(String identity, LuddicPilgrimsPath mission, CampaignFleetAPI actor) {
         if (bribes.blocksTransfer(identity) || !eligible(identity, mission, Shrine.HESPERUS)
-                || actor == null || !actor.isAlive() || actor.isTransponderOn())
+                || actor == null || !actor.isAlive() || actor.isDespawning() || actor.getBattle() != null || actor.isTransponderOn())
             return false;
         var global = sector.getMemoryWithoutUpdate();
         var market = hesperus();
@@ -265,9 +347,10 @@ final class NativePilgrimVisits {
         var fields = NativeRewards.FIELDS;
         int previous = fields.visits(mission);
         int xp = fields.nextXP(mission);
-        if (previous < 0 || previous >= 6 || xp <= 0 || xp > 100_000_000 || pending.size() >= 4096) return false;
+        if (previous < 0 || previous >= 6 || xp <= 0 || xp > 100_000_000) return false;
         pending.put(identity, new Visit(player, shrine, previous, xp,
-                offerBook ? NativeGileadBook.OFFER : NativeGileadBook.CONTINUE, reply, bribed).encode());
+                offerBook ? NativeGileadBook.OFFER : NativeGileadBook.CONTINUE,
+                reply, reply.isEmpty() ? "" : "hesperus-reply." + UUID.randomUUID(), bribed).encode());
         boolean completed = advance(identity, mission);
         return completed || !reply.isEmpty();
     }
@@ -283,6 +366,10 @@ final class NativePilgrimVisits {
         var fields = NativeRewards.FIELDS;
         int visits = fields.visits(mission);
         if (!global.getBoolean(shrine.flag)) {
+            if (!visit.reply().isEmpty() && "REFUSED".equals(transfers.status(hesperusReplyId(identity, visit)))) {
+                pending.remove(identity);
+                return false;
+            }
             if (mission.getCurrentStage() != LuddicPilgrimsPath.Stage.VISIT_SHRINES
                     || shrine == Shrine.HESPERUS && visit.reply().isEmpty() && !hasApprovedHesperusAccess()
                     || visits != visit.previous() || fields.nextXP(mission) != visit.xp()) return false;
@@ -296,7 +383,7 @@ final class NativePilgrimVisits {
         }
         if (!LuddicShrineIntel.isVisited(site) || !global.getBoolean(shrine.flag)
                 || !visit.reply().isEmpty() && (!global.getBoolean(visit.bribed() ? NativeHesperusBribes.MARKER : HESPERUS_STEALTH)
-                || !"APPLIED".equals(transfers.status(hesperusReplyId(identity))))) return false;
+                || !"APPLIED".equals(transfers.status(hesperusReplyId(identity, visit))))) return false;
         // A save can contain the native shrine and completion markers before the reward counter was advanced.
         if (visits == visit.previous() && mission.getCurrentStage() == LuddicPilgrimsPath.Stage.VISIT_SHRINES
                 && fields.nextXP(mission) == visit.xp()) {
@@ -321,12 +408,12 @@ final class NativePilgrimVisits {
         return true;
     }
 
-    private static String hesperusReplyId(String identity) {
-        return "hesperus-reply." + CareerBoard.hash(identity);
+    private static String hesperusReplyId(String identity, Visit visit) {
+        return visit.replyReceipt().isEmpty() ? "hesperus-reply." + CareerBoard.hash(identity) : visit.replyReceipt();
     }
 
     private boolean settleHesperusReply(String identity, Visit visit) {
-        String id = hesperusReplyId(identity);
+        String id = hesperusReplyId(identity, visit);
         transfers.queue(new CareerTransfers.Effect(id, visit.actor(), NativeHesperusReply.KIND, visit.reply(), "", 1));
         return "APPLIED".equals(transfers.status(id));
     }

@@ -111,6 +111,8 @@ if (!starsectorModJars.files.any { it.name == 'ExerelinCore.jar' }) {
 dependencies {
     compileOnly starsectorJars
     testImplementation starsectorJars
+    // RC8 script-loader fixtures use Janino directly. Keep it off the shipped classpath.
+    testImplementation files(new File(starsectorCore, 'janino.jar'), new File(starsectorCore, 'commons-compiler.jar'))
     if (!starsectorModJars.isEmpty()) {
         compileOnly starsectorModJars
         testImplementation starsectorModJars
