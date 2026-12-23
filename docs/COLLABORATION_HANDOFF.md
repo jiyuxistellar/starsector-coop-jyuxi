@@ -1,16 +1,10 @@
-# 接手说明与本次变更
+# 第71批接手说明
 
-**安装方式：** 在已有目标仓库克隆上新建个人文档分支，把 ZIP 的内容按原相对路径复制到仓库根目录。不要把它当成可安装游戏模组，也不要把这个目录 `git init` 成新仓库。保留原 `.git/`、`README.md`、`LICENSE`、`THIRD_PARTY.md`、`docs/BUILD.md`、现有游戏源码与发行历史。这批文件对核验过的公开提交都是**新增**。主线若已变化，先用文件清单比对；遇到同名已有文件先人工合并，不能覆盖后续贡献者的工作。
+**第71批交接修订 r3。** 93b606f 是旧论坛公开底本，d45dddb 是开发构建。完整候选源码、项目素材、31份夹具、91份新增 ADR 及协作文件在核验后的源码分支 review/b71-source-r3 / 附注标签 v0.3.3-b71-dev-preview.3 或对应源码附件；文档分支本身不是完整候选。三场实机档、日志和结果在独立证据附件。尚未获准公开推送或发布，不代表已合入主线。F38 P0 失败，未冻结；N01/N12 仅指定分支通过。
 
-```sh
-git fetch project xingji-gonghang
-git rev-parse project/xingji-gonghang
-git status --short
-# 在个人文档分支复制文档后，从仓库根运行：
-python3 scripts/check_collaboration_docs.py --delivery
-git status --short
-```
-`project` 远端来自 [贡献流程](../CONTRIBUTING.md)；仅查看主线的 `git fetch` 不合并工作树。为复现本次核验，可在已取得该快照的临时克隆中从 `93b606f49245dc9167afd8101320e4f268e8b1e8` 建个人分支，切勿在工作中的玩家安装目录操作。
+本次交接由 jiyuxistellar 本人授权，使用 AI 辅助整理。署名仅说明交接工作，原项目作者、第三方贡献者及许可保持不变。
+
+从干净的完整公开克隆恢复增量对象，按交接 ZIP 根部《GitHub发布执行指令.md》核验两个分支、标签解引用与附件清单。勿将整个外包复制进 Git。个人工作分支从精确源码提交创建，PR 目标是本 Fork 的 xingji-gonghang。仅原始38文件 ZIP 是纯文档叠加，不用它取代本交接包。原件与原SHA不变，当前工作树的清单独立生成。源码 ZIP 与实际证据 ZIP 分开；私有操作包不可整体公开。
 
 ## 变更清单
 
@@ -22,7 +16,7 @@ git status --short
 - `docs/TESTING.md`：真实构建、定向与完整离线，模拟与实机边界。脚本 `scripts/check_collaboration_docs.py` **只核文档**，不调用游戏、GitHub 服务或 CI。
 - `docs/research/mod-compatibility/`：公开版矩阵、机制研究、覆盖评估、机器可读证据索引、版本/作者来源和续接方法；不含第三方制品。
 - `docs/SERVER_DEVELOPMENT.md`：S0–S4 提案，不抢占主线实现；`docs/MAINTAINER_REVIEW.md` 列维护者动作和待审核的事项。
-- [完整文件清单](COLLABORATION_FILES.txt)、[目录树](COLLABORATION_TREE.txt)和[交付时逐文件摘要](COLLABORATION_SHA256.txt)均从最终文件生成。摘要清单不列自身，ZIP 摘要随交付另报。以后编辑文件时默认运行不带 `--delivery` 的文档核验；`--delivery` 专用于检查这次原始交付。
+- [完整文件清单](COLLABORATION_FILES.txt)、[目录树](COLLABORATION_TREE.txt)和[交付时逐文件摘要](COLLABORATION_SHA256.txt)均从最终文件生成。摘要清单不列自身，ZIP 摘要随交付另报。以后编辑文件时默认运行不带 `--delivery` 的文档核验；`--delivery` 专用于检查所在修订的协作清单，历史原件按原摘要检查。
 
 ## 本次核验边界
 
