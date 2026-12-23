@@ -487,4 +487,31 @@ class CoopColonyRecovery298Test {
             old.plugin.optionSelected(accept.getValue(),accept.getKey());assertFalse(replacement.planets.get(PLANET).owned);assertTrue(replacement.saved.isEmpty());
         }
     }
+
+    @Test void hostExistingMarketMustNotLeaveAnUnchangedRejectedProposalAsAnActiveFacilityEdit() {
+        try(var r=new Rig(3)){
+            for(var end:r.room.ends){
+                var m=r.market(end);
+                m.nativeFounded("Epsilon Warmunadoc I");
+                m.addIndustry("population");
+                if(end==r.h())m.addIndustry("commerce");
+            }
+            var guest=r.room.ends.get(2);
+            r.allTicks();
+            r.use(guest);
+            String id=r.market(guest).id;
+            assertFalse(r.service(guest).canProjectFacilities(PLANET,id),"still awaiting the host");
+            r.drain();r.use(guest);
+            assertTrue(r.service(guest).storageAuthorityConflicts(id));
+            assertTrue(r.service(guest).canProjectFacilities(PLANET,id),"D3-02 exact unchanged, empty legacy proposal + HOST_MARKET_EXISTS");
+            assertTrue(r.storageBlocked(guest),"never merge inventory or commit a new colony by facility proof");
+            assertEquals(0,r.revision(guest));
+            r.world(guest).declaredStorageEmpty=false;
+            assertFalse(r.service(guest).canProjectFacilities(PLANET,id));
+            r.world(guest).declaredStorageEmpty=true;
+            r.market(guest).addIndustry("patrolhq");
+            assertFalse(r.service(guest).canProjectFacilities(PLANET,id),"local edits are not the rejected proposal");
+            assertFalse(r.service(guest).canProjectFacilities(PLANET,id+"-wrong"));
+        }
+    }
 }

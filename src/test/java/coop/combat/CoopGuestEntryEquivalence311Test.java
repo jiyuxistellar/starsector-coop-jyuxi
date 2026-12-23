@@ -98,7 +98,10 @@ class CoopGuestEntryEquivalence311Test {
                 if(mode.equals("busy"))set(r.bridge,"localBattleActive",true);
                 if(mode.equals("unready"))r.session.peerRegistry().markReconnecting(sender);
                 if(mode.startsWith("decline-")) {
-                    if(!mode.equals("decline-current"))set(r.bridge,"requestedHostFleetId","old-npc");
+                    String actual=Set.of("decline-initial","decline-shared","decline-accepted").contains(mode)?"old-npc":"npc";
+                    set(r.bridge,"requestedHostFleetId","");
+                    r.bridge.handle(CoopMessages.battleInvite(r.session.sessionId(),99,1000,false,actual,7L).withSenderId(sender));
+                    assertEquals(actual,get(r.bridge,"requestedHostFleetId"));assertNotNull(get(r.bridge,"queuedRequest"));
                     if(mode.equals("decline-initial")){set(r.bridge,"pendingEncounterInitiator",sender);set(r.bridge,"initialInitiatorTarget","npc");}
                     if(mode.equals("decline-shared")){set(r.bridge,"sharedEncounterInitiator",sender);set(r.bridge,"pendingPreEngageTargetId","npc");}
                     if(mode.equals("decline-accepted")){set(r.bridge,"acceptedHostEntryOwner",sender);set(r.bridge,"acceptedHostEntryTarget","npc");}
@@ -116,7 +119,13 @@ class CoopGuestEntryEquivalence311Test {
             if(host&&mode.equals("fresh"))assertEquals("npc",get(r.bridge,"requestedHostFleetId"));
             if(host&&mode.equals("duplicate"))assertTrue(r.net.sent.isEmpty());
             if(host&&mode.equals("busy"))assertEquals(CoopMessages.Type.BATTLE_INVITE_DECLINE,r.net.sent.get(0).type());
-            if(host&&Set.of("decline-current","decline-initial","decline-shared","decline-accepted").contains(mode))assertEquals("",get(r.bridge,"requestedHostFleetId"));
+            if(host&&mode.equals("decline-current"))assertEquals("",get(r.bridge,"requestedHostFleetId"));
+            if(host&&mode.equals("decline-wrong-seq"))assertEquals("npc",get(r.bridge,"requestedHostFleetId"));
+            if(host&&Set.of("decline-initial","decline-shared","decline-accepted").contains(mode)){
+                assertEquals("old-npc",get(r.bridge,"requestedHostFleetId"),"a different target with the same number cannot cancel the live request");
+                r.bridge.handle(CoopMessages.battleInvite(r.session.sessionId(),101,1001,true,"old-npc",7L).withSenderId(sender));
+                assertEquals("",get(r.bridge,"requestedHostFleetId"));
+            }
             if(!host&&mode.equals("allow-solo")){assertEquals("npc",get(r.bridge,"permittedGuestSoloFleetId"));assertEquals("permit-fixed",get(r.bridge,"permittedGuestSoloPermit"));}
             if(!host&&mode.equals("deny-solo")){assertEquals("",get(r.bridge,"permittedGuestSoloFleetId"));assertEquals("",get(r.bridge,"permittedGuestSoloPermit"));}
             emit("invite/"+host+"/"+guests+"/"+mode,r.observe(true,null));
@@ -155,7 +164,10 @@ class CoopGuestEntryEquivalence311Test {
             var players=new LinkedHashSet<String>();players.add(r.session.localPlayerId());for(int i=2;i<=guests;i++)players.add("support-"+i);
             var leases=new LinkedHashMap<String,String>();players.forEach(id->leases.put(id,"lease-"+id));
             set(co,"local",new CoopDelegatedBattleCoordinator.Binding("delegated-fixed",r.session.localPlayerId(),players,leases,"station","Enemy","Corvus","permit"));
-            set(r.bridge,"delegated",co);((Deque<BattleAPI>)get(r.bridge,"sharedCampaignBattles")).add(r.battle);
+            set(r.bridge,"delegated",co);
+            var entry=(CoopBattleEntryState<InteractionDialogAPI,?>)get(r.bridge,"battleEntryState");
+            entry.stageOffer("delegated-fixed","station",null,1000);
+            ((Deque<BattleAPI>)get(r.bridge,"sharedCampaignBattles")).add(r.battle);
             ((List<String>)get(r.bridge,"sharedTransitionNpcFleetIds")).addAll(List.of("station","guard"));
             r.enemies.clear();if(!mode.equals("empty-side")) {
                 r.enemies.add(null);r.enemies.add(r.enemy("empty",0,false,false));r.enemies.add(r.enemy("station-only",1,true,false));

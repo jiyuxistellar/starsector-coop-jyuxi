@@ -162,7 +162,9 @@ final class NativeIndustryInvestments {
         }
         if (!offered.isEmpty()) quotes.put(player, offered);
         for (var entry : investments) {
-            if (entry.player.equals(player)) rows.add(receipt(entry));
+            if (!entry.player.equals(player)) continue;
+            rows.add(receipt(entry));
+            if (entry.phase == Phase.READY || entry.phase == Phase.RECEIVED) rows.addAll(supplyPages(entry));
         }
         rows.addAll(outputs.cards(player));
         return rows;
@@ -199,17 +201,41 @@ final class NativeIndustryInvestments {
             case REVIEW -> "等待核对投资状态";
         };
         String detail = "" + entry.points + " 故事点 · 原生行动 " + entry.id;
-        if (entry.phase == Phase.READY || entry.phase == Phase.RECEIVED) {
-            detail += "。市场供给改良前 " + entry.before + "，改良后 " + entry.after + "。";
-        }
         return Card.of(RECEIPT + entry.id, 11, name, detail, entry.player, entry.market, state,
-                entry.phase.name(), entry.phase == Phase.READY
-                        ? List.of(new Choice("RECEIVE", "确认产能回执")) : List.of());
+                entry.phase.name(), switch (entry.phase) {
+                    case READY -> List.of(new Choice("RECEIVE", "确认产能回执"));
+                    case REVIEW -> List.of(new Choice("RECHECK", "核对原市场、改良和故事点"));
+                    case REFUND -> "APPLIED".equals(transfers.status(entry.effect("refund"))) ? List.of()
+                            : List.of(new Choice("RECHECK", "核对原退款"));
+                    default -> List.of();
+                });
+    }
+
+    private static List<Card> supplyPages(Investment entry) {
+        var ids = new java.util.TreeSet<>(entry.before.keySet());
+        ids.addAll(entry.after.keySet());
+        var lines = ids.stream().map(id -> label(id, id) + " " + entry.before.getOrDefault(id, 0) + " → " + entry.after.getOrDefault(id, 0)).toList();
+        var cards = new ArrayList<Card>();
+        for (int start = 0; start < lines.size(); start += 8) {
+            int page = start / 8 + 1;
+            cards.add(Card.of(RECEIPT + entry.id + ".supply." + page, 11, "市场供给变化 · 第 " + page + " 页",
+                    String.join(" · ", lines.subList(start, Math.min(start + 8, lines.size()))),
+                    entry.player, entry.market, "原生供给回执", entry.phase.name(), List.of()));
+        }
+        return cards;
     }
 
     String execute(String player, Card card, String choice) {
         if (!player.equals(card.owner())) return "这份产业行动属于其他玩家";
         if (NativeIndustryOutputs.handles(card.id())) return outputs.execute(player, card, choice);
+        if (card.id().startsWith(RECEIPT) && "RECHECK".equals(choice)) {
+            String raw = entries.get(card.id().substring(RECEIPT.length()));
+            if (raw == null) return "产业回执已变化";
+            var entry = Investment.decode(raw);
+            if (!entry.player.equals(player) || !receipt(entry).equals(card)
+                    || entry.phase != Phase.REVIEW && entry.phase != Phase.REFUND) return "产业回执已变化";
+            return review(entry);
+        }
         if (card.id().startsWith(RECEIPT) && choice.equals("RECEIVE")) {
             String raw = entries.get(card.id().substring(RECEIPT.length()));
             if (raw == null) return "产业回执已变化";
@@ -227,7 +253,6 @@ final class NativeIndustryInvestments {
         int points = quote(industry);
         if (!offer.same(market, industry, points) || points == 0
                 || !offer(player, offer).revision().equals(card.revision())) return "产业报价已变化";
-        if (entries.size() >= 4096) return "产业投资记录已满";
         String id = UUID.randomUUID().toString();
         marketPins.put(id, market);
         industryPins.put(id, industry);
@@ -238,12 +263,46 @@ final class NativeIndustryInvestments {
         return "个人投资已登记，等待故事点支付";
     }
 
+    private CareerTransfers.Effect debit(Investment entry) {
+        return new CareerTransfers.Effect(entry.effect("pay"), entry.player, "STORY", "", "联机殖民地产业改良", -entry.points);
+    }
+
+    private CareerTransfers.Effect refund(Investment entry) {
+        return new CareerTransfers.Effect(entry.effect("refund"), entry.player, "STORY", "", "", entry.points);
+    }
+
+    private String review(Investment entry) {
+        if (entry.phase == Phase.REFUND) {
+            transfers.recheck(refund(entry));
+            return "已请求核对原故事点退款";
+        }
+        var fee = debit(entry);
+        if (!transfers.isQueued(fee.id()) || "REFUSED".equals(transfers.status(fee.id()))) {
+            store(entry.with(Phase.REFUSED, entry.before, entry.after));
+            return "原账未扣款，已结束本单";
+        }
+        if (!"APPLIED".equals(transfers.status(fee.id()))) {
+            transfers.recheck(fee);
+            store(entry.with(Phase.PAYMENT, entry.before, entry.after));
+            return "已复核原故事点回执";
+        }
+        var market = market(entry.market);
+        var original = target(entry, market);
+        if (original == null) return "原市场或产业身份仍待核对";
+        String marker = MARKER + CareerBoard.hash(entry.industry);
+        if (Objects.equals(entry.id, market.getMemoryWithoutUpdate().get(marker))) {
+            store(entry.with(Phase.APPLYING, entry.before, entry.after));
+        } else if (!original.isImproved() && !market.getMemoryWithoutUpdate().contains(marker)) {
+            store(entry.with(Phase.REFUND, entry.before, entry.after));
+        } else return "原产业改良结果仍有争议";
+        return "已接回原产业行动";
+    }
+
     void advance() {
         for (var entry : investments()) {
             switch (entry.phase) {
                 case PAYMENT -> {
-                    var fee = new CareerTransfers.Effect(entry.effect("pay"), entry.player, "STORY", "",
-                            "联机殖民地产业改良", -entry.points);
+                    var fee = debit(entry);
                     if (!transfers.isQueued(fee.id())) {
                         if (entry.exact && quote(target(entry, market(entry.market))) != entry.points) {
                             store(entry.with(Phase.REFUSED, Map.of(), Map.of()));
@@ -260,7 +319,7 @@ final class NativeIndustryInvestments {
                 }
                 case APPLYING -> tryApply(entry);
                 case REFUND -> {
-                    var refund = new CareerTransfers.Effect(entry.effect("refund"), entry.player, "STORY", "", "", entry.points);
+                    var refund = refund(entry);
                     if (!transfers.isQueued(refund.id())) transfers.queue(refund);
                 }
                 default -> { }
@@ -347,14 +406,14 @@ final class NativeIndustryInvestments {
         for (var commodity : industry.getAllSupply()) {
             int level = commodity.getQuantity().getModifiedInt();
             String id = commodity.getCommodityId();
-            if (level > 0 && id.length() <= 32 && values.size() < 10) values.put(id, level);
+            if (level > 0 && !id.isBlank()) values.put(id, level);
         }
         return Collections.unmodifiableMap(values);
     }
 
     private void store(Investment entry) {
         entries.put(entry.id, entry.encode());
-        if (!active(entry.phase)) {
+        if (!active(entry.phase) && entry.phase != Phase.REVIEW) {
             marketPins.remove(entry.id);
             industryPins.remove(entry.id);
         }

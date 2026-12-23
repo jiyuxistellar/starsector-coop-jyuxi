@@ -13,7 +13,7 @@ class CoopD11DFOutsideHostAssetsTest {
   Global.setFactory(api(FactoryAPI.class,(m,a)->m.equals("createFleetMember")?ship:null));Global.setSettings(api(SettingsAPI.class,(m,a)->m.equals("createEmptyVariant")?ship.getVariant():m.equals("getHullSpec")?ship.getHullSpec():null));
   p.host.use();String permit=p.host.rewards.authorizeSharedBattle("npc",p.a.id(),players,"shared-simulation");p.deliverAll();
   p.a.use();var premature=new ArrayList<>(List.of(stack("supplies",20)));p.a.rewards.inBattle(permit,()->p.a.rewards.captureCargo(loot(premature),()->{},players));
-  var early=p.a.net.queue.stream().map(Wire::message).filter(m->CoopD11AHRewardAuthorityTest.body(m).getString("action").equals("OFFER")).findFirst().orElseThrow();
+  var early=CoopD11AIRewardBarrierTest.premature(p);
   p.host.use();assertThrows(IllegalStateException.class,()->p.host.rewards.handle(early));assertTrue(p.host.world.cargoItems.isEmpty());
   p.host.use();p.host.rewards.commitBattleSettlement(permit);p.deliverAll();
   p.a.use();p.a.rewards.inBattle(permit,()->p.a.rewards.captureShips(List.of(ship),p.a.world.ships::addAll,players));p.deliverAll();

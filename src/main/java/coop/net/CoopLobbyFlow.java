@@ -55,6 +55,7 @@ final class CoopLobbyFlow implements AutoCloseable {
     private long nextLobbyStatusAtMillis;
     private final coop.session.CoopLobbyPeerProgressRegistry guestLobbyProgress=new coop.session.CoopLobbyPeerProgressRegistry();
     private boolean guestReadyRequested;
+    private String reportedRoom,reportedLease;
     private coop.session.CoopJoinPhase lastSentJoinPhase;
     private Boolean lastSentReady;
     private long guestConnectStartedAtMillis;
@@ -110,6 +111,7 @@ final class CoopLobbyFlow implements AutoCloseable {
         lastLobbyStatusKey = null;
         nextLobbyStatusAtMillis = 0L;
         guestLobbyProgress.clear();
+        reportedRoom=reportedLease=null;
         guestReadyRequested = false;
         lastSentJoinPhase = null;
         lastSentReady = null;
@@ -304,9 +306,10 @@ final class CoopLobbyFlow implements AutoCloseable {
      * is gone; carried into the next round they show the newcomer further along than it is, and a
      * still-pending ready would apply to it the moment its row reached SNAPSHOT_APPLIED.
      *
-     * @param keepPlayerId the one guest allowed to stay (the peer being admitted), or null to drop
-     *                     every guest row; v1 has exactly one guest slot, so two guest rows is always
-     *                     wrong and the survivor is whoever this side is actually talking to
+     * @param keepPlayerId the peer being admitted into a fresh lobby round, or null when the prior
+     *                     reconnect session has ended and every old guest row must be removed. This
+     *                     cleanup is only for a new/ended session; it must not run when adding a
+     *                     subsequent guest to an already active multi-guest room.
      * @return true when anything was dropped
      */
     boolean forgetDepartedGuestLobbyRows(String keepPlayerId, String why) {
@@ -505,6 +508,19 @@ final class CoopLobbyFlow implements AutoCloseable {
             }
             return;
         }
+        // SESSION_RESUME can be rejected after a READY is already in flight.
+        // Never let a cached flag suppress the first report for a new authority.
+        if(session().handshakeValidated() && session().sessionId()!=null) {
+            String current=session().sessionId(),lease=session().peerSessionId();
+            if(!Objects.equals(current,reportedRoom)||!Objects.equals(lease,reportedLease)){
+                if(reportedRoom!=null && !reportedRoom.equals(current)){
+                    guestReadyRequested=false;
+                    lobbyRoster.cancelCountdown();
+                }
+                lastSentJoinPhase=null;lastSentReady=null;
+                reportedRoom=current;reportedLease=lease;
+            }
+        }
         coop.session.CoopJoinPhase phase = guestJoinPhase();
         maybeSendReadyState(now, phase);
 
@@ -537,7 +553,7 @@ final class CoopLobbyFlow implements AutoCloseable {
         if (session().seedLong() != null) {
             phase = coop.session.CoopJoinPhase.SEED_LOCKED;
         }
-        if (port.snapshotReceived()) {
+        if (session().handshakeValidated() && session().seedLong()!=null && port.snapshotReceived()) {
             phase = coop.session.CoopJoinPhase.SNAPSHOT_APPLIED;
         }
         if (guestReadyRequested && phase == coop.session.CoopJoinPhase.SNAPSHOT_APPLIED) {

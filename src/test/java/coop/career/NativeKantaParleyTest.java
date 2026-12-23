@@ -262,6 +262,7 @@ class NativeKantaParleyTest {
             var hyperspaceExit = api(SectorEntityToken.class, (name, args) -> null);
             var location = api(LocationAPI.class, (name, args) -> switch (name) {
                 case "getFleets" -> near;
+                case "getEntitiesWithTag" -> List.of();
                 case "createToken" -> hyperspaceExit;
                 default -> null;
             });
@@ -361,6 +362,7 @@ class NativeKantaParleyTest {
                 case "getPlayerMemoryWithoutUpdate" -> player;
                 case "getPlayerFleet" -> actor;
                 case "getHyperspace" -> location;
+                case "getScripts" -> List.of();
                 case "getCharacterData" -> character;
                 case "getPlayerStats" -> stats;
                 case "getCampaignUI" -> ui;

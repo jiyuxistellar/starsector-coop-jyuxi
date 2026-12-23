@@ -55,7 +55,7 @@ final class CoopPrimaryRecoveryFlow implements AutoCloseable,CoopReconnectCoordi
         void holdGuestClockForReconnect();
         void resetRosterStreamsForResume();
         void clearGuestTimeSnapshots();
-        void forceFullRebroadcast();
+        void forceFullRebroadcast(String returningPlayer);
         boolean forgetDepartedGuestLobbyRows(String keepPlayerId, String reason);
         void prependDeferred(CoopMessages.Message message, long generation);
     }
@@ -317,9 +317,9 @@ final class CoopPrimaryRecoveryFlow implements AutoCloseable,CoopReconnectCoordi
         int lostActions = CoopNetService.totalOf(lost);
         if (lostActions > 0) {
             String types = CoopNetService.describeTypeCounts(lost);
-            CoopLog.warn(logOwner, "Coop lost " + lostActions + " reliable message(s) that"
-                    + " reached the socket but were never acknowledged before the session ended ("
-                    + types + "); the two campaigns have diverged by exactly those actions");
+            CoopLog.warn(logOwner, "Coop session ended with " + lostActions
+                    + " unconfirmed reliable message(s) written to the socket (" + types
+                    + "). Remote application is unknown. Reconcile both ledgers before retrying.");
             port.postFeed(FEED_RELIABLE_LOST, clockMillis.getAsLong(), "联机：会话结束前，有 " + lostActions + " 项操作未能获得 " + port.remoteDisplayName()
                     + " 的确认（" + types + "）。请检查双方存档是否存在差异。", FEED_WARN_COLOR);
         }
@@ -360,12 +360,61 @@ final class CoopPrimaryRecoveryFlow implements AutoCloseable,CoopReconnectCoordi
         String sessionId = sessionState.sessionId();
         long now = clockMillis.getAsLong();
         if (service.role() == CoopConnectionRole.HOST) {
-            reconnect.beginHostWait(sessionId, sessionState.remotePlayerId(), now);
+            String player = sessionState.remotePlayerId();
+            reconnect.beginHostWait(sessionId, player, now);
+            if (reconnect.active()) battleBridge.observeDelegatedDrop(sessionId, player,
+                    sessionState.peerRegistry().peerSessionId(player), now + reconnect.remainingMillis(now));
         } else if (service.role() == CoopConnectionRole.GUEST) {
             // The guest matches on its OWN id: that is what the host remembers about the peer it lost.
             reconnect.beginGuestReconnect(sessionId, sessionState.localPlayerId(), now);
         }
         return reconnect.active();
+    }
+
+    // The native interaction modal consumes F5. Yield only that UI slot. Keep the
+    // original grace clock, input fence, paused world and ordinary save pipeline.
+    private String heldPrimaryLease;
+
+    // The live registry keeps CONNECTED and the old lease for validating the
+    // primary return. For a save, require a separate, exact, *offline* witness.
+    boolean reservedAtCut(coop.session.CoopPeerSessionRegistry.PeerSnapshot peer, long now) {
+        if (!reconnect.hostWaiting() || !peer.playerId().equals(sessionState.remotePlayerId())) return false;
+        String room = sessionState.sessionId();
+        if (!readyPeer(peer) || heldPrimaryLease == null || heldPrimaryLease.isBlank()
+                || !heldPrimaryLease.equals(peer.peerSessionId())
+                || !reconnect.holdsHostSeat(room, peer.playerId(), now)
+                || !room.equals(peer.sessionId()) || service.role() != CoopConnectionRole.HOST
+                || service.isPeerConnected(peer.playerId()) || service.isConnected())
+            throw new IllegalStateException("重连保留席与保存切点不一致，请等该席完成核对后再保存");
+        return true;
+    }
+
+    private long hostPromptResumeAt = Long.MIN_VALUE;
+    private Object hostPrompt;
+
+    private void showHostWaitDialog() {
+        hostPromptResumeAt = Long.MIN_VALUE;
+        Object token = new Object();
+        hostPrompt = token;
+        var sector = com.fs.starfarer.api.Global.getSector();
+        boolean campaign = sector != null && sector.getPlayerFleet() != null;
+        reconnectDialogs.request(new coop.ui.CoopReconnectHostDialog(
+                sessionState.remoteName(), () -> reconnect.remainingSeconds(clockMillis.getAsLong()),
+                this::extendReconnectWait, this::endWaitFromUi,
+                () -> !closed && token == hostPrompt && reconnect.hostWaiting(),
+                campaign ? () -> yieldHostDialog(token) : null));
+    }
+
+    private void yieldHostDialog(Object token) {
+        if (closed || token != hostPrompt || !reconnect.hostWaiting()
+                || service.role() != CoopConnectionRole.HOST || sessionState.sessionId() == null) return;
+        long now = clockMillis.getAsLong();
+        if (reconnect.remainingMillis(now) <= 0L) return;
+        hostPrompt = null;
+        hostPromptResumeAt = now + 12000L;
+        reconnectDialogs.close();
+        port.postFeed(FEED_RECONNECT_WAIT, now,
+                "联机：重连等待及暂停继续。可按 F5 尝试保存，离线席位未写入。", FEED_WARN_COLOR);
     }
 
     void tickReconnect() {
@@ -376,7 +425,11 @@ final class CoopPrimaryRecoveryFlow implements AutoCloseable,CoopReconnectCoordi
             releaseReconnectHold();
             return;
         }
-        reconnect.tick(clockMillis.getAsLong());
+        long now = clockMillis.getAsLong();
+        reconnect.tick(now);
+        if (!closed && hostPromptResumeAt != Long.MIN_VALUE && now >= hostPromptResumeAt
+                && reconnect.hostWaiting() && service.role() == CoopConnectionRole.HOST)
+            showHostWaitDialog();
         reconnectDialogs.tick();
     }
 
@@ -413,6 +466,7 @@ final class CoopPrimaryRecoveryFlow implements AutoCloseable,CoopReconnectCoordi
         if (service.role() != CoopConnectionRole.HOST) {
             return;
         }
+        if (reconnect.hostWaiting()) reconnect.tick(clockMillis.getAsLong());
         // Red-team B1: with no session id there is nothing a resume could restore. The coordinator
         // may still be holding cached ids from a window that was torn down underneath it, and
         // matching a request against those alone would hand the session back to a peer while this
@@ -441,7 +495,8 @@ final class CoopPrimaryRecoveryFlow implements AutoCloseable,CoopReconnectCoordi
         var receipt = resumeReceipts.get(requestPlayer);
         if (receipt != null && requestSession.equals(sessionState.sessionId()) && requestSession.equals(receipt.session())
                 && receipt.connection() == port.dispatchGeneration() && receipt.requestLease().equals(resumeLease)
-                && readyPeer(resumePeer) && receipt.currentLease().equals(resumePeer.peerSessionId())
+                && readyPeer(resumePeer) && resumePeer.status() == coop.session.CoopPeerSessionRegistry.Status.CONNECTED
+                && receipt.currentLease().equals(resumePeer.peerSessionId())
                 && service.isPeerConnectionProven(receipt.connection(), requestPlayer)) {
             sendResumeAccept(message, receipt);
             resendUnackedReliable(requestPlayer);
@@ -489,7 +544,9 @@ final class CoopPrimaryRecoveryFlow implements AutoCloseable,CoopReconnectCoordi
             return;
         }
         if (!service.markPeerProven(port.dispatchGeneration(), requestPlayer)) return;
-        rememberResume(message, new ResumeReceipt(requestSession, port.dispatchGeneration(), resumeLease, resumeLease, false));
+        // Both admission paths must retire the pre-drop lease. Otherwise observeDrop
+        // keeps the delegated authority unavailable until grace expires.
+        renewResume(message, requestPlayer, resumePeer, clockMillis.getAsLong());
         // Only after the accept is queued: the resume re-sets the datagram token and forces the
         // rebroadcast, and both belong strictly after the guest has been told it may keep the session.
         resumeAcceptedConnection(message);
@@ -503,17 +560,23 @@ final class CoopPrimaryRecoveryFlow implements AutoCloseable,CoopReconnectCoordi
             &&peerGrace.evaluate(id,sid,lease,now)==coop.session.CoopPeerReconnectGraceRegistry.ResumeDecision.ACCEPT;
         if(!valid){port.replyToInboundConnection(message,CoopMessages.sessionResumeReject(sessionState.sessionId(),service.nextSeq(),now,"secondary reconnect identity or grace mismatch"));return;}
         if(!service.markPeerProven(port.dispatchGeneration(),id))return; // do not rotate credentials for a vanished socket
+        renewResume(message,id,peer,now);
+        resendUnackedReliable(id);
+        service.setExpectedSessionToken(CoopMessages.wireToken(sid));
+        battleBridge.replayConfirmedReturn(id);
+        port.forceFullRebroadcast(id);
+        CoopLog.info(logOwner,"Coop individual guest connection resumed with rotated lease player="+id);
+    }
+
+    private void renewResume(CoopMessages.Message message, String id,
+                             coop.session.CoopPeerSessionRegistry.PeerSnapshot peer, long now) {
+        String sid=peer.sessionId(),lease=peer.peerSessionId();
         sessionState.peerRegistry().register(new CoopPlayerInfo(id,peer.name()));
         String accepted=sessionState.hostAcceptHandshakeForPeer(id);
         sessionState.peerRegistry().recordSeedLock(id,peer.seedLong(),peer.seedString(),peer.sectorFingerprint());
         String next=sessionState.peerRegistry().peerSessionId(id);
         peerGrace.completeResumeWithRotatedLease(id,sid,lease,next,now);
         rememberResume(message, new ResumeReceipt(accepted, port.dispatchGeneration(), lease, next, true));
-        resendUnackedReliable(id);
-        service.setExpectedSessionToken(CoopMessages.wireToken(accepted));
-        battleBridge.replayConfirmedReturn(id);
-        port.forceFullRebroadcast();
-        CoopLog.info(logOwner,"Coop individual guest connection resumed with rotated lease player="+id);
     }
 
     private void rememberResume(CoopMessages.Message request, ResumeReceipt receipt) {
@@ -593,7 +656,7 @@ final class CoopPrimaryRecoveryFlow implements AutoCloseable,CoopReconnectCoordi
                  NEX_OPERATION_INTEL_SNAPSHOT, NEX_GROUND_BATTLE_SNAPSHOT, NEX_COVERT_ACTION_SNAPSHOT, FACTION_REL_DELTA,
                  ABILITY_ACTIVATE,
                  BATTLE_BEGIN, BATTLE_STATUS, BATTLE_END, BATTLE_RESULT, ENGAGE_GUEST,
-                 SAVE_CHECKPOINT, SAVE_CHECKPOINT_RESULT, RESPAWN_PLAYER, STALL_NOTICE,
+                 SAVE_CHECKPOINT, SAVE_CHECKPOINT_RESULT, SAVE_CUT_REQUEST, SAVE_CUT_REPLY, RESPAWN_PLAYER, STALL_NOTICE,
                  // 0.1.1, and the second member of isConnectionScopedControl that survives. The two
                  // questions are opposites: "may a leftover copy be written to the NEXT socket" is
                  // no, and "does a copy the partner wrote to the LAST one still mean something" is
@@ -657,6 +720,9 @@ final class CoopPrimaryRecoveryFlow implements AutoCloseable,CoopReconnectCoordi
     }
 
     void releaseReconnectHold() {
+        hostPrompt = null;
+        hostPromptResumeAt = Long.MIN_VALUE;
+        heldPrimaryLease = null;
         pauseCoordinator.setReconnectHold(false);
         reconnectDialogs.close();
     }
@@ -816,11 +882,8 @@ final class CoopPrimaryRecoveryFlow implements AutoCloseable,CoopReconnectCoordi
             CoopLog.warn(logOwner, "Coop guest link died mid-session; holding the world"
                     + " for " + seconds + " s awaiting a resume of session " + sessionState.sessionId());
             port.postFeed(FEED_RECONNECT_WAIT, now, "联机：" + port.remoteDisplayName() + " 已断开连接，战役暂停并等待重连；剩余 " + seconds + " 秒。", FEED_WARN_COLOR);
-            reconnectDialogs.request(new coop.ui.CoopReconnectHostDialog(
-                    sessionState.remoteName(),
-                    () -> reconnect.remainingSeconds(clockMillis.getAsLong()),
-                    this::extendReconnectWait,
-                    this::endWaitFromUi, () -> !closed));
+            heldPrimaryLease = sessionState.peerRegistry().peerSessionId(sessionState.remotePlayerId());
+            showHostWaitDialog();
         } else {
             port.holdGuestClockForReconnect();
             CoopLog.warn(logOwner, "Coop host link died mid-session; reconnecting for "
@@ -872,7 +935,7 @@ final class CoopPrimaryRecoveryFlow implements AutoCloseable,CoopReconnectCoordi
         // it is here so the guest branch gets it too.
         port.resetRosterStreamsForResume();
         if (previous == CoopReconnectCoordinator.State.HOST_WAIT) {
-            port.forceFullRebroadcast();
+            port.forceFullRebroadcast(null);
         } else {
             // Drop the synthesized hold snapshot; the host's next real one is the truth.
             port.clearGuestTimeSnapshots();

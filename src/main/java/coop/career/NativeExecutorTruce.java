@@ -72,12 +72,13 @@ final class NativeExecutorTruce {
 
     private final SectorAPI sector;
     private final CareerTransfers transfers;
-    private final Map<String, String> receipts;
+    private final Map<String, String> receipts, canonicalOrders;
 
     NativeExecutorTruce(SectorAPI sector, CareerTransfers transfers, String scope) {
         this.sector = sector;
         this.transfers = transfers;
         receipts = CareerBoard.table(sector.getPersistentData(), "executorTruce." + CareerBoard.hash(scope));
+        canonicalOrders = CareerBoard.table(sector.getPersistentData(), "executorTruce.canonical." + CareerBoard.hash(scope));
     }
 
     Agreement eligible(String player, CampaignFleetAPI fleet, SectorEntityToken target, PersonAPI officer, boolean stripped) {
@@ -96,14 +97,15 @@ final class NativeExecutorTruce {
         if (!NativeCareerMissions.near(fleet, target) || !canonicalOfficer(market(target), agreement.post())) return false;
         var saved = find(agreement);
         if (saved != null) return player.equals(saved.player()) && saved.state() == State.ALLOWED;
-        if (receipts.size() >= 4096) return false;
+        if (receipts.values().stream().map(Receipt::read).anyMatch(row->player.equals(row.player())
+                && row.proof().agreement().effect().equals(agreement.effect()))) return false;
         write(new Receipt(player, new Proof(agreement, sector.getClock().getTimestamp()), State.ALLOWED, List.of()));
         return true;
     }
 
     boolean negotiate(String player, CampaignFleetAPI fleet, Agreement agreement,
                       BooleanSupplier runNative, BooleanSupplier verifiedNative) {
-        if (find(agreement) != null || receipts.size() >= 4096 || sector.getClock() == null) return false;
+        if (find(agreement) != null || sector.getClock() == null) return false;
         var proof = new Proof(agreement, sector.getClock().getTimestamp());
         var receipt = new Receipt(player, proof, State.STARTED, List.of());
         write(receipt);
@@ -114,6 +116,119 @@ final class NativeExecutorTruce {
             return complete;
         } finally {
             write(receipt.withState(complete ? State.READY : State.REVIEW));
+            CareerAssetCheckpoint.notePlanetkiller(sector.getPersistentData(),player);
+        }
+    }
+
+    boolean canCancel(String player,String award) {
+        return receipts.values().stream().map(Receipt::read).noneMatch(row->player.equals(row.player())
+                && award.equals(row.proof().agreement().effect()) && row.state()!=State.ALLOWED);
+    }
+
+    void cancelUnexecuted(String player,String award) {
+        receipts.values().removeIf(raw->{
+            var row=Receipt.read(raw);
+            return player.equals(row.player()) && award.equals(row.proof().agreement().effect()) && row.state()==State.ALLOWED;
+        });
+    }
+
+    private static final String TABLE_PREFIX="coop.career.executorTruce.";
+
+    static Map<String,Object> portable(Map<String,Object> save,String owner) {
+        var result=new java.util.LinkedHashMap<String,Object>();
+        for (var entry:save.entrySet()) {
+            if (!localTableName(entry.getKey()) || !(entry.getValue() instanceof Map<?,?> table)) continue;
+            var rows=new java.util.LinkedHashMap<String,String>();
+            for (var value:table.entrySet()) {
+                var proof=Receipt.read((String)value.getValue());
+                if (owner.equals(proof.player()) && proof.fleets().isEmpty() && proof.state()!=State.ALLOWED)
+                    rows.put((String)value.getKey(),(String)value.getValue());
+            }
+            if (!rows.isEmpty()) result.put(entry.getKey(),rows);
+        }
+        return result;
+    }
+
+    private static boolean localTableName(String key) {
+        return key.startsWith(TABLE_PREFIX) && key.substring(TABLE_PREFIX.length()).matches("[a-f0-9-]{36}[.]v1");
+    }
+
+    static boolean preserves(Object before,Object after) {
+        if (!(before instanceof Map<?,?> prior) || prior.equals(after)) return true;
+        if (!(after instanceof Map<?,?> current)) return false;
+        for (var table:prior.entrySet()) {
+            var newer=WreckLootReceipts.strings(current.get(table.getKey()));
+            for (var entry:WreckLootReceipts.strings(table.getValue()).entrySet()) {
+                String next=newer.get(entry.getKey());
+                if (entry.getValue().equals(next)) continue;
+                if (next==null) return false;
+                var old=Receipt.read(entry.getValue());
+                if (old.state()!=State.READY || !old.withState(State.APPLIED).equals(Receipt.read(next))) return false;
+            }
+        }
+        return true;
+    }
+
+    static Runnable prepareRestore(Map<String,Object> save,String owner,Object raw) {
+        if (raw==null) return ()->{ };
+        var values=coop.compat.CoopNexCommandLedger.map(raw);
+        var prepared=new java.util.LinkedHashMap<String,Map<String,String>>();
+        values.forEach((key,value)->{
+            if (!localTableName(key)) throw new IllegalArgumentException("停火归档编号无效");
+            var rows=WreckLootReceipts.strings(value);
+            rows.forEach((id,text)->{
+                var receipt=Receipt.read(text);
+                if (!id.equals(receipt.proof().agreement().id()) || !owner.equals(receipt.player())
+                        || !receipt.fleets().isEmpty() || receipt.state()==State.ALLOWED
+                        || !receipt.proof().agreement().effect().startsWith(CareerEntitlements.CARD_PREFIX))
+                    throw new IllegalArgumentException("停火归档与原玩家或原件不一致");
+            });
+            prepared.put(key,rows);
+        });
+        return ()->prepared.forEach((key,rows)->{
+            var table=CareerBoard.table(save,key.substring("coop.career.".length(),key.length()-3));
+            rows.forEach(table::put);
+        });
+    }
+
+    static Runnable backup(Map<String,Object> save) {
+        var tables=new java.util.LinkedHashMap<String,Map<String,String>>();
+        save.forEach((key,raw)->{
+            if (localTableName(key)) tables.put(key,WreckLootReceipts.strings(raw));
+        });
+        return ()->{
+            save.keySet().removeIf(key->localTableName(key) && !tables.containsKey(key));
+            tables.forEach((key,rows)->{
+                var table=CareerBoard.table(save,key.substring("coop.career.".length(),key.length()-3));
+                table.clear();
+                table.putAll(rows);
+            });
+        };
+    }
+
+    void projectLocal(String actor,CampaignFleetAPI fleet) {
+        String award=transfers.readyRecoveredPlanetkiller(actor,fleet);
+        if (award==null || sector.getClock()==null || sector.getMemoryWithoutUpdate()==null) return;
+        var global=sector.getMemoryWithoutUpdate();
+        for (String raw:receipts.values()) {
+            var row=Receipt.read(raw);
+            var agreement=row.proof().agreement();
+            if (!actor.equals(row.player()) || !award.equals(agreement.effect())
+                    || !Set.of(State.READY,State.APPLIED).contains(row.state())) continue;
+            var target=CoopWorldIdentityRegistry.resolveEntity(sector,agreement.target());
+            var market=market(target);
+            if (!canonicalOfficer(market,agreement.post())) continue;
+            float elapsed=sector.getClock().getElapsedDaysSince(row.proof().time());
+            if (!Float.isFinite(elapsed) || elapsed<0) continue;
+            for (var entry:market.getCommDirectory().getEntriesCopy()) if (entry.getEntryData() instanceof PersonAPI person
+                    && agreement.post().equals(person.getPostId()) && canonicalOfficer(market,person)) {
+                var officer=person.getMemoryWithoutUpdate();
+                if (officer==null || officer.getBoolean("$demandedExecutor")) return;
+                officer.set("$demandedExecutor",true);
+                officer.set("$removeSpecialModifications",agreement.stripped());
+                if (elapsed<7f && !global.getBoolean("$preparingExecutor")) global.set("$preparingExecutor",true,7f-elapsed);
+                return;
+            }
         }
     }
 
@@ -125,8 +240,10 @@ final class NativeExecutorTruce {
 
     void finish(String player, Proof proof) {
         var saved = find(proof.agreement());
-        if (saved != null && player.equals(saved.player()) && proof.equals(saved.proof()) && saved.state() == State.READY)
+        if (saved != null && player.equals(saved.player()) && proof.equals(saved.proof()) && saved.state() == State.READY) {
             write(saved.withState(State.APPLIED));
+            CareerAssetCheckpoint.notePlanetkiller(sector.getPersistentData(),player);
+        }
     }
 
     boolean confirm(String player, Proof proof) {
@@ -145,19 +262,31 @@ final class NativeExecutorTruce {
             var fleets = Misc.findNearbyFleets(target, RANGE, NativeExecutorTruce::isDiktat).stream()
                     .map(CoopWorldIdentityRegistry::entityKey).toList();
             if (fleets.stream().anyMatch(id -> id == null || id.isBlank()) || Set.copyOf(fleets).size() != fleets.size()) return false;
+            canonicalOrders.put(proof.agreement().id(), CareerBoard.hash(json(proof.wire())));
             write(new Receipt(player, proof, State.READY, fleets));
             return false;
         }
-        return receipt.proof().equals(proof) && (receipt.state() == State.APPLIED || receipt.state() == State.EXPIRED);
+        if (!receipt.proof().equals(proof)) return false;
+        if (receipt.state() == State.REVIEW && isCanonical(receipt)) {
+            // Extending the same fleet flags to the original expiry is idempotent.
+            apply(receipt);
+            receipt = find(proof.agreement());
+        }
+        return receipt.state() == State.APPLIED || receipt.state() == State.EXPIRED;
     }
 
     void advance() {
         if (Global.getSector() != sector || sector.getClock() == null) return;
         for (var raw : List.copyOf(receipts.values())) {
             var row = Receipt.read(raw);
-            if (row.state() == State.READY) apply(row);
+            if (row.state() == State.READY && isCanonical(row)) apply(row);
             if (row.state() == State.STARTED) write(row.withState(State.REVIEW));
         }
+    }
+
+    private boolean isCanonical(Receipt row) {
+        return !row.fleets().isEmpty() || CareerBoard.hash(json(row.proof().wire()))
+                .equals(canonicalOrders.get(row.proof().agreement().id()));
     }
 
     private void apply(Receipt receipt) {

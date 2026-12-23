@@ -1,4 +1,5 @@
 package coop.rewards;
+import coop.net.CoopNetStartupConfig;
 import java.util.*;
 import java.util.function.IntUnaryOperator;
 /** One host-resolved pool. Claims are sealed per participant; random values never come from peers. */
@@ -9,7 +10,7 @@ public final class CoopSharedRewardPool {
  private List<Award> awards;
  public CoopSharedRewardPool(Collection<String> players,Collection<String> items){
   this.participants=Set.copyOf(players);this.items=Set.copyOf(items);
-  if(participants.isEmpty()||participants.size()>4||this.items.size()>256)throw new IllegalArgumentException("pool bounds");
+  if(participants.isEmpty()||participants.size()!=players.size()||participants.stream().anyMatch(String::isBlank)||participants.size()>CoopNetStartupConfig.MAX_BATTLE_PARTICIPANTS||this.items.size()>256)throw new IllegalArgumentException("pool bounds");
  }
  public boolean submit(String player,Set<String> wanted){
   if(!participants.contains(player)||!items.containsAll(wanted))throw new IllegalArgumentException("invalid reward claim");

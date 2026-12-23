@@ -220,6 +220,7 @@ public final class CoopNpcFleetSuppressor {
         removed += removeSpawnerScripts(sector.getTransientScripts(), sector, "transient", coverage);
         int endedIntel = endGuestBaseIntel(sector);
         int endedHostileActivity = endGuestHostileActivityIntel(sector);
+        coop.career.CoopRegionalBountyIntel.suppressNative(sector);
         CoopLog.info(CoopNpcFleetSuppressor.class,
                 "Coop guest suppressed " + removed + " NPC spawner script(s), ended " + endedIntel
                         + " guest-spawned base intel item(s), ended " + endedHostileActivity

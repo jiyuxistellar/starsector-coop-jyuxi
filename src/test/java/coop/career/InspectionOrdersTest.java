@@ -18,12 +18,14 @@ import com.fs.starfarer.api.impl.campaign.intel.group.FGRaidAction;
 import com.fs.starfarer.api.impl.campaign.intel.group.GenericRaidFGI;
 import com.fs.starfarer.api.impl.campaign.intel.inspection.HIActionStage;
 import com.fs.starfarer.api.impl.campaign.intel.inspection.HegemonyInspectionIntel;
+import coop.colony.CoopColonyProvenance;
 import coop.compat.CoopNexCommandLedger;
 import coop.net.CoopConnectionRole;
 import coop.net.CoopMessageTransport;
 import coop.net.CoopMessages;
 import coop.session.CoopPlayerInfo;
 import coop.session.CoopSessionState;
+import coop.testing.ApiProxies;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Proxy;
@@ -89,7 +91,8 @@ class InspectionOrdersTest {
             params.allowedTargets.add(crisisMarket("beta", "Beta Colony"));
             var attacking = NativeCrisisStatus.inspect(group, null);
             assertEquals("", attacking.market());
-            assertTrue(attacking.detail().contains("目标市场 Alpha Colony、Beta Colony"));
+            assertTrue(attacking.detail().contains("目标市场 Alpha Colony"));
+            assertTrue(attacking.detail().contains("目标市场 Beta Colony"));
             assertTrue(attacking.detail().contains("进攻阶段剩余 9 天"));
             assertFalse(attacking.detail().contains("预计抵达还需"));
 
@@ -152,6 +155,47 @@ class InspectionOrdersTest {
         assertEquals("已下达命令", f.submit("host", "approve-comply", "APPROVE"));
         assertEquals(COMPLY, f.nativeIntel.getOrders());
         assertEquals(2, f.nativeIntel.changes);
+    }
+
+    @Test
+    void provenGuestColonyOwnerHandlesItsOwnInspectionAndTheNativeResultSurvivesReload() throws Exception {
+        var f = new Fixture();
+        CoopColonyProvenance.record(f.market, "A");
+        assertEquals("检查命令提议已记录", f.submit("A", "guest-proposal", "PROPOSE_RESIST"));
+        assertEquals("检查命令投票已记录", f.submit("B", "other-vote", "VOTE_YES"));
+        assertEquals("可用操作已变化，请刷新", f.submit("B", "other-approval", "APPROVE"));
+        assertEquals("可用操作已变化，请刷新", f.submit("host", "host-approval", "APPROVE"));
+        var ownerCard = f.card("A");
+        assertEquals("colony", ownerCard.target());
+        assertEquals("已下达命令", f.apply("A", "guest-approval", ownerCard, "APPROVE"));
+        assertEquals(RESIST, f.nativeIntel.getOrders());
+        assertEquals(0, f.nativeIntel.getInvestedCredits());
+        assertEquals(1, f.nativeIntel.changes);
+        f.reload();
+        assertEquals("已下达命令", f.apply("A", "guest-approval", ownerCard, "APPROVE"));
+        assertEquals(1, f.nativeIntel.changes);
+        assertEquals("检查命令提议已记录", f.submit("A", "guest-comply", "PROPOSE_COMPLY"));
+        assertEquals("已下达命令", f.submit("A", "guest-approve-comply", "APPROVE"));
+        assertEquals(COMPLY, f.nativeIntel.getOrders());
+        assertEquals(2, f.nativeIntel.changes);
+    }
+
+    @Test
+    void ownershipTransferInvalidatesThePendingVoteAndAColdReadCannotReuseTheOldApproval() throws Exception {
+        var f = new Fixture();
+        CoopColonyProvenance.record(f.market, "A");
+        f.submit("A", "old-proposal", "PROPOSE_RESIST");
+        var old = f.card("A");
+        CoopColonyProvenance.record(f.market, "B");
+        f.reload();
+        f.orders.advance(f.live);
+        assertEquals("可用操作已变化，请刷新", f.apply("A", "late", old, "APPROVE"));
+        assertEquals("可用操作已变化，请刷新", f.submit("B", "inherit", "APPROVE"));
+        assertEquals(COMPLY, f.nativeIntel.getOrders());
+        assertEquals("检查命令提议已记录", f.submit("B", "new-owner-proposal", "PROPOSE_RESIST"));
+        assertEquals("已下达命令", f.submit("B", "new-owner-approval", "APPROVE"));
+        assertEquals(RESIST, f.nativeIntel.getOrders());
+        assertEquals(1, f.nativeIntel.changes);
     }
 
     @Test
@@ -332,6 +376,7 @@ class InspectionOrdersTest {
         MarketAPI market(String id) {
             var system = proxy(StarSystemAPI.class, name -> null);
             var entity = proxy(SectorEntityToken.class, name -> name.equals("getId") ? id + "-entity" : null);
+            var memory = ApiProxies.memory(new LinkedHashMap<>());
             return proxy(MarketAPI.class, name -> switch (name) {
                 case "isInEconomy" -> true;
                 case "isPlanetConditionMarketOnly" -> false;
@@ -340,6 +385,7 @@ class InspectionOrdersTest {
                 case "getPrimaryEntity" -> entity;
                 case "getStarSystem" -> system;
                 case "isPlayerOwned" -> playerOwned;
+                case "getMemoryWithoutUpdate" -> memory;
                 default -> null;
             });
         }

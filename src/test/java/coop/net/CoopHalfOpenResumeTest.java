@@ -194,7 +194,7 @@ class CoopHalfOpenResumeTest {
             assertEquals(1,r.receive(replacement).stream().filter(m->m.type()==CoopMessages.Type.SESSION_RESUME_ACCEPT).count());
             for(String id:IDS){assertTrue(r.host.isPeerConnected(id));if(!id.equals(target)){
                 assertEquals(generations.get(id).longValue(),r.generation(id));assertEquals(leases.get(id),r.lease(id));}}
-            if(!target.equals(PRIMARY))assertNotEquals(leases.get(target),r.lease(target));
+            assertNotEquals(leases.get(target),r.lease(target));
             var routeMarkers=IDS.stream().map(String::hashCode).map(Integer::longValue).toList();
             for(String id:IDS)r.host.sendTo(id,CoopMessages.pong(SID,++r.seq,r.now.get(),id.hashCode()));r.step();
             for(String id:IDS){var recipient=id.equals(target)?replacement:r.guests.get(id);
@@ -263,6 +263,8 @@ class CoopHalfOpenResumeTest {
                     .filter(m -> m.type() == CoopMessages.Type.SESSION_RESUME_ACCEPT).findFirst().orElseThrow();
             long generation = room.generation(player);
             String currentLease = room.lease(player);
+            assertNotEquals(previousLease,currentLease);
+            assertEquals(currentLease,CoopMessages.payload(initial).requiredString("peerSessionId"));
 
             // The original accept is discarded by the receiver before it can update its lease.
             room.request(connection, player, previousLease);
@@ -279,7 +281,7 @@ class CoopHalfOpenResumeTest {
             assertEquals(currentLease, room.lease(player));
             assertEquals(generation, room.generation(player));
             assertFalse(room.pump.reconnectCoordinatorForTest().active());
-            if (seat == 1) {
+            {
                 var unrelatedSocket = room.candidate(player);
                 room.request(unrelatedSocket, player, previousLease);
                 room.step();

@@ -9,7 +9,10 @@ import coop.colony.CoopExpeditionWarning;
 import coop.util.CoopLog;
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
@@ -23,6 +26,21 @@ final class CoopCampaignColonySession {
     private final CoopColonyManagement.Ledger managementLedger = new CoopColonyManagement.Ledger();
     private final CoopColonyManagement.Diff managementDiff = new CoopColonyManagement.Diff();
     private final CoopColonyManagement.Poll managementPoll = new CoopColonyManagement.Poll();
+    private final Map<String, Long> managementSequence = new HashMap<>();
+    record ManagementEdit(CoopColonyManagement.Edit edit, String planet, String faction, long revision) {
+        Map<String, Object> save() {
+            return new LinkedHashMap<>(Map.of("baseline", edit.before().encode(), "mgmt", edit.after().encode(),
+                    "planet", planet, "faction", faction, "colonyRevision", revision));
+        }
+
+        static ManagementEdit read(Object saved) {
+            if (!(saved instanceof Map<?, ?> fields)) throw new IllegalArgumentException("invalid saved colony edit");
+            var before = CoopColonyManagement.decode((String) fields.get("baseline"));
+            var after = CoopColonyManagement.decode((String) fields.get("mgmt"));
+            return new ManagementEdit(new CoopColonyManagement.Edit(before, after), (String) fields.get("planet"),
+                    (String) fields.get("faction"), ((Number) fields.get("colonyRevision")).longValue());
+        }
+    }
     private Predicate<CoopColonyManagement.State> managementApply = CoopColonyManagement::applyToEngine;
     private long lastManagementPollMillis;
     private CoopColonyIncome.MonthEndCapture incomeCapture;
@@ -60,16 +78,35 @@ final class CoopCampaignColonySession {
     void managementApply(Predicate<CoopColonyManagement.State> apply) { managementApply = Objects.requireNonNull(apply, "apply"); }
     boolean applyManagement(CoopColonyManagement.State state) { return managementApply.test(state); }
 
+    static CoopColonyManagement.State overlayManagementEdits(Map<String, Object> pending, CoopColonyManagement.State committed,
+                                                              String planet, String faction, long revision) {
+        for (var stored : pending.values()) {
+            var edit = ManagementEdit.read(stored);
+            if (edit.planet().equals(planet) && edit.faction().equals(faction) && edit.revision() == revision
+                    && edit.edit().after().marketId().equals(committed.marketId())) {
+                committed = edit.edit().mergeOnto(committed);
+            }
+        }
+        return committed;
+    }
+
+    boolean acceptsBuildProgress(String market, long sequence) {
+        if (sequence <= managementSequence.getOrDefault(market, -1L)) return false;
+        managementSequence.put(market, sequence);
+        return true;
+    }
+
     boolean managementPollDue(long nowMillis, long intervalMillis) {
         if (nowMillis - lastManagementPollMillis < intervalMillis) return false;
         lastManagementPollMillis = nowMillis;
         return true;
     }
     void resetManagementForRegistration() {
-        managementDiff.reset(); managementPoll.armBaseline(); lastManagementPollMillis = 0;
+        managementDiff.reset(); managementPoll.armBaseline(); managementSequence.clear(); lastManagementPollMillis = 0;
     }
     void resetManagementForTeardown() {
-        managementDiff.reset(); managementPoll.reset(); lastManagementPollMillis = 0; managementLedger.clear();
+        managementDiff.reset(); managementPoll.reset(); managementSequence.clear();
+        lastManagementPollMillis = 0; managementLedger.clear();
     }
 
     /** A teardown must never create the lazy native recovery merely in order to close it. */

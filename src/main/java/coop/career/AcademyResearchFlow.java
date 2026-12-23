@@ -3,6 +3,7 @@ package coop.career;
 import com.fs.starfarer.api.campaign.CampaignFleetAPI;
 import com.fs.starfarer.api.campaign.SectorAPI;
 import com.fs.starfarer.api.campaign.comm.IntelInfoPlugin;
+import com.fs.starfarer.api.impl.campaign.missions.academy.GADataFromRuins;
 import com.fs.starfarer.api.impl.campaign.missions.academy.GADeliverVIP;
 import com.fs.starfarer.api.impl.campaign.missions.academy.GADerelictArtifact;
 import com.fs.starfarer.api.impl.campaign.missions.academy.GAProbePackage;
@@ -25,6 +26,7 @@ final class AcademyResearchFlow {
     private final ResearchCustody custody;
     private final CareerTransfers transfers;
     private final AcademyResearchOffers offers;
+    final AcademyAdvances advances;
     private final NativeMissions missions;
 
     AcademyResearchFlow(SectorAPI sector, CareerEntitlements entitlements, ResearchCustody custody,
@@ -34,11 +36,13 @@ final class AcademyResearchFlow {
         this.custody = custody;
         this.transfers = transfers;
         this.missions = missions;
-        this.offers = new AcademyResearchOffers(sector);
+        this.advances = new AcademyAdvances(sector,transfers);
+        this.offers = new AcademyResearchOffers(sector,advances::owes);
     }
 
     List<CareerBoard.Card> cards(String player, CampaignFleetAPI actor) {
-        return offers.cards(player, actor);
+        var result=new java.util.ArrayList<>(offers.cards(player,actor));
+        result.addAll(advances.cards(player,actor));return result;
     }
 
     static Operation operation(CareerBoard.Card card, String choice) {
@@ -58,15 +62,18 @@ final class AcademyResearchFlow {
         var mission = offers.accept(card, actor, player);
         if (mission == null) return "这份委托已变化";
         String id = missions.assign(mission, player);
-        if (!player.equals(host) && missions.owns(id, player)) {
+        if (!missions.owns(id, player)) return "这份委托已登记给另一位玩家";
+        if (!player.equals(host)) {
+            advances.accepted(id,player,mission);
             NativeAcademyDetector.reserve(sector, entitlements, mission, id, player, actor);
         }
         missions.refreshAccepted(mission, player);
         return "原生研究委托已接取";
     }
 
-    void reconcileRuins(String id, String host, String owner, CoopAcademyRuinsMission mission) {
-        if (owner != null && !host.equals(owner)) mission.bindPirateRange(owner);
+    void reconcileRuins(String id, String host, String owner, GADataFromRuins mission) {
+        LegacyRuinsRelay.rebindPlanet(sector, mission);
+        if (owner != null && !host.equals(owner)) CoopAcademyRuinsMission.bindPirateRange(mission, owner);
         CoopAcademyRuinsDistraction.advance(sector, mission, id, custody, transfers);
         CoopAcademyRuinsParley.reconcile(sector, mission, id, custody.get(id), transfers);
         CoopAcademyRuinsGroundRaid.advance(sector, mission, id, custody, transfers);
@@ -79,11 +86,19 @@ final class AcademyResearchFlow {
             CoopAcademyProbe.advance(sector, probe, id, custody, transfers);
             if (CoopAcademyProbe.pending(sector, id)) return;
         } else if (intel instanceof GADeliverVIP vip) {
+            var current = custody.get(id);
+            CoopAcademyVipDelivery.routeFailureStanding(sector, vip, id, host,
+                    current != null && ResearchCustody.carries(current) ? current.executor() : owner);
+            CoopAcademyVipDelivery.resumeGuest(sector, vip, id, host, custody, transfers);
             custody.confirmNativeVipFailure(id, vip);
-            CoopAcademyVipSurrender.advance(sector, id, transfers);
+            CoopAcademyVipSurrender.advance(sector, vip, id, custody, transfers);
             CoopAcademyVipMercSurrender.advance(sector, vip, id, custody, transfers);
             CoopAcademyVipMercDecoy.advance(sector, vip, id, custody, transfers);
+            CoopAcademyVipParley.advance(sector, vip, id, custody, transfers);
         } else if (!(intel instanceof GADerelictArtifact)) {
+            String family = AcademyAdvances.family(intel);
+            if (family.isEmpty()) return;
+            AcademyAdvances.resumeTurnIn(sector, id, host, (BaseHubMission) intel, custody);
             return;
         }
         custody.confirmNativeDelivery(id, host, (BaseHubMission) intel);

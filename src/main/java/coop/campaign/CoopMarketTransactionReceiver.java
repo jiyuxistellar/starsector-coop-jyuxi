@@ -81,10 +81,13 @@ final class CoopMarketTransactionReceiver {
         }
         float price = payload.requiredFloat("unitPrice");
         var line = new CoopMarketSync.Transaction(localMarket, submarket, kind, item, qty, price, detail);
-        if (host && !isStorage(submarket)) campaign.trade(actor, localMarket, (long) (line.qty() * line.unitPrice()));
-        state.sync().applyTransaction(line);
         if (host && !prepareCanonicalInventory(line)) return;
-        if (applyNative(line, hire) && host) relay(message.senderId(), wireMarket, line, actor);
+        if (!applyNative(line, hire)) return;
+        state.sync().applyTransaction(line);
+        if (host) {
+            if (!isStorage(submarket)) campaign.trade(actor, localMarket, (long) (line.qty() * line.unitPrice()));
+            relay(message.senderId(), wireMarket, line, actor);
+        }
     }
 
     private boolean rememberLine(CoopMessages.Message message) {

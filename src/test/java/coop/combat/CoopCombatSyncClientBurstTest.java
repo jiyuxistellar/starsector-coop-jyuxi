@@ -24,6 +24,38 @@ class CoopCombatSyncClientBurstTest {
         for(int i=0;i<12;i++){var next=c.poll();if(next!=null)last=next;}
         return last;
     }
+    @Test void exhaustedBudgetPausesBeforePollingThenCatchesUpInOrder() {
+        var stream=rows(sender(),400);
+        var reference=receiver();
+        var clock=new AtomicLong();
+        try(var c=new CoopCombatSyncClient("s","b","host","p","lease",m->{},false,()->clock.getAndAdd(7_000_000L))) {
+            int next=0;
+            while(!c.backpressured() && next<stream.size())accept(c,stream.get(next++));
+            assertEquals(96,next);
+            assertFalse(c.holding());
+            assertNull(c.poll());
+            assertTrue(c.backpressured());
+            clock.set(0L);
+        }
+        var stalled=new java.util.concurrent.atomic.AtomicBoolean(true);
+        try(var c=new CoopCombatSyncClient("s","b","host","p","lease",m->{},false,()->stalled.get()?clock.getAndAdd(7_000_000L):0L)) {
+            int next=0;
+            for(int pump=0;pump<32 && next<stream.size();pump++) {
+                while(!c.backpressured() && next<stream.size()){
+                    var row=stream.get(next++);
+                    accept(c,row);
+                    reference.accept("host",row.body(),row.chunk(),row.serial(),row.at());
+                }
+                if(pump==0)assertTrue(c.backpressured());
+                stalled.set(false);
+                if(next<stream.size())c.poll();
+            }
+            assertEquals(stream.size(),next);
+            assertEquals(reference.appliedTick(),drain(c).sourceTick());
+            assertFalse(c.holding(),c.failure());
+            assertTrue(c.statistics().contains("syncQueueOverflows=0"));
+        }
+    }
     @Test void fullNetworkPumpBurstFitsWithoutChangingRawQueueBounds() {
         var stream=rows(sender(),256);var reference=receiver();
         try(var c=new CoopCombatSyncClient("s","b","host","p","lease",m->{},false,()->0L)) {

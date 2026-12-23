@@ -13,7 +13,6 @@ import static coop.compat.CoopNexCommandLedger.json;
 final class NativeHesperusBribes {
     static final String MARKER = "$lpp_didHesperusShrineBribe";
     private static final int FEE = 2000;
-    private static final int MAX_ATTEMPTS = 4096;
 
     private enum Phase {
         DEBIT("等待信用点回执"), ATTITUDE("等待个人性格回执"), MARKING("等待交通管制许可"),
@@ -66,7 +65,7 @@ final class NativeHesperusBribes {
 
     boolean available(String mission) {
         Bribe bribe = get(mission);
-        return bribe == null ? attempts.size() < MAX_ATTEMPTS : bribe.phase() == Phase.REFUNDED;
+        return bribe == null || bribe.phase() == Phase.REFUNDED;
     }
 
     boolean blocksTransfer(String mission) {
@@ -174,6 +173,30 @@ final class NativeHesperusBribes {
             }
             default -> save(mission, bribe.with(Phase.REVIEW));
         }
+    }
+
+    boolean reviewable(String mission, String actor) {
+        var row = get(mission);
+        return row != null && row.payer().equals(actor) && row.phase() == Phase.REVIEW;
+    }
+
+    void recheck(String mission, Predicate<String> canPay, Predicate<String> canApprove) {
+        var row = get(mission);
+        Phase phase;
+        if (transfers.isQueued(row.refund().id())) {
+            transfers.recheck(row.refund());
+            phase = Phase.REFUNDING;
+        } else if ("APPLIED".equals(transfers.status(row.attitude().id()))) {
+            phase = Phase.MARKING;
+        } else if (transfers.isQueued(row.attitude().id())) {
+            transfers.recheck(row.attitude());
+            phase = Phase.ATTITUDE;
+        } else {
+            transfers.recheck(row.debit());
+            phase = Phase.DEBIT;
+        }
+        save(mission, row.with(phase));
+        advance(mission, canPay, canApprove);
     }
 
     boolean permitsVisit(String mission, String player) {

@@ -1,5 +1,6 @@
 package coop.career;
 
+import com.fs.starfarer.api.FactoryAPI;
 import com.fs.starfarer.api.Global;
 import com.fs.starfarer.api.SettingsAPI;
 import com.fs.starfarer.api.campaign.CampaignFleetAPI;
@@ -15,11 +16,14 @@ import com.fs.starfarer.api.campaign.PersistentUIDataAPI;
 import com.fs.starfarer.api.campaign.PersistentUIDataAPI.AbilitySlotAPI;
 import com.fs.starfarer.api.campaign.PersistentUIDataAPI.AbilitySlotsAPI;
 import com.fs.starfarer.api.campaign.PlanetAPI;
+import com.fs.starfarer.api.campaign.PlanetSpecAPI;
 import com.fs.starfarer.api.campaign.SectorAPI;
 import com.fs.starfarer.api.campaign.SectorEntityToken;
 import com.fs.starfarer.api.campaign.StarSystemAPI;
 import com.fs.starfarer.api.campaign.ReputationActionResponsePlugin.ReputationAdjustmentResult;
 import com.fs.starfarer.api.campaign.ai.CampaignFleetAIAPI;
+import com.fs.starfarer.api.campaign.ai.FleetAssignmentDataAPI;
+import com.fs.starfarer.api.campaign.comm.IntelInfoPlugin;
 import com.fs.starfarer.api.campaign.comm.IntelManagerAPI;
 import com.fs.starfarer.api.campaign.econ.MarketAPI;
 import com.fs.starfarer.api.characters.ImportantPeopleAPI;
@@ -33,10 +37,13 @@ import com.fs.starfarer.api.impl.campaign.ids.MemFlags;
 import com.fs.starfarer.api.impl.campaign.ids.People;
 import com.fs.starfarer.api.impl.campaign.missions.academy.GATransverseJump;
 import com.fs.starfarer.api.impl.campaign.missions.hub.HubMissionWithTriggers;
+import com.fs.starfarer.api.impl.campaign.missions.hub.BaseHubMissionCreator;
+import com.fs.starfarer.api.impl.campaign.missions.hub.BaseMissionHub;
 import com.fs.starfarer.api.impl.campaign.missions.hub.MissionTrigger;
+import com.fs.starfarer.api.loading.PersonMissionSpec;
 import com.fs.starfarer.api.util.MutableValue;
-import coop.career.fixtures.CareerEngineFixture;
 import coop.fleet.CoopGuestMirrorHandle;
+import coop.seed.CoopSeedSync;
 import coop.testing.ApiProxies;
 import coop.testing.ProxyDefaults;
 import java.awt.Color;
@@ -46,13 +53,148 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.LinkedHashMap;
 import java.util.function.BiFunction;
 import org.junit.jupiter.api.Test;
+import org.json.JSONObject;
 import org.lwjgl.util.vector.Vector2f;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 class NativeTransverseJumpTest {
+    @Test
+    void actualResearchOfferMakesOneRescuerAndTheOriginalPatrolRetargetsAfterReconnect() {
+        withCampaign(true, f -> {
+            f.saved.put(CoopSeedSync.PERSISTENT_CAMPAIGN_ID, "original-rescue-campaign");
+            f.atAcademy = true;
+            CoopGuestMirrorHandle.publish("A", f.actor);
+            CoopGuestMirrorHandle.publish("B", f.player(true));
+            CoopGuestMirrorHandle.publish("C", f.player(true));
+            var authority = f.authority(f.transfers);
+            authority.scan();
+            var offer = f.choice(authority, "A", AcademyResearchOffers.ACCEPT);
+            var competingOffer = f.choice(authority, "B", AcademyResearchOffers.ACCEPT);
+            assertNull(f.mission.getCurrentStage());
+            assertTrue(authority.execute("A", offer, AcademyResearchOffers.ACCEPT).contains("已接取"));
+            assertTrue(authority.execute("B", competingOffer, AcademyResearchOffers.ACCEPT).contains("变化"));
+            String id = NativeCareerMissions.savedIdentity(f.sector, f.mission);
+            assertNotNull(id);
+            assertEquals("A", CareerBoard.table(f.saved, "owners").get(id));
+            assertTrue(NativeTransverseJump.bound(f.sector, id));
+            assertEquals(1, f.visible.stream().filter(GATransverseJump.class::isInstance).count());
+            assertNotSame(f.actor.getContainingLocation(), f.host.getContainingLocation());
+
+            f.atAcademy = false;
+            f.capture(0, f.one.fleet);
+            assertFalse(NativeTransverseJump.canExtract(f.sector, f.mission, id, "A"));
+            f.capture(1, f.two.fleet);
+            authority.scan();
+            var extraction = f.choice(authority, "A", NativeTransverseJump.CHOICE);
+            for (String other : List.of("H", "B", "C")) authority.execute(other, extraction, NativeTransverseJump.CHOICE);
+            assertFalse(f.global.getBoolean("$gaTJ_needToReturn"));
+            assertTrue(authority.execute("A", extraction, NativeTransverseJump.CHOICE).contains("补丁"));
+            assertEquals(GATransverseJump.Stage.RETURN_TO_ACADEMY, f.mission.getCurrentStage());
+            assertEquals(List.of(f.actor), f.one.assignments);
+            assertEquals(List.of(f.actor), f.two.assignments);
+            assertTrue(f.decoy.assignments.isEmpty());
+            f.one.elapsed = 40f;
+            f.two.memory.unset(MemFlags.MEMORY_KEY_MAKE_AGGRESSIVE);
+            assertEquals(List.of(Abilities.TRANSVERSE_JUMP), RoomStoryUnlocks.earned(f.saved));
+
+            var returning = f.player(true);
+            CoopGuestMirrorHandle.publish("A", returning);
+            f.atAcademy = true;
+            var ledger = new CareerTransfers(f.saved, "H");
+            var cold = f.authority(ledger);
+            cold.scan();
+            assertEquals(List.of(f.actor, returning), f.one.assignments);
+            assertEquals(960f, f.one.duration);
+            assertEquals(List.of(f.actor), f.two.assignments);
+            assertTrue(f.decoy.assignments.isEmpty());
+            var handIn = f.choice(cold, "A", NativeTransverseJump.HAND_IN);
+            for (String other : List.of("H", "B", "C")) cold.execute(other, handIn, NativeTransverseJump.HAND_IN);
+            assertFalse(f.global.getBoolean("$asebSayBairdWantsToTalk"));
+            assertTrue(cold.execute("A", handIn, NativeTransverseJump.HAND_IN).contains("交接"));
+            assertEquals(GATransverseJump.Stage.COMPLETED, f.mission.getCurrentStage());
+            assertTrue(f.global.getBoolean("$asebSayBairdWantsToTalk"));
+            assertEquals(0, f.hostCredits.get());
+            assertEquals(3, ledger.pending("A").size());
+            assertTrue(ledger.pending("B").isEmpty());
+            assertTrue(ledger.pending("C").isEmpty());
+            Global.setSector(f.local(returning));
+            var local = new HashMap<String, Object>();
+            for (var reward : ledger.pending("A")) {
+                assertEquals("APPLIED", new CareerTransfers(local, "A").apply("A", reward, returning));
+                assertEquals("APPLIED", new CareerTransfers(local, "A").apply("A", reward, returning));
+                ledger.acknowledge("A", reward.id(), "APPLIED");
+            }
+            Global.setSector(f.sector);
+            cold.scan();
+            assertEquals(63_000, f.actorCredits.get());
+            assertEquals(2, f.reputation.size());
+            assertTrue(ledger.pending("A").isEmpty());
+
+            var snapshot = RoomStoryUnlocks.acceptFindingsAndSnapshot(f.sector, "A", Map.of());
+            var abilitiesBySeat = new HashMap<String, HashSet<String>>();
+            for (String seat : List.of("H", "A", "B", "C")) {
+                var seatAbilities = new HashSet<String>();
+                boolean host = "H".equals(seat);
+                var save = host ? f.saved : new HashMap<String, Object>(Map.of(CoopSeedSync.PERSISTENT_CAMPAIGN_ID, "original-rescue-campaign"));
+                var client = f.local(host ? f.host : f.player(true), save, seatAbilities);
+                Global.setSector(client);
+                if (host) {
+                    RoomStoryUnlocks.advanceHost(client, seat);
+                    RoomStoryUnlocks.advanceHost(client, seat);
+                } else {
+                    RoomStoryUnlocks.applyRemoteSnapshot(client, snapshot);
+                    RoomStoryUnlocks.applyRemoteSnapshot(client, snapshot);
+                }
+                abilitiesBySeat.put(seat, seatAbilities);
+            }
+            assertTrue(abilitiesBySeat.values().stream().allMatch(abilities -> abilities.equals(java.util.Set.of(Abilities.TRANSVERSE_JUMP))));
+        });
+    }
+
+    @Test
+    void aSavedAcceptedRescueBindsTheOriginalPatrolsWhenTheOwnersFleetReturns() {
+        withCampaign(f -> {
+            CareerBoard.table(f.saved, "owners").put("tj", "A");
+            var authority = f.authority(f.transfers);
+            authority.scan();
+            assertFalse(NativeTransverseJump.bound(f.sector, "tj"));
+            CoopGuestMirrorHandle.publish("B", f.player(true));
+            authority.scan();
+            assertFalse(NativeTransverseJump.bound(f.sector, "tj"));
+            CoopGuestMirrorHandle.publish("A", f.actor);
+            f.authority(new CareerTransfers(f.saved, "H")).scan();
+            assertTrue(NativeTransverseJump.bound(f.sector, "tj"));
+            f.capture(0, f.one.fleet);
+            f.capture(1, f.two.fleet);
+            assertTrue(NativeTransverseJump.canExtract(f.sector, f.mission, "tj", "A"));
+            assertFalse(NativeTransverseJump.canExtract(f.sector, f.mission, "tj", "B"));
+        });
+    }
+
+    @Test void oldActiveRescueRebindsTheCanonicalPlanetAndBothPatrolRanges() {
+        withCampaign(f -> {
+            var stage=GATransverseJump.Stage.GO_TO_OUTPOST;
+            LegacyRuinsRelay.field(GATransverseJump.class,"planet",PlanetAPI.class).set(f.mission,f.planet);
+            var restored=f.planet(ApiProxies.memory(new HashMap<>()));
+            f.canonicalPlanet=restored;
+            assertFalse(NativeTransverseJump.canBind(f.sector,f.mission),"an extra lookup object is insufficient while the original still exists");
+            f.nativePlanets.clear();f.nativePlanets.add(restored);
+            assertTrue(NativeTransverseJump.canBind(f.sector,f.mission));
+            assertSame(restored,f.mission.getData(stage).important.get(0).entity);
+            for (var trigger:f.mission.getTriggers()) {
+                if (trigger.getStages().contains(stage)) assertSame(restored,
+                        ((com.fs.starfarer.api.impl.campaign.missions.hub.BaseHubMission.InHyperRangeOfEntityChecker)trigger.getCondition()).entity);
+            }
+            CoopGuestMirrorHandle.publish("B",f.actor);
+            assertTrue(NativeTransverseJump.bind(f.sector,f.mission,"tj","B"));
+            assertFalse(NativeTransverseJump.canExtract(f.sector,f.mission,"tj","A"));
+        });
+    }
+
     @Test
     void realNativePatrolTriggersAndExtractionReserveOnePermanentPatchForTheRescuer() {
         withCampaign(f -> {
@@ -150,6 +292,7 @@ class NativeTransverseJumpTest {
             f.spawnInOldSave(f.one.fleet);
             f.spawnInOldSave(f.two.fleet);
             var lastStockReceipt = f.mission.getChanges().remove(f.mission.getChanges().size() - 1);
+            f.fleets.removeIf(fleet -> fleet == f.two.fleet);
             assertFalse(NativeTransverseJump.canBind(f.sector, f.mission));
             assertFalse(NativeTransverseJump.bind(f.sector, f.mission, "tj", "A"));
             assertSame(GATransverseJump.Stage.GO_TO_OUTPOST, f.mission.getCurrentStage());
@@ -160,6 +303,81 @@ class NativeTransverseJumpTest {
             assertSame(GATransverseJump.Stage.RETURN_TO_ACADEMY, f.mission.getCurrentStage());
             assertTrue(f.decoy.assignments.isEmpty());
             assertEquals(1, f.entitlements.cards("A").size());
+        });
+    }
+
+    @Test
+    void guestCanRecoverAnOldOutpostWhenTheMissingReceiptStillHasTheOriginalPatrol() {
+        withCampaign(f -> {
+            CoopGuestMirrorHandle.publish("C", f.actor);
+            f.spawnInOldSave(f.one.fleet);
+            f.spawnInOldSave(f.two.fleet);
+            f.mission.getChanges().remove(f.mission.getChanges().size()-1);
+            LegacyRuinsRelay.field(GATransverseJump.class,"planet",PlanetAPI.class).set(f.mission,f.planet);
+            f.mission.getData(GATransverseJump.Stage.GO_TO_OUTPOST).important.clear();
+            var authority = f.authority(f.transfers);
+            authority.scan();
+            var takeover = f.choice(authority, "C", "TAKE");
+            assertEquals("已处理", authority.execute("C", takeover, "TAKE"));
+            assertTrue(NativeTransverseJump.bound(f.sector, "tj"));
+            assertFalse(NativeTransverseJump.confirmOriginalRescue(f.sector,f.mission,"tj"));
+            assertTrue(f.planetMemory.getBoolean("$gaTJ_targetPlanet"));
+            authority = f.authority(new CareerTransfers(f.saved, "H"));
+            authority.scan();
+            var extract = f.choice(authority, "C", NativeTransverseJump.CHOICE);
+            assertTrue(authority.execute("C", extract, NativeTransverseJump.CHOICE).contains("登舰"));
+            assertEquals(List.of(f.actor),f.one.assignments);
+            assertEquals(List.of(f.actor),f.two.assignments);
+            assertTrue(f.decoy.assignments.isEmpty());
+            assertEquals(1,f.entitlements.cards("C").size());
+        });
+    }
+
+    @Test
+    void onlyTheDockedGuestCanReopenAnUnassignedRescueWithNoOriginalTarget() {
+        withCampaign(f -> {
+            CoopGuestMirrorHandle.publish("A", f.actor);
+            CoopGuestMirrorHandle.publish("B", f.player(true));
+            var authority = f.authority(f.transfers);
+            f.atAcademy = true;
+            authority.scan();
+            assertTrue(authority.cards("A").stream().noneMatch(card -> card.choices().stream()
+                    .anyMatch(choice -> LegacyAcademyRecovery.REISSUE.equals(choice.id()))));
+            f.canonicalPlanet = null;
+            f.nativePlanets.clear();
+            f.fleets.clear();
+            f.mission.getData(GATransverseJump.Stage.GO_TO_OUTPOST).important.clear();
+            authority.scan();
+            var reissue = f.choice(authority, "A", LegacyAcademyRecovery.REISSUE);
+            assertTrue(authority.execute("B", reissue, LegacyAcademyRecovery.REISSUE).contains("需保留"));
+            assertSame(f.mission, f.global.get("$gaTJ_ref"));
+            var cold = f.authority(new CareerTransfers(f.saved, "H"));
+            cold.scan();
+            assertTrue(cold.execute("A", f.choice(cold, "A", LegacyAcademyRecovery.REISSUE),
+                    LegacyAcademyRecovery.REISSUE).contains("重新联系塞贝斯蒂安"));
+            assertNull(f.global.get("$gaTJ_ref"));
+            assertTrue(f.mission.isEnding());
+            assertTrue(f.transfers.pending("A").isEmpty());
+            assertTrue(f.transfers.pending("B").isEmpty());
+
+            f.hostOutside = true;
+            var anotherPlanet = f.planet("new-outpost", ApiProxies.memory(new HashMap<>()));
+            f.canonicalPlanet = anotherPlanet;
+            f.nativePlanets.add(anotherPlanet);
+            var replacement = new GATransverseJump();
+            replacement.setMissionId("gaTJ");
+            assertTrue(replacement.setGlobalReference("$gaTJ_ref"));
+            replacement.setPersonOverride(f.officer);
+            replacement.setCreditReward(63_000);
+            replacement.makeImportant(anotherPlanet, "$gaTJ_targetPlanet", GATransverseJump.Stage.GO_TO_OUTPOST);
+            f.offer(replacement, anotherPlanet);
+            cold.scan();
+            assertTrue(cold.execute("A", f.choice(cold, "A", AcademyResearchOffers.ACCEPT), AcademyResearchOffers.ACCEPT).contains("已接取"));
+            assertSame(replacement, f.global.get("$gaTJ_ref"));
+            String replacementId = NativeCareerMissions.savedIdentity(f.sector, replacement);
+            assertNotEquals("tj", replacementId);
+            assertTrue(NativeTransverseJump.bound(f.sector, replacementId));
+            assertEquals("A", CareerBoard.table(f.saved, "owners").get(replacementId));
         });
     }
 
@@ -206,17 +424,22 @@ class NativeTransverseJumpTest {
     }
 
     private static void withCampaign(java.util.function.Consumer<Fixture> body) {
+        withCampaign(false, body);
+    }
+
+    private static void withCampaign(boolean offered, java.util.function.Consumer<Fixture> body) {
         var priorFactory = Global.getFactory();
         var priorSector = Global.getSector();
         var priorSettings = Global.getSettings();
         try {
-            Global.setFactory(CareerEngineFixture.factory());
+            Global.setFactory(proxy(FactoryAPI.class, (name, args) ->
+                    "createMemory".equals(name) ? ApiProxies.memory(new HashMap<>()) : null));
             Global.setSettings(proxy(SettingsAPI.class, (name, args) -> switch (name) {
                 case "getFloat" -> 10_000f;
                 case "getColor" -> Color.WHITE;
                 default -> null;
             }));
-            body.accept(new Fixture());
+            body.accept(new Fixture(offered));
         } finally {
             CoopGuestMirrorHandle.clear();
             Global.setFactory(priorFactory);
@@ -232,29 +455,31 @@ class NativeTransverseJumpTest {
         final com.fs.starfarer.api.campaign.rules.MemoryAPI global = ApiProxies.memory(new HashMap<>());
         final com.fs.starfarer.api.campaign.rules.MemoryAPI planetMemory = ApiProxies.memory(new HashMap<>());
         final com.fs.starfarer.api.campaign.rules.MemoryAPI officerMemory = ApiProxies.memory(new HashMap<>());
+        final com.fs.starfarer.api.campaign.rules.MemoryAPI characterMemory = ApiProxies.memory(new HashMap<>());
         final MutableValue hostCredits = new MutableValue();
         final MutableValue actorCredits = new MutableValue();
         final List<RepGrant> reputation = new ArrayList<>();
         final FactionAPI independent = proxy(FactionAPI.class, (name, args) -> name.equals("getId") ? Factions.INDEPENDENT : null);
         final LocationAPI academyLocation = proxy(LocationAPI.class, (name, args) -> null);
+        final LocationAPI hostLocation = proxy(LocationAPI.class, (name, args) -> null);
         final SectorEntityToken academy;
         final PersonAPI officer;
         final HashSet<String> characterAbilities = new HashSet<>();
         final List<CampaignFleetAPI> fleets = new ArrayList<>();
+        final List<PlanetAPI> nativePlanets=new ArrayList<>();
+        final List<IntelInfoPlugin> visible = new ArrayList<>();
         final SectorEntityToken first = proxy(SectorEntityToken.class, (name, args) -> null);
         final SectorEntityToken second = proxy(SectorEntityToken.class, (name, args) -> null);
         final StarSystemAPI system = proxy(StarSystemAPI.class, (name, args) -> switch (name) {
             case "getJumpPoints" -> List.of(first, second);
             case "getFleets" -> fleets;
+            case "getPlanets" -> nativePlanets;
             default -> null;
         });
-        final PlanetAPI planet = proxy(PlanetAPI.class, (name, args) -> switch (name) {
-            case "getId" -> "stock-planet";
-            case "getStarSystem", "getContainingLocation" -> system;
-            case "getLocation", "getLocationInHyperspace" -> new Vector2f(10, 0);
-            case "getMemoryWithoutUpdate" -> planetMemory;
-            default -> null;
-        });
+        final MarketAPI planetMarket=proxy(MarketAPI.class,(name,args)->"getId".equals(name)?"stock-market":null);
+        final PlanetSpecAPI planetSpec=proxy(PlanetSpecAPI.class,(name,args)->null);
+        final PlanetAPI planet=planet(planetMemory);
+        PlanetAPI canonicalPlanet=planet;
         final CampaignFleetAPI actor = player(true);
         final CampaignFleetAPI host = player(false);
         final GATransverseJump mission = new GATransverseJump();
@@ -266,9 +491,12 @@ class NativeTransverseJumpTest {
         final CareerEntitlements entitlements = new CareerEntitlements(saved, transfers, new NativeJanusConclusion(sector));
         int grants;
         boolean atAcademy;
+        boolean hostOutside;
         boolean interruptSuccessTrigger;
 
-        Fixture() {
+        Fixture(boolean offered) {
+            hostOutside = offered;
+            nativePlanets.add(planet);
             var contact = proxy(CommDirectoryEntryAPI.class, (name, args) -> null);
             var directory = proxy(CommDirectoryAPI.class, (name, args) -> name.equals("getEntryForPerson") ? contact : null);
             var academyFields = new HashMap<String, Object>();
@@ -305,16 +533,57 @@ class NativeTransverseJumpTest {
                 if (interruptSuccessTrigger) throw new IllegalStateException("interrupted after the native follow-up was written");
             });
             mission.endTrigger();
-            mission.setCurrentStage(GATransverseJump.Stage.GO_TO_OUTPOST, null, null);
-            for (var jump : List.of(first, second)) {
-                mission.beginWithinHyperspaceRangeTrigger(planet, 3f, false, GATransverseJump.Stage.GO_TO_OUTPOST);
-                mission.triggerMakeNoRepImpact();
-                mission.triggerSpawnFleetAtPickedLocation("$gaTJ_merc", null);
-                mission.triggerOrderFleetPatrol(true, jump);
-                mission.endTrigger();
+            if (offered) {
+                offer(mission, planet);
+            } else {
+                mission.setCurrentStage(GATransverseJump.Stage.GO_TO_OUTPOST, null, null);
+                for (var jump : List.of(first, second)) {
+                    mission.beginWithinHyperspaceRangeTrigger(planet, 3f, false, GATransverseJump.Stage.GO_TO_OUTPOST);
+                    mission.triggerMakeNoRepImpact();
+                    mission.triggerSpawnFleetAtPickedLocation("$gaTJ_merc", null);
+                    mission.triggerOrderFleetPatrol(true, jump);
+                    mission.endTrigger();
+                }
+                saved.put(NativeCareerMissions.REFERENCES, new LinkedHashMap<>(Map.of("tj", mission)));
+                visible.add(mission);
             }
-            saved.put(NativeCareerMissions.REFERENCES, Map.of("tj", mission));
             fleets.addAll(List.of(one.fleet, two.fleet, decoy.fleet));
+        }
+
+        void offer(GATransverseJump research, PlanetAPI objective) {
+            characterMemory.set("$metBaird", true);
+            LegacyRuinsRelay.field(GATransverseJump.class, "planet", PlanetAPI.class).set(research, objective);
+            LegacyRuinsRelay.field(GATransverseJump.class, "system", StarSystemAPI.class).set(research, system);
+            var hub = new BaseMissionHub(officer);
+            officerMemory.set(BaseMissionHub.KEY, hub);
+            research.setHub(hub);
+            var spec = assertDoesNotThrow(() -> new PersonMissionSpec(new JSONObject().put("mission id", "gaTJ")
+                    .put("plugin", GATransverseJump.class.getName())));
+            research.setCreator(new BaseHubMissionCreator(spec));
+            research.setStartingStage(GATransverseJump.Stage.GO_TO_OUTPOST);
+            hub.getOfferedMissions().add(research);
+            var addPatrol = assertDoesNotThrow(() -> GATransverseJump.class.getDeclaredMethod("addMercFleet", SectorEntityToken.class));
+            addPatrol.setAccessible(true);
+            for (var jump : List.of(first, second)) assertDoesNotThrow(() -> addPatrol.invoke(research, jump));
+        }
+
+        PlanetAPI planet(com.fs.starfarer.api.campaign.rules.MemoryAPI flags) {
+            return planet("stock-planet", flags);
+        }
+
+        PlanetAPI planet(String id, com.fs.starfarer.api.campaign.rules.MemoryAPI flags) {
+            return proxy(PlanetAPI.class,(name,args)->switch(name) {
+                case "getId" -> id;
+                case "getStarSystem", "getContainingLocation" -> system;
+                case "getLocation", "getLocationInHyperspace" -> new Vector2f(10,0);
+                case "getMemoryWithoutUpdate" -> flags;
+                case "getTypeId" -> "barren";
+                case "getSpec" -> planetSpec;
+                case "getMarket" -> planetMarket;
+                case "getRadius" -> 300f;
+                case "isAlive" -> true;
+                default -> null;
+            });
         }
 
         void capture(int i, CampaignFleetAPI fleet) {
@@ -339,21 +608,41 @@ class NativeTransverseJumpTest {
         }
 
         SectorAPI local(CampaignFleetAPI fleet) {
-            var manager = proxy(IntelManagerAPI.class, (name, args) -> name.equals("getIntel") ? List.of() : null);
-            var people = proxy(ImportantPeopleAPI.class, (name, args) -> name.equals("getPerson") ? officer : null);
-            var character = proxy(CharacterDataAPI.class, (name, args) -> switch (name) {
-                case "getAbilities" -> characterAbilities;
-                case "addAbility" -> { grants++; characterAbilities.add((String) args[0]); yield null; }
+            return local(fleet, saved, characterAbilities);
+        }
+
+        SectorAPI local(CampaignFleetAPI fleet, Map<String, Object> data, HashSet<String> abilities) {
+            var manager = proxy(IntelManagerAPI.class, (name, args) -> switch (name) {
+                case "getIntel" -> args == null ? List.copyOf(visible) : visible.stream().filter(((Class<?>) args[0])::isInstance).toList();
+                case "addIntel" -> { visible.add((IntelInfoPlugin) args[0]); yield null; }
                 default -> null;
             });
-            var slot = proxy(AbilitySlotAPI.class, (name, args) -> name.equals("getAbilityId") ? Abilities.TRANSVERSE_JUMP : null);
-            var slots = proxy(AbilitySlotsAPI.class, (name, args) -> name.equals("getCurrSlotsCopy") ? List.of(slot) : null);
+            var people = proxy(ImportantPeopleAPI.class, (name, args) -> name.equals("getPerson") ? officer : null);
+            var character = proxy(CharacterDataAPI.class, (name, args) -> switch (name) {
+                case "getAbilities" -> abilities;
+                case "getMemoryWithoutUpdate" -> characterMemory;
+                case "addAbility" -> { grants++; abilities.add((String) args[0]); yield null; }
+                default -> null;
+            });
+            var toolbar = new ArrayList<AbilitySlotAPI>(10);
+            for (int position = 0; position < 10; position++) {
+                var ability = new java.util.concurrent.atomic.AtomicReference<String>();
+                if (position == 0 && fleet.hasAbility(Abilities.TRANSVERSE_JUMP)) ability.set(Abilities.TRANSVERSE_JUMP);
+                toolbar.add(proxy(AbilitySlotAPI.class, (name, args) -> switch (name) {
+                    case "getAbilityId" -> ability.get();
+                    case "setAbilityId" -> { ability.set((String) args[0]); yield null; }
+                    default -> null;
+                }));
+            }
+            var slots = proxy(AbilitySlotsAPI.class, (name, args) -> name.equals("getCurrSlotsCopy") ? List.copyOf(toolbar) : null);
             var ui = proxy(PersistentUIDataAPI.class, (name, args) -> name.equals("getAbilitySlotsAPI") ? slots : null);
             return proxy(SectorAPI.class, (name, args) -> switch (name) {
-                case "getPersistentData" -> saved;
+                case "getPersistentData" -> data;
                 case "getMemoryWithoutUpdate" -> global;
-                case "getEntityById" -> "stock-planet".equals(args[0]) ? planet
+                case "getEntityById" -> canonicalPlanet != null && canonicalPlanet.getId().equals(args[0]) ? canonicalPlanet
                         : CoopKallichoreAction.ACADEMY.equals(args[0]) ? academy : null;
+                case "getStarSystems" -> List.of(system);
+                case "getAllLocations" -> List.of(system, academyLocation, hostLocation);
                 case "getPlayerFleet" -> fleet;
                 case "getIntelManager" -> manager;
                 case "getCharacterData" -> character;
@@ -371,11 +660,11 @@ class NativeTransverseJumpTest {
 
         CampaignFleetAPI player(boolean ability) {
             var cargo = proxy(CargoAPI.class, (name, args) -> name.equals("getCredits") ? ability ? actorCredits : hostCredits : null);
-            var data = proxy(FleetDataAPI.class, (name, args) -> null);
+            var data = proxy(FleetDataAPI.class, (name, args) -> "getMembersListCopy".equals(name) ? List.of() : null);
             return proxy(CampaignFleetAPI.class, (name, args) -> switch (name) {
                 case "isAlive" -> true;
-                case "getContainingLocation" -> atAcademy ? academyLocation : system;
-                case "getLocation", "getLocationInHyperspace" -> new Vector2f(10, 0);
+                case "getContainingLocation" -> !ability && hostOutside ? hostLocation : atAcademy ? academyLocation : system;
+                case "getLocation", "getLocationInHyperspace" -> new Vector2f(!ability && hostOutside ? 90000 : 10, 0);
                 case "hasAbility" -> ability;
                 case "getCargo" -> cargo;
                 case "getFleetData" -> data;
@@ -386,12 +675,25 @@ class NativeTransverseJumpTest {
         boolean deliver(String owner, String dock) {
             return NativeTransverseJump.deliver(sector, mission, "tj", owner, dock::equals, transfers);
         }
+
+        NativeCareerMissions authority(CareerTransfers ledger) {
+            return new NativeCareerMissions(sector, "H", List.of("A", "B", "C")::contains, () -> 10L, () -> 5L,
+                    ledger, entitlements, (actor, dock) -> atAcademy && "A".equals(actor) && "ga_market".equals(dock));
+        }
+
+        CareerBoard.Card choice(NativeCareerMissions authority, String actor, String choice) {
+            return authority.cards(actor).stream().filter(row -> row.choices().stream().anyMatch(option -> choice.equals(option.id())))
+                    .findFirst().orElseThrow(() -> new AssertionError(actor + " missing " + choice + " " + authority.cards(actor)));
+        }
     }
 
     private static final class Merc {
         final com.fs.starfarer.api.campaign.rules.MemoryAPI memory = ApiProxies.memory(new HashMap<>(Map.of("$gaTJ_merc", true)));
         final ArrayList<CampaignFleetAPI> assignments = new ArrayList<>();
         final CampaignFleetAPI fleet;
+        CampaignFleetAPI target;
+        float duration;
+        float elapsed;
 
         Merc(String id) {
             var ai = proxy(CampaignFleetAIAPI.class, (name, args) -> null);
@@ -401,9 +703,20 @@ class NativeTransverseJumpTest {
                 case "getMemoryWithoutUpdate" -> memory;
                 case "getAI" -> ai;
                 case "getFaction" -> proxy(com.fs.starfarer.api.campaign.FactionAPI.class, (key, unused) -> null);
+                case "getCurrentAssignment" -> target == null ? null : proxy(FleetAssignmentDataAPI.class, (method, values) -> switch (method) {
+                    case "getAssignment" -> FleetAssignment.INTERCEPT;
+                    case "getTarget" -> target;
+                    case "getMaxDurationInDays" -> duration;
+                    case "getElapsedDays" -> elapsed;
+                    default -> null;
+                });
+                case "removeFirstAssignment" -> { target = null; yield null; }
                 case "addAssignmentAtStart" -> {
                     assertEquals(FleetAssignment.INTERCEPT, args[0]);
-                    assignments.add((CampaignFleetAPI) args[1]);
+                    target = (CampaignFleetAPI) args[1];
+                    duration = (Float) args[2];
+                    elapsed = 0f;
+                    assignments.add(target);
                     yield null;
                 }
                 default -> null;

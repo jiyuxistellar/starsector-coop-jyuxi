@@ -295,7 +295,11 @@ final class CoopBarDialogMemory {
         if (hub == null) return;
 
         var seen = EnumSet.noneOf(Offer.class);
-        for (var mission : hub.getOfferedMissions()) {
+        // RC8 restores the transient list lazily. Reconcile an empty view so old pins
+        // expire normally, without opening the hub or rolling new missions.
+        var offered = hub.getOfferedMissions();
+        if (offered == null) offered = List.of();
+        for (var mission : offered) {
             if (!(mission instanceof BaseHubMission base) || base.isBarEvent() || base.getPerson() != person) continue;
             var offer = Offer.BY_ID.get(base.getMissionId());
             if (offer == null || !offer.matchesType.test(base) || !seen.add(offer)) continue;

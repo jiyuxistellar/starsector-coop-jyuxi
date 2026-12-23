@@ -8,7 +8,7 @@ final class CoopCombatReturnExit {
  private String battle="",outcome="";
  private boolean submitted;
  boolean request(CombatEngineAPI engine,String battleId,String result){
-  if(engine==null||battleId==null||battleId.isBlank()||!("WIN".equals(result)||"LOSS".equals(result)))return false;
+  if(engine==null||battleId==null||battleId.isBlank()||!("WIN".equals(result)||"LOSS".equals(result)||"DISENGAGED".equals(result)))return false;
   if(engineRef.get()!=engine||!battleId.equals(battle)){
    engineRef=new WeakReference<>(engine);battle=battleId;outcome=result;submitted=false;
   }
@@ -16,6 +16,7 @@ final class CoopCombatReturnExit {
   engine.setDoNotEndCombat(false);
   engine.setCombatNotOverFor(0f);
   if(engine.isPaused())engine.setPaused(false);
+  // The replica only needs a local fade. Its simulated winner is not a campaign result.
   if(!submitted){engine.endCombat(0f,"WIN".equals(outcome)?FleetSide.PLAYER:FleetSide.ENEMY);submitted=true;}
   return true;
  }

@@ -169,6 +169,8 @@ public final class CoopFleetMirrorRegistry {
     private double dialogDeferredSampleTimeSeconds;
     /** Guards the "rebuild held" line so a 1 Hz set cadence cannot flood the log through a dialog. */
     private String dialogHeldLoggedHash;
+    private Set<String> distressResponders = Set.of();
+    private Set<String> nearbyDistressFleets = Set.of();
 
     public CoopFleetMirrorRegistry() {
         this(CoopFleetMirror::new);
@@ -189,6 +191,35 @@ public final class CoopFleetMirrorRegistry {
         var retained = diktatRecipient(hostId);
         if (retained != null) return retained;
         return mirrors.get(hostId) instanceof CoopFleetMirror mirror ? mirror.mirrorFleetOrNull() : null;
+    }
+
+    /** Apply the optional per-caller help offers after the corresponding fleet set. */
+    public void applyDistressAid(Map<?, ?> offers, String localPlayer) {
+        if (offers.isEmpty() && distressResponders.isEmpty()) return;
+        var current = new HashSet<String>();
+        for (var offer : offers.entrySet()) {
+            if (!(offer.getKey() instanceof String id) || !(offer.getValue() instanceof String caller)) continue;
+            coop.campaign.CoopDistressAid.mirror(trackedNpcFleet(id), id, caller, localPlayer);
+            current.add(id);
+        }
+        for (String id : distressResponders) {
+            if (!current.contains(id)) coop.campaign.CoopDistressAid.mirror(trackedNpcFleet(id), id, null, localPlayer);
+        }
+        distressResponders = current;
+    }
+
+    public void applyNearbyDistress(Map<?, ?> offers) {
+        if (offers.isEmpty() && nearbyDistressFleets.isEmpty()) return;
+        var current = new HashSet<String>();
+        for (var offer : offers.entrySet()) {
+            if (!(offer.getKey() instanceof String id) || !(offer.getValue() instanceof String state)) continue;
+            coop.career.CoopNearbyDistress.project(trackedNpcFleet(id), id, state);
+            current.add(id);
+        }
+        for (String id : nearbyDistressFleets) {
+            if (!current.contains(id)) coop.career.CoopNearbyDistress.project(trackedNpcFleet(id), id, null);
+        }
+        nearbyDistressFleets = current;
     }
 
     /** Adopts an exact, fully tracked Lion's Guard replica without creating or changing any member. */
@@ -746,6 +777,8 @@ public final class CoopFleetMirrorRegistry {
 
     /** Disposes every mirror and clears the registry (session end / teardown). */
     public void disposeAll() {
+        distressResponders = Set.of();
+        nearbyDistressFleets = Set.of();
         for (CoopNpcMirror mirror : mirrors.values()) {
             mirror.dispose();
         }

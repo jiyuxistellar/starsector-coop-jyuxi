@@ -16,10 +16,14 @@ import com.fs.starfarer.api.fleet.RepairTrackerAPI;
 import coop.career.CoopRecoveryOnly;
 import coop.career.CoopEncounterRounds;
 import coop.net.CoopMessages;
+import coop.rewards.CoopSharedRewardService;
+import coop.rewards.CoopSharedRewardServiceTest;
 import coop.seed.CoopSeedSync;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -39,6 +43,25 @@ class CoopEncounterTargetHoldsTest {
 
     @AfterEach
     void restoreNativeSettings() { settings.reset(); }
+
+    @Test void crossAliasCollisionCannotStealAnExistingRootOrReleaseItsOtherWings() {
+        var hold=new CoopEncounterTargetHolds();var sector=sector(new HashMap<>());
+        var winner=new Fleet("winner-engine");var other=new Fleet("other-engine");var fresh=new Fleet("free");
+        assertTrue(hold.hold(sector,"A","winner",winner.api));
+        assertTrue(hold.hold(sector,"B","other",other.api));
+        for (String id:List.of("winner","winner-engine","foreign")) {
+            var fleet=new Fleet(id.equals("foreign")?"winner":"different");
+            var set=new java.util.LinkedHashMap<String,com.fs.starfarer.api.campaign.CampaignFleetAPI>();
+            set.put("other",other.api);set.put("extra",fresh.api);set.put(id,fleet.api);
+            assertFalse(hold.holdSupportingFleets(sector,"B",set));
+            assertTrue(hold.heldByAnother("B","winner-engine"));assertFalse(hold.blocked("extra"));
+            assertTrue(hold.blocked("other"));assertEquals(0,fresh.shields);
+        }
+        hold.release("B");assertTrue(hold.blocked("winner"));assertEquals(Boolean.TRUE,winner.ai);
+        assertFalse(hold.hold(sector,"B","winner-engine",new Fleet("else").api));
+        winner.despawning=true;assertFalse(hold.hold(sector,"A","winner",winner.api));
+        hold.release("A");assertFalse(hold.blocked("winner"));
+    }
 
     @Test
     void nativeFreezeIsOwnedByEncounterAcrossRoundsAndUnlocksOtherCampaignActivity() {
@@ -138,10 +161,21 @@ class CoopEncounterTargetHoldsTest {
         var snapshot = new LinkedHashMap<>(rig.saved);
         var rows = (Map<?, ?>) snapshot.get("coop.encounterTargetHolds.v1");
         snapshot.put("coop.encounterTargetHolds.v1", new LinkedHashMap<>(rows));
+        // Cold-opening the probe must not quarantine the *live* transfer via an aliased ledger.
+        if (snapshot.get(CoopPursuitOrders.KEY) instanceof Map<?,?> orders)
+            snapshot.put(CoopPursuitOrders.KEY,new LinkedHashMap<>(orders));
         var restored = sector(snapshot);
         long now = rig.now.get() + 1;
         CoopEncounterTargetHolds.clearSavedHolds(restored, now);
-        return CoopEncounterTargetHolds.restored(restored, "npc", hooks.target.api);
+        // restored() also protects entered or unproven children. It is not a test for
+        // replayability of the PARENT survivor. Inspect the parent's saved proof explicitly.
+        var live = (List<?>) rows.get("npc");
+        boolean hasProof = live != null && live.size() == 4;
+        if (!hasProof) {
+            assertTrue(CoopPursuitOrders.blocked(snapshot, "npc"), "unresolved child remains protected");
+            assertTrue(CoopEncounterTargetHolds.restored(restored, "npc", hooks.target.api));
+        }
+        return hasProof && CoopEncounterTargetHolds.restored(restored, "npc", hooks.target.api);
     }
 
     @Test
@@ -220,6 +254,186 @@ class CoopEncounterTargetHoldsTest {
             CoopEncounterTargetHolds.clearSavedHolds(restored,rig.now.get()+1);
             assertFalse(CoopEncounterTargetHolds.restored(restored,"npc",replacement.api));
             assertEquals(0,replacement.writes);
+        }
+    }
+
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void expiredPursuitReleasesItsTargetWithoutCancellingTheLatePlayersShareOrOriginalHull(boolean coldLoad) throws Exception {
+        var settingsBefore = Global.getSettings();
+        var factoryBefore = Global.getFactory();
+        try (var rig = new CoopDelegatedBattleCoordinatorTest.Rig(3)) {
+            var hooks = new HoldHooks(rig);
+            String battle = prepareSurvivor(rig, hooks);
+            var roster = CoopEncounterRounds.get(rig.saved, battle).players();
+            var host = new RewardWallet(rig.saved);
+            var author = new RewardWallet(new LinkedHashMap<>());
+            var other = new RewardWallet(new LinkedHashMap<>());
+            var original = CoopSharedRewardServiceTest.ship();
+            author.snapshot.add(original);
+            Global.setSettings(api(com.fs.starfarer.api.SettingsAPI.class, (method, args) -> switch (method) {
+                case "getCurrentState" -> com.fs.starfarer.api.GameState.CAMPAIGN;
+                case "createEmptyVariant" -> original.getVariant().clone();
+                default -> null;
+            }));
+            Global.setFactory(api(com.fs.starfarer.api.FactoryAPI.class, (method, args) ->
+                    method.equals("createFleetMember") ? CoopSharedRewardServiceTest.ship() : null));
+            Global.setSector(host.sector);
+            var hostRewards = new CoopSharedRewardService(rig.h.net, rig.h.session);
+            var authorRewards = new CoopSharedRewardService(rig.a.net, rig.a.session);
+            var otherRewards = new CoopSharedRewardService(rig.b.net, rig.b.session);
+            String permit = hostRewards.authorizeSharedBattle("npc", rig.a.id(), roster, battle);
+            hostRewards.sealBattleParticipants(permit, roster);
+            // Admission alone is not a deployment. Both pilots are effective in this positive fixture.
+            hostRewards.freezeParticipation(permit, battle, Map.of(rig.a.id(), "original", rig.b.id(), "escort"));
+            hostRewards.commitBattleSettlement(permit);
+            assertEquals(roster, hostRewards.permitPlayers(permit));
+            sendRewards(rig.h, rig.a, author.sector, authorRewards);
+            sendRewards(rig.h, rig.b, other.sector, otherRewards);
+
+            Global.setSector(author.sector);
+            author.credits.set(120);
+            author.xp = 120;
+            authorRewards.captureBattleExperience("original-encounter", permit, roster, author.xp);
+            authorRewards.inBattle(permit, () -> {
+                authorRewards.captureGeneratedCredits(120, roster);
+                authorRewards.captureShips(List.of(original), author.members::addAll, roster);
+            });
+            assertTrue(author.members.isEmpty());
+            assertEquals(0f, author.credits.get());
+            sendRewards(rig.a, rig.h, host.sector, hostRewards);
+            rig.h.net.connected.remove(rig.a.id());
+            rig.h.session.peerRegistry().markReconnecting(rig.a.id());
+            rig.a.net.online = false;
+            rig.h.net.wire.removeIf(packet -> packet.to().equals(rig.a.id()));
+            sendRewards(rig.h, rig.b, other.sector, otherRewards);
+            var creditPool = host.poolWith("credits");
+            otherRewards.submitChoice(creditPool.getString("id"), Set.of());
+            sendRewards(rig.b, rig.h, host.sector, hostRewards);
+            assertEquals(120L, other.xp);
+            assertEquals(0f, other.credits.get());
+            assertTrue(other.members.isEmpty());
+
+            long start = rig.now.get();
+            var restored = sector(rig.saved);
+            if (coldLoad) {
+                CoopEncounterTargetHolds.clearSavedHolds(restored, start + 4_999);
+                assertTrue(CoopEncounterTargetHolds.restored(restored, "npc", hooks.target.api));
+                assertFalse(CoopEncounterTargetHolds.refreshRestored(restored, start + 5_000));
+            } else {
+                Global.setSector(hooks.sector);
+                for (long elapsed = 0; elapsed < 5_000; elapsed += 1_000) {
+                    rig.now.set(start + elapsed);
+                    rig.h.co.tick(hooks.sector);
+                }
+                assertTrue(hooks.holds.blocked("npc"));
+                rig.now.set(start + 5_000);
+                rig.h.co.tick(hooks.sector);
+            }
+            assertEquals(Boolean.FALSE, hooks.target.noDespawn);
+            assertNull(hooks.target.ai);
+            assertTrue(hooks.target.api.isAlive());
+            assertNull(CoopEncounterRounds.defeat(rig.saved, battle, "npc"));
+            assertTrue(CoopEncounterTargetHolds.pursuits(restored, "reopened-room", rig.h.id(), rig.a.id(), start + 5_001).isEmpty());
+
+            CoopMultiplayerLifecycle285Test.renew(rig, rig.a);
+            rig.a.net.online = true;
+            var reopenedHost = new CoopSharedRewardService(rig.h.net, rig.h.session);
+            var reopenedAuthor = new CoopSharedRewardService(rig.a.net, rig.a.session);
+            Global.setSector(author.sector);
+            reopenedAuthor.tick();
+            sendRewards(rig.a, rig.h, host.sector, reopenedHost);
+            sendRewards(rig.h, rig.a, author.sector, reopenedAuthor);
+            assertEquals(0f, author.credits.get());
+            var ledger = host.poolWith("ship-" + original.getId());
+            var item = ledger.getJSONArray("items").getJSONObject(0);
+            assertEquals(rig.a.id(), item.getString("fixedOwner"));
+            assertEquals(permit, ledger.getString("permit"));
+            Global.setSector(author.sector);
+            reopenedAuthor.submitChoice(creditPool.getString("id"), Set.of("credits"));
+            reopenedAuthor.submitChoice(ledger.getString("id"), Set.of(item.getString("id")));
+            sendRewards(rig.a, rig.h, host.sector, reopenedHost);
+            var awards = sendRewards(rig.h, rig.a, author.sector, reopenedAuthor);
+            for (var message : awards) reopenedAuthor.handle(message);
+            assertEquals(List.of(original.getId()), author.members.stream().map(FleetMemberAPI::getId).toList());
+            assertEquals(120f, author.credits.get());
+            assertEquals(120L, author.xp);
+            assertEquals(120L, other.xp);
+            assertEquals(0f, other.credits.get());
+            assertEquals(0f, host.credits.get());
+            assertEquals(0L, host.xp);
+            assertTrue(other.members.isEmpty());
+        } finally {
+            Global.setSettings(settingsBefore);
+            Global.setFactory(factoryBefore);
+        }
+    }
+
+    private static List<CoopMessages.Message> sendRewards(CoopDelegatedBattleCoordinatorTest.End from,
+                                                          CoopDelegatedBattleCoordinatorTest.End to, SectorAPI sector,
+                                                          CoopSharedRewardService rewards) {
+        var packets = from.net.wire.stream().filter(packet -> packet.m().type() == CoopMessages.Type.REWARD_POOL
+                && (packet.to().isEmpty() || packet.to().equals(to.id()))).toList();
+        from.net.wire.removeAll(packets);
+        Global.setSector(sector);
+        var messages = packets.stream().map(CoopDelegatedBattleCoordinatorTest.Wire::m).toList();
+        messages.forEach(rewards::handle);
+        return messages;
+    }
+
+    private static final class RewardWallet {
+        final Map<String, Object> state;
+        final com.fs.starfarer.api.util.MutableValue credits = new com.fs.starfarer.api.util.MutableValue(0);
+        final ArrayList<FleetMemberAPI> members = new ArrayList<>();
+        final ArrayList<FleetMemberAPI> snapshot = new ArrayList<>();
+        final SectorAPI sector;
+        long xp;
+
+        RewardWallet(Map<String, Object> state) {
+            this.state = state;
+            var cargo = api(CargoAPI.class, (name, args) -> switch (name) {
+                case "getCredits" -> credits;
+                case "getStacksCopy" -> List.of();
+                default -> null;
+            });
+            var roster = api(FleetDataAPI.class, (name, args) -> switch (name) {
+                case "getMembersListCopy", "getMembersListWithFightersCopy" -> new ArrayList<>(members);
+                case "getSnapshot" -> new ArrayList<>(snapshot);
+                case "addFleetMember" -> { members.add((FleetMemberAPI) args[0]); yield null; }
+                case "removeFleetMember" -> { members.remove(args[0]); yield null; }
+                default -> null;
+            });
+            var fleet = api(CampaignFleetAPI.class, (name, args) -> switch (name) {
+                case "getCargo" -> cargo;
+                case "getFleetData" -> roster;
+                case "isAlive" -> true;
+                default -> null;
+            });
+            var stats = api(com.fs.starfarer.api.characters.MutableCharacterStatsAPI.class, (name, args) -> switch (name) {
+                case "getXP" -> xp;
+                case "getLevel" -> 1;
+                case "isPlayerStats" -> true;
+                case "addXP" -> { xp += ((Number) args[0]).longValue(); yield null; }
+                default -> null;
+            });
+            sector = api(SectorAPI.class, (name, args) -> switch (name) {
+                case "getPersistentData" -> state;
+                case "getPlayerFleet" -> fleet;
+                case "getPlayerStats" -> stats;
+                default -> null;
+            });
+        }
+
+        org.json.JSONObject poolWith(String item) throws org.json.JSONException {
+            var raw = state.get("coop.sharedRewardPools.v1");
+            if (raw instanceof Map<?, ?> pools) {
+                for (Object value : pools.values()) {
+                    var pool = new org.json.JSONObject((String) value);
+                    var items = pool.getJSONArray("items");
+                    for (int i = 0; i < items.length(); i++)
+                        if (item.equals(items.getJSONObject(i).getString("id"))) return pool;
+                }
+            }
+            throw new AssertionError("No original reward pool for " + item);
         }
     }
 
@@ -494,6 +708,44 @@ class CoopEncounterTargetHoldsTest {
     }
 
     @Test
+    void restoredPairRejectsNewAliasOfEitherEngineBeforeAtomicAdoption() {
+        try(var rig=new CoopDelegatedBattleCoordinatorTest.Rig()){
+            var hooks=new HoldHooks(rig);
+            prepareDamagedPair(rig,hooks);
+            var loaded=sector(rig.saved);
+            long now=rig.now.get()+1;
+            CoopEncounterTargetHolds.clearSavedHolds(loaded,now);
+            var option=CoopEncounterTargetHolds.pursuits(loaded,"new",rig.h.id(),rig.a.id(),now).get(0);
+            var rival=new CoopEncounterTargetHolds();
+            var leader=new Fleet("other-root");
+            assertTrue(rival.hold(loaded,"rival","other",leader.api));
+            for(String raw:List.of("npc","wing")){
+                var alias=new Fleet(raw);
+                var extra=new Fleet("unrelated");
+                var members=new LinkedHashMap<String,CampaignFleetAPI>();
+                members.put("extra",extra.api);
+                members.put("fresh-token",alias.api);
+                assertFalse(rival.holdSupportingFleets(loaded,"rival",members),raw);
+                assertFalse(rival.blocked("extra"));
+                assertNull(extra.ai);
+                assertNull(alias.ai);
+                assertTrue(rival.blocked("other"));
+                assertTrue(CoopEncounterTargetHolds.restored(loaded,raw,alias.api));
+            }
+            assertFalse(rival.adopt(loaded,"new",rig.h.id(),rig.b.id(),option,hooks.target.api,now));
+            assertTrue(rival.adopt(loaded,"new",rig.h.id(),rig.a.id(),option,hooks.target.api,now));
+            rival.release("rival",now);
+            assertTrue(rival.blocked("npc"));
+            assertTrue(rival.blocked("wing"));
+            assertFalse(rival.adopt(loaded,"new",rig.h.id(),rig.a.id(),option,hooks.target.api,now));
+            rival.commitAdopted(option.target(),option.id());
+            rival.release(option.encounter(),now);
+            assertFalse(rival.blocked("npc"));
+            assertFalse(rival.blocked("wing"));
+        }
+    }
+
+    @Test
     void changedSupportingFleetDisqualifiesBothRestoredHolds() {
         try (var rig = new CoopDelegatedBattleCoordinatorTest.Rig()) {
             var hooks = new HoldHooks(rig);
@@ -678,7 +930,11 @@ class CoopEncounterTargetHoldsTest {
                 case "getNonPlayerSide" -> enemies;
                 default -> null;
             });
-            Global.setSector(api(SectorAPI.class, (method, args) -> method.equals("getPlayerFleet") ? player : null));
+            Global.setSector(api(SectorAPI.class, (method, args) -> switch (method) {
+                case "getPlayerFleet" -> player;
+                case "getPersistentData" -> rig.saved;
+                default -> null;
+            }));
             var publish = CoopBattleBridge.class.getDeclaredMethod("publishOriginalNativeWing");
             publish.setAccessible(true);
 
@@ -1040,6 +1296,9 @@ class CoopEncounterTargetHoldsTest {
             rig.h.co = new CoopDelegatedBattleCoordinator(rig.h.net, rig.h.session, rig.now::get, this);
         }
 
+        @Override public boolean validInitialTarget(String encounter,String id) {
+            return holds.validInitial(sector,encounter,id,target.api);
+        }
         @Override public boolean holdTarget(String encounter, String id) {
             return holds.hold(sector, encounter, id, target.api);
         }
@@ -1203,6 +1462,62 @@ class CoopEncounterTargetHoldsTest {
                 case "getCrewComposition" -> crew;
                 default -> null;
             });
+        }
+    }
+
+    @Test void boundFleetChangesBeforeCommitCannotAcquireTheRound() {
+        try (var rig=new CoopDelegatedBattleCoordinatorTest.Rig(3)) {
+            var hooks=new HoldHooks(rig);
+            String id=rig.invite();
+            assertTrue(hooks.holds.blocked("npc"));
+            rig.action(id,rig.b,CoopMessages.BattleTransitionAction.ACCEPT);
+            rig.action(id,rig.a,CoopMessages.BattleTransitionAction.START);
+            rig.action(id,rig.b,CoopMessages.BattleTransitionAction.SCENE_READY);
+            hooks.target.members.clear();
+            rig.h.co.relayControl(CoopMessages.battleTransition(rig.h.session.sessionId(),2,1,"st1."+id,id,
+                    CoopMessages.BattleTransitionAction.COMMIT,"","enemy","Corvus","npc").withSenderId(rig.a.id()));
+            assertFalse(hooks.holds.blocked("npc"));
+            assertFalse(rig.h.co.campaignResultAllowed(result(rig,id)));
+            assertFalse(((Map<?,?>)rig.saved.get("coop.delegatedBattleJournal.v1")).containsValue("ACTIVE"));
+        }
+    }
+
+    @Test void twoAuthoritiesRaceForOneFleetAndDelayedReleaseCannotUnfreezeTheWinner() {
+        for(boolean reverse:List.of(false,true)) {
+            var sector=sector(new LinkedHashMap<>());
+            var h=new CoopEncounterTargetHolds();
+            var fleet=new Fleet("engine-id");
+            String first=reverse?"B":"A",other=reverse?"A":"B";
+            assertTrue(h.hold(sector,first,"npc",fleet.api));
+            assertFalse(h.hold(sector,other,"npc",fleet.api));
+            assertFalse(h.hold(sector,other,"alias",fleet.api));
+            assertFalse(h.hold(sector,other,"other",new Fleet("engine-id").api));
+            assertFalse(h.validInitial(sector,first,"npc",new Fleet("engine-id").api));
+            h.release(other);
+            assertTrue(h.validInitial(sector,first,"npc",fleet.api));
+            h.release(first);
+            assertTrue(h.hold(sector,other,"npc",fleet.api));
+            h.release(first);
+            assertTrue(h.validInitial(sector,other,"npc",fleet.api));
+            fleet.despawning=true;
+            assertFalse(h.validInitial(sector,other,"npc",fleet.api));
+        }
+    }
+
+    @Test void roomReceiptNeedsOutcomeAndOnlyOneWorldApplication() {
+        try(var rig=new CoopDelegatedBattleCoordinatorTest.Rig(3)) {
+            var hooks=new HoldHooks(rig);
+            var id=rig.invite();
+            var row=result(rig,id);
+            assertFalse(rig.h.co.campaignResultAllowed(row));
+            finishTacticalReturn(rig,id);
+            assertTrue(rig.h.co.campaignResultAllowed(row));
+            assertFalse(rig.h.co.campaignResultAllowed(CoopMessages.battleResult(row.sessionId(),1,1,id,rig.a.id(),"LOSS",4,"")
+                    .withSenderId(rig.a.id())));
+            rig.h.co.worldApplied(row);
+            assertFalse(hooks.holds.blocked("npc"));
+            assertFalse(rig.h.co.campaignResultAllowed(row));
+            assertTrue(CoopDelegatedReceipt.confirmed(rig.saved,rig.a.id(),id,CoopDelegatedReceipt.signature(row)));
         }
     }
 }

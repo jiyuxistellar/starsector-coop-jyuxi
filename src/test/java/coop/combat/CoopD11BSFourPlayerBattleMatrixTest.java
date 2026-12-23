@@ -37,8 +37,19 @@ class CoopD11BSFourPlayerBattleMatrixTest {
   var target=api(CampaignFleetAPI.class,(m,a)->switch(m){case "getBattle"->battle;case "getId"->"npc";case "isHostileTo"->true;default->null;});
   Global.setSector(api(SectorAPI.class,(m,a)->m.equals("getPlayerFleet")?player:m.equals("getPersistentData")?r.saved:null));
   Object[] sceneContext={api(FleetEncounterContextPlugin.class,(m,a)->m.equals("getBattle")?battle:null)};
-  var menu=new CoopD11BFContinuationTest.Menu(sceneContext[0]){@Override public Object getContext(){return sceneContext[0];}};
-  var dialog=api(InteractionDialogAPI.class,(m,a)->m.equals("getPlugin")?menu:m.equals("getInteractionTarget")?target:null);
+  var page=new CoopD11BFContinuationTest.UI();
+  InteractionDialogAPI[] current=new InteractionDialogAPI[1];
+  var menu=new CoopD11BFContinuationTest.Menu(sceneContext[0]){
+   @Override public Object getContext(){return sceneContext[0];}
+   @Override public void optionSelected(String label,Object option){
+    super.optionSelected(label,option);
+    assertTrue(h.onHostFleetEngageSelected(current[0],label,option,"matrix"));
+   }
+  };
+  var wrapper=new coop.compat.CoopFleetInteractionDialogWrapper(menu,null);
+  var dialog=api(InteractionDialogAPI.class,(m,a)->m.equals("getPlugin")?wrapper:m.equals("getInteractionTarget")?target:m.equals("getOptionPanel")?page.panel:null);
+  current[0]=dialog;
+  wrapper.attachExisting(dialog);
   if(origin!=r.h){set(h,"pendingEncounterInitiator",origin.id());set(bridges.get(origin),"requestedGuestFleetId","npc");}
   assertTrue(h.onHostFleetEngageSelected(dialog,"接敌",OptionId.ENGAGE,"matrix"));String id=model(h).battleId();
   for(End e:List.of(r.a,r.b,r.c)){
@@ -71,7 +82,23 @@ class CoopD11BSFourPlayerBattleMatrixTest {
   for(End e:all(r))if(remotes.contains(e.id())){var commits=r.h.net.wire.stream().filter(w->w.to().equals(e.id())).toList();r.h.net.wire.removeAll(commits);for(var w:commits)bridges.get(e).handle(w.m());assertEquals(CoopBattleTransition.Phase.CLOSED,model(bridges.get(e)).phase());}
   // A closed Coop transition alone does not prove that this native dialog is the returned encounter.
   sceneContext[0]=new CoopFreshPursuitInvitation297Test.ReturnedContext(battle);
-  r.h.net.wire.clear();assertTrue(h.onHostFleetEngageSelected(dialog,"追击",OptionId.PURSUE,"matrix"));assertEquals(remotes,model(h).participantPlayerIds());
+  r.h.net.wire.clear();
+  if(origin==r.h) assertTrue(h.onHostFleetEngageSelected(dialog,"追击",OptionId.PURSUE,"matrix"));
+  else {
+   // Guest pursuit may enter the bridge only during dispatch of the live, leased decision.
+   var controller=new CoopEncounterContinuation(r.h.net,r.h.session);
+   controller.settlementRound(d->id);
+   set(h,"continuation",controller);
+   controller.offer(dialog,origin.id());
+   var offer=r.h.net.wire.remove(0);
+   assertEquals(origin.id(),offer.to());
+   String token=CoopMessages.payload(offer.m()).requiredString("token");
+   var selection=CoopD11BFContinuationTest.choice(r,origin.id(),token,"PURSUE");
+   controller.handle(selection);controller.handle(selection);
+   assertEquals(1,menu.calls);
+  }
+  assertNotEquals(id,model(h).battleId());
+  assertEquals(remotes,model(h).participantPlayerIds());
   assertTrue(r.h.net.wire.stream().allMatch(w->remotes.contains(w.to())));assertEquals(origin.id(),get(h,"pendingEncounterInitiator"));
   for(End e:all(r))if(remotes.contains(e.id())){var guest=bridges.get(e);var offers=r.h.net.wire.stream().filter(w->w.to().equals(e.id())).toList();r.h.net.wire.removeAll(offers);for(var w:offers)guest.handle(w.m());assertEquals("",get(guest,"consentTransitionId"));assertEquals(CoopBattleTransition.Phase.ACCEPTED,model(guest).phase());for(var w:new ArrayList<>(e.net.wire))if(w.m().type()==CoopMessages.Type.BATTLE_TRANSITION)h.handle(w.m());e.net.wire.clear();}
   assertEquals(CoopBattleTransition.Phase.STARTING,model(h).phase());

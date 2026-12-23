@@ -6,6 +6,14 @@ import coop.combat.CoopBattleResult;
 import coop.session.CoopSessionState;
 import coop.stats.CoopSessionStats;
 import coop.util.CoopLog;
+import com.fs.starfarer.api.campaign.CampaignFleetAPI;
+import coop.fleet.CoopGuestMirrorHandle;
+import coop.session.CoopPeerSessionRegistry;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.function.LongSupplier;
 
 /** Campaign tally, sampling cadence and the owner's battle-loss snapshot for a single game session. */
@@ -52,11 +60,8 @@ final class CoopCampaignStatistics implements CoopCampaignReplicator.StatsSink {
     private float statsDayOffset;
     /** {@code getTimestamp()} at the first sample after a load; 0 means "not taken yet". */
     private long statsBaseTimestamp;
-    /** Distance anchors: {x, y, valid}. Primitive arrays because there are exactly two of them. */
-    private final float[] hostTrack = new float[3];
-    private final float[] guestTrack = new float[3];
-    /** Last containing-location id per player, so a jump resets the anchor instead of counting. */
-    private final java.util.Map<String, String> lastLocationIds = new java.util.HashMap<>();
+    private record TravelAnchor(CampaignFleetAPI fleet, String lease, String location, float x, float y) {}
+    private final Map<String, TravelAnchor> travelAnchors = new HashMap<>();
     /** Campaign day the colonies-held gauge was last taken on; negative means never. */
     private float lastColonyCountDay = -1f;
     /** The peer's id, remembered across the disconnect that clears it; drives the "away" column. */
@@ -98,6 +103,14 @@ final class CoopCampaignStatistics implements CoopCampaignReplicator.StatsSink {
      * the very disconnect that makes the peer away, so reading it live would always answer "nobody".
      */
     private java.util.Set<String> awayPlayerIds() {
+        if (service.role() == CoopConnectionRole.HOST && sessionStats != null) {
+            Set<String> away = new HashSet<>(sessionStats.playerIds());
+            away.remove(sessionState.localPlayerId());
+            for (var peer : sessionState.peerRegistry().snapshot()) {
+                if (activePeer(peer)) away.remove(peer.playerId());
+            }
+            return Set.copyOf(away);
+        }
         String remote = lastRemotePlayerId;
         if (remote == null || remote.isEmpty()) {
             return java.util.Set.of();
@@ -163,7 +176,10 @@ final class CoopCampaignStatistics implements CoopCampaignReplicator.StatsSink {
     }
 
     private void samplePlayableSession(CoopSessionStats stats, long now) {
-        if (!port.playable()) return;
+        if (!port.playable()) {
+            travelAnchors.clear();
+            return;
+        }
         if (service.role() == CoopConnectionRole.HOST) sampleHostStats(stats, now);
         else settleGuestShipLosses(stats);
     }
@@ -230,36 +246,23 @@ final class CoopCampaignStatistics implements CoopCampaignReplicator.StatsSink {
             if (hostId != null && !hostId.isEmpty()) {
                 stats.notePlayer(hostId, sessionState.localName());
             }
-            String guestId = sessionState.remotePlayerId();
-            if (guestId != null && !guestId.isEmpty()) {
-                stats.notePlayer(guestId, sessionState.remoteName());
-            }
-
             stats.noteDaysElapsed(statsDay());
-
             SectorAPI sector = port.sector();
             if (sector == null) {
+                travelAnchors.clear();
                 return;
             }
-            com.fs.starfarer.api.campaign.CampaignFleetAPI hostFleet = sector.getPlayerFleet();
-            com.fs.starfarer.api.campaign.CampaignFleetAPI guestMirror =
-                    coop.fleet.CoopGuestMirrorHandle.current();
-
-            String hostLocation = sampleFleet(stats, hostId, hostFleet, hostTrack);
-            String guestLocation = sampleFleet(stats, guestId, guestMirror, guestTrack);
-
-            // "Together" = the same containing location, for v1. The spec allows "or within mutual
-            // sensor range"; same-location is the half that needs no per-frame range maths and no
-            // agreement about whose sensor strength counts, and in a game where a system is the unit
-            // of shared activity it is also the half a player would recognise. Mutual-sensor-range is
-            // recorded as the refinement, not built.
-            //
-            // The credit is a wall second of *flying*, so a stopped clock earns nothing: the sample
-            // is on a wall-clock cadence, and without this gate twenty minutes parked in a market
-            // screen (shared pause, both fleets frozen in the same system) added twenty minutes of
-            // "flown together" to a stat whose own card reads as time in flight.
-            if (hostLocation != null && hostLocation.equals(guestLocation) && !sector.isPaused()) {
-                stats.noteTogether(STATS_SAMPLE_INTERVAL_MILLIS / 1000f);
+            Map<String, String> locations = new HashMap<>();
+            sampleFleet(stats, hostId, sector.getPlayerFleet(), sessionState.sessionId(), locations);
+            for (var peer : sessionState.peerRegistry().snapshot()) {
+                if (!activePeer(peer)) continue;
+                stats.notePlayer(peer.playerId(), peer.name());
+                sampleFleet(stats, peer.playerId(), CoopGuestMirrorHandle.current(peer.playerId()),
+                        peer.peerSessionId(), locations);
+            }
+            travelAnchors.keySet().retainAll(locations.keySet());
+            if (!sector.isPaused()) {
+                stats.noteTravelTogether(locations, STATS_SAMPLE_INTERVAL_MILLIS / 1000f);
             }
 
             if (now >= nextStatsNetWorthAtMillis) {
@@ -280,39 +283,34 @@ final class CoopCampaignStatistics implements CoopCampaignReplicator.StatsSink {
     }
 
     /**
-     * Distance and systems-visited for one fleet. Returns the fleet's containing-location id, or null
-     * when there is no fleet to sample.
+     * Distance and systems-visited for one fleet. Records the current system for the shared flight-time tally.
      *
      * <p>The distance anchor is reset (not differenced) whenever the containing location changes: a
      * jump into hyperspace moves a fleet thousands of units in one frame in a different coordinate
      * space, and counting that as travel would make the number meaningless.
      */
-    private String sampleFleet(CoopSessionStats stats, String playerId,
-                               com.fs.starfarer.api.campaign.CampaignFleetAPI fleet,
-                               float[] anchor) {
-        if (fleet == null || playerId == null || playerId.isEmpty()) {
-            return null;
+    private boolean activePeer(CoopPeerSessionRegistry.PeerSnapshot peer) {
+        return peer.status() == CoopPeerSessionRegistry.Status.CONNECTED && peer.handshakeValidated()
+                && peer.seedLocked() && Objects.equals(peer.sessionId(), sessionState.sessionId());
+    }
+
+    private void sampleFleet(CoopSessionStats stats, String id, CampaignFleetAPI fleet, String lease,
+                             Map<String, String> locations) {
+        if (id == null || id.isEmpty() || fleet == null || fleet.getContainingLocation() == null) return;
+        String location = fleet.getContainingLocation().getId();
+        if (location == null || location.isEmpty()) return;
+        locations.put(id, location);
+        stats.noteSystemVisited(id, location);
+        var position = fleet.getLocation();
+        if (position == null || !Float.isFinite(position.x) || !Float.isFinite(position.y)) {
+            travelAnchors.remove(id);
+            return;
         }
-        com.fs.starfarer.api.campaign.LocationAPI location = fleet.getContainingLocation();
-        String locationId = location == null ? null : location.getId();
-        if (locationId != null && !locationId.isEmpty()) {
-            stats.noteSystemVisited(playerId, locationId);
+        var previous = travelAnchors.put(id, new TravelAnchor(fleet, lease, location, position.x, position.y));
+        if (previous != null && previous.fleet() == fleet && location.equals(previous.location())
+                && Objects.equals(lease, previous.lease())) {
+            stats.noteDistance(id, (float) Math.hypot(position.x - previous.x(), position.y - previous.y()));
         }
-        org.lwjgl.util.vector.Vector2f position = fleet.getLocation();
-        if (position == null) {
-            return locationId;
-        }
-        boolean sameLocation = locationId != null && locationId.equals(lastLocationIds.get(playerId));
-        if (sameLocation && anchor[2] != 0f) {
-            float dx = position.x - anchor[0];
-            float dy = position.y - anchor[1];
-            stats.noteDistance(playerId, (float) Math.sqrt(dx * dx + dy * dy));
-        }
-        anchor[0] = position.x;
-        anchor[1] = position.y;
-        anchor[2] = 1f;
-        lastLocationIds.put(playerId, locationId == null ? "" : locationId);
-        return locationId;
     }
 
     /**

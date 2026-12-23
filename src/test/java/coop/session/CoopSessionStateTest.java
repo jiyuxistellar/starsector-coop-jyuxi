@@ -213,7 +213,7 @@ class CoopSessionStateTest {
     }
 
     @Test
-    void capacityAwareAdmissionAcceptsFourGuestsWithoutResettingTheSharedCampaign() {
+    void capacityAwareAdmissionAcceptsThreeGuestsWithoutResettingTheSharedCampaign() {
         CoopSessionState state = new CoopSessionState(
                 new SequencedIds("lobby-a", "host-player", "session-shared"));
         state.startHost("Host");
@@ -233,12 +233,12 @@ class CoopSessionStateTest {
         assertEquals(sessionId, state.hostAcceptHandshakeForPeer("guest-b"));
         state.hostAcceptGuest(new CoopPlayerInfo("guest-c", "Guest C"), 4);
         state.hostAcceptHandshakeForPeer("guest-c");
-        state.hostAcceptGuest(new CoopPlayerInfo("guest-d", "Guest D"), 4);
-        state.hostAcceptHandshakeForPeer("guest-d");
+        // A caller requesting four remote slots must still be bound by the V1 registry.
+        assertThrows(IllegalStateException.class, () -> state.hostAcceptGuest(new CoopPlayerInfo("guest-d", "Guest D"), 4));
 
-        assertEquals(4, state.peerRegistry().size());
-        assertEquals(4, state.peerRegistry().connectedCount());
-        assertEquals(List.of("guest-a", "guest-b", "guest-c", "guest-d"),
+        assertEquals(3, state.peerRegistry().size());
+        assertEquals(3, state.peerRegistry().connectedCount());
+        assertEquals(List.of("guest-a", "guest-b", "guest-c"),
                 state.peerRegistry().snapshot().stream()
                         .map(CoopPeerSessionRegistry.PeerSnapshot::playerId).toList());
         assertEquals(sessionId, state.sessionId());
@@ -246,22 +246,22 @@ class CoopSessionStateTest {
     }
 
     @Test
-    void capacityAwareAdmissionRefusesFifthGuestAndDuplicateLiveIdentity() {
+    void capacityAwareAdmissionRefusesFourthGuestAndDuplicateLiveIdentity() {
         CoopSessionState state = new CoopSessionState(new SequencedIds("lobby-a", "host-player"));
         state.startHost("Host");
-        for (String playerId : List.of("guest-a", "guest-b", "guest-c", "guest-d")) {
+        for (String playerId : List.of("guest-a", "guest-b", "guest-c")) {
             state.hostAcceptGuest(new CoopPlayerInfo(playerId, playerId), 4);
         }
 
-        CoopPlayerInfo fifth = new CoopPlayerInfo("guest-e", "Guest E");
-        assertFalse(state.canAcceptGuest(fifth.playerId(), 4));
-        assertEquals("Lobby is full (maximum 4 guests)", state.rejectReasonForGuest(fifth, 4));
-        assertThrows(IllegalStateException.class, () -> state.hostAcceptGuest(fifth, 4));
+        CoopPlayerInfo fourth = new CoopPlayerInfo("guest-d", "Guest D");
+        assertFalse(state.canAcceptGuest(fourth.playerId(), 4));
+        assertEquals("Lobby is full (maximum 3 guests)", state.rejectReasonForGuest(fourth, 4));
+        assertThrows(IllegalStateException.class, () -> state.hostAcceptGuest(fourth, 4));
 
         CoopPlayerInfo duplicate = new CoopPlayerInfo("guest-a", "Imposter A");
         assertFalse(state.canAcceptGuest(duplicate.playerId(), 4));
         assertEquals("Player is already connected to this lobby", state.rejectReasonForGuest(duplicate, 4));
-        assertEquals(4, state.peerRegistry().size());
+        assertEquals(3, state.peerRegistry().size());
         assertEquals("guest-a", state.peerRegistry().find("guest-a").orElseThrow().name());
     }
 

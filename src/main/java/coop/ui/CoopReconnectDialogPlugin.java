@@ -52,6 +52,9 @@ public abstract class CoopReconnectDialogPlugin
      */
     static final String WAIT_MORE_OPTION_TEXT = "再等待 5 分钟";
 
+    private final Object saveWindowOption = new Object();
+    Runnable saveWindowAction() { return null; }
+
     private final IntSupplier remainingSeconds;
     private final BooleanSupplier callbackAllowed;
     private final Runnable onWaitMore;
@@ -140,6 +143,11 @@ public abstract class CoopReconnectDialogPlugin
     @Override
     public void optionSelected(String optionText, Object optionData) {
         if (!callbackAllowed.getAsBoolean()) return;
+        if (optionData == saveWindowOption) {
+            Runnable action = saveWindowAction();
+            if (action != null && dialog != null) action.run();
+            return;
+        }
         if (optionData == OPTION_WAIT_MORE) {
             try {
                 onWaitMore.run();
@@ -228,6 +236,10 @@ public abstract class CoopReconnectDialogPlugin
             // what the eye lands on first in a dialog that appeared unannounced.
             options.addOption(WAIT_MORE_OPTION_TEXT, OPTION_WAIT_MORE, waitMoreOptionTooltip());
             options.addOption(endOptionText(), OPTION_END, endOptionTooltip());
+            if (saveWindowAction() != null) {
+                options.addOption("暂时收起，返回地图按 F5 保存", saveWindowOption,
+                        "仍在等候重连。12 秒后恢复提示，原倒计时不变。仍需通过存档校验，离线席位不会写盘。");
+            }
         } catch (Throwable ex) {
             CoopLog.warn(getClass(), "Coop reconnect dialog could not render its options", ex);
         }

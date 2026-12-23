@@ -14,8 +14,9 @@ class CoopD11BSFourPlayerRewardsMatrixTest {
   var tests=new ArrayList<DynamicTest>();for(int mask=1;mask<16;mask++)for(int init=0;init<4;init++)if((mask&(1<<init))!=0){int m=mask,i=init;tests.add(DynamicTest.dynamicTest("reward-mask="+mask+" initiator="+List.of("H","A","B","C").get(init),()->run(m,i)));}return tests.stream();
  }
  @SuppressWarnings("unchecked") static List<ObjectValue> pools(End host){return ((Map<String,String>)host.world.saved.get("coop.sharedRewardPools.v1")).values().stream().map(ObjectValue::new).toList();}
- static void run(int mask,int init){var factory=Global.getFactory();var settings=Global.getSettings();try(var p=new CoopD11BKExperienceTest.Game()){
-  var all=List.of(p.host,p.a,p.b,p.c);var players=new LinkedHashSet<String>();for(int n=0;n<4;n++)if((mask&(1<<n))!=0)players.add(all.get(n).id());
+ static void run(int mask,int init){run(mask,init,4);}
+ static void run(int mask,int init,int seats){var factory=Global.getFactory();var settings=Global.getSettings();try(var p=new CoopD11BKExperienceTest.Game(seats)){
+  var all=p.all;var players=new LinkedHashSet<String>();for(int n=0;n<seats;n++)if((mask&(1<<n))!=0)players.add(all.get(n).id());
   End producer=(mask&1)!=0?p.host:all.get(init);String permit="";
   var ship=ship();Global.setFactory(api(FactoryAPI.class,(m,a)->m.equals("createFleetMember")?ship:null));Global.setSettings(api(SettingsAPI.class,(m,a)->m.equals("createEmptyVariant")?ship.getVariant():m.equals("getHullSpec")?ship.getHullSpec():null));
   if(producer!=p.host){p.host.use();permit=p.host.rewards.authorizeSharedBattle("npc",producer.id(),players,"matrix-battle");p.host.rewards.commitBattleSettlement(permit);p.deliverAll();}

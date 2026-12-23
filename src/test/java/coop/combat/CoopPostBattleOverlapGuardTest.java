@@ -2,6 +2,9 @@ package coop.combat;
 
 import com.fs.starfarer.api.campaign.CampaignFleetAPI;
 import com.fs.starfarer.api.campaign.LocationAPI;
+import com.fs.starfarer.api.impl.campaign.ids.MemFlags;
+import coop.fleet.CoopMirrorTags;
+import coop.testing.ApiProxies;
 import coop.testing.ProxyDefaults;
 import org.junit.jupiter.api.Test;
 import org.lwjgl.util.vector.Vector2f;
@@ -79,6 +82,54 @@ class CoopPostBattleOverlapGuardTest {
         assertFalse(fixture.blocks(partner));
     }
 
+    @Test
+    void delayedReturnFromTheFirstFightCannotRearmAPairAfterADifferentFight() {
+        var f=new Fixture();
+        f.returned("first",Set.of("A","B"));
+        f.b.position.x=600;
+        f.guard.advance("session","A",f.a.api,f::mirror,1_100);
+        f.returned("second",Set.of("A","C"));
+        f.b.position.x=0;
+        f.returned("first",Set.of("A","B"));
+        assertFalse(f.blocks(f.b));
+        assertTrue(f.blocks(f.c));
+        assertFalse(f.blocks(f.ordinaryNpc));
+    }
+
+    @Test
+    void nativeNearbyFleetPullInKeepsFourSeatsSeparateUntilEachMirrorClearsTheOverlap() {
+        var fixture=new Fixture();
+        var fourth=new Fleet(fixture.location);
+        fixture.remote.put("H",fourth);
+        for (var fleet:java.util.List.of(fixture.b,fixture.c,fourth,fixture.ordinaryNpc))
+            fleet.memory.set(CoopMirrorTags.ALLY_ALLOWED_FLAG,true);
+        fixture.returned("shared-fight",Set.of("H","A","B","C"));
+        fixture.guard.advance("session","A",fixture.a.api,fixture::mirror,fixture.now);
+        for (var guest:fixture.remote.values()) {
+            assertTrue(guest.memory.getBoolean(MemFlags.FLEET_IGNORES_OTHER_FLEETS));
+            assertTrue(guest.memory.getBoolean(CoopMirrorTags.ALLY_ALLOWED_FLAG));
+        }
+        assertFalse(fixture.ordinaryNpc.memory.getBoolean(MemFlags.FLEET_IGNORES_OTHER_FLEETS));
+        CoopCustomsDialogStaging.restoreEngagementShield(fixture.b.api);
+        assertTrue(fixture.b.memory.getBoolean(MemFlags.FLEET_IGNORES_OTHER_FLEETS));
+
+        var replacement=new Fleet(fixture.location);
+        replacement.memory.set(CoopMirrorTags.ALLY_ALLOWED_FLAG,true);
+        fixture.remote.put("B",replacement);
+        fixture.c.position.x=750f;
+        fixture.guard.advance("session","A",fixture.a.api,fixture::mirror,fixture.now);
+        assertFalse(fixture.b.memory.getBoolean(MemFlags.FLEET_IGNORES_OTHER_FLEETS));
+        assertFalse(fixture.c.memory.getBoolean(MemFlags.FLEET_IGNORES_OTHER_FLEETS));
+        assertTrue(replacement.memory.getBoolean(MemFlags.FLEET_IGNORES_OTHER_FLEETS));
+        assertTrue(fourth.memory.getBoolean(MemFlags.FLEET_IGNORES_OTHER_FLEETS));
+
+        replacement.memory.set(CoopMirrorTags.ALLY_ALLOWED_FLAG,false);
+        fixture.guard.clear();
+        assertFalse(fourth.memory.getBoolean(MemFlags.FLEET_IGNORES_OTHER_FLEETS));
+        assertTrue(replacement.memory.getBoolean(MemFlags.FLEET_IGNORES_OTHER_FLEETS));
+        assertFalse(replacement.memory.getBoolean(CoopMirrorTags.POST_BATTLE_OVERLAP));
+    }
+
     private static final class Fixture {
         final LocationAPI location = location();
         final LocationAPI otherLocation = location();
@@ -106,6 +157,7 @@ class CoopPostBattleOverlapGuardTest {
 
     private static final class Fleet {
         final Vector2f position = new Vector2f();
+        final com.fs.starfarer.api.campaign.rules.MemoryAPI memory=ApiProxies.memory(new HashMap<>());
         LocationAPI location;
         final CampaignFleetAPI api = (CampaignFleetAPI) Proxy.newProxyInstance(
                 CampaignFleetAPI.class.getClassLoader(), new Class<?>[]{CampaignFleetAPI.class},
@@ -113,6 +165,7 @@ class CoopPostBattleOverlapGuardTest {
                     case "getContainingLocation" -> location;
                     case "getLocation" -> position;
                     case "getRadius" -> 50f;
+                    case "getMemoryWithoutUpdate" -> memory;
                     default -> ProxyDefaults.defaultValue(method.getReturnType());
                 });
 

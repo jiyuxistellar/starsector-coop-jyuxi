@@ -91,8 +91,24 @@ public final class CoopKallichoreAction extends BaseCommandPlugin {
         return CareerBoard.table(sector.getPersistentData(), "kallichoreActions");
     }
 
-    private static Map<String, String> archiveCustody(SectorAPI sector) {
+    private static Map<String, String> legacyArchiveCustody(SectorAPI sector) {
         return CareerBoard.table(sector.getPersistentData(), "kallichoreArchiveCustody");
+    }
+
+    private static String archiveCarrier(SectorAPI sector, String id) {
+        var record = new ResearchCustody(sector.getPersistentData()).get(id);
+        if (record != null) return ResearchCustody.carries(record) ? record.executor() : "";
+        return legacyArchiveCustody(sector).getOrDefault(id, "");
+    }
+
+    static boolean canTransfer(SectorAPI sector, GAKallichore mission, String id, ResearchCustody.Entry record) {
+        var memory = sector.getMemoryWithoutUpdate();
+        return record != null && ResearchCustody.carries(record) && !record.deliveryPending()
+                && mission.getCurrentStage() == Stage.RETURN_TO_ACADEMY && !mission.isEnding() && !mission.isEnded()
+                && memory != null && memory.get(REF) == mission && memory.getBoolean(NativeNode.ARCHIVE.completionFlag)
+                && !memory.getBoolean(PASSENGER_ARRIVED)
+                && !pending(sector).containsKey(NativeNode.DELIVER.journalId(id))
+                && !NativeKallichorePatrolChoice.pending(sector, id) && !CoopKallichorePatrol.encounterHeld(mission);
     }
 
     static boolean allowsPlayerFlag(String flag) {
@@ -121,7 +137,7 @@ public final class CoopKallichoreAction extends BaseCommandPlugin {
     }
 
     static boolean hasPending(SectorAPI sector, String missionId) {
-        if (archiveCustody(sector).containsKey(missionId)) return true;
+        if (!archiveCarrier(sector, missionId).isEmpty()) return true;
         var pending = pending(sector);
         for (var node : NativeNode.values()) if (pending.containsKey(node.journalId(missionId))) return true;
         return false;
@@ -163,7 +179,7 @@ public final class CoopKallichoreAction extends BaseCommandPlugin {
 
     private static boolean canDeliver(SectorAPI sector, GAKallichore mission, CampaignFleetAPI actor,
                                       Predicate<String> docked, String missionId, String player, String previous) {
-        if (!player.equals(archiveCustody(sector).get(missionId)) || CoopGuestMirrorHandle.current(player) != actor) return false;
+        if (!player.equals(archiveCarrier(sector, missionId)) || CoopGuestMirrorHandle.current(player) != actor) return false;
         var station = sector.getEntityById(ACADEMY);
         var market = station == null ? null : station.getMarket();
         var contact = baird(sector);
@@ -217,8 +233,6 @@ public final class CoopKallichoreAction extends BaseCommandPlugin {
                 && missionId.equals(NativeCareerMissions.savedIdentity(sector, mission));
         // The native success cleanup clears the reference and its transition flags before its final trigger.
         if (memory.get(REF) != mission && !completed) return;
-        if (stage == Stage.RETURN_TO_ACADEMY && memory.getBoolean(NativeNode.ARCHIVE.completionFlag))
-            restoreArchiveCarrier(sector, mission, missionId);
         var pending = pending(sector);
         for (var node : NativeNode.values()) {
             String receipt = node.journalId(missionId);
@@ -227,30 +241,42 @@ public final class CoopKallichoreAction extends BaseCommandPlugin {
             if (node == NativeNode.DELIVER ? !completed : !memory.getBoolean(node.completionFlag)) continue;
             if (settleNode(sector, missionId, node, receipt, owner, memory, transfers)) pending.remove(receipt);
         }
-        if (stage == Stage.COMPLETED && !pending.containsKey(NativeNode.DELIVER.journalId(missionId))) {
-            archiveCustody(sector).remove(missionId);
+        if (stage == Stage.RETURN_TO_ACADEMY && memory.getBoolean(NativeNode.ARCHIVE.completionFlag)) {
+            restoreArchiveCarrier(sector, mission, missionId);
+        } else if (completed && !pending.containsKey(NativeNode.DELIVER.journalId(missionId))) {
+            new ResearchCustody(sector.getPersistentData()).delivered(missionId);
+            legacyArchiveCustody(sector).remove(missionId);
         }
     }
 
     private static void restoreArchiveCarrier(SectorAPI sector, GAKallichore mission, String missionId) {
-        if (archiveCustody(sector).containsKey(missionId)) return;
-        String runner = CoopKallichorePatrol.boundRunner(mission);
-        if (runner == null) return;
-        archiveCustody(sector).put(missionId, runner);
-        CareerBoard.table(sector.getPersistentData(), "owners").put(missionId, runner);
+        var custody = new ResearchCustody(sector.getPersistentData());
+        if (custody.get(missionId) != null) return;
+        String runner = legacyArchiveCustody(sector).get(missionId);
+        if (runner == null) runner = CoopKallichorePatrol.boundRunner(mission);
+        if (runner != null && !runner.isBlank()) {
+            custody.confirmAcquisition(missionId, Stage.RETURN_TO_ACADEMY.name(), runner);
+            legacyArchiveCustody(sector).remove(missionId);
+            CareerBoard.table(sector.getPersistentData(), "owners").put(missionId, runner);
+        }
     }
 
     private static boolean settleNode(SectorAPI sector, String missionId, NativeNode node, String receipt, String owner,
                                       com.fs.starfarer.api.campaign.rules.MemoryAPI memory, CareerTransfers transfers) {
         if (node == NativeNode.ARCHIVE) {
-            String holder = archiveCustody(sector).putIfAbsent(missionId, owner);
-            if (holder != null && !holder.equals(owner)) return false;
+            String holder = archiveCarrier(sector, missionId);
+            if (!holder.isEmpty() && !holder.equals(owner)) return false;
+            var record = new ResearchCustody(sector.getPersistentData())
+                    .confirmAcquisition(missionId, Stage.RETURN_TO_ACADEMY.name(), owner);
+            if (!ResearchCustody.carries(record) || !owner.equals(record.executor())) return false;
+            legacyArchiveCustody(sector).remove(missionId);
         } else if (node == NativeNode.DELIVER) {
             if (!memory.getBoolean(NATIVE_COMPLETE) || !memory.getBoolean(PASSENGER_ARRIVED)) return false;
             transfers.queue(new CareerTransfers.Effect(receipt + ".credits", owner, "CREDITS", "", "", ARCHIVE_PAYMENT));
             transfers.queue(new CareerTransfers.Effect(receipt + ".baird", owner, REPUTATION_EFFECT, People.BAIRD, "", 1));
             transfers.queue(new CareerTransfers.Effect(receipt + ".faction", owner, REPUTATION_EFFECT, Factions.INDEPENDENT, "", 1));
-            archiveCustody(sector).remove(missionId, owner);
+            new ResearchCustody(sector.getPersistentData()).delivered(missionId);
+            legacyArchiveCustody(sector).remove(missionId, owner);
         } else if (node == NativeNode.CHALET) {
             transfers.queue(new CareerTransfers.Effect(receipt + ".contact", owner, CONTACT_EFFECT, node.contact, "", 1));
         } else if (!node.actorFlag.isEmpty()) {
@@ -347,7 +373,7 @@ public final class CoopKallichoreAction extends BaseCommandPlugin {
             if (id == null) return false;
             if (pending(sector).containsKey(NativeNode.DELIVER.journalId(id))) return true;
             if (memory.getBoolean(PASSENGER_ARRIVED)) return false;
-            return archiveCustody(sector).containsKey(id) || mission.getCurrentStage() == Stage.RETURN_TO_ACADEMY
+            return !archiveCarrier(sector, id).isEmpty() || mission.getCurrentStage() == Stage.RETURN_TO_ACADEMY
                     && CoopKallichorePatrol.boundRunner(mission) != null;
         }
         var data = sector.getPersistentData();

@@ -4,8 +4,31 @@ class CoopRewardDialog implements com.fs.starfarer.api.campaign.InteractionDialo
  private final com.fs.starfarer.api.campaign.InteractionDialogAPI real;
  private final com.fs.starfarer.api.campaign.VisualPanelAPI visual;
  CoopNativeRewardHooks.Scope scope;
- CoopRewardDialog(com.fs.starfarer.api.campaign.InteractionDialogAPI real){this.real=real;visual=real.getVisualPanel()==null?null:new CoopRewardVisualPanel(real.getVisualPanel(),this);}
+ private final Runnable beforeLoot;
+ private final java.util.function.Predicate<com.fs.starfarer.api.campaign.CargoAPI> escrow;
+ private final java.util.function.Consumer<Runnable> complete;
+ private final Runnable afterLoot;
+ CoopRewardDialog(com.fs.starfarer.api.campaign.InteractionDialogAPI real){this(real, null);}
+ CoopRewardDialog(com.fs.starfarer.api.campaign.InteractionDialogAPI real,Runnable beforeLoot){
+  this(real, beforeLoot, null, null);
+ }
+ CoopRewardDialog(com.fs.starfarer.api.campaign.InteractionDialogAPI real,Runnable beforeLoot,
+                  java.util.function.Predicate<com.fs.starfarer.api.campaign.CargoAPI> escrow,
+                  java.util.function.Consumer<Runnable> complete){
+  this(real, beforeLoot, escrow, complete, null);
+ }
+ CoopRewardDialog(com.fs.starfarer.api.campaign.InteractionDialogAPI real,Runnable beforeLoot,
+                  java.util.function.Predicate<com.fs.starfarer.api.campaign.CargoAPI> escrow,
+                  java.util.function.Consumer<Runnable> complete,Runnable afterLoot){
+  this.real=real;this.beforeLoot=beforeLoot;this.escrow=escrow;this.complete=complete;this.afterLoot=afterLoot;
+  visual=real.getVisualPanel()==null?null:new CoopRewardVisualPanel(real.getVisualPanel(),this);
+ }
  boolean captureCargo(com.fs.starfarer.api.campaign.CargoAPI cargo,com.fs.starfarer.api.campaign.CoreInteractionListener callback){
+  if(beforeLoot!=null)beforeLoot.run();
+  if(escrow!=null && escrow.test(cargo)){
+   if(callback!=null)complete.accept(callback::coreUIDismissed);
+   return true;
+  }
   if(scope==null||solo())return false;
   try{
    if (real.getPlugin() instanceof CoopFleetInteractionDialogWrapper wrapper
@@ -28,7 +51,11 @@ class CoopRewardDialog implements com.fs.starfarer.api.campaign.InteractionDialo
 
  boolean solo(){return scope!=null&&scope.players().size()==1;}
  com.fs.starfarer.api.campaign.CoreInteractionListener cargoCallback(com.fs.starfarer.api.campaign.CoreInteractionListener callback){
-  if(!solo())return callback;var current=scope;String permit=current.rewards().currentCapturePermit();var guard=CoopRewardUiGuard.open(real);
+  if(!solo()){
+   if(afterLoot==null)return callback;
+   return ()->{try{if(callback!=null)callback.coreUIDismissed();}finally{afterLoot.run();}};
+  }
+  var current=scope;String permit=current.rewards().currentCapturePermit();var guard=CoopRewardUiGuard.open(real);
   return ()->{try{current.rewards().inBattle(permit,callback::coreUIDismissed);}finally{guard.run();}};
  }
  private com.fs.starfarer.api.campaign.FleetMemberPickerListener shipCallback(com.fs.starfarer.api.campaign.FleetMemberPickerListener callback){
@@ -72,7 +99,20 @@ class CoopRewardDialog implements com.fs.starfarer.api.campaign.InteractionDialo
  @Override public void startBattle(com.fs.starfarer.api.combat.BattleCreationContext a0){real.startBattle(a0);}
  @Override public void dismiss(){real.dismiss();}
  @Override public void dismissAsCancel(){real.dismissAsCancel();}
- @Override public void showFleetMemberPickerDialog(java.lang.String a0, java.lang.String a1, java.lang.String a2, int a3, int a4, float a5, boolean a6, boolean a7, java.util.List<com.fs.starfarer.api.fleet.FleetMemberAPI> a8, com.fs.starfarer.api.campaign.FleetMemberPickerListener a9){real.showFleetMemberPickerDialog(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9);}
+ @Override public void showFleetMemberPickerDialog(java.lang.String a0, java.lang.String a1, java.lang.String a2, int a3, int a4, float a5, boolean a6, boolean a7, java.util.List<com.fs.starfarer.api.fleet.FleetMemberAPI> a8, com.fs.starfarer.api.campaign.FleetMemberPickerListener a9){
+  if(a9==null){real.showFleetMemberPickerDialog(a0,a1,a2,a3,a4,a5,a6,a7,a8,null);return;}
+  Runnable release=CoopRewardUiGuard.holdPicker(real);
+  try {
+   real.showFleetMemberPickerDialog(a0,a1,a2,a3,a4,a5,a6,a7,a8,new com.fs.starfarer.api.campaign.FleetMemberPickerListener(){
+    @Override public void pickedFleetMembers(java.util.List<com.fs.starfarer.api.fleet.FleetMemberAPI> members){
+     try { a9.pickedFleetMembers(members); } finally { release.run(); }
+    }
+    @Override public void cancelledFleetMemberPicking(){
+     try { a9.cancelledFleetMemberPicking(); } finally { release.run(); }
+    }
+   });
+  }catch(RuntimeException | Error failed){release.run();throw failed;}
+ }
  @Override public void showCustomDialog(float a0, float a1, com.fs.starfarer.api.campaign.CustomDialogDelegate a2){real.showCustomDialog(a0, a1, a2);}
  @Override public void hideVisualPanel(){real.hideVisualPanel();}
  @Override public void showCommDirectoryDialog(com.fs.starfarer.api.campaign.CommDirectoryAPI a0){real.showCommDirectoryDialog(a0);}

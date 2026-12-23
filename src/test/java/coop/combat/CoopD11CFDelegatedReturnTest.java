@@ -45,7 +45,8 @@ class CoopD11CFDelegatedReturnTest {
     for(var e:replicas){r.now.addAndGet(10);CoopD11CFMultiReturnTest.invoke(bridges.get(e),"endLocalBattle",new Class[]{String.class},"WIN");
      relay(e,r);for(var receiver:List.of(r.a,r.b,r.c)){r.deliver(r.h,receiver);if(bridges.containsKey(receiver)){for(var m:new ArrayList<>(receiver.controls))forward(bridges.get(receiver),m);receiver.controls.clear();}}
     }
-    relay(r.a,r);for(var e:replicas){r.deliver(r.h,e);for(var m:new ArrayList<>(e.controls))forward(bridges.get(e),m);e.controls.clear();assertEquals(CoopBattleTransition.Phase.CLOSED,model(bridges.get(e)).phase());}
+    assertEquals(CoopBattleTransition.Phase.CLOSED,model(bridges.get(r.a)).phase(),"authority");
+    relay(r.a,r);assertEquals(1,r.h.settled,"host settled after commit");for(var e:replicas){r.deliver(r.h,e);for(var m:new ArrayList<>(e.controls))forward(bridges.get(e),m);e.controls.clear();assertEquals(CoopBattleTransition.Phase.CLOSED,model(bridges.get(e)).phase());}
     assertEquals(1,r.h.settled);assertEquals(0,engines.get(r.a).ends); // authority end is not a replica command
    }finally{Global.setSettings(old);}
   }

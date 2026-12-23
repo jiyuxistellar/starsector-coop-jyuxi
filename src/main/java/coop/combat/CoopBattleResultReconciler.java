@@ -143,8 +143,21 @@ public final class CoopBattleResultReconciler {
         return apply(result, station, "");
     }
 
+    public boolean applyWitnessed(CoopBattleResult result,StationReconcile station,String patrol) {
+        var data=CoopPursuitOrders.data();
+        var row=CoopWorldEvidence.read(data,result.battleId());
+        if (row.containsKey("station") && station==null) return false;
+        if (row.containsKey("mission") || row.containsKey("station") || result.involvedFleetIds().size()<2)
+            return apply(result,station,patrol);
+        CoopWorldEvidence.prepareEdits(data,result);
+        return apply(result,station,patrol,data);
+    }
+
     /** A bound patrol survivor has already been applied to exact native identities, including original CR overrides. */
     public boolean apply(CoopBattleResult result, StationReconcile station, String appliedPatrol) {
+        return apply(result,station,appliedPatrol,null);
+    }
+    private boolean apply(CoopBattleResult result,StationReconcile station,String appliedPatrol,Map<String,Object> edits) {
         Objects.requireNonNull(result, "result");
         if (!remember(seenBattleIds, result.battleId())) {
             CoopLog.debug(CoopBattleResultReconciler.class,
@@ -154,7 +167,7 @@ public final class CoopBattleResultReconciler {
         int[] counts = new int[2];
         String failedStep;
         try {
-            failedStep = mutate(result, counts, station, appliedPatrol);
+            failedStep = mutate(result, counts, station, appliedPatrol, edits);
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopBattleResultReconciler.class,
                     "Coop BATTLE_RESULT reconcile threw battleId=" + result.battleId(), ex);
@@ -186,22 +199,25 @@ public final class CoopBattleResultReconciler {
     /**
      * The mutation pass, split out of {@link #apply} so the first refusal can abandon the rest with a
      * plain return rather than a labelled break. Whatever already landed stays landed: the battle
-     * leaves the ledger and the resend redoes the whole thing against the world as it is then.
+     * leaves the in-memory ledger. A witnessed convoy skips every durably completed edit.
+     * An ambiguous native call is never retried on the strength of a missing fleet alone.
      *
      * @param counts out-parameter, {@code [despawned, rosterUpdated]}
      * @return null when everything the result asked for happened, otherwise the step that refused
      */
-    private String mutate(CoopBattleResult result, int[] counts, StationReconcile station, String appliedPatrol) {
+    private String mutate(CoopBattleResult result, int[] counts, StationReconcile station, String appliedPatrol,Map<String,Object> edits) {
         for (String coopFleetId : result.involvedFleetIds()) {
             // Restart the cooldown even for a fleet that no longer exists: the id may still be
             // sitting in the watcher's throttle map, and a stale entry costs nothing to refresh.
             fleets.restartEngageCooldown(coopFleetId);
         }
         for (String coopFleetId : result.destroyedFleetIds()) {
+            if (edits!=null && CoopWorldEvidence.editDone(edits,result.battleId(),coopFleetId)) continue;
             if (coopFleetId.isEmpty() || !fleets.exists(coopFleetId)) {
+                if (edits!=null) return "not started: absent original "+coopFleetId;
                 continue;
             }
-            if (!fleets.despawn(coopFleetId)) {
+            if (!applyEdit(edits,result,coopFleetId,()->fleets.despawn(coopFleetId))) {
                 return "despawn of destroyed coopFleetId=" + coopFleetId;
             }
             counts[0]++;
@@ -209,19 +225,21 @@ public final class CoopBattleResultReconciler {
         for (CoopBattleResult.SurvivingFleet survivor : result.survivingFleets()) {
             String coopFleetId = survivor.coopFleetId();
             if (station != null && station.target().equals(coopFleetId) || coopFleetId.equals(appliedPatrol)) continue;
+            if (edits!=null && CoopWorldEvidence.editDone(edits,result.battleId(),coopFleetId)) continue;
             if (coopFleetId.isEmpty() || !fleets.exists(coopFleetId)) {
+                if (edits!=null) return "not started: absent original "+coopFleetId;
                 continue;
             }
             if (survivor.members().isEmpty()) {
                 // Reported alive but crewless: the engaging client saw an empty hull of a fleet.
                 // Treat it as destroyed rather than leaving a zero-ship fleet in the set.
-                if (!fleets.despawn(coopFleetId)) {
+                if (!applyEdit(edits,result,coopFleetId,()->fleets.despawn(coopFleetId))) {
                     return "despawn of crewless coopFleetId=" + coopFleetId;
                 }
                 counts[0]++;
                 continue;
             }
-            if (!fleets.applySurvivingRoster(survivor)) {
+            if (!applyEdit(edits,result,coopFleetId,()->fleets.applySurvivingRoster(survivor))) {
                 return "surviving roster of coopFleetId=" + coopFleetId;
             }
             counts[1]++;
@@ -231,6 +249,10 @@ public final class CoopBattleResultReconciler {
             counts[1]++;
         }
         return null;
+    }
+
+    private static boolean applyEdit(Map<String,Object> edits,CoopBattleResult result,String id,BooleanSupplier mutation) {
+        return edits==null?mutation.getAsBoolean():CoopWorldEvidence.edit(edits,result.battleId(),id,mutation);
     }
 
     /** Session (re)start: forget the applied-battle history along with the rest of the session. */

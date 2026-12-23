@@ -77,7 +77,9 @@ public final class CoopSharedPauseCoordinator {
 
     /** Temporary host-side clock hold between sending an encounter handoff and observing the guest UI. */
     private boolean encounterHandoffHold;
+    private String encounterHandoffPlayer = "";
     private boolean encounterHandoffScreenObserved;
+    private boolean encounterHandoffBattleObserved;
     private long encounterHandoffStartedAtMillis = Long.MIN_VALUE;
 
     public enum EncounterHandoffRelease {
@@ -183,7 +185,7 @@ public final class CoopSharedPauseCoordinator {
         }
         intent.appliedSeq = seq;
         intent.screenPauseIntent = paused && !guestsInCombat.contains(normalizePlayerId(playerId));
-        if (intent.screenPauseIntent && encounterHandoffHold) {
+        if (intent.screenPauseIntent && matchesEncounterHandoff(playerId)) {
             encounterHandoffScreenObserved = true;
         }
         return true;
@@ -266,7 +268,10 @@ public final class CoopSharedPauseCoordinator {
 
     /** Remove one peer's intent after its membership ends; unrelated peers keep their pause state. */
     public synchronized boolean removeGuestIntent(String playerId) {
-        return guestIntents.remove(normalizePlayerId(playerId)) != null;
+        String player = normalizePlayerId(playerId);
+        boolean releasedHold = player.equals(encounterHandoffPlayer);
+        if (releasedHold) clearEncounterHandoffHold();
+        return guestIntents.remove(player) != null || releasedHold;
     }
 
     private GuestIntentState guestIntentFor(String playerId) {
@@ -323,8 +328,12 @@ public final class CoopSharedPauseCoordinator {
      * @return true when a pre-existing unrepresented pause was latched as host intent
      */
     public synchronized boolean beginEncounterHandoffHold(boolean campaignWasPaused, long nowMillis) {
+        return beginEncounterHandoffHold("", campaignWasPaused, nowMillis);
+    }
+
+    public synchronized boolean beginEncounterHandoffHold(String player, boolean campaignWasPaused, long nowMillis) {
         boolean previouslyEffectivelyPaused = effectivePaused();
-        setEncounterHandoffHold(true, nowMillis);
+        armEncounterHandoffHold(player, nowMillis);
         boolean capturedExternalPause = campaignWasPaused && !previouslyEffectivelyPaused;
         if (capturedExternalPause) {
             hostPauseIntent = true;
@@ -338,15 +347,36 @@ public final class CoopSharedPauseCoordinator {
             clearEncounterHandoffHold();
             return;
         }
+        armEncounterHandoffHold("", nowMillis);
+    }
+
+    private void armEncounterHandoffHold(String player, long nowMillis) {
         if (!encounterHandoffHold) {
+            encounterHandoffPlayer = player == null || player.isBlank() ? "" : normalizePlayerId(player);
             encounterHandoffStartedAtMillis = nowMillis;
-            encounterHandoffScreenObserved = guestScreenPauseIntent();
+            encounterHandoffScreenObserved = encounterHandoffPlayer.isEmpty()
+                    ? guestScreenPauseIntent() : guestScreenPauseIntent(encounterHandoffPlayer);
         }
         encounterHandoffHold = true;
     }
 
+    private boolean matchesEncounterHandoff(String player) {
+        return encounterHandoffHold && (encounterHandoffPlayer.isEmpty()
+                || encounterHandoffPlayer.equals(normalizePlayerId(player)));
+    }
+
+    /** Keep an admitted battle edge even if the guest returns before the host's next clock tick. */
+    public synchronized void noteGuestBattleStarted(String player) {
+        if (matchesEncounterHandoff(player)) encounterHandoffBattleObserved = true;
+    }
+
     public synchronized boolean encounterHandoffHold() {
         return encounterHandoffHold;
+    }
+
+    public synchronized void cancelEncounterHandoff(String player,long startedAt) {
+        if (encounterHandoffHold && encounterHandoffStartedAtMillis == startedAt
+                && encounterHandoffPlayer.equals(normalizePlayerId(player))) clearEncounterHandoffHold();
     }
 
     /**
@@ -363,7 +393,7 @@ public final class CoopSharedPauseCoordinator {
             clearEncounterHandoffHold();
             return EncounterHandoffRelease.GUEST_SCREEN_OBSERVED;
         }
-        if (eitherInCombat) {
+        if (eitherInCombat || encounterHandoffBattleObserved) {
             clearEncounterHandoffHold();
             return EncounterHandoffRelease.BATTLE_STARTED;
         }
@@ -381,7 +411,9 @@ public final class CoopSharedPauseCoordinator {
 
     private void clearEncounterHandoffHold() {
         encounterHandoffHold = false;
+        encounterHandoffPlayer = "";
         encounterHandoffScreenObserved = false;
+        encounterHandoffBattleObserved = false;
         encounterHandoffStartedAtMillis = Long.MIN_VALUE;
     }
 

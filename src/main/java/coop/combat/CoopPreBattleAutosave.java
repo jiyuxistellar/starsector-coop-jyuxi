@@ -5,6 +5,8 @@ import com.fs.starfarer.api.GameState;
 import com.fs.starfarer.api.campaign.CampaignUIAPI;
 import com.fs.starfarer.api.campaign.SectorAPI;
 import coop.util.CoopLog;
+import coop.net.CoopConnectionRole;
+import java.util.function.Supplier;
 
 /**
  * Pre-battle autosave (Phase 14): crash/disconnect insurance, never a rollback mechanism. Nothing in
@@ -36,6 +38,60 @@ public final class CoopPreBattleAutosave {
     /** Skip a requested autosave when one ran this recently. */
     static final long MIN_INTERVAL_MILLIS = 10L * 60L * 1000L;
 
+    // Only the native publication callback nested in this particular UI call is evidence.
+    private boolean invoking;
+    private enum Outcome { HOST_PUBLISHED, PERSONAL_WRITTEN, REFUSED }
+    private final Supplier<CoopConnectionRole> role;
+    private Outcome receipt;
+    private long lastPersonalAtMillis = Long.MIN_VALUE;
+
+    public CoopPreBattleAutosave() { this(() -> CoopConnectionRole.HOST); }
+
+    CoopPreBattleAutosave(Supplier<CoopConnectionRole> role) {
+        this.role = java.util.Objects.requireNonNull(role);
+    }
+
+    void publication(boolean published) {
+        observe(published ? Outcome.HOST_PUBLISHED : Outcome.REFUSED);
+    }
+
+    void personalWrite() { observe(Outcome.PERSONAL_WRITTEN); }
+
+    private void observe(Outcome next) {
+        if (!invoking) return;
+        receipt = receipt == null || receipt == next ? next : Outcome.REFUSED;
+    }
+
+    boolean invoke(Runnable nativeSave, String reason) {
+        if (invoking) throw new IllegalStateException("Recursive battle autosave");
+        var startedAs = role.get();
+        receipt = null;
+        invoking = true;
+        coop.save.CoopSaveIndex.beginCoopAutosave();
+        try {
+            nativeSave.run();
+        } finally {
+            invoking = false;
+            coop.save.CoopSaveIndex.endCoopAutosave();
+        }
+        // A guest-only file does not publish a room cut or suppress a later host attempt.
+        if (startedAs == CoopConnectionRole.GUEST && role.get() == startedAs
+                && receipt == Outcome.PERSONAL_WRITTEN) {
+            lastPersonalAtMillis = System.currentTimeMillis();
+            CoopLog.info(getClass(), "Coop pre-battle autosave PERSONAL_WRITTEN (local file only): " + reason);
+            return true;
+        }
+        if (startedAs == CoopConnectionRole.HOST && role.get() == startedAs
+                && receipt == Outcome.HOST_PUBLISHED) {
+            lastAutosaveAtMillis = System.currentTimeMillis();
+            CoopLog.info(getClass(), "Coop pre-battle autosave HOST_PUBLISHED (seat receipts separate): " + reason);
+            return true;
+        }
+        CoopLog.info(getClass(), "Coop pre-battle autosave "
+                + (receipt == null ? "NO_PUBLICATION_RECEIPT" : "REFUSED") + ": " + reason);
+        return false;
+    }
+
     private String pendingReason;
     private long lastAutosaveAtMillis = Long.MIN_VALUE;
 
@@ -51,7 +107,10 @@ public final class CoopPreBattleAutosave {
 
     /** Clock-injectable form: skipped entirely while the throttle window is open. */
     public void request(String reason, long nowMillis) {
-        if (isRecentEnough(lastAutosaveAtMillis, nowMillis)) {
+        var current = role.get();
+        long last = current == CoopConnectionRole.GUEST ? lastPersonalAtMillis
+                : current == CoopConnectionRole.HOST ? lastAutosaveAtMillis : Long.MIN_VALUE;
+        if (isRecentEnough(last, nowMillis)) {
             CoopLog.info(CoopPreBattleAutosave.class,
                     "Coop pre-battle autosave skipped (saved recently): " + reason);
             return;
@@ -96,15 +155,7 @@ public final class CoopPreBattleAutosave {
             pendingReason = null;
             // Tells CoopSaveIndex that the row this produces is an autosave; see its
             // beginCoopAutosave doc for why that cannot be worked out from the hooks themselves.
-            coop.save.CoopSaveIndex.beginCoopAutosave();
-            try {
-                ui.autosave();
-            } finally {
-                coop.save.CoopSaveIndex.endCoopAutosave();
-            }
-            lastAutosaveAtMillis = System.currentTimeMillis();
-            CoopLog.info(CoopPreBattleAutosave.class, "Coop pre-battle autosave performed: " + reason);
-            return true;
+            return invoke(ui::autosave, reason);
         } catch (RuntimeException | LinkageError ex) {
             pendingReason = null;
             CoopLog.warn(CoopPreBattleAutosave.class, "Coop pre-battle autosave failed", ex);

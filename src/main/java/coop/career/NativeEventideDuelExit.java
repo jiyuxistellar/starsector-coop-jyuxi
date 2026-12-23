@@ -48,7 +48,7 @@ final class NativeEventideDuelExit {
     }
 
     boolean begin(String id, SwordOfEventide mission, String player, InteractionDialogAPI dialog) {
-        if (!permits(id, mission, player, dialog) || choices.size() >= 4096) return false;
+        if (!permits(id, mission, player, dialog)) return false;
         choices.put(id, json(Map.of("actor", player, "state", "PENDING")));
         dialog.getPlugin().optionSelected(LABEL, OPTION);
         reconcile(id, mission);

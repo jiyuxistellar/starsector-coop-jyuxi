@@ -17,16 +17,42 @@ class CoopD11DMMissionRewardsTest {
         String name=SURVEY,target="planet-1";boolean complete,failed,bar;int credits=8000,xp=1200;
         Observation observation(){return new Observation(name,"任务测试",!complete&&!failed,complete||failed,complete,bar,credits,xp,complete?credits:0,complete?xp:0,target,"测试星球 · 测试星系","system-1","原生任务信息");}
     }
+    enum Interruption { BEFORE_CREDITS, AFTER_CREDITS, BEFORE_XP, AFTER_XP, BEFORE_ACK }
     static class Fake implements Engine {
         Map<String,Map<String,String>> saved=new HashMap<>();Map<String,Object> active=new LinkedHashMap<>();List<Object> intel=new ArrayList<>();
-        int credits,xp,awards,information,repWrites;boolean campaign=true,map=true,failAward;List<String> messages=new ArrayList<>();Set<String> intelKeys=new HashSet<>();
+        int credits,xp,bonus,awards,xpWrites,information,repWrites;
+        boolean campaign=true,map=true,unavailable;
+        Interruption interruption;
+        List<String> messages=new ArrayList<>();Set<String> intelKeys=new HashSet<>();
         public Map<String,String> store(String key){return saved.computeIfAbsent(key,k->new LinkedHashMap<>());}
         public Map<String,Object> tracked(){return active;}
         public List<?> missions(){return intel;}
         public Observation read(Object mission){return ((Task)mission).observation();}
         public boolean campaign(){return campaign;}
         public boolean mapVisible(){return campaign&&map;}
-        public void award(int credits,int xp){awards++;this.credits+=credits;this.xp+=xp;if(failAward)throw new IllegalStateException("after native write");}
+        public Float balance(){return unavailable ? null : (float) credits;}
+        public void addCredits(int credits) {
+            interrupt(Interruption.BEFORE_CREDITS);
+            awards++;
+            this.credits += credits;
+            interrupt(Interruption.AFTER_CREDITS);
+        }
+        public Experience experience(){return unavailable ? null : new Experience(xp, bonus);}
+        public long bonusUsed(int xp){return Math.min(xp, bonus);}
+        public void addExperience(int xp) {
+            interrupt(Interruption.BEFORE_XP);
+            xpWrites++;
+            int used = (int) bonusUsed(xp);
+            this.xp += xp + used;
+            bonus -= used;
+            interrupt(Interruption.AFTER_XP);
+        }
+        public void finishExperience(){}
+        private void interrupt(Interruption at) {
+            if (interruption != at) return;
+            unavailable = true;
+            throw new IllegalStateException(at.name());
+        }
         public void information(String key,ObjectValue grant){if(intelKeys.add(key))information++;}
         public void message(String message){messages.add(message);}
     }
@@ -34,7 +60,12 @@ class CoopD11DMMissionRewardsTest {
     static class Rig implements AutoCloseable {
         Party party=new Party();List<End> ends;Map<End,Fake> game=new IdentityHashMap<>();Map<End,CoopSharedMissionRewards> managers=new IdentityHashMap<>();Deque<Packet> wire=new ArrayDeque<>();long time;
         Rig(int count){ends=List.of(party.host,party.a,party.b,party.c).subList(0,count);for(End e:ends){if(e!=party.host)party.host.session.peerRegistry().recordSeedLock(e.id(),123,"seed","fp");game.put(e,new Fake());recreate(e);}}
-        void recreate(End e){managers.put(e,new CoopSharedMissionRewards(e.net,e.session,(to,b)->wire.add(new Packet(e,to,new ObjectValue(b.toString()))),()->{},game.get(e)));}
+        void recreate(End e){
+            var local = game.get(e);
+            managers.put(e,new CoopSharedMissionRewards(e.net,e.session,(to,b)->wire.add(new Packet(e,to,new ObjectValue(b.toString()))),()->{
+                if (local.interruption == Interruption.BEFORE_ACK) throw new IllegalStateException("before ack");
+            },local));
+        }
         void tick(){time+=5000;for(End e:ends)managers.get(e).tick(time);deliver();}
         void deliver(){int n=0;while(!wire.isEmpty()){if(n++>10000)fail("message feedback loop");var p=wire.remove();End to=p.from==party.host?ends.stream().filter(e->e.id().equals(p.to)).findFirst().orElseThrow():party.host;managers.get(to).handle(p.body.getString("action"),p.body,p.from.id());}}
         Task begin(End actor,String name,boolean bar){var t=new Task();t.name=name;t.bar=bar;if(CoopMissionPolicy.forClass(name)==Kind.INFORMATION){t.credits=0;t.xp=0;}game.get(actor).intel.add(t);if(bar)managers.get(actor).accepted(t);tick();return t;}
@@ -86,9 +117,69 @@ class CoopD11DMMissionRewardsTest {
         var e=r.party.a;var t=new Task();t.bar=true;r.game.get(e).intel.add(t);r.managers.get(e).accepted(t);t.complete=true;r.game.get(e).credits=8000;r.game.get(e).xp=1200;
         for(int i=0;i<7;i++)r.tick();r.assertPaid(8000,1200);
     }}
-    @Test void uncertainNativeWriteDoesNotBlindlyReplay(){try(var r=new Rig(3)){
-        var t=r.begin(r.party.a,SURVEY,true);r.game.get(r.party.b).failAward=true;r.finish(r.party.a,t);assertEquals(8000,r.game.get(r.party.b).credits);r.game.get(r.party.b).failAward=false;r.recreate(r.party.b);for(int i=0;i<5;i++)r.tick();assertEquals(8000,r.game.get(r.party.b).credits);assertEquals(1,r.game.get(r.party.b).awards);assertEquals("PAYING",r.hostRow().getString("phase"));
-    }}
+    @Test void academyRewardContinuesFromTheInterruptedComponentAndAcknowledgesOncePaid() {
+        String widget = "com.fs.starfarer.api.impl.campaign.missions.academy.GADerelictArtifact";
+        for (var interruption : Interruption.values()) try (var r = new Rig(4)) {
+            var task = r.begin(r.party.a, widget, false);
+            var receiver = r.game.get(r.party.b);
+            receiver.bonus = 300;
+            receiver.interruption = interruption;
+            task.complete = true;
+            r.game.get(r.party.a).credits = task.credits;
+            r.game.get(r.party.a).xp = task.xp;
+            r.tick();
+            r.tick();
+            assertEquals("PAYING", r.hostRow().getString("phase"), interruption.name());
+            assertFalse(r.hostRow().getJSONObject("acks").has(r.party.b.id()));
+            assertEquals(8000, r.game.get(r.party.c).credits);
+            assertEquals(1200, r.game.get(r.party.c).xp);
+            assertEquals(interruption == Interruption.BEFORE_CREDITS ? 0 : 8000, receiver.credits);
+            assertEquals(interruption.ordinal() >= Interruption.AFTER_XP.ordinal() ? 1500 : 0, receiver.xp);
+            var persisted = new LinkedHashMap<String,Map<String,String>>();
+            receiver.saved.forEach((table, entries) -> persisted.put(table, new LinkedHashMap<>(entries)));
+            receiver.saved = persisted;
+            receiver.interruption = null;
+            receiver.unavailable = false;
+            r.recreate(r.party.b);
+            for (int i = 0; i < 5; i++) r.tick();
+            assertEquals("PAID", r.hostRow().getString("phase"), interruption.name());
+            assertEquals(1, receiver.awards);
+            assertEquals(1, receiver.xpWrites);
+            assertEquals(8000, receiver.credits);
+            assertEquals(1500, receiver.xp);
+            assertEquals(0, receiver.bonus);
+            assertEquals(1, receiver.messages.size());
+        }
+    }
+
+    @Test void legacyReceiptWithoutEvidenceIsIsolatedFromOtherAwards() {
+        try (var r = new Rig(4)) {
+            var first = r.begin(r.party.a, SURVEY, true);
+            var receiver = r.game.get(r.party.b);
+            receiver.interruption = Interruption.AFTER_CREDITS;
+            r.finish(r.party.a, first);
+            var receipts = receiver.store(CoopSharedMissionRewards.RECEIPTS);
+            receipts.replaceAll((key, value) -> {
+                var receipt = new ObjectValue(value);
+                for (var name : List.of("componentJournal", "creditsBefore", "creditsAfter", "creditsPaid"))
+                    receipt.remove(name);
+                return receipt.toString();
+            });
+            receiver.interruption = null;
+            receiver.unavailable = false;
+            r.recreate(r.party.b);
+            r.tick();
+            var stuck = new ObjectValue(receipts.values().iterator().next());
+            assertEquals("REVIEW", stuck.getString("phase"));
+            assertTrue(receiver.messages.get(0).contains(stuck.getString("id")));
+            var second = r.begin(r.party.c, SURVEY, true);
+            r.finish(r.party.c, second);
+            assertEquals(16000, receiver.credits);
+            assertEquals(1200, receiver.xp);
+            assertEquals(2, receiver.awards);
+            assertEquals(1, receiver.xpWrites);
+        }
+    }
     @Test void unsupportedModsAndStoryMissionsDoNotInheritVanillaSharing(){assertNull(CoopMissionPolicy.forClass("other.mod.GADataFromRuins"));assertNull(CoopMissionPolicy.forClass("com.fs.starfarer.api.impl.campaign.missions.academy.GAAtTheGates"));}
     @Test void changedCompletionAndImpersonatedSenderAreRejected(){try(var r=new Rig(3)){
         var t=r.begin(r.party.a,SURVEY,true);r.finish(r.party.a,t);var old=r.hostRow();var fake=new ObjectValue(old.toString()).put("credits",9000).put("action","TASK_COMPLETE");

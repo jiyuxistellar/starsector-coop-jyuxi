@@ -15,13 +15,21 @@ public final class CoopDelegatedBattleCoordinator {
     private static final int MAX_WING_REPORT = CoopEncounterTargetHolds.MAX_SUPPORTING
             * (4 * CoopEncounterTargetHolds.MAX_FLEET_ID_LENGTH + 1);
 
+    /**
+     * Frozen roster for the delegated path. {@code players} contains guest seats only (including the
+     * guest who owns delegated battle authority); the room host is the campaign coordinator and is
+     * deliberately not in this roster while it remains on the campaign map. Thus three entries here
+     * still means a four-client room: host + three guests. When the host joins the battle, the normal
+     * host-authority {@link CoopBattleTransition} path is used instead.
+     */
     public record Binding(String battleId,String authority,Set<String> players,Map<String,String> leases,
                           String target,String enemy,String location,String permit){
         public Binding {
             players = Set.copyOf(players);
             leases = Map.copyOf(leases);
-            if (players.isEmpty() || players.size() > 3 || !players.contains(authority) || !leases.keySet().containsAll(players))
-                throw new IllegalArgumentException("delegated battle roster");
+            if (players.isEmpty() || players.size() > CoopNetStartupConfig.MAX_GUESTS_V1
+                    || !players.contains(authority) || !leases.keySet().equals(players))
+                throw new IllegalArgumentException("delegated battle guest roster");
             for (String player : players) {
                 if (player.isBlank() || leases.get(player).isBlank()) throw new IllegalArgumentException("delegated peer lease");
             }
@@ -34,7 +42,9 @@ public final class CoopDelegatedBattleCoordinator {
         }
 
         private static Binding read(String battle, CoopMessages.Payload payload, String messageName) {
-            var players = new LinkedHashSet<>(CoopCombatEngineReplica.unpack(required(payload, "players")));
+            var encodedPlayers = CoopCombatEngineReplica.unpack(required(payload, "players"));
+            var players = new LinkedHashSet<>(encodedPlayers);
+            if (players.size() != encodedPlayers.size()) throw new IllegalArgumentException(messageName + " duplicate guest");
             var rows = CoopCombatEngineReplica.unpack(required(payload, "leases"));
             if (rows.size() != players.size() * 2) throw new IllegalArgumentException(messageName + " lease count");
             var leases = new LinkedHashMap<String, String>();
@@ -78,17 +88,38 @@ public final class CoopDelegatedBattleCoordinator {
     }
     public interface Hooks {
         boolean busy();
+        default boolean conflictsWithHost(String target,Set<String> players) { return false; }
+        default String missionVersion(String kind,String target,String encounter,String battle,String actor,boolean arm) {
+            return "";
+        }
+        default boolean verifyPatrol(CoopBattleResult result,String target,String encounter,String receipt) {return false;}
+        default void finishPatrol(String encounter) {}
+        default boolean missionJournal() {return false;}
+        default boolean stationJournal() {return false;}
+        default CoopWorldEvidence.Observation pinned(String target,String encounter) {return null;}
+        default String worldVersion(String target,String encounter) { return ""; }
+        default Map<String,Runnable> witnessedEffects(CoopBattleResult result) { return Map.of(); }
+        default Map<String,Runnable> returnEffects(Binding b,boolean win) {
+            var actions=new LinkedHashMap<String,Runnable>();
+            actions.put("settlement",()->roundSettlementReady(b));
+            if (win) actions.put("bounty",()->roundNativeBountyWin(b));
+            return actions;
+        }
+        default boolean resumeOriginalPatrol(CoopBattleResult result,String target){return false;}
+        default boolean applyWitnessed(CoopBattleResult result) { return false; }
         String authorize(String target,String producer,Set<String> players,String battle);
         void solo(String target,String player,long request);
         default boolean requiresPatrolOrder(String target) { return false; }
-        default boolean requestedSoloPatrol(String target, long request) { return false; }
+        default boolean requestedSoloEncounter(String target, long request) { return false; }
         void activate(Binding binding);
         void control(CoopMessages.Message message);
         void settled(String permit);
+        default boolean permitMatches(Binding b,boolean ready){return false;}
         void fault(String reason);
         default void fault(String battle,String reason){fault(reason);}
         default void leasesChanged(Binding previous,Binding current,Set<String> available,Set<String> withdrawn){}
         default void notice(String reason){}
+        default void participation(String permit,String battle,Map<String,String> firstShips) {}
         default void committed(String permit,Set<String> players){}
         default void roundCommitted(Binding binding, String parent, Set<String> players) {}
         default void roundCommitted(Binding binding, String parent, Set<String> players, String wing) {
@@ -114,8 +145,11 @@ public final class CoopDelegatedBattleCoordinator {
         default void roundTargetDefeated(Binding binding) {}
         default void roundTargetCasualties(Binding binding, Set<String> members) {}
         default Set<String> commissionRoster(String player) { return Set.of(); }
+        default boolean killTermsReady(Binding binding) {return true;}
         default void roundTargetKills(Binding binding, Map<String, CoopBattleEntityId> evidence) {}
         default void roundSettlementReady(Binding binding) {}
+        default void roundMilestonesReady(Binding binding, boolean victory) {}
+        default void roundMilestoneLosses(String battle,String authority,String target,Set<String> members) {}
         default void roundNativeBountyWin(Binding binding) {}
         default coop.campaign.CoopStockDerelictWake.DelegatedReceipt nativeDerelictTerminal(
                 Binding binding, Set<String> casualties) { return null; }
@@ -126,6 +160,7 @@ public final class CoopDelegatedBattleCoordinator {
         default void cancelledPeer(String battle,String player){}
         default void returningWithdrawn(Set<String> players){}
         default boolean holdTarget(String encounter, String target){return true;}
+        default boolean validInitialTarget(String encounter,String target){return true;}
         /** Null keeps the target reserved while the native owner prepares the round. */
         default String preparePatrol(String encounter, String round, String authority, String target) { return ""; }
         default void releasePatrol(String round) {}
@@ -156,15 +191,32 @@ public final class CoopDelegatedBattleCoordinator {
         String id,authority,target,enemy,location,permit="",fault="",previous="",next="";
         String encounter="";
         boolean waitingForPatrol;
-        boolean authorityExpiredInCombat;
+        String missionKind="",missionVersion="";
+        boolean personalEncounter;
+        boolean authorityExpiredInCombat,streamWaiting;
+        // BATTLE_STATUS uses the local tactical id, not the authority's transition id.
+        final Map<String,String> replicaIds=new HashMap<>();
+        final Map<String,CoopMessages.Message> beforeReturn=new HashMap<>();
+        String beforeLease="";
+        CoopMessages.Message pendingCommit;
+        String pendingLease="";
         long patrolDeadline;
         long patrolPursuitUntil;
         boolean preparedPatrol;
         boolean patrolWithdrew;
         CoopEncounterTargetHolds.PursuitOption restored;
         CoopStationAuthorityState.Anchor stationBaseline;
-        long request,created,lastProgress,lastFrame,postBattleMissingUntil;
+        String stationVersion="";
+        long request,created,lastProgress,lastFrame;
         boolean campaignEnded,targetDefeatReceived,primaryTargetDestroyed;
+        // Only a completed return whose final world submission was interrupted.
+        // This is not a control lease or a reopening of the pursuit.
+        boolean closedReturnExpired;
+        CoopWorldEvidence.Observation closedTargetProof;
+        String committedProof="";
+        String preparedChild="";
+        boolean targetReserved;
+        String requestLease="";
         String pursuitTarget; // Only the confirmed target for this parent round.
         final Set<String> encounterTargets=new LinkedHashSet<>();
         final Set<String> nativeOpponents = new LinkedHashSet<>();
@@ -182,13 +234,14 @@ public final class CoopDelegatedBattleCoordinator {
         Map<String, CoopBattleEntityId> pendingKills = Map.of();
         final Set<String> invited=new LinkedHashSet<>();final Map<String,Boolean> decisions=new LinkedHashMap<>();
         final Map<String,String> cancelledLeases=new LinkedHashMap<>();String returnBegin="",returnCommit="";final Map<String,String> returnReady=new LinkedHashMap<>(),returnedLeases=new LinkedHashMap<>(),returnAckLeases=new LinkedHashMap<>();final Map<String,Long> nextReturnReplay=new LinkedHashMap<>();final Map<String,String> returnReplayLeases=new LinkedHashMap<>();final Map<String,Integer> returnReplayAttempts=new LinkedHashMap<>();
+        boolean pilotUnused;
         long leaseRevision;final Set<String> available=new LinkedHashSet<>(),withdrawn=new LinkedHashSet<>();final Map<String,Long> missingUntil=new LinkedHashMap<>();final Map<String,Set<String>> retiredLeases=new LinkedHashMap<>();Binding binding;CoopBattleTransition model;final Map<String,String> losses=new HashMap<>();
     }
     private final Map<String,Room> rooms=new LinkedHashMap<>();
     private Binding local;private boolean localFault, localClosed;
     private CoopStationAuthorityState.State localStationBaseline;
     private long localLeaseRevision;private Set<String> localAvailable=Set.of(),localWithdrawn=Set.of();
-    boolean localReady(){return active()&&localAvailable.contains(local.authority())&&localAvailable.contains(session.localPlayerId())&&!localWithdrawn.contains(session.localPlayerId())&&Objects.equals(local.leases().get(session.localPlayerId()),session.peerSessionId());}
+    boolean localReady(){return active()&&session.localPlayerId()!=null&&session.peerSessionId()!=null&&localAvailable.contains(local.authority())&&localAvailable.contains(session.localPlayerId())&&!localWithdrawn.contains(session.localPlayerId())&&Objects.equals(local.leases().get(session.localPlayerId()),session.peerSessionId());}
     private Map<String,String> invitation;private String waiting="";
     private long nextHealth;
     private long hostFrameWatchResumedAt;
@@ -202,6 +255,22 @@ public final class CoopDelegatedBattleCoordinator {
             if (!room.binding.players().contains(player) || room.withdrawn.contains(player)) return room.authority;
         }
         return "";
+    }
+
+    boolean holdsAuthorityEnd(String id,String owner,long now){
+        Room r=rooms.get(id);
+        if(r==null && roomHost() && id!=null && !id.isBlank()){
+            for(var replica:rooms.values())if(id.equals(replica.replicaIds.get(owner))
+                    && replica.binding!=null && replica.binding.replicas().contains(owner)
+                    && !replica.withdrawn.contains(owner) && replica.fault.isEmpty()
+                    && !replica.campaignEnded && replica.next.isEmpty() && !replica.authorityExpiredInCombat
+                    && (replica.model.phase().committedOpen()
+                    || replica.model.phase()==CoopBattleTransition.Phase.CLOSED && now-replica.lastProgress<PREPARE_MILLIS))return true;
+        }
+        if(r==null || !roomHost() || r.binding==null || !r.authority.equals(owner)
+                || !r.fault.isEmpty() || r.campaignEnded || !r.next.isEmpty() || r.authorityExpiredInCombat)return false;
+        return r.model.phase().committedOpen()
+                || r.model.phase()==CoopBattleTransition.Phase.CLOSED && now-r.lastProgress<PREPARE_MILLIS;
     }
 
     private boolean authorityFramesOverdue(Room room, long now) {
@@ -219,11 +288,15 @@ public final class CoopDelegatedBattleCoordinator {
     private final Map<String,String> pendingPatrolMenus = new LinkedHashMap<>();
     private final Map<String,String> pendingPatrolDamage = new LinkedHashMap<>();
     private final Map<String,Set<String>> pendingSurvivors=new LinkedHashMap<>();
-    private record WingLoss(String battle, String target) {}
-    private final Map<WingLoss, Set<String>> pendingWingLosses = new LinkedHashMap<>();
-    private final Map<WingLoss, String> pendingNativeAllyOutcomes = new LinkedHashMap<>();
+    private record RoundTarget(String battle, String target) {}
+    private final Map<RoundTarget, Set<String>> pendingWingLosses = new LinkedHashMap<>();
+    private final Map<RoundTarget, String> pendingNativeAllyOutcomes = new LinkedHashMap<>();
+    private final Map<RoundTarget, String> pendingMilestoneLosses = new LinkedHashMap<>();
     private final Map<String,String> pendingPursuitPairs = new LinkedHashMap<>();
     private final Map<String,String> pendingPartialSurvivors=new LinkedHashMap<>();
+    // Leave room for the command envelope within the reliable transport's 1 MiB frame.
+    static final int ROUND_CASUALTY_CHARS = 384 * 1024;
+    private static final int ROUND_KILL_CLAIM_CHARS=256*1024;
     private record TargetCasualties(String target, boolean fleetLost, Set<String> memberIds, String killClaims) {}
     private final Map<String,TargetCasualties> pendingDefeats=new LinkedHashMap<>();
     void reportTargetDefeat(String battle,String target){
@@ -235,9 +308,9 @@ public final class CoopDelegatedBattleCoordinator {
     void reportTargetDefeat(String battle,String target,boolean fleetLost,Set<String> memberIds,
                             Map<String, CoopBattleEntityId> evidence){
         if(!authority()||!local.battleId().equals(battle)||!local.target().equals(target))return;
-        if(!fleetLost&&(memberIds.isEmpty()||memberIds.size()>512))return;
+        if (!fleetLost && memberIds.isEmpty()) return;
         if(!pendingDefeats.containsKey(battle)&&pendingDefeats.size()>=64)return;
-        Set<String> members = memberIds.size()>512 ? Set.of() : Set.copyOf(memberIds);
+        Set<String> members = Set.copyOf(memberIds);
         var report=new TargetCasualties(target, fleetLost, members, packKillClaims(members, evidence));
         if(pendingDefeats.putIfAbsent(battle,report)==null)sendDefeat(battle,report);
     }
@@ -247,9 +320,9 @@ public final class CoopDelegatedBattleCoordinator {
         message.put("lease",session.peerSessionId());
         if(!report.memberIds().isEmpty()){
             String encoded=CoopCombatEngineReplica.pack(report.memberIds());
-            if(encoded.length()<=64_000) {
+            if(encoded.length()<=ROUND_CASUALTY_CHARS) {
                 message.put("casualties",encoded);
-                if (!report.killClaims().isEmpty() && encoded.length() + report.killClaims().length() <= 64_000)
+                if (!report.killClaims().isEmpty() && report.killClaims().length() <= ROUND_KILL_CLAIM_CHARS)
                     message.put("killClaims", report.killClaims());
             }
             else if(!report.fleetLost())return;
@@ -257,7 +330,7 @@ public final class CoopDelegatedBattleCoordinator {
         send("",message);
     }
     private void replayDefeats(long now){
-        if(now<nextDefeatRetry||session.peerSessionId()==null||pendingDefeats.isEmpty()&&pendingSurvivors.isEmpty()&&pendingPartialSurvivors.isEmpty()&&pendingPursuitPairs.isEmpty()&&pendingWingLosses.isEmpty()&&pendingNativeAllyOutcomes.isEmpty()&&pendingPatrolDamage.isEmpty()&&pendingPatrolMenus.isEmpty())return;
+        if(now<nextDefeatRetry||session.peerSessionId()==null||pendingDefeats.isEmpty()&&pendingSurvivors.isEmpty()&&pendingPartialSurvivors.isEmpty()&&pendingPursuitPairs.isEmpty()&&pendingWingLosses.isEmpty()&&pendingNativeAllyOutcomes.isEmpty()&&pendingMilestoneLosses.isEmpty()&&pendingPatrolDamage.isEmpty()&&pendingPatrolMenus.isEmpty())return;
         nextDefeatRetry=now+1000;
         pendingPatrolDamage.forEach(this::sendPatrolDamage);
         pendingPatrolMenus.forEach(this::sendPatrolMenu);
@@ -267,6 +340,26 @@ public final class CoopDelegatedBattleCoordinator {
         pendingPursuitPairs.forEach(this::sendPursuitPair);
         pendingWingLosses.forEach(this::sendWingLoss);
         pendingNativeAllyOutcomes.forEach(this::sendNativeAllyOutcome);
+        pendingMilestoneLosses.forEach(this::sendMilestoneLosses);
+    }
+
+    void reportMilestoneLosses(String battle,String target,Set<String> members) {
+        if (!authority() || !local.battleId().equals(battle) || !localEncounterTargets.contains(target)
+                || pendingMilestoneLosses.size()>CoopEncounterTargetHolds.MAX_SUPPORTING || members.isEmpty()
+                || members.stream().anyMatch(id->id.isBlank() || id.length()>256)) return;
+        String roster=CoopCombatStringListCodec.pack(new TreeSet<>(members));
+        if (roster.length()>ROUND_CASUALTY_CHARS) return;
+        var key=new RoundTarget(battle,target);
+        if (pendingMilestoneLosses.putIfAbsent(key,roster)==null) sendMilestoneLosses(key,roster);
+    }
+
+    private void sendMilestoneLosses(RoundTarget key,String roster) {
+        if (!service.isConnected() || session.peerSessionId()==null) return;
+        var message=fields("NEX_MILESTONE_LOSSES",key.battle());
+        message.put("lease",session.peerSessionId());
+        message.put("target",key.target());
+        message.put("losses",roster);
+        send("",message);
     }
 
     void reportPatrolMenu(String round, String menu) {
@@ -339,14 +432,14 @@ public final class CoopDelegatedBattleCoordinator {
     boolean reportNativeAllyOutcome(String battle, String ally, CoopNativeAllyLoss.Outcome outcome) {
         if (!authority() || !local.battleId().equals(battle)
                 || pendingNativeAllyOutcomes.size() >= CoopEncounterTargetHolds.MAX_SUPPORTING) return false;
-        var key = new WingLoss(battle, ally);
+        var key = new RoundTarget(battle, ally);
         String encoded = outcome.wire();
         String prior = pendingNativeAllyOutcomes.putIfAbsent(key, encoded);
         if (prior == null) sendNativeAllyOutcome(key, encoded);
         return prior == null || prior.equals(encoded);
     }
 
-    private void sendNativeAllyOutcome(WingLoss key, String encoded) {
+    private void sendNativeAllyOutcome(RoundTarget key, String encoded) {
         if (!service.isConnected() || session.peerSessionId() == null) return;
         var report = fields("NATIVE_ALLY_OUTCOME", key.battle());
         report.put("lease", session.peerSessionId());
@@ -359,29 +452,49 @@ public final class CoopDelegatedBattleCoordinator {
         reportNativeWings(battle, Set.of(wing));
     }
 
+    // The original roster is sampled before the first combat frame. A host may
+    // still be moving from scene readiness or may lose the first message.
+    // Retry that exact set, never infer supporting fleets from a result.
+    private String wingRound="", wingRoster="";
+    private long nextWingReport;
+    private boolean wingConfirmed;
+    private void repeatWings(long now) {
+        if (wingRound.isEmpty() || wingConfirmed || now<nextWingReport || localClosed
+                || !authority() || !local.battleId().equals(wingRound)
+                || !session.handshakeValidated() || session.peerSessionId()==null
+                || !local.usesLease(session.localPlayerId(),session.peerSessionId())) return;
+        var report=fields("NATIVE_PURSUIT_WING",wingRound);
+        report.put("lease",session.peerSessionId());
+        report.put("wings",wingRoster);
+        nextWingReport=deadline(now,2000);
+        send("",report);
+    }
     void reportNativeWings(String battle, Set<String> wings) {
         if (!authority() || !local.battleId().equals(battle) || wings.isEmpty()
                 || wings.size() > CoopEncounterTargetHolds.MAX_SUPPORTING || wings.contains(local.target())
                 || wings.stream().anyMatch(id -> !CoopEncounterTargetHolds.validId(id))) return;
-        var report = fields("NATIVE_PURSUIT_WING", battle);
-        report.put("lease", session.peerSessionId());
-        report.put("wings", CoopCombatStringListCodec.pack(new TreeSet<>(wings)));
-        send("", report);
+        String roster=CoopCombatStringListCodec.pack(new TreeSet<>(wings));
+        if (battle.equals(wingRound) && (!wingRoster.equals(roster) || wingConfirmed)) return;
+        wingRound=battle;
+        wingRoster=roster;
+        wingConfirmed=false;
+        nextWingReport=0;
+        repeatWings(clock.getAsLong());
     }
 
     void reportWingCasualties(String battle, String target, Set<String> members) {
         if (!authority() || !local.battleId().equals(battle) || target.equals(local.target())
-                || members.isEmpty() || members.size() > 256
+                || members.isEmpty() || members.stream().anyMatch(id -> !CoopPursuitDamage.validId(id))
                 || pendingWingLosses.size() >= CoopEncounterTargetHolds.MAX_SUPPORTING) return;
-        var loss = new WingLoss(battle, target);
+        var loss = new RoundTarget(battle, target);
         var proof = Set.copyOf(members);
         if (pendingWingLosses.putIfAbsent(loss, proof) == null) sendWingLoss(loss, proof);
     }
 
-    private void sendWingLoss(WingLoss loss, Set<String> members) {
+    private void sendWingLoss(RoundTarget loss, Set<String> members) {
         if (!service.isConnected() || session.peerSessionId() == null) return;
         String roster = CoopCombatStringListCodec.pack(new TreeSet<>(members));
-        if (roster.length() > 60_000) return;
+        if (roster.length() > ROUND_CASUALTY_CHARS) return;
         var fields = fields("PURSUIT_WING_CASUALTIES", loss.battle());
         fields.put("lease", session.peerSessionId());
         fields.put("wing", loss.target());
@@ -418,7 +531,7 @@ public final class CoopDelegatedBattleCoordinator {
     }
 
     void reportUnchangedSurvivor(String battle, Set<String> roster) {
-        if(!authority()||!local.battleId().equals(battle)||roster.isEmpty()||roster.size()>256
+        if(!authority()||!local.battleId().equals(battle)||roster.isEmpty()||roster.size()>CoopPursuitDamage.MAX_SHIPS
                 ||pendingSurvivors.size()>=64)return;
         if(pendingSurvivors.putIfAbsent(battle,Set.copyOf(roster))==null)sendSurvivor(battle,roster);
     }
@@ -427,17 +540,19 @@ public final class CoopDelegatedBattleCoordinator {
         if(!service.isConnected()||session.peerSessionId()==null)return;
         var report=fields("UNCHANGED_SURVIVOR",battle);
         report.put("lease",session.peerSessionId());
-        report.put("roster",CoopCombatEngineReplica.pack(new TreeSet<>(roster)));
+        String encoded=CoopCombatEngineReplica.pack(new TreeSet<>(roster));
+        if (encoded.length()>ROUND_CASUALTY_CHARS) return;
+        report.put("roster",encoded);
         send("",report);
     }
     private record PursuitRequest(String parent, String target, long expiresAt, long retryAt,
-                                  boolean awaitingConfiguration) {
+                                  boolean awaitingConfiguration,String charge) {
         PursuitRequest afterSend(long now) {
-            return new PursuitRequest(parent, target, expiresAt, now + 1000L, false);
+            return new PursuitRequest(parent, target, expiresAt, now + 1000L, false,charge);
         }
 
         PursuitRequest awaitingConfigurationUntil(long deadline) {
-            return new PursuitRequest(parent, target, deadline, retryAt, true);
+            return new PursuitRequest(parent, target, deadline, retryAt, true,charge);
         }
     }
 
@@ -453,17 +568,121 @@ public final class CoopDelegatedBattleCoordinator {
     boolean inheritedScene(){return inheritedScene;}
     String parentBattle(){return active()?localParent:"";}
     String restoredParent(){return active()?restoredParent:"";}
+    // RETURN_COMMIT retains the binding for receipts and possible pursuit. It cannot by itself
+    // authorize a cut. A probe can attest exactly one player's most recent applied round.
+    private static String returnProof(String binding,Binding b,String digest) {
+        return digest+coop.handshake.CoopChecksum.sha256Text(coop.compat.CoopNexCommandLedger.json(
+                List.of(binding,b.battleId(),b.authority(),digest)));
+    }
+
+    private String cancelledReturn="";
+    private static String cancellationDigest(Binding round,String owner,String lease) {
+        return coop.handshake.CoopChecksum.sha256Text(coop.compat.CoopNexCommandLedger.json(
+                List.of("NATIVE_CANCELLED",round.battleId(),round.authority(),round.permit(),round.target(),owner,lease)));
+    }
+
+    // The host may end a prepared encounter without ever committing combat.
+    // FAULT alone proves neither that a replica left the engine nor that it
+    // has returned on its current connection. Ask for its native exit receipt.
+    private static boolean terminatedEntry(Room room) {
+        if (!room.campaignEnded || room.binding == null || room.model == null
+                || !room.next.isEmpty() || !room.returnBegin.isEmpty() || !room.returnCommit.isEmpty()
+                || !room.losses.isEmpty() || room.model.acceptedActions().containsKey(CoopBattleTransition.Action.COMMIT)
+                || !room.model.committedParticipantPlayerIds().isEmpty()) return false;
+        var phase = room.model.phase();
+        return phase == CoopBattleTransition.Phase.ABORTED || (phase.entryPending() && !room.fault.isEmpty());
+    }
+
+    String saveProof(String player,String binding) {
+        if(!roomHost() || binding.isEmpty())return "";
+        Room last=null;
+        for(var r:rooms.values()) if(r.binding!=null && r.binding.players().contains(player))last=r;
+        // This is evidence of leaving a cancelled replica only. No authority,
+        // settlement, damage or rewards are inferred from a withdrawal receipt.
+        if (last!=null && last.binding.replicas().contains(player) && !last.cancelledLeases.isEmpty()
+                && (terminatedEntry(last)
+                    || last.authorityExpiredInCombat && last.campaignEnded && last.returnBegin.isEmpty()
+                    || last.withdrawn.contains(player) && !last.model.committedParticipantPlayerIds().contains(player))) {
+            var peer=ready(player);
+            if (peer!=null && peer.peerSessionId().equals(last.cancelledLeases.get(player)))
+                return returnProof(binding,last.binding,cancellationDigest(last.binding,player,peer.peerSessionId()));
+        }
+        if(last==null || !last.campaignEnded || last.model==null || !last.fault.isEmpty()
+                || last.pursuitTarget!=null && last.next.isEmpty() || !sealedReturn(last)
+                || (!last.authority.equals(player) && !last.model.committedParticipantPlayerIds().contains(player)))return "";
+        var data=CoopPursuitOrders.data();
+        if(data==null || !(data.get(JOURNAL) instanceof Map<?,?> j)
+                || !"READY".equals(j.get(last.id+":settlement")) || j.containsKey(last.id+":fault")
+                || !CoopWorldEvidence.known(data,last.id))return "";
+        var seat=last;
+        var chain=new LinkedHashSet<String>();
+        while (!last.next.isEmpty()) {
+            if (!chain.add(last.id) || seat.authority.equals(player)) return "";
+            var child=rooms.get(last.next);
+            if (child==null || !last.id.equals(child.previous) || !child.encounter.equals(seat.encounter)
+                    || !child.authority.equals(seat.authority) || !child.campaignEnded || !child.fault.isEmpty()
+                    || child.binding==null || child.model==null || !sealedReturn(child)
+                    || !CoopWorldEvidence.known(data,child.id) || !"READY".equals(j.get(child.id+":settlement"))
+                    || j.containsKey(child.id+":fault") || !last.id.equals(j.get(child.id+":committedParent"))) return "";
+            last=child;
+        }
+        if (last.pursuitTarget!=null) return "";
+        for(String parent:chain) {
+            var step=CoopWorldEvidence.read(data,parent);
+            if (!last.id.equals(step.get("confirmedBy")) || !"RELEASED".equals(step.get("awards"))
+                    || !rooms.get(parent).next.equals(step.get("child")) || !CoopWorldEvidence.sameRound(data,step)
+                    || !CoopWorldEvidence.DONE.equals(step.get("state"))) return "";
+        }
+        var row=CoopWorldEvidence.read(data,last.id);
+        if(!session.sessionId().equals(row.get("session")) || !"RELEASED".equals(row.get("awards"))
+                || !last.authority.equals(row.get("actor")) || CoopWorldEvidence.sealedResult(data,last.id,row)==null)
+            return "";
+        return returnProof(binding,seat.binding,(String)row.get("digest"));
+    }
+
+    private boolean returnedForSave(String binding,String proof) {
+        // A sealed return has no live tactical lease to renew. The save probe is bound
+        // to the current connection and cut. Never revive the old controls on this path.
+        if(!localClosed || local==null || session.peerSessionId()==null
+                || !local.players().contains(session.localPlayerId()) || binding.isEmpty() || proof.length()!=128
+                || invitation!=null || !waiting.isEmpty() || !pendingPatrolMenus.isEmpty()
+                || !pendingPatrolDamage.isEmpty() || !pendingDefeats.isEmpty() || !pendingSurvivors.isEmpty()
+                || !pendingPartialSurvivors.isEmpty() || !pendingPursuitPairs.isEmpty()
+                || !pendingWingLosses.isEmpty() || !pendingNativeAllyOutcomes.isEmpty()
+                || !pendingMilestoneLosses.isEmpty())return false;
+        var digest=proof.substring(0,64);
+        if(!returnProof(binding,local,digest).equals(proof))return false;
+        if (cancelledReturn.equals(local.battleId()) && local.replicas().contains(session.localPlayerId())
+                && (localFault || localWithdrawn.contains(session.localPlayerId()))
+                && digest.equals(cancellationDigest(local,session.localPlayerId(),session.peerSessionId()))) return true;
+        if (localFault) return false;
+        if(replica())return true; // The tactical author alone files a world result.
+        var data=CoopPursuitOrders.data();
+        return authority() && data!=null && data.get(CoopDelegatedReceipt.GOT) instanceof Map<?,?> done
+                && CoopDelegatedReceipt.fact(local.authority(),local.battleId(),digest).equals(done.get(local.battleId()))
+                && !(data.get(CoopDelegatedReceipt.WAIT) instanceof Map<?,?> q && q.containsKey(local.battleId()));
+    }
+    boolean needsOriginalScene() {return needsOriginalScene("","");}
+    boolean needsOriginalScene(String binding,String proof) {
+        if (pursuit!=null || (local!=null && !returnedForSave(binding,proof))) return true;
+        for (var room:rooms.values()) if (!room.campaignEnded && room.fault.isEmpty()
+                && (room.model==null || room.model.phase()!=CoopBattleTransition.Phase.ABORTED
+                    && room.model.phase()!=CoopBattleTransition.Phase.CLOSED || room.pursuitTarget!=null))
+            return true;
+        return false;
+    }
     boolean pursuitPending(){return pursuit!=null;}
     boolean requestPursuit(){return authority()&&requestPursuit(local.target());}
     boolean requestPursuit(String target){return requestPursuit(target,()->{});}
-    boolean requestPursuit(String target,Runnable beforeSend){
+    boolean requestPursuit(String target,Runnable beforeSend){return requestPursuit(target,beforeSend,"");}
+    boolean requestPursuit(String target,Runnable beforeSend,String charge){
         if(!authority() || !knownEncounterTarget(target,local.target(),localEncounterTargets))return false;
         if(pursuit==null){
             String parent=local.battleId();
             beforeSend.run();
             if(!authority()||!parent.equals(local.battleId()))return false;
             long now=clock.getAsLong();
-            pursuit=new PursuitRequest(parent,target,now+PREPARE_MILLIS,now,false);
+            pursuit=new PursuitRequest(parent,target,now+PREPARE_MILLIS,now,false,charge);
             retryPursuit(now);
         }
         return true;
@@ -476,7 +695,10 @@ public final class CoopDelegatedBattleCoordinator {
         if(pending==null||pending.awaitingConfiguration()||now<pending.retryAt()
                 ||!authority()||!pending.parent().equals(local.battleId())||!service.isConnected())return;
         var request=fields("PURSUIT",pending.parent());
-        request.put("target",pending.target());send("",request);
+        if (!pending.charge().isEmpty()) request.put("forceId",pending.charge());
+        request.put("target",pending.target());
+        request.put("lease",session.peerSessionId());
+        send("",request);
         if(pursuit==pending)pursuit=pending.afterSend(now);
     }
     CoopDelegatedBattleCoordinator(CoopMessageTransport service,CoopSessionState session,LongSupplier clock,Hooks hooks){this.service=service;this.session=session;this.clock=clock;this.hooks=hooks;}
@@ -560,7 +782,17 @@ public final class CoopDelegatedBattleCoordinator {
         if(!roomHost()||ready(initiator)==null)return false;
         Set<String> others=new LinkedHashSet<>();for(var p:session.peerRegistry().snapshot())if(!p.playerId().equals(initiator)&&ready(p.playerId())!=null&&!engaged(p.playerId()))others.add(p.playerId());
         if(others.isEmpty() && !hooks.requiresPatrolOrder(target))return false;
-        return beginOffer(target,initiator,request,enemy,location,others,null);
+        return beginOffer(target,initiator,request,enemy,location,others,null,false);
+    }
+
+    boolean offerPersonalEncounter(String target, String initiator, long request, String enemy, String location) {
+        if (!roomHost() || ready(initiator) == null || engaged(initiator) || rooms.size() >= 64) return false;
+        return beginOffer(target, initiator, request, enemy, location, Set.of(), null, true);
+    }
+
+    boolean hasPersonalOffer(String target, String initiator, long request) {
+        return rooms.values().stream().anyMatch(room -> room.personalEncounter && !room.campaignEnded && room.fault.isEmpty()
+                && room.target.equals(target) && room.authority.equals(initiator) && room.request == request);
     }
     boolean offerRestored(CoopEncounterTargetHolds.PursuitOption option,String initiator,long request,String location){
         if(!roomHost()||!option.owner().equals(initiator)||!option.players().contains(initiator)||option.players().contains(session.localPlayerId())
@@ -571,18 +803,79 @@ public final class CoopDelegatedBattleCoordinator {
         }
         if(option.players().stream().anyMatch(id->ready(id)==null||engaged(id)))return false;
         var others=new LinkedHashSet<>(option.players());others.remove(initiator);
-        return beginOffer(option.target(),initiator,request,Objects.toString(option.label(),"原目标舰队"),location,others,option);
+        return beginOffer(option.target(),initiator,request,Objects.toString(option.label(),"原目标舰队"),location,others,option,false);
     }
     private boolean beginOffer(String target,String initiator,long request,String enemy,String location,Set<String> others,
-                               CoopEncounterTargetHolds.PursuitOption restored){
-        if(engaged(initiator)||rooms.size()>=64)throw new IllegalStateException("delegated battle coordinator busy/full");
-        Room r=new Room();r.id=CoopBattleIdentity.createId(session.sessionId(),initiator,service.nextSeq());r.encounter=restored==null?r.id:restored.encounter();r.authority=initiator;r.target=target;r.encounterTargets.add(target);r.request=request;r.enemy=enemy;r.location=location;r.created=r.lastProgress=clock.getAsLong();r.invited.addAll(others);r.restored=restored;rooms.put(r.id,r);record(r,"phase","INVITING");
+                               CoopEncounterTargetHolds.PursuitOption restored, boolean personal){
+        if(engaged(initiator)||rooms.size()>=64||hooks.conflictsWithHost(target,Set.of(initiator)))return false;
+        if (!others.isEmpty()) {
+            others=new LinkedHashSet<>(others);
+            others.removeIf(id->hooks.conflictsWithHost(target,Set.of(id)));
+            if (others.isEmpty() && !personal && !hooks.requiresPatrolOrder(target)) return false;
+        }
+        if (CoopWorldEvidence.blocked(CoopPursuitOrders.data(),target)
+                || CoopPursuitOrders.blocked(CoopPursuitOrders.data(),target)
+                || elsewhere(null,target)) return false;
+        Room r=new Room();r.id=CoopBattleIdentity.createId(session.sessionId(),initiator,service.nextSeq());r.encounter=restored==null?r.id:restored.encounter();r.authority=initiator;r.target=target;r.encounterTargets.add(target);r.request=request;r.enemy=enemy;r.location=location;r.created=r.lastProgress=clock.getAsLong();r.invited.addAll(others);r.restored=restored;
+        var requestingPeer=ready(initiator);
+        if (requestingPeer==null) return false;
+        r.requestLease=requestingPeer.peerSessionId();
+        if (restored==null) {
+            if (!hooks.holdTarget(r.encounter,r.target)) return false;
+            r.targetReserved=true;
+        }
+        rooms.put(r.id,r);record(r,"phase","INVITING");
+        r.personalEncounter = personal;
         var pending=fields("PENDING",r.id);pending.put("target",target);send(initiator,pending);
         for(String id:others){var invite=fields("INVITE",r.id);invite.put("authority",initiator);invite.put("name",session.peerRegistry().find(initiator).orElseThrow().name());invite.put("target",target);invite.put("enemy",enemy);invite.put("location",location);send(id,invite);}
         if(others.isEmpty())finishInvites(r,null);
         return true;
     }
-    boolean engaged(String id){return rooms.values().stream().anyMatch(r->r.fault.isEmpty()&&(r.model==null||r.model.phase()!=CoopBattleTransition.Phase.CLOSED&&r.model.phase()!=CoopBattleTransition.Phase.ABORTED)&&(r.authority.equals(id)||r.binding!=null&&r.binding.players().contains(id)||r.invited.contains(id)&&!Boolean.FALSE.equals(r.decisions.get(id))));}
+    boolean engaged(String id){return roomHost() && Global.getSector()!=null && CoopPursuitOrders.preparing(CoopPursuitOrders.data(),id)
+            || rooms.values().stream().anyMatch(r->r.fault.isEmpty()&&(r.model==null||r.model.phase()!=CoopBattleTransition.Phase.CLOSED&&r.model.phase()!=CoopBattleTransition.Phase.ABORTED)&&(r.authority.equals(id)||r.binding!=null&&r.binding.players().contains(id)||r.invited.contains(id)&&!Boolean.FALSE.equals(r.decisions.get(id))));}
+    private static boolean ownsFleet(Room room,String id) {
+        return room.encounterTargets.contains(id) || room.nativeAllyBaselines.containsKey(id)
+                || !room.preparedNativeAllies.getOrDefault(id,"").isEmpty();
+    }
+    /** Releasing the native holds ends simulation, not the ownership dispute.
+     * Keep the exact admitted targets/wings fenced on H's direct invitation
+     * path too. Never infer a new result from an authority that has timed out. */
+    private static boolean unresolvedFleet(Room room,String id) {
+        return !room.fault.isEmpty() && room.model!=null
+                && room.model.phase()!=CoopBattleTransition.Phase.CLOSED
+                && room.model.acceptedActions().containsKey(CoopBattleTransition.Action.COMMIT)
+                && ownsFleet(room,id);
+    }
+    private boolean elsewhere(Room current,String id) {
+        if (hooks.conflictsWithHost(id,Set.of())) return true;
+        for (var r:rooms.values()) {
+            if (unresolvedFleet(r,id)) return true;
+            if (current!=null && current.encounter.equals(r.encounter)) continue;
+            if (!r.fault.isEmpty() || r.campaignEnded || r.model!=null && r.model.phase()==CoopBattleTransition.Phase.ABORTED) continue;
+            if (ownsFleet(r,id)) return true;
+        }
+        return false;
+    }
+    private boolean contested(Room room,String id) {
+        return elsewhere(room,id) || CoopWorldEvidence.blocked(CoopPursuitOrders.data(),id)
+                || CoopPursuitOrders.blocked(CoopPursuitOrders.data(),id);
+    }
+
+    boolean conflictsWithDelegation(String target,Set<String> entrants) {
+        for (var room:rooms.values()) {
+            if (unresolvedFleet(room,target)) return true;
+            if (!room.fault.isEmpty() || room.campaignEnded || room.model!=null
+                    && room.model.phase()==CoopBattleTransition.Phase.ABORTED) continue;
+            if (ownsFleet(room,target)) return true;
+            if (room.model!=null && room.model.phase().terminal()) continue;
+            if (entrants.contains(room.authority)) return true;
+            for (var id:entrants) {
+                if (room.binding!=null && room.binding.players().contains(id)
+                        || room.invited.contains(id) && !Boolean.FALSE.equals(room.decisions.get(id))) return true;
+            }
+        }
+        return false;
+    }
     private static String required(CoopMessages.Payload p,String name){return p.requiredString(name);}
     void handle(CoopMessages.Message message) {
         if (!service.isConnected() || !Objects.equals(session.sessionId(), message.sessionId())) return;
@@ -596,10 +889,76 @@ public final class CoopDelegatedBattleCoordinator {
         }
     }
 
+    private final Map<String,String> shownCasualties=new LinkedHashMap<>();
+    void reportCasualty(CoopCasualtyNotices.Status row){
+        if(!authority() || localClosed || !service.isConnected())return;
+        var data=fields("HULL_NOTICE",local.battleId());
+        data.put("member",row.id());data.put("side",Integer.toString(row.side()));
+        data.put("name",row.name());data.put("state",row.state().name());
+        data.put("lease",session.peerSessionId());
+        send("",data);
+    }
+    private void hullNotice(String battle,CoopMessages.Payload payload,String actor,String lease){
+        if(!Objects.equals(lease,required(payload,"lease")))return;
+        String member=required(payload,"member"),name=required(payload,"name"),state=required(payload,"state");
+        String side=required(payload,"side");
+        if(!Set.of("0","1").contains(side)||!Set.of("DISABLED","DESTROYED").contains(state)
+                ||member.length()>128||name.length()>128||member.isBlank()||name.isBlank()
+                ||member.chars().anyMatch(Character::isISOControl)||name.chars().anyMatch(Character::isISOControl))return;
+        var row=new CoopCasualtyNotices.Status(Integer.parseInt(side),member,name,CoopBattleStatus.ShipState.valueOf(state));
+        Room r=rooms.get(battle);
+        if(roomHost()){
+            if(r==null||r.binding==null||!r.authority.equals(actor)||!r.fault.isEmpty()||!r.model.phase().committedOpen()
+                    ||!r.binding.usesLease(actor,lease)||!r.available.contains(actor)||r.missingUntil.containsKey(actor))return;
+        }else if(!replica() || localClosed || !local.battleId().equals(battle) || !local.usesLease(session.localPlayerId(),lease))return;
+        if(shownCasualties.putIfAbsent(battle+"/"+row.key(),state)!=null)return;
+        if(shownCasualties.size()>1024)shownCasualties.remove(shownCasualties.keySet().iterator().next());
+        CoopLog.info(getClass(),"Coop authority casualty battle="+battle+" member="+row.key()+" state="+state);
+        if(roomHost()){
+            for(String id:r.binding.replicas())if(r.available.contains(id)&&!r.withdrawn.contains(id)){
+                var data=fields("HULL_NOTICE",battle);
+                data.put("member",member);data.put("name",name);data.put("side",side);data.put("state",state);
+                data.put("lease",r.binding.leases().get(id));send(id,data);
+            }
+        }else hooks.notice("权威战损 "+CoopCasualtyNotices.forHud(row.display()));
+    }
+
     private void receiveGuestCommand(String sender, String action, String battle, CoopMessages.Payload payload) {
         var peer = ready(sender);
         if (peer == null) return;
         switch (action) {
+            case "HULL_NOTICE" -> hullNotice(battle,payload,sender,peer.peerSessionId());
+            case "WORLD_PREPARE" -> {
+                if (!peer.peerSessionId().equals(required(payload,"lease"))) return;
+                var raw=required(payload,"report");
+                if (raw.length()>120000) return;
+                var report=new CoopMessages.Message(CoopMessages.Type.BATTLE_RESULT,session.sessionId(),
+                        Long.parseLong(required(payload,"sequence")),0,raw,sender);
+                if (battle.equals(CoopDelegatedReceipt.id(report))) admitWorldEvidence(report,false);
+            }
+            case "WORLD_REVIEW" -> {
+                if (!peer.peerSessionId().equals(required(payload,"lease"))) return;
+                var digest=required(payload,"digest");
+                var raw=payload.optionalString("report","");
+                var data=CoopPursuitOrders.data();
+                if (!raw.isEmpty() && raw.length()<=120000 && CoopWorldEvidence.known(data,battle)
+                        && !CoopWorldEvidence.read(data,battle).containsKey("digest")) {
+                    var report=new CoopMessages.Message(CoopMessages.Type.BATTLE_RESULT,session.sessionId(),
+                            Long.parseLong(required(payload,"sequence")),0,raw,sender);
+                    if (battle.equals(CoopDelegatedReceipt.id(report)) && digest.equals(CoopDelegatedReceipt.signature(report))) {
+                        var prior=rooms.get(battle);
+                        if (prior!=null && prior.closedReturnExpired) reviewExpiredSubmission(prior,report,peer.peerSessionId(),digest);
+                        else admitWorldEvidence(report,true);
+                    }
+                    return;
+                }
+                reviewOriginal(sender,battle,digest);
+            }
+            case "WORLD_QUERY" -> {
+                if (peer.peerSessionId().equals(required(payload,"lease")))
+                    sendWorldReceipt(sender,battle,required(payload,"digest"));
+            }
+            case "NEX_MILESTONE_LOSSES" -> acceptMilestoneLosses(sender,peer.peerSessionId(),battle,payload);
             case "NATIVE_DERELICT_TERMINAL_QUERY" -> {
                 if (!peer.peerSessionId().equals(required(payload, "lease"))) return;
                 var proof = derelictProof(battle, payload);
@@ -618,9 +977,35 @@ public final class CoopDelegatedBattleCoordinator {
             }
             default -> {
                 Room room = rooms.get(battle);
-                if (room != null) receiveRoundCommand(room, sender, peer.peerSessionId(), action, payload);
+                if (room == null) return;
+                if (room.binding != null && room.binding.players().contains(sender)
+                        && !action.equals("WITHDRAW_ACK") && !action.equals("PURSUIT")
+                        && (room.missingUntil.containsKey(sender) || !room.binding.usesLease(sender, peer.peerSessionId()))) return;
+                receiveRoundCommand(room, sender, peer.peerSessionId(), action, payload);
             }
         }
+    }
+
+    private void acceptMilestoneLosses(String sender,String lease,String battle,CoopMessages.Payload payload) {
+        if (!lease.equals(required(payload,"lease")) || !CoopBattleIdentity.belongsTo(battle,session.sessionId(),sender)) return;
+        String target=required(payload,"target");
+        if (!CoopEncounterTargetHolds.validId(target)) return;
+        var saved=journal();
+        boolean sealed="READY".equals(saved.get(battle+":settlement"));
+        if (!sealed && !saved.containsKey(battle+":fault")) return;
+        if (sealed && "LOSS".equals(saved.get(battle+":outcome"))) {
+            String packed=required(payload,"losses");
+            if (packed.length()>ROUND_CASUALTY_CHARS) return;
+            var decoded=CoopCombatStringListCodec.unpack(packed);
+            var members=Set.copyOf(decoded);
+            if (members.isEmpty() || members.size()!=decoded.size()
+                    || members.stream().anyMatch(id->id.isBlank() || id.length()>256)) return;
+            hooks.roundMilestoneLosses(battle,sender,target,members);
+        }
+        var ack=fields("NEX_MILESTONE_LOSSES_ACK",battle);
+        ack.put("target",target);
+        ack.put("lease",lease);
+        send(sender,ack);
     }
 
     private void receiveRoundCommand(Room room, String sender, String currentLease, String action,
@@ -647,12 +1032,24 @@ public final class CoopDelegatedBattleCoordinator {
                 if (room.binding == null) return;
                 boolean committed = room.model.committedParticipantPlayerIds().contains(sender);
                 boolean expected = committed ? room.authorityExpiredInCombat && room.binding.replicas().contains(sender)
-                        : room.withdrawn.contains(sender);
+                        : room.withdrawn.contains(sender)
+                            || terminatedEntry(room) && room.binding.replicas().contains(sender)
+                                && currentLease.equals(room.returnReplayLeases.get(sender));
                 String lease = required(payload, "lease");
-                if (expected && lease.equals(currentLease)) {
+                if (expected && lease.equals(currentLease) && !lease.equals(room.cancelledLeases.get(sender))) {
                     room.cancelledLeases.put(sender, lease);
                     hooks.cancelledPeer(room.id, sender);
+                    if (terminatedEntry(room)) CoopLog.info(getClass(),
+                            "Coop confirmed cancelled entry return battle="+room.id+" player="+sender);
                 }
+            }
+            case "FORCE_DISPATCHED" -> {
+                if (room.binding!=null && !room.previous.isEmpty() && room.authority.equals(sender)
+                        && currentLease.equals(required(payload,"lease")) && room.binding.usesLease(sender,currentLease)
+                        && room.model!=null && (room.model.phase()==CoopBattleTransition.Phase.STARTING
+                            || room.model.phase()==CoopBattleTransition.Phase.SCENE_READY))
+                    CoopPursuitOrders.guestDispatched(CoopPursuitOrders.data(),session.sessionId(),room.previous,
+                            room.target,room.id,sender,currentLease,required(payload,"forceId"));
             }
             case "PURSUIT" -> receivePursuitRequest(room, sender, payload);
             case "DECISION" -> recordInvitationDecision(room, sender, payload);
@@ -703,6 +1100,11 @@ public final class CoopDelegatedBattleCoordinator {
 
     private void receiveHostCommand(CoopMessages.Message message, String action, String battle, CoopMessages.Payload payload) {
         switch (action) {
+            case "HULL_NOTICE" -> hullNotice(battle,payload,message.senderId(),session.peerSessionId());
+            case "WORLD_RECEIPT" -> {
+                if (Objects.equals(session.peerSessionId(),required(payload,"lease")))
+                    CoopDelegatedReceipt.received(CoopPursuitOrders.data(),session.localPlayerId(),battle,required(payload,"digest"));
+            }
             case "FORWARD" -> receiveForwardedControl(message, battle, payload);
             case "CONFIG" -> acceptConfiguration(battle, payload);
             case "LEASES" -> acceptLeases(payload, battle);
@@ -747,14 +1149,21 @@ public final class CoopDelegatedBattleCoordinator {
                 if (matchesLocalRound(battle) && local.target().equals(required(payload, "target"))
                         && currentHostLease(payload)) hooks.releasePatrol(battle);
             }
+            case "NATIVE_PURSUIT_WING_ACK" -> {
+                if (battle.equals(wingRound) && currentHostLease(payload)
+                        && wingRoster.equals(required(payload,"wings"))) wingConfirmed=true;
+            }
             case "NATIVE_ALLY_PREPARED" -> receiveNativeAllyBaseline(battle, payload);
             case "UNCHANGED_SURVIVOR_ACK" -> pendingSurvivors.remove(battle);
             case "PATROL_VICTORY_MENU_ACK" -> pendingPatrolMenus.remove(battle, required(payload, "menu"));
             case "PATROL_DAMAGE_ACK" -> pendingPatrolDamage.remove(battle);
             case "PARTIAL_SURVIVOR_ACK" -> pendingPartialSurvivors.remove(battle);
             case "PURSUIT_PAIR_ACK" -> pendingPursuitPairs.remove(battle);
-            case "PURSUIT_WING_CASUALTIES_ACK" -> pendingWingLosses.remove(new WingLoss(battle, required(payload, "wing")));
-            case "NATIVE_ALLY_OUTCOME_ACK" -> pendingNativeAllyOutcomes.remove(new WingLoss(battle, required(payload, "ally")));
+            case "NEX_MILESTONE_LOSSES_ACK" -> {
+                if (currentHostLease(payload)) pendingMilestoneLosses.remove(new RoundTarget(battle,required(payload,"target")));
+            }
+            case "PURSUIT_WING_CASUALTIES_ACK" -> pendingWingLosses.remove(new RoundTarget(battle, required(payload, "wing")));
+            case "NATIVE_ALLY_OUTCOME_ACK" -> pendingNativeAllyOutcomes.remove(new RoundTarget(battle, required(payload, "ally")));
             case "ROUND_DEFEAT_ACK" -> {
                 String target = required(payload, "target");
                 pendingDefeats.computeIfPresent(battle, (id, report) -> report.target().equals(target) ? null : report);
@@ -887,8 +1296,9 @@ public final class CoopDelegatedBattleCoordinator {
         var players = next.players();
         String player = session.localPlayerId();
         if (players.size() == 1 && previous.isEmpty()) {
-            boolean requested = next.authority().equals(player) && !patrol.isEmpty()
-                    && hooks.requestedSoloPatrol(next.target(), Long.parseLong(payload.optionalString("patrolRequest", "-1")));
+            String requestField = patrol.isEmpty() ? "personalRequest" : "patrolRequest";
+            boolean requested = next.authority().equals(player)
+                    && hooks.requestedSoloEncounter(next.target(), Long.parseLong(payload.optionalString(requestField, "-1")));
             if (!requested) throw new IllegalArgumentException("delegated config identity/lease");
         }
         if (!players.contains(player) || players.contains(session.remotePlayerId())
@@ -928,6 +1338,7 @@ public final class CoopDelegatedBattleCoordinator {
         localEncounterTargets.add(local.target());
         localFault = false;
         localClosed = false;
+        cancelledReturn="";
         pursuit = null;
         waiting = "";
         invitation = null;
@@ -956,6 +1367,7 @@ public final class CoopDelegatedBattleCoordinator {
         if(!roomHost())return false;
         for(Room room:rooms.values())if(room.fault.isEmpty()&&room.previous.isEmpty()
                 &&room.authority.equals(player)&&room.target.equals(target)&&room.request==request
+                &&ready(player)!=null && room.requestLease.equals(ready(player).peerSessionId())
                 &&(room.model==null||room.model.phase()==CoopBattleTransition.Phase.OFFERED
                     ||room.model.phase()==CoopBattleTransition.Phase.ACCEPTED)){
             fail(room,"encounter initiator cancelled its invitation");return true;
@@ -978,10 +1390,10 @@ public final class CoopDelegatedBattleCoordinator {
         if(!returned&&!peer.peerSessionId().equals(room.binding.leases().get(sender)))return;
         if(!room.targetDefeatReceived){
             String encoded=message.optionalString("casualties","");
-            if(encoded.length()>64_000)throw new IllegalArgumentException("round casualty data size");
+            if(encoded.length()>ROUND_CASUALTY_CHARS)throw new IllegalArgumentException("round casualty data size");
             var members=CoopCombatEngineReplica.unpack(encoded);
             var unique=Set.copyOf(members);
-            if(!fleetLost&&unique.isEmpty()||unique.size()>512||unique.size()!=members.size()
+            if(!fleetLost&&unique.isEmpty()||unique.size()!=members.size()
                     ||unique.stream().anyMatch(member->member.isBlank()||member.length()>256))
                 throw new IllegalArgumentException("round casualty member IDs");
             if(fleetLost){
@@ -1000,13 +1412,19 @@ public final class CoopDelegatedBattleCoordinator {
     }
 
     private void finishRoundOutcome(Room room) {
-        var evidence = room.pendingKills;
-        room.pendingKills = Map.of();
-        if ("WIN".equals(room.model.outcome()) && !evidence.isEmpty()) {
-            hooks.roundTargetKills(room.binding, evidence);
+        CoopWorldEvidence.reserveWings(CoopPursuitOrders.data(),room.id,room.wingCasualties.keySet());
+        if (CoopWorldEvidence.awaitWorld(CoopPursuitOrders.data(),room.id)) {
+            if (!room.pendingKills.isEmpty()) CoopWorldEvidence.reserveAwards(CoopPursuitOrders.data(),room.binding,room.pendingKills);
+            return;
         }
-        hooks.roundSettlementReady(room.binding);
-        if ("WIN".equals(room.model.outcome())) hooks.roundNativeBountyWin(room.binding);
+        deliverRoundOutcome(room);
+    }
+
+    private void deliverRoundOutcome(Room room) {
+        var evidence = room.pendingKills;
+        if (!"WIN".equals(room.model.outcome()) || evidence.isEmpty() || dispatchKills(room.binding,evidence))
+            room.pendingKills = Map.of();
+        deliverReturnEffects(room.binding,"WIN".equals(room.model.outcome()));
         if (sealedReturn(room) && "WIN".equals(room.model.outcome()) && room.primaryTargetDestroyed
                 && room.targetDefeatReceived && !room.targetCasualties.isEmpty()) {
             try {
@@ -1019,7 +1437,10 @@ public final class CoopDelegatedBattleCoordinator {
             }
         }
         if ("WIN".equals(room.model.outcome()))
-            room.wingCasualties.keySet().forEach(wing -> hooks.roundPursuitWingSettlement(room.binding, wing));
+            room.wingCasualties.keySet().forEach(wing -> disposition(room.id,"wing/"+wing,
+                    ()->hooks.roundPursuitWingSettlement(room.binding, wing)));
+        if ("WIN".equals(room.model.outcome()) || "LOSS".equals(room.model.outcome()))
+            disposition(room.id,"milestones",()->hooks.roundMilestonesReady(room.binding,"WIN".equals(room.model.outcome())));
         if (sealedReturn(room)) room.nativeAllyOutcomes.keySet().forEach(ally -> settleNativeAlly(room, ally));
         persistSurvivor(room);
     }
@@ -1030,7 +1451,8 @@ public final class CoopDelegatedBattleCoordinator {
         var phase = room.model.phase();
         if (phase != CoopBattleTransition.Phase.STARTING && phase != CoopBattleTransition.Phase.SCENE_READY) return;
         String ally = required(message, "ally");
-        if (!CoopEncounterTargetHolds.validId(ally) || room.target.equals(ally) || room.encounterTargets.contains(ally)) return;
+        if (!CoopEncounterTargetHolds.validId(ally) || room.target.equals(ally) || room.encounterTargets.contains(ally)
+                || contested(room,ally)) return;
         String baseline = room.preparedNativeAllies.get(ally);
         if (baseline == null && room.preparedNativeAllies.size() < CoopEncounterTargetHolds.MAX_SUPPORTING) {
             var fleet = hooks.prepareNativeAlly(room.binding, ally);
@@ -1053,6 +1475,7 @@ public final class CoopDelegatedBattleCoordinator {
         String baseline = required(message, "baseline");
         if (!CoopEncounterTargetHolds.validId(ally) || !baseline.matches("[0-9a-f]{64}")
                 || room.encounterTargets.contains(ally) || room.nativeAllyBaselines.containsKey(ally)
+                || contested(room,ally)
                 || !room.nativeOpponents.contains(room.target)
                 || room.nativeAllyBaselines.size() >= CoopEncounterTargetHolds.MAX_SUPPORTING) return;
         if (hooks.holdNativeAlly(room.binding, ally, baseline)) room.nativeAllyBaselines.put(ally, baseline);
@@ -1098,10 +1521,10 @@ public final class CoopDelegatedBattleCoordinator {
                 ||!room.fault.isEmpty()||room.campaignEnded||room.targetDefeatReceived||!mayKeepSavedSurvivor(room)
                 ||!room.model.phase().committedOpen()&&!sealedReturn(room))return;
         String packed=required(message,"roster");
-        if(packed.length()>65_536)return;
+        if(packed.length()>ROUND_CASUALTY_CHARS)return;
         var members=CoopCombatEngineReplica.unpack(packed);
         var roster=Set.copyOf(members);
-        if(roster.isEmpty()||roster.size()>256||roster.size()!=members.size()
+        if(roster.isEmpty()||roster.size()>CoopPursuitDamage.MAX_SHIPS||roster.size()!=members.size()
                 ||roster.stream().anyMatch(id->id.isBlank()||id.length()>256))return;
         if(!room.unchangedSurvivor.isEmpty()&&!room.unchangedSurvivor.equals(roster))return;
         room.unchangedSurvivor=roster;
@@ -1109,9 +1532,24 @@ public final class CoopDelegatedBattleCoordinator {
         send(sender,fields("UNCHANGED_SURVIVOR_ACK",room.id));
     }
 
+    private Map<String,String> wingVersions(Room room,Set<String> ids) {
+        var versions=new TreeMap<String,String>();
+        for (var id:ids) versions.put(id,Objects.toString(hooks.worldVersion(id,room.encounter),""));
+        return versions;
+    }
+    private void acknowledgeWings(Room room, String sender, String group) {
+        var ack=fields("NATIVE_PURSUIT_WING_ACK",room.id);
+        ack.put("lease",room.binding.leases().get(sender));
+        ack.put("wings",group);
+        send(sender,ack);
+    }
     private void acceptNativeWing(Room room, String sender, CoopMessages.Payload message) {
-        if (!originalAuthority(room, sender, message) || !room.fault.isEmpty() || room.campaignEnded
-                || !room.frozenWings.isEmpty()) return;
+        if (!originalAuthority(room, sender, message) || !room.fault.isEmpty() || room.campaignEnded) return;
+        if (!room.frozenWings.isEmpty()) {
+            String original=CoopCombatStringListCodec.pack(new TreeSet<>(room.frozenWings));
+            if (original.equals(required(message,"wings"))) acknowledgeWings(room,sender,original);
+            return;
+        }
         var phase = room.model.phase();
         if (phase != CoopBattleTransition.Phase.STARTING && phase != CoopBattleTransition.Phase.SCENE_READY
                 && phase != CoopBattleTransition.Phase.ACTIVE) return;
@@ -1121,10 +1559,24 @@ public final class CoopDelegatedBattleCoordinator {
         var wings = Set.copyOf(decoded);
         if (wings.isEmpty() || wings.size() > CoopEncounterTargetHolds.MAX_SUPPORTING || wings.size() != decoded.size()
                 || wings.contains(room.target) || wings.stream().anyMatch(id -> !CoopEncounterTargetHolds.validId(id))
-                || !hooks.holdPursuitWings(room.binding, room.encounter, wings)) return;
+                || wings.stream().anyMatch(id->room.nativeAllyBaselines.containsKey(id)
+                    || !room.preparedNativeAllies.getOrDefault(id,"").isEmpty())) return;
+        String group=CoopCombatStringListCodec.pack(new ArrayList<>(new TreeSet<>(wings)));
+        if (!group.equals(journal().getOrDefault(room.id+":heldWingConflict",group))) return;
+        if (wings.stream().anyMatch(id->contested(room,id))) {
+            // No partial acquisition and no release of another scene's fleet. An identical full report can retry.
+            record(room,"heldWingConflict",group);
+            return;
+        }
+        if (!hooks.holdPursuitWings(room.binding, room.encounter, wings)) return;
         if (phase == CoopBattleTransition.Phase.ACTIVE && !hooks.attachActivePursuitWings(room.binding, wings)) return;
+        if (CoopWorldEvidence.known(CoopPursuitOrders.data(),room.id))
+            CoopWorldEvidence.attach(CoopPursuitOrders.data(),room.id,wingVersions(room,wings));
+        journal().remove(room.id+":heldWingConflict");
         room.frozenWings = wings;
         room.encounterTargets.addAll(wings);
+        CoopLog.info(getClass(),"Coop delegated native wings round="+room.id+" phase="+phase+" count="+wings.size());
+        acknowledgeWings(room,sender,group);
     }
 
     private void acceptWingCasualties(Room room, String sender, CoopMessages.Payload message) {
@@ -1134,10 +1586,10 @@ public final class CoopDelegatedBattleCoordinator {
         if (room.fault.isEmpty() && !room.campaignEnded
                 && (room.model.phase().committedOpen() || sealedReturn(room))) {
             String packed = required(message, "losses");
-            if (packed.length() > 60_000) return;
+            if (packed.length() > ROUND_CASUALTY_CHARS) return;
             var decoded = CoopCombatStringListCodec.unpack(packed);
             var members = Set.copyOf(decoded);
-            if (members.isEmpty() || members.size() > 256 || members.size() != decoded.size()
+            if (members.isEmpty() || members.size() != decoded.size()
                     || members.stream().anyMatch(id -> !CoopPursuitDamage.validId(id))) return;
             var prior = room.wingCasualties.get(wing);
             if (prior != null && !prior.equals(members)) return;
@@ -1212,13 +1664,12 @@ public final class CoopDelegatedBattleCoordinator {
                 && room.partialSurvivor.lost().equals(room.targetCasualties);
         boolean unchanged = room.pursuitPair == null && room.frozenWings.isEmpty()
                 && !room.targetDefeatReceived && !room.unchangedSurvivor.isEmpty();
-        if (room.campaignEnded || room.patrolWithdrew || room.primaryTargetDestroyed || !mayKeepSavedSurvivor(room) || !pair && !partial && !unchanged
+        if (room.pilotUnused || room.campaignEnded || room.patrolWithdrew || room.primaryTargetDestroyed || !mayKeepSavedSurvivor(room) || !pair && !partial && !unchanged
                 || !"WIN".equals(room.model.outcome()) || !sealedReturn(room) || grace <= 0) return;
         long now=clock.getAsLong();
-        long currentDeadline=room.postBattleMissingUntil==0
-                ?room.missingUntil.getOrDefault(room.authority,0L):room.postBattleMissingUntil;
-        if(room.survivorDeadline==0)room.survivorDeadline=now+grace;
-        if(currentDeadline!=0)room.survivorDeadline=Math.min(room.survivorDeadline,currentDeadline);
+        Long currentDeadline=room.missingUntil.get(room.authority);
+        if(room.survivorDeadline==0)room.survivorDeadline=deadline(now,grace);
+        if(currentDeadline!=null)room.survivorDeadline=Math.min(room.survivorDeadline,currentDeadline);
         if(now>=room.survivorDeadline)return;
         var players=committedPlayers(room);players.removeAll(room.withdrawn);
         record(room,"restorablePlayers",CoopCombatEngineReplica.pack(new TreeSet<>(players)));
@@ -1250,22 +1701,22 @@ public final class CoopDelegatedBattleCoordinator {
     }
 
     private static String packKillClaims(Set<String> casualties, Map<String, CoopBattleEntityId> evidence) {
-        if (evidence.isEmpty() || evidence.size() > 512 || !casualties.containsAll(evidence.keySet())) return "";
+        if (evidence.isEmpty() || !casualties.containsAll(evidence.keySet())) return "";
         var fields = new ArrayList<String>(evidence.size() * 2);
         for (var entry : new TreeMap<>(evidence).entrySet()) {
             fields.add(entry.getKey());
             fields.add(entry.getValue().wireKey());
         }
         String encoded = CoopCombatEngineReplica.pack(fields);
-        return encoded.length() <= 32_000 ? encoded : "";
+        return encoded.length() <= ROUND_KILL_CLAIM_CHARS ? encoded : "";
     }
 
     private static Map<String, CoopBattleEntityId> unpackKillClaims(String encoded, Set<String> casualties,
                                                                       Map<String, Set<String>> rosters) {
-        if (encoded.isEmpty() || encoded.length() > 32_000 || rosters.isEmpty()) return Map.of();
+        if (encoded.isEmpty() || encoded.length() > ROUND_KILL_CLAIM_CHARS || rosters.isEmpty()) return Map.of();
         try {
             var fields = CoopCombatEngineReplica.unpack(encoded);
-            if (fields.size() % 2 != 0 || fields.size() > 1024) return Map.of();
+            if (fields.size() % 2 != 0) return Map.of();
             var accepted = new LinkedHashMap<String, CoopBattleEntityId>();
             var claimed = new HashSet<String>();
             for (int index = 0; index < fields.size(); index += 2) {
@@ -1288,12 +1739,27 @@ public final class CoopDelegatedBattleCoordinator {
         ack.put("target",room.target);
         send(sender,ack);
     }
+    private boolean recheckInitial(Room r) {
+        if (!r.targetReserved || !r.previous.isEmpty() || r.restored!=null) return true;
+        try { if (hooks.validInitialTarget(r.encounter,r.target)) return true; }
+        catch (RuntimeException | LinkageError unavailable) {
+            CoopLog.warn(getClass(),"Cannot verify reserved fleet",unavailable);
+        }
+        fail(r,"原目标或舰队已经改变，已取消本次临时准备");
+        return false;
+    }
     private void finishInvites(Room r, Room prior){
         var players = confirmedInvitees(r);
         if (players == null) return;
+        if (!recheckInitial(r)) return;
+        if (hooks.conflictsWithHost(r.target,players)) {
+            fail(r,"目标或参战舰队已由房主场次占用");
+            return;
+        }
         boolean solo = players.size() == 1 && r.previous.isEmpty();
         boolean solePatrol = solo && hooks.requiresPatrolOrder(r.target);
-        if (solo && !solePatrol) {
+        if (solo && !solePatrol && !r.personalEncounter) {
+            if (r.targetReserved) releaseEncounter(r);
             hooks.solo(r.target, r.authority, r.request);
             r.fault = "no supporting participant";
             record(r, "phase", "SOLO_RELEASED");
@@ -1304,7 +1770,7 @@ public final class CoopDelegatedBattleCoordinator {
         if (leases == null) return;
         String patrol;
         try {
-            boolean held=r.waitingForPatrol || (r.restored==null?hooks.holdTarget(r.encounter,r.target):hooks.holdRestoredTarget(r.restored,r.authority));
+            boolean held=r.targetReserved || r.waitingForPatrol || (r.restored==null?hooks.holdTarget(r.encounter,r.target):hooks.holdRestoredTarget(r.restored,r.authority));
             if(!held){fail(r,"encounter target is unavailable or already held");return;}
             patrol = hooks.preparePatrol(r.encounter, r.id, r.authority, r.target);
             if (patrol == null) {
@@ -1315,6 +1781,17 @@ public final class CoopDelegatedBattleCoordinator {
             r.waitingForPatrol = false;
             if (solePatrol && patrol.isEmpty()) { fail(r,"protected patrol no longer has its original roster"); return; }
             r.stationBaseline = hooks.captureStationBaseline(r.encounter, r.target);
+            if (r.stationBaseline!=null && hooks.stationJournal()) {
+                r.stationVersion=CoopStationProof.arm(r.stationBaseline);
+                if (r.stationVersion.isEmpty()) throw new IllegalStateException("missing station proof");
+            }
+            if (r.personalEncounter && !patrol.isEmpty()) throw new IllegalStateException("ambiguous original mission");
+            if (r.personalEncounter || !patrol.isEmpty() && hooks.missionJournal()) {
+                r.missionKind=r.personalEncounter?"ARCHIVE":"DIKTAT";
+                r.missionVersion=hooks.missionVersion(r.missionKind,r.target,r.encounter,r.id,r.authority,true);
+                if (r.missionVersion.isBlank() || r.stationBaseline!=null)
+                    throw new IllegalStateException("cannot bind the original mission fleet");
+            }
             r.permit=hooks.authorize(r.target,r.authority,players,r.id);
         } catch (RuntimeException | LinkageError ex) {
             fail(r,"could not hold or authorize the encounter target");
@@ -1345,6 +1822,7 @@ public final class CoopDelegatedBattleCoordinator {
             config.put("previousWithdrawnPlayers",CoopCombatEngineReplica.pack(withdrawn));
         }
         if(r.restored!=null)config.put("restoredParent",r.restored.round());
+        if (r.personalEncounter) config.put("personalRequest", Long.toString(r.request));
         if (!patrol.isEmpty()) {
             r.preparedPatrol = true;
             config.put("patrolBaselineV1", patrol);
@@ -1362,6 +1840,11 @@ public final class CoopDelegatedBattleCoordinator {
         }
     }
     private Set<String> confirmedInvitees(Room room) {
+        if (room.previous.isEmpty() && (ready(room.authority)==null
+                || !room.requestLease.equals(ready(room.authority).peerSessionId()))) {
+            fail(room,"inviter connection changed before configuration");
+            return null;
+        }
         if (!room.decisions.keySet().containsAll(room.invited)) {
             fail(room, "invitation timed out without explicit responses");
             return null;
@@ -1416,22 +1899,56 @@ public final class CoopDelegatedBattleCoordinator {
             throw new IllegalArgumentException("pursuit restored a withdrawn participant");
         return committed;
     }
+    void notifyForceDispatch(String operation) {
+        if (!authority() || !inheritedScene || localParent.isEmpty() || operation.isBlank()) return;
+        var msg=fields("FORCE_DISPATCHED",local.battleId());
+        msg.put("lease",session.peerSessionId());msg.put("forceId",operation);send("",msg);
+    }
+    boolean observeForce(String actor,String lease,String battle,String binding,String operation,String stage,
+                         coop.save.CoopGuestFleetImage.ForceImage image,long sequence) {
+        if (!roomHost() || image==null || !Set.of("BEFORE","AFTER").contains(stage)) return false;
+        var room=rooms.get(battle);
+        var current=ready(actor);
+        if (room==null || room.binding==null || !room.authority.equals(actor) || current==null
+                || !current.peerSessionId().equals(lease) || !room.binding.usesLease(actor,lease)
+                || room.primaryTargetDestroyed || room.pursuitTarget!=null || room.campaignEnded || !room.next.isEmpty()
+                || !room.fault.isEmpty() || room.missingUntil.containsKey(actor) || !room.available.contains(actor)
+                || room.model==null || !room.model.phase().hasReturnMenu() || !"WIN".equals(room.model.outcome())) return false;
+        var scope=CoopGuestForce.scope(session.sessionId(),room.binding);
+        return scope.binding().equals(binding) && CoopGuestForce.record(CoopPursuitOrders.data(),scope,operation,
+                "AFTER".equals(stage),image,sequence);
+    }
+
     private void receivePursuitRequest(Room room, String sender, CoopMessages.Payload message) {
-        if (room.binding == null || !room.authority.equals(sender)) return;
+        var current=ready(sender);
+        if (room.binding == null || !room.authority.equals(sender) || current==null
+                || !current.peerSessionId().equals(message.optionalString("lease",""))) return;
         long now = clock.getAsLong();
         if (!mayRequestPursuit(room, now)) return;
+        var pendingWorld=CoopWorldEvidence.read(CoopPursuitOrders.data(),room.id);
+        if (pendingWorld.containsKey("awards") && !"RETURNED".equals(pendingWorld.get("state"))) return;
 
         refreshLeases(room, now);
         publishLeases(room);
         // Refresh can end the encounter or change the authority's lease.
         if (room.campaignEnded || !room.fault.isEmpty() || !room.model.phase().hasReturnMenu()) return;
         var peer = ready(sender);
-        if (peer == null || !room.binding.usesLease(sender, peer.peerSessionId())) return;
+        if (peer == null || !room.available.contains(sender) || !room.binding.usesLease(sender, peer.peerSessionId())) return;
 
-        if (sealPursuitTarget(room, message.optionalString("target", room.target))) sendPursuitWait(room);
+        String target=message.optionalString("target",room.target);
+        String fee=message.optionalString("forceId","");
+        var data=CoopPursuitOrders.data();
+        Map<String,Object> receipt=null;
+        if (!fee.isEmpty() || CoopGuestForce.exists(data,room.id)) {
+            if (fee.isEmpty() || !room.target.equals(target)
+                    || !CoopGuestForce.paid(data,CoopGuestForce.scope(session.sessionId(),room.binding),fee)) return;
+            receipt=CoopGuestForce.read(data,room.id);
+        }
+        if (sealPursuitTarget(room,target,receipt)) sendPursuitWait(room);
     }
 
     private boolean mayRequestPursuit(Room room, long now) {
+        if (!room.next.isEmpty()) return false;
         if (room.campaignEnded) {
             cancelPursuit(room, "本次遭遇已结束。");
             return false;
@@ -1446,7 +1963,7 @@ public final class CoopDelegatedBattleCoordinator {
         return false;
     }
 
-    private boolean sealPursuitTarget(Room room, String target) {
+    private boolean sealPursuitTarget(Room room, String target,Map<String,Object> receipt) {
         if (!knownEncounterTarget(target, room.target, room.encounterTargets))
             throw new IllegalArgumentException("pursuit target was not in the authenticated encounter");
         if (room.primaryTargetDestroyed && target.equals(room.target)) {
@@ -1457,7 +1974,15 @@ public final class CoopDelegatedBattleCoordinator {
             if (!room.pursuitTarget.equals(target)) throw new IllegalArgumentException("pursuit target already sealed");
             return true;
         }
+        if (room.pilotUnused) return false;
+        var eligible=committedPlayers(room);
+        eligible.removeAll(room.withdrawn);
+        String child=CoopBattleIdentity.createId(session.sessionId(),room.authority,service.nextSeq());
+        if (!CoopPursuitOrders.select(CoopPursuitOrders.data(),session.sessionId(),room.id,room.authority,target,
+                child,room.binding.leases().get(room.authority),eligible,clock.getAsLong(),"DELEGATED",receipt)) return false;
+        room.preparedChild=child;
         if (!room.target.equals(target)) hooks.abandonSavedSurvivor(room.encounter);
+        record(room, "selectedPursuitTarget", target);
         room.pursuitTarget = target;
         return true;
     }
@@ -1472,6 +1997,8 @@ public final class CoopDelegatedBattleCoordinator {
     }
 
     private void cancelPursuit(Room room,String reason){
+        if (room.pursuitTarget!=null && room.next.isEmpty())
+            CoopPursuitOrders.isolate(CoopPursuitOrders.data(),session.sessionId(),room.id,room.pursuitTarget,reason);
         room.pursuitTarget=null;
         var body=fields("PURSUIT_CANCEL",room.id);
         body.put("reason",reason);
@@ -1479,6 +2006,7 @@ public final class CoopDelegatedBattleCoordinator {
     }
 
     private Set<String> returnedPursuitPlayers(Room parent) {
+        if (parent.pilotUnused) return Set.of();
         var players=committedPlayers(parent);
         players.removeAll(parent.withdrawn);
         if(!parent.available.containsAll(players))return Set.of();
@@ -1499,6 +2027,12 @@ public final class CoopDelegatedBattleCoordinator {
 
     private void startPursuit(Room prior) {
         if (prior.pursuitTarget == null) return;
+        if (!CoopPursuitOrders.ready(CoopPursuitOrders.data(),session.sessionId(),prior.id,prior.pursuitTarget,
+                prior.preparedChild,prior.authority,Set.of(prior.authority),clock.getAsLong())) {
+            cancelPursuit(prior,"追击准备已过期或凭据不符。首轮结算保留，原目标待核。");
+            releaseEncounter(prior);
+            return;
+        }
         if (prior.patrolWithdrew) {
             cancelPursuit(prior, "狮卫已按剧情撤离，本次追击已结束。");
             return;
@@ -1534,9 +2068,9 @@ public final class CoopDelegatedBattleCoordinator {
     }
 
     private void openPursuitRound(Room prior, Set<String> players) {
-        hooks.releaseNativeAllies(prior.binding);
         var next = new Room();
-        next.id = CoopBattleIdentity.createId(session.sessionId(), prior.authority, service.nextSeq());
+        next.id = prior.preparedChild;
+        next.personalEncounter=prior.personalEncounter;
         next.previous = prior.id;
         next.encounter = prior.encounter;
         next.authority = prior.authority;
@@ -1549,6 +2083,7 @@ public final class CoopDelegatedBattleCoordinator {
         next.invited.remove(prior.authority);
         for (String player : next.invited) next.decisions.put(player, true);
 
+        record(prior, "preparedPursuitRound", next.id);
         prior.next = next.id;
         rooms.put(next.id, next);
         finishInvites(next, prior);
@@ -1561,7 +2096,7 @@ public final class CoopDelegatedBattleCoordinator {
         if (message.type() == CoopMessages.Type.ALLY_BATTLE_RESULT) return relayFinalLoss(message);
         if (!CoopDelegatedControlRoute.handles(message.type())) return false;
         var payload = CoopMessages.payload(message);
-        Room room = rooms.get(payload.requiredString("battleId"));
+        Room room = rooms.get(payload.optionalString("battleId", ""));
         if (room == null || room.binding == null) return false;
         if (!room.fault.isEmpty()) return true;
 
@@ -1569,7 +2104,7 @@ public final class CoopDelegatedBattleCoordinator {
         var peer = ready(sender);
         if (peer == null) return true;
         if (replayClosedReturnReady(room, message, peer.peerSessionId())) return true;
-        if (!room.available.contains(sender) || !room.binding.players().contains(sender)
+        if (room.missingUntil.containsKey(sender) || !room.available.contains(sender) || !room.binding.players().contains(sender)
                 || !room.binding.usesLease(sender, peer.peerSessionId())) return true;
 
         if (message.type() == CoopMessages.Type.BATTLE_TRANSITION) {
@@ -1587,18 +2122,48 @@ public final class CoopDelegatedBattleCoordinator {
         Room room = rooms.get(CoopDelegatedControlRoute.lossRound(result.ledgerId(), owner));
         if (room == null || room.binding == null) return false;
 
-        if (!room.fault.isEmpty() || !room.authority.equals(message.senderId()) || ready(room.authority) == null
+        var peer = ready(room.authority);
+        if (!room.fault.isEmpty() || !room.authority.equals(message.senderId()) || peer == null
+                || !room.available.contains(room.authority) || room.missingUntil.containsKey(room.authority)
+                || !room.binding.usesLease(room.authority, peer.peerSessionId())
                 || !room.authority.equals(result.pilotPlayerId()) || !room.model.committedParticipantPlayerIds().contains(owner))
             throw new IllegalArgumentException("delegated loss owner/authority/phase");
         String payload = message.payloadJson();
         String previous = room.losses.get(owner);
+        if (journal().containsKey(room.id+":earlyLossConflict:"+owner))
+            throw new IllegalArgumentException("unresolved pre-return loss conflict");
+        if (room.model.phase()==CoopBattleTransition.Phase.ACTIVE && room.replicaIds.containsKey(owner)) {
+            // RC8 reports casualties just before RETURN_BEGIN. Hold only the authenticated
+            // authority's immutable envelope. No write, forwarding or transfer in ACTIVE.
+            if(!peer.peerSessionId().equals(room.beforeLease)){
+                room.beforeReturn.clear();room.beforeLease=peer.peerSessionId();
+            }
+            var prior=room.beforeReturn.putIfAbsent(owner,message);
+            if(prior!=null && !payload.equals(prior.payloadJson())){
+                record(room,"earlyLossOriginal:"+owner,prior.payloadJson());
+                record(room,"earlyLossConflict:"+owner,payload);
+                room.beforeReturn.remove(owner);
+                CoopLog.warn(getClass(),"Coop early loss conflict round="+room.id+" owner="+owner+" writes=0");
+                throw new IllegalArgumentException("conflicting pre-return loss");
+            }
+            if(prior==null)CoopLog.info(getClass(),"Coop final loss staged round="+room.id+" owner="+owner+" writes=0");
+            return true;
+        }
         CoopDelegatedControlRoute.checkFinalLoss(room.model.phase(), previous, payload);
         if (previous == null) {
             record(room, "loss:" + owner, payload);
             room.losses.put(owner, payload);
         }
+        CoopLog.info(getClass(),"Coop final loss round="+room.id+" owner="+owner+" writes="+(previous==null?1:0)
+                +" digest="+coop.handshake.CoopChecksum.sha256Text(payload));
         // A receiver may have missed the first delivery even though the host sealed the contents.
         sendFinalLoss(owner, payload);
+        var commit=room.pendingCommit;
+        if(commit!=null && room.losses.keySet().containsAll(room.model.committedParticipantPlayerIds())){
+            room.pendingCommit=null;
+            if(room.pendingLease.equals(peer.peerSessionId()) && applyRelayedTransition(room,commit,room.pendingLease))
+                forwardControl(room,commit,CoopMessages.payload(commit));
+        }
         return true;
     }
 
@@ -1613,7 +2178,12 @@ public final class CoopDelegatedBattleCoordinator {
         var transition = CoopMessages.parseBattleTransition(message);
         if (transition.action() != CoopMessages.BattleTransitionAction.RETURN_READY
                 || !transition.transitionId().equals("st1." + room.id) || !sealedReturn(room)) return false;
-        if (sendClosedReturn(room, message.senderId(), true)) room.returnAckLeases.put(message.senderId(), lease);
+        if (sendClosedReturn(room, message.senderId(), true)) {
+            // Receipt replay remains available after expiry. It must not reopen a past round.
+            room.returnAckLeases.put(message.senderId(), lease);
+            if (!room.campaignEnded && room.next.isEmpty() && !room.withdrawn.contains(message.senderId()))
+                refreshLeases(room, clock.getAsLong());
+        }
         return true;
     }
 
@@ -1621,49 +2191,349 @@ public final class CoopDelegatedBattleCoordinator {
         var transition = CoopMessages.parseBattleTransition(message);
         if (!transition.transitionId().equals("st1." + room.id)) throw new IllegalArgumentException("delegated transition id");
         var action = CoopBattleTransition.Action.valueOf(transition.action().name());
-        if (!room.model.apply(action, message.senderId(), transition.reason(), clock.getAsLong())) return true;
+        long now=clock.getAsLong();
+        if (action==CoopBattleTransition.Action.COMMIT) {
+            if (room.model.acceptedActions().containsKey(action)) return true;
+            if (!room.authority.equals(message.senderId()) || !recheckInitial(room)) return false;
+            if (!room.missionKind.isEmpty() && !room.missionVersion.equals(
+                    hooks.missionVersion(room.missionKind,room.target,room.encounter,room.id,room.authority,false))) {
+                fail(room,"原任务、操作人或目标已变更，已取消入场");
+                return false;
+            }
+            var seats=new LinkedHashSet<>(room.model.participantPlayerIds());
+            seats.add(room.authority);
+            if (hooks.conflictsWithHost(room.target,seats)) {
+                fail(room,"参战舰队已转入房主场次");
+                return false;
+            }
+        }
+        boolean handover=!room.previous.isEmpty() && action==CoopBattleTransition.Action.COMMIT;
+        if (handover) {
+            if (room.model.acceptedActions().containsKey(action)) return true;
+            var players=new LinkedHashSet<>(room.model.participantPlayerIds());
+            players.add(room.authority);
+            if (!room.authority.equals(message.senderId()) || !room.available.containsAll(players)
+                    || players.stream().anyMatch(room.missingUntil::containsKey)) return false;
+            var charged=CoopPursuitOrders.read(CoopPursuitOrders.data(),room.target,room.previous);
+            var proof=CoopMessages.payload(message);
+            String operation=proof.optionalString("forceId","");
+            if (!operation.isEmpty()) {
+                var data=CoopPursuitOrders.data();
+                if (!CoopPursuitOrders.guestPaid(charged) || !room.previous.equals(proof.optionalString("forceParent",""))
+                        || !room.binding.usesLease(room.authority,lease)
+                        || !proof.optionalString("forceBinding","").equals(CoopGuestForce.read(data,room.previous).get("bind"))
+                        || room.model.phase()!=CoopBattleTransition.Phase.SCENE_READY
+                        || !CoopPursuitOrders.guestDispatched(data,session.sessionId(),room.previous,room.target,room.id,
+                                room.authority,lease,operation)) return true;
+                charged=CoopPursuitOrders.read(data,room.target,room.previous);
+            }
+            if (CoopPursuitOrders.guestPaid(charged)
+                    && (!"CONFIRMED_PAID".equals(charged.get("nativeDispatch"))
+                    || !room.binding.usesLease(room.authority,(String)charged.get("version")))) return true;
+            if (!CoopPursuitOrders.ready(CoopPursuitOrders.data(),session.sessionId(),room.previous,room.target,
+                    room.id,room.authority,players,now)) {
+                fail(room,"未能核实追击交接，原目标待核。");
+                return false;
+            }
+        }
+        // The pilot reports the same first deployed hull at both return boundaries.
+        // An explicit empty string is a zero-deployment observation, not a missing field.
+        if ((action==CoopBattleTransition.Action.RETURN_BEGIN || action==CoopBattleTransition.Action.RETURN_COMMIT)
+                && room.authority.equals(message.senderId())) {
+            var incoming=CoopJson.parseObject(message.payloadJson());
+            var begin=room.returnBegin.isEmpty()?Map.of():CoopJson.parseObject(room.returnBegin);
+            var value=incoming.get("pilotMember");
+            if (incoming.containsKey("pilotMember") && (!(value instanceof String id)
+                    || id.length()>512 || !id.isEmpty() && id.isBlank() || id.chars().anyMatch(Character::isISOControl))
+                    || begin.containsKey("pilotMember") && !Objects.equals(begin.get("pilotMember"),value)) {
+                // Keep the original, allow only its matching retry. No ACK, world effects or pool.
+                record(room,"conflictingPilot",coop.handshake.CoopChecksum.sha256Text(message.payloadJson()));
+                CoopLog.warn(getClass(),"Coop conflicting deployment evidence round="+room.id+" action="+action+" writes=0");
+                return false;
+            }
+        }
+        if(action==CoopBattleTransition.Action.RETURN_BEGIN && !room.returnBegin.isEmpty()
+                && !room.model.outcome().equals(transition.reason()))
+            throw new IllegalArgumentException("conflicting original outcome");
+        if(action==CoopBattleTransition.Action.RETURN_COMMIT && room.model.phase()==CoopBattleTransition.Phase.RETURN_READY){
+            if(!room.authority.equals(message.senderId()))throw new IllegalArgumentException("foreign return commit");
+            if(room.pendingCommit!=null&&!room.pendingCommit.payloadJson().equals(message.payloadJson()))
+                throw new IllegalArgumentException("conflicting return commit");
+            if(!room.losses.keySet().containsAll(room.model.committedParticipantPlayerIds())){
+                if(room.pendingCommit==null || !room.pendingLease.equals(lease)){
+                    room.pendingCommit=message;room.pendingLease=lease;
+                    record(room,"returnWaiting","LOSS_PENDING");
+                }
+                return false; // no CLOSED phase, forwarding or settlement without exact loss receipts
+            }
+            room.pendingCommit=null;
+        }
+        if (!room.model.apply(action, message.senderId(), transition.reason(), now)) return true;
+        if (handover) {
+            CoopPursuitOrders.enter(CoopPursuitOrders.data(),session.sessionId(),room.previous,room.target,
+                    room.id,room.authority,committedPlayers(room),now);
+        }
         room.lastProgress = clock.getAsLong();
         record(room, "phase", room.model.phase().name());
         switch (action) {
             case COMMIT -> commitRound(room);
-            case RETURN_BEGIN -> room.returnBegin = message.payloadJson();
+            case RETURN_BEGIN -> {
+                room.returnBegin=message.payloadJson();
+                var early=List.copyOf(room.beforeReturn.values());room.beforeReturn.clear();
+                if(room.beforeLease.equals(lease))for(var pending:early)relayFinalLoss(pending);
+                if(room.streamWaiting){room.streamWaiting=false;record(room,"stream","RETURNING");}
+            }
             case RETURN_READY -> {
                 room.returnReady.put(message.senderId(), message.payloadJson());
                 room.returnedLeases.put(message.senderId(), lease);
             }
-            case RETURN_COMMIT -> room.returnCommit = message.payloadJson();
+            case RETURN_COMMIT -> {
+                room.returnCommit=message.payloadJson();
+                record(room,"returnWaiting","LOSS_VERIFIED");
+            }
             default -> { }
         }
         return room.model.phase() != CoopBattleTransition.Phase.CLOSED || settleRelayedRound(room);
     }
 
     private void commitRound(Room room) {
-        if (!room.previous.isEmpty()) hooks.abandonSavedSurvivor(room.encounter);
+        if (!room.previous.isEmpty()) {
+            record(room, "committedParent", room.previous);
+            var parent=rooms.get(room.previous);
+            if (parent!=null) {
+                parent.campaignEnded=true;
+                hooks.releaseNativeAllies(parent.binding);
+            }
+            hooks.abandonSavedSurvivor(room.encounter);
+        }
         if (room.restored != null) hooks.commitRestoredTarget(room.restored);
         var players = Set.copyOf(committedPlayers(room));
         for (String player : players) {
             try {
                 var roster = hooks.commissionRoster(player);
-                if (roster != null && roster.size() <= 512) room.killSourceRosters.put(player, Set.copyOf(roster));
+                if (roster != null && roster.size() <= CoopPursuitDamage.MAX_SHIPS) room.killSourceRosters.put(player, Set.copyOf(roster));
             } catch (RuntimeException | LinkageError unavailable) {
                 CoopLog.warn(getClass(), "Coop could not freeze a delegated commission source roster", unavailable);
             }
+        }
+        if (!room.missionKind.isEmpty()) {
+            var data=CoopPursuitOrders.data();
+            CoopWorldEvidence.grant(data,session.sessionId(),room.authority,room.binding.leases().get(room.authority),
+                    room.encounter,room.id,players,room.target,room.missionVersion,room.permit);
+            CoopWorldEvidence.mission(data,room.id,room.missionKind);
+            CoopWorldEvidence.attach(data,room.id,wingVersions(room,room.frozenWings));
+        }
+        if (room.stationBaseline!=null && !room.stationVersion.isEmpty()) {
+            var data=CoopPursuitOrders.data();
+            CoopWorldEvidence.grant(data,session.sessionId(),room.authority,room.binding.leases().get(room.authority),
+                    room.encounter,room.id,players,room.target,room.stationVersion,room.permit);
+            CoopWorldEvidence.station(data,room.id,room.stationBaseline.state().wire());
+            CoopWorldEvidence.attach(data,room.id,wingVersions(room,room.frozenWings));
+        }
+        if ((room.previous.isEmpty() || CoopWorldEvidence.known(CoopPursuitOrders.data(),room.previous))
+                && room.restored==null
+                && room.stationBaseline==null && !room.preparedPatrol && !room.personalEncounter) {
+            String version=hooks.worldVersion(room.target,room.encounter);
+            if (version!=null && version.isEmpty() && !room.previous.isEmpty()) {
+                var pin=hooks.pinned(room.target,room.encounter);
+                var parent=CoopWorldEvidence.read(CoopPursuitOrders.data(),room.previous);
+                if (pin!=null && room.target.equals(parent.get("target")) && room.authority.equals(parent.get("actor"))
+                        && room.encounter.equals(parent.get("encounter")) && pin.version().equals(parent.get("version")))
+                    version=pin.version(); // escrow only. The writer still requires a fresh, readable version.
+            }
+            if (version!=null && !version.isBlank()) CoopWorldEvidence.grant(CoopPursuitOrders.data(),session.sessionId(),
+                    room.authority,room.binding.leases().get(room.authority),room.encounter,room.id,players,room.target,version,room.permit);
+            if (CoopWorldEvidence.known(CoopPursuitOrders.data(),room.id))
+                CoopWorldEvidence.attach(CoopPursuitOrders.data(),room.id,wingVersions(room,room.frozenWings));
         }
         hooks.committed(room.permit, players);
         hooks.roundCommitted(room.binding, room.restored == null ? room.previous : room.restored.round(),
                 players, room.frozenWings);
     }
 
+    /** Empty final loss reports close the barrier but prove no deployment.
+     * Parse only immutable reports already authenticated against pilot, lease, round and owner. */
+    static Map<String,String> witnessedShips(String battle,String pilot,String own,Map<String,String> losses) {
+        var evidence=new TreeMap<String,String>();
+        if (!own.isBlank() && own.length()<=512) evidence.put(pilot,own);
+        for (var row:losses.entrySet()) {
+            var msg=new CoopMessages.Message(CoopMessages.Type.ALLY_BATTLE_RESULT,"",1,1,row.getValue(),pilot);
+            var report=CoopMessages.parseAllyBattleResult(msg);
+            var outcome=report.outcome();
+            String id=row.getKey();
+            if (pilot.equals(id) || !id.equals(outcome.ownerPlayerId()) || !pilot.equals(report.pilotPlayerId())
+                    || !battle.equals(CoopDelegatedControlRoute.lossRound(report.ledgerId(),id)))
+                throw new IllegalArgumentException("foreign deployment report");
+            String member=!outcome.destroyedMemberIds().isEmpty()?outcome.destroyedMemberIds().get(0)
+                    :outcome.survivors().isEmpty()?"":outcome.survivors().get(0).memberId();
+            if (!member.isBlank()) evidence.put(id,member);
+        }
+        return Map.copyOf(evidence);
+    }
+
+    private void freezeParticipation(Room room) {
+        var terminal=CoopJson.parseObject(room.returnCommit);
+        if (!terminal.containsKey("pilotMember") && !CoopJson.parseObject(room.returnBegin).containsKey("pilotMember")) {
+            // Old or incomplete return. It can close the world but cannot mint new rewards.
+            record(room,"participation","UNVERIFIED");
+            return;
+        }
+        String own=(String)terminal.getOrDefault("pilotMember",CoopJson.parseObject(room.returnBegin).get("pilotMember"));
+        var ships=witnessedShips(room.id,room.authority,own,room.losses);
+        hooks.participation(room.permit,room.id,ships);
+        // Admission is immutable. A non-deployer may still authenticate to finish the return,
+        // but cannot simultaneously be advertised as available for a child and withdrawn.
+        boolean changed=false;
+        for(String id:room.model.committedParticipantPlayerIds()) {
+            // Authority remains the authenticated courier even if only the ally deployed.
+            // pilotUnused independently denies pursuit and ships is the only payment proof.
+            if (id.equals(room.authority) || ships.containsKey(id)) continue;
+            changed |= room.withdrawn.add(id);
+            changed |= room.available.remove(id);
+            room.missingUntil.remove(id);
+        }
+        if (changed) {
+            room.leaseRevision++;
+            record(room,"leases",Long.toString(room.leaseRevision));
+        }
+        room.pilotUnused=!ships.containsKey(room.authority);
+        record(room,"participation",coop.compat.CoopNexCommandLedger.json(new TreeMap<>(ships)));
+        CoopLog.info(getClass(),"Coop deployment evidence round="+room.id+" effective="+ships.keySet()+" committed="+committedPlayers(room));
+    }
+
     private boolean settleRelayedRound(Room room) {
+        if (journal().containsKey(room.id+":heldWingConflict")) {
+            record(room,"settlement","WING_RECONCILING");
+            CoopWorldEvidence.isolateOverlap(CoopPursuitOrders.data(),room.id);
+            return false;
+        }
         if (!room.losses.keySet().containsAll(room.model.committedParticipantPlayerIds())) {
             fail(room, "missing final participant loss journal");
             return false;
         }
+        var data=CoopPursuitOrders.data();
+        if (CoopWorldEvidence.known(data,room.id) && !sealedReturn(room)) return false;
+        if (sealedReturn(room)) {
+            freezeParticipation(room);
+            record(room,"outcome",room.model.outcome());
+            if (CoopWorldEvidence.known(data,room.id)) {
+                var prior=CoopWorldEvidence.read(data,room.id);
+                if (prior.containsKey("awards")) return true;
+                CoopWorldEvidence.returned(data,room.id,room.authority,room.model.outcome(),
+                        room.binding.leases().get(room.authority),room.losses,room.returnCommit);
+                record(room,"settlement","WORLD_PENDING");
+                if (CoopWorldEvidence.sameRound(data,CoopWorldEvidence.read(data,room.id))) {
+                    CoopWorldEvidence.reserveAwards(data,room.binding,room.pendingKills);
+                    CoopWorldEvidence.reserveWings(data,room.id,room.wingCasualties.keySet());
+                    return true;
+                }
+                return false;
+            }
+        }
         hooks.settled(room.permit);
         record(room, "settlement", "READY");
-        if (sealedReturn(room)) record(room, "outcome", room.model.outcome());
         finishRoundOutcome(room);
         return true;
+    }
+
+    /** Scheduled only by a durably applied result. Never turn historical evidence into a live seat. */
+    private void releaseWorldAwards(String terminal) {
+        var chain=new LinkedHashSet<String>();
+        String id=terminal;
+        while (!id.isEmpty() && chain.add(id)) {
+            id=CoopWorldEvidence.parentApplied(CoopPursuitOrders.data(),id,terminal);
+        }
+        var order=new ArrayList<>(chain);
+        Collections.reverse(order);
+        for (String battle:order) releaseRoundAward(battle);
+        var data=CoopPursuitOrders.data();
+        var sealed=CoopWorldEvidence.read(data,terminal);
+        if (CoopWorldEvidence.DONE.equals(sealed.get("state")) && CoopDelegatedReceipt.has(data,terminal)) {
+            CoopPursuitOrders.closeWitnessedTarget(data,(String)sealed.get("session"),terminal,(String)sealed.get("target"));
+            if ("DIKTAT".equals(sealed.get("mission")) && !rooms.containsKey(terminal))
+                hooks.finishPatrol((String)sealed.get("encounter"));
+            campaignResultApplied(terminal);
+        }
+    }
+
+    private boolean dispatchKills(Binding b,Map<String,CoopBattleEntityId> proof) {
+        return CoopWorldEvidence.step(CoopPursuitOrders.data(),b.battleId(),"kills",()->hooks.killTermsReady(b),
+                ()->hooks.roundTargetKills(b,proof));
+    }
+    private void disposition(String battle,String part,Runnable action) {
+        CoopWorldEvidence.step(CoopPursuitOrders.data(),battle,part,action);
+    }
+
+    private void deliverReturnEffects(Binding b,boolean win) {
+        var data=CoopPursuitOrders.data();
+        if (CoopWorldEvidence.known(data,b.battleId())
+                && "1".equals(CoopWorldEvidence.read(data,b.battleId()).get("splitWriter"))) {
+            hooks.returnEffects(b,win).forEach((part,action)->disposition(b.battleId(),part,action));
+        } else {
+            disposition(b.battleId(),"settlement",()->hooks.roundSettlementReady(b));
+            if (win) disposition(b.battleId(),"bounty",()->hooks.roundNativeBountyWin(b));
+        }
+    }
+
+    private void releaseRoundAward(String battle) {
+        var data=CoopPursuitOrders.data();
+        if (!CoopWorldEvidence.known(data,battle)) return;
+        var row=CoopWorldEvidence.read(data,battle);
+        boolean resuming="RELEASING".equals(row.get("awards"));
+        if (!CoopWorldEvidence.DONE.equals(row.get("state")) || !CoopWorldEvidence.sameRound(data,row)
+                || !("WORLD_PENDING".equals(journal().get(battle+":settlement"))
+                    || resuming && "READY".equals(journal().get(battle+":settlement"))
+                    && ("1".equals(row.get("splitWriter"))
+                        || row.keySet().stream().anyMatch(k->k.startsWith("step/"))))) return;
+        if (!resuming && !"RESERVED".equals(row.get("awards"))) return;
+        var b=historicalAward(battle,row);
+        if (b==null || !hooks.permitMatches(b,resuming)) return;
+        CoopBattleResult sealed=null;
+        if ("1".equals(row.get("splitWriter"))) {
+            sealed=CoopWorldEvidence.sealedResult(data,battle,row);
+            if (sealed==null) return;
+        }
+        var kills=new TreeMap<String,CoopBattleEntityId>();
+        ((Map<?,?>)row.get("kills")).forEach((k,v)->kills.put((String)k,CoopBattleEntityId.fromWireKey((String)v)));
+        if (!resuming) {
+            if (!CoopWorldEvidence.release(data,battle,"RELEASING")) return;
+            hooks.settled(b.permit());
+            if (!hooks.permitMatches(b,true)) return;
+        }
+        journal().put(battle+":settlement","READY");
+        if (sealed!=null) hooks.witnessedEffects(sealed).forEach((part,action)->disposition(battle,"native/"+part,action));
+        var current=rooms.get(battle);
+        if (current!=null && current.binding!=null) {
+            deliverRoundOutcome(current);
+        } else {
+            boolean win="WIN".equals(row.get("outcome"));
+            if (win && !kills.isEmpty()) dispatchKills(b,kills);
+            deliverReturnEffects(b,win);
+            if (win && row.get("wingDue") instanceof List<?> wings)
+                for (var wing:wings) disposition(battle,"wing/"+wing,()->hooks.roundPursuitWingSettlement(b,(String)wing));
+            if (win || "LOSS".equals(row.get("outcome"))) disposition(battle,"milestones",()->hooks.roundMilestonesReady(b,win));
+        }
+        if (!CoopWorldEvidence.completeSteps(data,battle)) {
+            // Reached the end of the callback list. Park ambiguous effects for evidence, do not poll them forever.
+            var now=CoopWorldEvidence.read(data,battle);
+            if (now.entrySet().stream().noneMatch(e->e.getKey().startsWith("step/") &&
+                    ("WAITING_SOURCE".equals(e.getValue()) || "CALLING".equals(e.getValue())))
+                    && data.get(CoopWorldEvidence.WAITING) instanceof Map<?,?> waiting)
+                waiting.remove(battle,now.get("operation"));
+            return;
+        }
+        if (!CoopWorldEvidence.release(data,battle,"RELEASED"))
+            throw new IllegalStateException("委托结算回读冲突，请按原单核对");
+    }
+
+    private static Binding historicalAward(String battle,Map<String,Object> row) {
+        if (!(row.get("seats") instanceof Map<?,?>)) return null;
+        var leases=new TreeMap<String,String>();
+        ((Map<?,?>)row.get("seats")).forEach((k,v)->leases.put((String)k,(String)v));
+        var b=new Binding(battle,(String)row.get("actor"),leases.keySet(),leases,(String)row.get("target"),
+                (String)row.get("enemy"),(String)row.get("location"),(String)row.get("permit"));
+        return b.players().equals(new HashSet<>((List<?>)row.get("players")))
+                && b.usesLease(b.authority(),(String)row.get("returnLease")) ? b : null;
     }
 
     private void forwardControl(Room room, CoopMessages.Message message, CoopMessages.Payload payload) {
@@ -1676,9 +2546,19 @@ public final class CoopDelegatedBattleCoordinator {
             if (room.available.contains(target) && !room.withdrawn.contains(target)) send(target, body);
             return;
         }
+        boolean terminal=message.type()==CoopMessages.Type.BATTLE_TRANSITION && sealedReturn(room)
+                && room.returnCommit.equals(message.payloadJson());
         for (String player : room.binding.players()) {
-            if (!player.equals(message.senderId()) && room.available.contains(player) && !room.withdrawn.contains(player))
-                send(player, body);
+            if (player.equals(message.senderId())) continue;
+            if (room.withdrawn.contains(player)) {
+                // freezeParticipation removes non-deployers from available. Their verified
+                // READY still needs COMMIT on that same lease; never renew combat rights.
+                if (!terminal || !room.returnReady.containsKey(player)) continue;
+                var peer = ready(player);
+                if (peer == null || !room.binding.usesLease(player, peer.peerSessionId())
+                        || !peer.peerSessionId().equals(room.returnedLeases.get(player))) continue;
+            } else if (!room.available.contains(player)) continue;
+            send(player, body);
         }
     }
 
@@ -1709,6 +2589,7 @@ public final class CoopDelegatedBattleCoordinator {
             recipients = Set.of(room.authority);
         } else {
             if (!sender.equals(room.authority)) return true;
+            if(room.streamWaiting){room.streamWaiting=false;record(room,"stream","RESUMED");}
             room.lastFrame = clock.getAsLong();
             recipients = CoopDelegatedDatagramRoute.frameRecipients(room.binding, room.available, room.withdrawn, section);
         }
@@ -1719,14 +2600,15 @@ public final class CoopDelegatedBattleCoordinator {
 
     private boolean mayRelayTacticalSection(Room room, String sender, CoopPeerSessionRegistry.PeerSnapshot peer) {
         if (!room.fault.isEmpty() || peer == null) return false;
-        if (!room.available.contains(sender) || !room.available.contains(room.authority)) return false;
+        if (room.missingUntil.containsKey(sender) || room.missingUntil.containsKey(room.authority)
+                || !room.available.contains(sender) || !room.available.contains(room.authority)) return false;
         if (!room.binding.players().contains(sender) || !room.binding.usesLease(sender, peer.peerSessionId())) return false;
         var phase = room.model.phase();
         return phase == CoopBattleTransition.Phase.ACTIVE || phase == CoopBattleTransition.Phase.RETURNING;
     }
 
     void tick(SectorAPI sector) {
-        if (!service.isConnected()) return;
+        if (!roomHost() && !service.isConnected()) return;
         long now = clock.getAsLong();
         if (roomHost()) tickRoomHost(now);
         else tickGuest(sector, now);
@@ -1744,6 +2626,7 @@ public final class CoopDelegatedBattleCoordinator {
     }
 
     private void tickGuest(SectorAPI sector, long now) {
+        repeatWings(now);
         replayDefeats(now);
         if (pursuit != null && now >= pursuit.expiresAt()) {
             pursuit = null;
@@ -1773,9 +2656,7 @@ public final class CoopDelegatedBattleCoordinator {
 
     private void tickHostRoom(Room room, long now) {
         if (!room.fault.isEmpty()) {
-            // The original authority can still disconnect after a terminal frame fault.
-            if (FRAME_STREAM_STALLED.equals(room.fault) && !room.authorityExpiredInCombat) refreshLeases(room, now);
-            if (room.authorityExpiredInCombat) publishCancellations(room);
+            if (room.authorityExpiredInCombat || terminatedEntry(room)) publishCancellations(room);
             return;
         }
         if (room.binding == null) {
@@ -1810,11 +2691,23 @@ public final class CoopDelegatedBattleCoordinator {
     }
 
     private void tickLiveRoom(Room room, long now) {
+        if (!room.previous.isEmpty() && !room.model.acceptedActions().containsKey(CoopBattleTransition.Action.COMMIT)
+                && !CoopPursuitOrders.ready(CoopPursuitOrders.data(),session.sessionId(),room.previous,room.target,
+                        room.id,room.authority,Set.of(room.authority),now)) {
+            fail(room,"追击准备到期。保留首轮结算，原目标待核。");
+            return;
+        }
         refreshLeases(room, now);
         publishCancellations(room);
         if (!room.fault.isEmpty()) return;
         if (authorityFramesOverdue(room, now)) {
-            fail(room, FRAME_STREAM_STALLED);
+            // UDP starvation must not free this encounter, replace the pilot or kill the TCP
+            // return barrier. Replicas already pause on loss of their authority stream.
+            if(!room.streamWaiting){
+                room.streamWaiting=true;
+                record(room,"stream","WAITING");
+                CoopLog.warn(getClass(),"Coop "+FRAME_STREAM_STALLED+"; keeping original return battle="+room.id);
+            }
         } else if (room.missingUntil.isEmpty() && room.model.phase() != CoopBattleTransition.Phase.ACTIVE
                 && now - room.lastProgress > PREPARE_MILLIS) {
             fail(room, "scene/return barrier timed out");
@@ -1823,10 +2716,19 @@ public final class CoopDelegatedBattleCoordinator {
     }
 
     private void tickClosedRoom(Room room,long now) {
+        if (!room.committedProof.isEmpty() && !room.campaignEnded && room.next.isEmpty() && sealedReturn(room)) {
+            var row=CoopWorldEvidence.read(CoopPursuitOrders.data(),room.id);
+            // A repeated PREPARE can restore the version while an earlier commit is waiting.
+            // Only the already committed digest may advance on a host tick.
+            if (("AWAIT_TARGET_PROOF".equals(row.get("state")) || CoopWorldEvidence.PENDING.equals(row.get("state")))
+                    && room.committedProof.equals(row.get("digest"))) {
+                if (!receiptVersion(row,room.encounter).isEmpty()) reviewOriginal(room.authority,room.id,room.committedProof);
+            } else room.committedProof="";
+        }
         publishCancellations(room);
         replayClosedReturns(room,now);
         expireClosedTarget(room,now);
-        if(room.campaignEnded||room.pursuitTarget==null)return;
+        if(room.campaignEnded||!room.next.isEmpty())return;
         refreshLeases(room,now);
         publishLeases(room);
         startPursuit(room);
@@ -1834,25 +2736,40 @@ public final class CoopDelegatedBattleCoordinator {
 
 
 
-    private void expireClosedTarget(Room r,long now){
-        if(r.campaignEnded||!r.next.isEmpty())return;
-        if(r.postBattleMissingUntil==0){
-            Long earlier=r.missingUntil.get(r.authority);
-            if(earlier!=null)r.postBattleMissingUntil=earlier;
-            else if(ready(r.authority)==null)r.postBattleMissingUntil=now+Math.max(0,hooks.reconnectGraceMillis());
+    private static long deadline(long now, long grace) {
+        if (grace <= 0) return now;
+        return now > Long.MAX_VALUE - grace ? Long.MAX_VALUE : now + grace;
+    }
+
+    // Take the first observed transport edge, even between two health polls.
+    void observeDrop(String sourceSession, String player, String lease, long until) {
+        if (!roomHost() || lease == null || lease.isBlank() || player == null
+                || !Objects.equals(session.sessionId(), sourceSession)) return;
+        for (Room room : rooms.values()) {
+            if (room.binding == null || room.campaignEnded || !room.next.isEmpty()
+                    || room.withdrawn.contains(player) || !room.binding.usesLease(player, lease)) continue;
+            room.missingUntil.merge(player, until, Math::min);
         }
-        if(r.postBattleMissingUntil==0)return;
-        if(now>=r.postBattleMissingUntil){
-            cancelPursuit(r,"发起玩家的重连等待已结束，本次遭遇已收尾。");
-            releaseEncounter(r);
-        }else if(ready(r.authority)!=null){
-            r.postBattleMissingUntil=0;
-            r.missingUntil.remove(r.authority);
-        }
+    }
+
+    private void expireClosedTarget(Room room, long now) {
+        if (room.campaignEnded || !room.next.isEmpty()) return;
+        if (ready(room.authority) == null)
+            room.missingUntil.computeIfAbsent(room.authority, k -> deadline(now, hooks.reconnectGraceMillis()));
+        Long until = room.missingUntil.get(room.authority);
+        if (until != null && now >= until) expireAuthority(room);
     }
 
     private void releaseEncounter(Room r){
         if(r.campaignEnded||!r.next.isEmpty())return;
+        if (!r.previous.isEmpty() && (r.model==null || !r.model.acceptedActions().containsKey(CoopBattleTransition.Action.COMMIT))) {
+            CoopPursuitOrders.isolate(CoopPursuitOrders.data(),session.sessionId(),r.previous,r.target,"CHILD_NOT_COMMITTED");
+            var prior=rooms.get(r.previous);
+            if (prior!=null && !prior.campaignEnded) {
+                prior.campaignEnded=true;
+                hooks.releaseNativeAllies(prior.binding);
+            }
+        }
         if(r.binding!=null)hooks.releaseNativeAllies(r.binding);
         hooks.releaseTargets(r.encounter);
         r.campaignEnded=true;
@@ -1889,7 +2806,7 @@ public final class CoopDelegatedBattleCoordinator {
                 && room.authority.equals(result.engagingPlayerId()) && room.binding.players().contains(room.authority)
                 && Objects.equals(room.binding.leases().get(room.authority), peer.peerSessionId())
                 && !room.retiredLeases.getOrDefault(room.authority, Set.of()).contains(peer.peerSessionId())
-                && (room.postBattleMissingUntil == 0 || clock.getAsLong() < room.postBattleMissingUntil)
+                && !room.missingUntil.containsKey(room.authority) && room.available.contains(room.authority)
                 && sealedReturn(room) && room.model.outcome().equals(result.outcome());
     }
 
@@ -1900,15 +2817,19 @@ public final class CoopDelegatedBattleCoordinator {
         return room != null && room.stationBaseline != null && room.binding != null
                 && room.fault.isEmpty() && !room.campaignEnded && room.next.isEmpty()
                 && room.authority.equals(result.engagingPlayerId())
-                && peer != null && lease.equals(peer.peerSessionId())
+                && peer != null && lease.equals(peer.peerSessionId()) && room.binding.usesLease(room.authority, lease)
                 && !room.retiredLeases.getOrDefault(room.authority, Set.of()).contains(lease)
-                && (room.postBattleMissingUntil == 0 || clock.getAsLong() < room.postBattleMissingUntil)
+                && !room.missingUntil.containsKey(room.authority) && room.available.contains(room.authority)
                 && sealedReturn(room) && room.model.outcome().equals(result.outcome());
     }
 
     void campaignResultApplied(String battle){
         var room=rooms.get(battle);
-        if(room!=null&&room.model!=null&&room.model.phase()==CoopBattleTransition.Phase.CLOSED)releaseEncounter(room);
+        if (room==null || room.model==null || room.model.phase()!=CoopBattleTransition.Phase.CLOSED
+                || !room.next.isEmpty() || room.pursuitTarget!=null || !room.fault.isEmpty()) return;
+        if (!room.previous.isEmpty()) CoopPursuitOrders.settled(CoopPursuitOrders.data(),session.sessionId(),
+                room.target,room.previous,room.id);
+        releaseEncounter(room);
     }
 
     String encounterFor(String battle){
@@ -1920,24 +2841,58 @@ public final class CoopDelegatedBattleCoordinator {
         var committed = room.model.committedParticipantPlayerIds();
         for (String player : room.binding.replicas()) {
             boolean expired = room.authorityExpiredInCombat && committed.contains(player);
-            if (!expired && (!room.withdrawn.contains(player) || committed.contains(player))) continue;
+            boolean cancelledEntry = terminatedEntry(room);
+            if (!expired && !cancelledEntry && (!room.withdrawn.contains(player) || committed.contains(player))) continue;
             var peer = ready(player);
             if (peer == null || peer.peerSessionId().equals(room.cancelledLeases.get(player))) continue;
-            if (expired && !terminalReplayDue(room, player, peer.peerSessionId(), clock.getAsLong())) continue;
-            var body = fields("CANCEL_SCENE", room.id);
-            body.put("targetPlayer", player);
-            body.put("lease", peer.peerSessionId());
-            body.put("authority", room.authority);
-            body.put("permit", room.permit);
-            body.put("target", room.target);
-            body.put("location", room.location);
-            body.put("players", CoopCombatEngineReplica.pack(room.binding.players()));
-            if (expired) body.put("cause", "AUTHORITY_EXPIRED");
-            send(player, body);
+            if ((expired || cancelledEntry) && !terminalReplayDue(room, player, peer.peerSessionId(), clock.getAsLong())) continue;
+            sendSceneCancellation(room, player, peer.peerSessionId(), expired);
         }
     }
-    void cancelledSceneReturned(String battle){if(local==null||!local.battleId().equals(battle))return;var body=fields("WITHDRAW_ACK",battle);body.put("lease",session.peerSessionId());send("",body);}
+
+    // Background replays have a finite budget. A later host save may solicit
+    // one more receipt, but it must not mint an exit or reset the timer loop.
+    void retryCancelledEntriesForSave(long now) {
+        if (!roomHost()) return;
+        var latest = new LinkedHashMap<String,Room>();
+        for (var room : rooms.values()) if (room.binding != null) {
+            for (String player : room.binding.players()) latest.put(player,room);
+        }
+        latest.forEach((player,room) -> {
+            if (!terminatedEntry(room) || !room.binding.replicas().contains(player)
+                    || room.returnReplayAttempts.getOrDefault(player,0) < MAX_TERMINAL_REPLAYS
+                    || now < room.nextReturnReplay.getOrDefault(player,0L)) return;
+            var peer = ready(player);
+            if (peer == null || !peer.peerSessionId().equals(room.returnReplayLeases.get(player))
+                    || peer.peerSessionId().equals(room.cancelledLeases.get(player))) return;
+            room.nextReturnReplay.put(player, now + TERMINAL_REPLAY_INTERVAL);
+            sendSceneCancellation(room, player, peer.peerSessionId(), false);
+        });
+    }
+
+    private void sendSceneCancellation(Room room, String player, String lease, boolean expired) {
+        var body = fields("CANCEL_SCENE", room.id);
+        body.put("targetPlayer", player);
+        body.put("lease", lease);
+        body.put("authority", room.authority);
+        body.put("permit", room.permit);
+        body.put("target", room.target);
+        body.put("location", room.location);
+        body.put("players", CoopCombatEngineReplica.pack(room.binding.players()));
+        if (expired) body.put("cause", "AUTHORITY_EXPIRED");
+        send(player, body);
+    }
+    void cancelledSceneReturned(String battle){
+        if(local==null || !local.battleId().equals(battle) || session.sessionId()==null
+                || session.localPlayerId()==null || session.peerSessionId()==null
+                || !local.replicas().contains(session.localPlayerId())) return;
+        cancelledReturn=battle;
+        var body=fields("WITHDRAW_ACK",battle);
+        body.put("lease",session.peerSessionId());send("",body);
+    }
     private boolean sealedReturn(Room r){return r.model.phase()==CoopBattleTransition.Phase.CLOSED&&!r.returnBegin.isEmpty()&&!r.returnCommit.isEmpty()&&r.losses.keySet().containsAll(r.model.committedParticipantPlayerIds());}
+    private static final int MAX_TERMINAL_REPLAYS=32;
+    private static final long TERMINAL_REPLAY_INTERVAL=2000;
     private static boolean terminalReplayDue(Room room, String player, String lease, long now) {
         if (!lease.equals(room.returnReplayLeases.get(player))) {
             room.returnReplayLeases.put(player, lease);
@@ -1945,9 +2900,9 @@ public final class CoopDelegatedBattleCoordinator {
             room.nextReturnReplay.remove(player);
         }
         int attempts = room.returnReplayAttempts.getOrDefault(player, 0);
-        if (attempts >= 32 || now < room.nextReturnReplay.getOrDefault(player, 0L)) return false;
+        if (attempts >= MAX_TERMINAL_REPLAYS || now < room.nextReturnReplay.getOrDefault(player, 0L)) return false;
         room.returnReplayAttempts.put(player, attempts + 1);
-        room.nextReturnReplay.put(player, now + 2000);
+        room.nextReturnReplay.put(player, now + TERMINAL_REPLAY_INTERVAL);
         return true;
     }
     private void replayClosedReturns(Room r,long now){
@@ -1991,26 +2946,43 @@ public final class CoopDelegatedBattleCoordinator {
             var peer = ready(id);
             Long deadline = room.missingUntil.get(id);
             boolean expired = deadline != null && now >= deadline;
-            if (!expired && peer != null && !room.retiredLeases.getOrDefault(id, Set.of()).contains(peer.peerSessionId())) {
+            String lease = peer == null ? null : peer.peerSessionId();
+            boolean renewed = peer != null && !room.binding.usesLease(id, lease);
+            boolean proof = room.model.phase() != CoopBattleTransition.Phase.CLOSED || id.equals(room.authority)
+                    || !renewed || lease.equals(room.returnAckLeases.get(id)) || lease.equals(room.returnedLeases.get(id));
+            if (!expired && peer != null && (deadline == null || renewed) && proof
+                    && !room.retiredLeases.getOrDefault(id, Set.of()).contains(lease)) {
                 changed |= refreshConnectedPlayer(room, id, leases, peer.peerSessionId(), now);
                 continue;
             }
             changed |= room.available.remove(id);
-            long until = room.missingUntil.computeIfAbsent(id, k -> now + Math.max(0, hooks.reconnectGraceMillis()));
+            long until = room.missingUntil.computeIfAbsent(id, k -> deadline(now, hooks.reconnectGraceMillis()));
             var known = session.peerRegistry().find(id).orElse(null);
-            if (now < until && known != null && known.status() != CoopPeerSessionRegistry.Status.DISCONNECTED) continue;
+            if (now < until && known != null) continue;
             if (id.equals(room.authority)) {
                 expireAuthority(room);
                 return;
             }
             room.withdrawn.add(id);
+            if (room.model.phase() == CoopBattleTransition.Phase.CLOSED) {
+                record(room, "expiredPursuitSeat:" + id, "1");
+                var players = committedPlayers(room);
+                players.removeAll(room.withdrawn);
+                record(room, "restorablePlayers", CoopCombatEngineReplica.pack(new TreeSet<>(players)));
+            }
             room.missingUntil.remove(id);
             room.model.withdrawParticipant(id, now);
             room.lastProgress = now;
             changed = true;
         }
         if (!changed) return;
-        if (!room.model.committedParticipantPlayerIds().isEmpty()) hooks.committed(room.permit, Set.copyOf(committedPlayers(room)));
+        if (sealedReturn(room) && !room.campaignEnded && room.next.isEmpty() && room.fault.isEmpty()
+                && room.available.contains(room.authority) && !room.binding.usesLease(room.authority,leases.get(room.authority))) {
+            CoopWorldEvidence.renewSource(CoopPursuitOrders.data(),session.sessionId(),room.binding,
+                    leases.get(room.authority),room.returnCommit);
+        }
+        if (room.model.phase() != CoopBattleTransition.Phase.CLOSED && !room.model.committedParticipantPlayerIds().isEmpty())
+            hooks.committed(room.permit, Set.copyOf(committedPlayers(room)));
         room.binding = new Binding(room.id, room.authority, room.binding.players(), leases, room.target, room.enemy,
                 room.location, room.permit);
         room.leaseRevision++;
@@ -2036,11 +3008,26 @@ public final class CoopDelegatedBattleCoordinator {
 
     private void expireAuthority(Room room) {
         if (room.model.phase() == CoopBattleTransition.Phase.CLOSED) {
+            if (room.campaignEnded || !room.next.isEmpty()) return;
+            if (!room.primaryTargetDestroyed && room.pursuitTarget==null)
+                CoopPursuitOrders.isolate(CoopPursuitOrders.data(),session.sessionId(),room.id,room.target,"AUTHORITY_OFFLINE");
+            record(room, "pursuitClosed", room.pursuitTarget == null ? "BEFORE_CHOICE" : "AFTER_CHOICE");
+            room.closedReturnExpired=room.binding!=null && room.fault.isEmpty()
+                    && room.pursuitTarget==null && sealedReturn(room);
+            if (room.closedReturnExpired && room.targetDefeatReceived && !room.targetCasualties.isEmpty()) {
+                var pin=hooks.pinned(room.target,room.encounter);
+                if (pin!=null) room.closedTargetProof=new CoopWorldEvidence.Observation(
+                        pin.version(),pin.detail(),pin.structure(),Set.copyOf(pin.members()));
+            }
+            hooks.abandonSavedSurvivor(room.encounter);
             cancelPursuit(room, "发起玩家的重连等待已结束，本次追击已取消。");
+            releaseEncounter(room);
             return;
         }
         room.authorityExpiredInCombat = room.model.phase() == CoopBattleTransition.Phase.ACTIVE
                 && room.returnBegin.isEmpty();
+        if (room.model.acceptedActions().containsKey(CoopBattleTransition.Action.COMMIT))
+            CoopPursuitOrders.isolate(CoopPursuitOrders.data(),session.sessionId(),room.id,room.target,"AUTHORITY_EXPIRED_IN_SCENE");
         fail(room, "authority reconnect grace expired; no automatic authority promotion");
         if (room.authorityExpiredInCombat) publishCancellations(room);
     }
@@ -2053,7 +3040,11 @@ public final class CoopDelegatedBattleCoordinator {
         body.put("available", CoopCombatEngineReplica.pack(r.available));
         body.put("withdrawn", CoopCombatEngineReplica.pack(r.withdrawn));
         r.binding.writeEncounter(body);
-        for(String id:r.binding.players())if(!r.withdrawn.contains(id)&&ready(id)!=null)send(id,body);
+        for (String id : r.binding.players()) {
+            var peer = ready(id);
+            if (!r.withdrawn.contains(id) && peer != null && r.binding.usesLease(id, peer.peerSessionId()))
+                send(id, body);
+        }
     }
     void decide(String battle, boolean accept) {
         if (invitation == null || !battle.equals(invitation.get("battle")) || invitation.containsKey("accepted")) return;
@@ -2067,7 +3058,264 @@ public final class CoopDelegatedBattleCoordinator {
     }
     private void fail(Room r,String reason){if(!r.fault.isEmpty())return;r.fault=reason;releaseEncounter(r);record(r,"fault",reason);var body=fields("FAULT",r.id);body.put("reason",reason);Set<String> ids=r.binding==null?new LinkedHashSet<>(r.invited):r.binding.players();ids=new LinkedHashSet<>(ids);ids.add(r.authority);for(String id:ids)send(id,body);CoopLog.warn(CoopDelegatedBattleCoordinator.class,"Coop delegated battle blocked battle="+r.id+" reason="+reason);}
     void anchor(String description){if(local==null)return;var body=fields("ANCHOR",local.battleId());body.put("anchor",description);send("",body);}
-    boolean campaignResultAllowed(CoopMessages.Message message){if(!roomHost())return true;String battle=CoopMessages.payload(message).requiredString("battleId");Room r=rooms.get(battle);if(r==null)return true;return r.binding!=null&&r.fault.isEmpty()&&!r.campaignEnded&&r.next.isEmpty()&&r.authority.equals(message.senderId())&&r.model.phase()==CoopBattleTransition.Phase.CLOSED;}
+    private long nextWorldQuery;
+    private int worldQueryIndex,sourceIndex;
+    private long nextSourceCheck;
+    // The guest may already have confirmed the world receipt. The host owns the remaining task.
+    void resumeMissingSources(long now) {
+        if (!roomHost() || now<nextSourceCheck || Global.getSector()==null) return;
+        nextSourceCheck=now+3500;
+        var data=CoopPursuitOrders.data();
+        if (!(data.get(CoopWorldEvidence.WAITING) instanceof Map<?,?> waiting) || waiting.isEmpty()) return;
+        var ids=new ArrayList<>(waiting.keySet());
+        for (int i=0;i<Math.min(ids.size(),4);i++) {
+            if (!(ids.get(Math.floorMod(sourceIndex++,ids.size())) instanceof String battle)) continue;
+            try {
+                var row=CoopWorldEvidence.read(data,battle);
+                if (CoopWorldEvidence.APPLYING.equals(row.get("state")) && row.containsKey("patrolWriter")
+                        && Objects.equals(row.get("operation"),waiting.get(battle))) {
+                    reviewOriginal((String)row.get("actor"),battle,(String)row.get("digest"));
+                    continue;
+                }
+                if (!CoopWorldEvidence.DONE.equals(row.get("state"))
+                        || !Objects.equals(row.get("operation"),waiting.get(battle))) continue;
+                if ("1".equals(row.get("splitWriter"))) {
+                    if (CoopWorldEvidence.sealedResult(data,battle,row)!=null) releaseWorldAwards(battle);
+                } else if ("WAITING_SOURCE".equals(row.get("step/kills")) && "RELEASING".equals(row.get("awards"))) {
+                    var binding=historicalAward(battle,row);
+                    if (binding!=null && hooks.killTermsReady(binding)) releaseRoundAward(battle);
+                }
+            } catch (RuntimeException | LinkageError fault) {
+                CoopLog.warn(getClass(),"Delegated award source remains unresolved",fault);
+            }
+        }
+    }
+    void rememberReport(CoopMessages.Message m) {
+        if (roomHost() || local==null || !local.authority().equals(session.localPlayerId())
+                || !local.battleId().equals(CoopDelegatedReceipt.id(m))) return;
+        CoopDelegatedReceipt.await(CoopPursuitOrders.data(),m,session.localPlayerId());
+        if (session.peerSessionId()==null || m.payloadJson().length()>120000) return;
+        var first=fields("WORLD_PREPARE",local.battleId());
+        first.put("lease",session.peerSessionId());
+        first.put("report",m.payloadJson());
+        first.put("sequence",Long.toString(m.seq()));
+        send("",first);
+    }
+    void queryWorldReceipts(long now) {
+        if (roomHost() || now<nextWorldQuery || !service.isConnected() || !session.handshakeValidated()
+                || session.peerSessionId()==null || Global.getSector()==null) return;
+        nextWorldQuery=now+3500;
+        if (!(CoopPursuitOrders.data().get(CoopDelegatedReceipt.WAIT) instanceof Map<?,?> requests)
+                || requests.isEmpty()) return;
+        var pending=new ArrayList<>(requests.values());
+        for (int n=0;n<Math.min(pending.size(),4);n++) {
+            String raw=(String)pending.get(Math.floorMod(worldQueryIndex++,pending.size()));
+            var row=(List<?>)coop.net.CoopJson.parse(raw);
+            if (!session.localPlayerId().equals(row.get(0))) continue;
+            var query=fields("WORLD_REVIEW",(String)row.get(1));
+            query.put("lease",session.peerSessionId());
+            query.put("digest",(String)row.get(2));
+            CoopDelegatedReceipt.attach(CoopPursuitOrders.data(),session.localPlayerId(),(String)row.get(1),
+                    (String)row.get(2),session.sessionId(),query);
+            send("",query);
+        }
+    }
+    // Returns true when this result belongs to the durable path. No fall-through to legacy writes.
+    boolean admitWorldEvidence(CoopMessages.Message report,boolean commit) {
+        String battle=CoopDelegatedReceipt.id(report);
+        var data=CoopPursuitOrders.data();
+        if (!CoopWorldEvidence.known(data,battle)) return false;
+        var r=rooms.get(battle);
+        String actor=report.senderId(),digest=CoopDelegatedReceipt.signature(report);
+        if (!Objects.equals(session.sessionId(),report.sessionId())) return true;
+        if (CoopDelegatedReceipt.confirmed(data,actor,battle,digest)) {
+            releaseWorldAwards(battle);
+            sendWorldReceipt(actor,battle,digest);return true;
+        }
+        var peer=ready(actor);
+        if (peer==null || r==null || r.binding==null || !r.authority.equals(actor)
+                || !r.binding.usesLease(actor,peer.peerSessionId()) || r.missingUntil.containsKey(actor)
+                || !r.fault.isEmpty() || !r.next.isEmpty() || r.pursuitTarget!=null
+                || !sealedReturn(r) || !r.available.contains(actor)) return true;
+        var row=CoopWorldEvidence.read(data,battle);
+        if (!r.encounter.equals(row.get("encounter"))) return true;
+        if (r.campaignEnded && !CoopDelegatedReceipt.has(data,battle)) {
+            CoopLog.info(getClass(),"Coop world return held round="+battle+" reason=closed without receipt");
+            return true;
+        }
+        if (!CoopWorldEvidence.sameRound(data,row)) {
+            CoopLog.info(getClass(),"Coop world return held round="+battle+" reason=round state="+row.get("state"));
+            return true;
+        }
+        if ("DIKTAT".equals(row.get("mission")) && !row.containsKey("digest")
+                && !validPatrol(row,report)) return true;
+        String observed=receiptVersion(row,r.encounter);
+        boolean ok=CoopWorldEvidence.witness(data,report,peer.peerSessionId(),observed);
+        if (commit && ok) reviewOriginal(actor,battle,digest);
+        if (commit && !ok) {
+            var wait=CoopWorldEvidence.read(data,battle);
+            if ("AWAIT_TARGET_PROOF".equals(wait.get("state")) && digest.equals(wait.get("digest")))
+                r.committedProof=digest;
+        }
+        var result=CoopWorldEvidence.read(data,battle);
+        CoopLog.info(getClass(),"Coop world witness round="+battle+" commit="+commit+" admitted="+ok
+                +" sealedOutcome="+result.get("outcome")+" submittedOutcome="+CoopWorldEvidence.result(report).outcome()
+                +" state="+result.get("state")+" awards="+result.get("awards")+" targets="+CoopWorldEvidence.targets(result).size()
+                +" reported="+CoopWorldEvidence.result(report).involvedFleetIds().size()
+                +" version="+(!observed.isEmpty() && observed.equals(row.get("version")))
+                +" readable="+!observed.isEmpty()+" leaseMatch="+CoopWorldEvidence.currentSource(row,peer.peerSessionId())
+                +" permit="+row.get("permit")+" seq="+report.seq());
+        return true;
+    }
+
+    // An expired player may submit the sealed result only through the authenticated
+    // original-report outbox. No lease is installed on the room or passed to control.
+    private void reviewExpiredSubmission(Room room, CoopMessages.Message report,String lease,String digest) {
+        String actor=report.senderId(), battle=room.id;
+        if (!room.campaignEnded || !room.closedReturnExpired || room.binding==null || !sealedReturn(room)
+                || !room.authority.equals(actor) || !room.next.isEmpty() || !room.fault.isEmpty()
+                || room.pursuitTarget!=null || room.binding.usesLease(actor,lease)
+                || room.retiredLeases.getOrDefault(actor,Set.of()).contains(lease)) return;
+        var data=CoopPursuitOrders.data();
+        var row=CoopWorldEvidence.read(data,battle);
+        if (!"RETURNED".equals(row.get("state")) || row.containsKey("digest")
+                || !room.encounter.equals(row.get("encounter")) || !CoopWorldEvidence.sameRound(data,row)
+                || !CoopWorldEvidence.matchesSource(row,report)
+                || CoopDelegatedReceipt.has(data,battle)) return;
+        if ("DIKTAT".equals(row.get("mission")) && !validPatrol(row,report)) return;
+        var award=historicalAward(battle,row);
+        if (award==null || !hooks.permitMatches(award,false)) return;
+        String observed=receiptVersion(row,room.encounter);
+        CoopWorldEvidence.renewSource(data,session.sessionId(),room.binding,lease,room.returnCommit);
+        if (!CoopWorldEvidence.currentSource(CoopWorldEvidence.read(data,battle),lease)) return;
+        if (CoopWorldEvidence.witness(data,report,lease,observed))
+            reviewOriginal(actor,battle,digest);
+    }
+
+    private boolean validPatrol(Map<String,Object> row,CoopMessages.Message report) {
+        try {
+            return hooks.verifyPatrol(CoopWorldEvidence.result(report),(String)row.get("target"),
+                    (String)row.get("encounter"),CoopMessages.payload(report).optionalString("patrolReceiptV1",""));
+        } catch(RuntimeException | LinkageError invalid) {return false;}
+    }
+    private String receiptVersion(Map<String,Object> row,String encounter) {
+        return CoopWorldEvidence.checkTargets(row,id->{
+            if (id.equals(row.get("target")) && row.get("mission") instanceof String kind)
+                return hooks.missionVersion(kind,id,encounter,(String)row.get("battle"),(String)row.get("actor"),false);
+            return hooks.worldVersion(id,encounter);
+        });
+    }
+
+    private void reviewOriginal(String actor,String battle,String digest) {
+        var data=CoopPursuitOrders.data();
+        if (CoopWorldEvidence.known(data,battle)) {
+            var pending=CoopWorldEvidence.read(data,battle);
+            if (CoopWorldEvidence.APPLYING.equals(pending.get("state"))) {
+                var grant=historicalAward(battle,pending);
+                if (grant==null || !hooks.permitMatches(grant,false)) return;
+                if (!CoopWorldEvidence.finishOriginal(data,battle,actor,digest)) {
+                    CoopMessages.Message replay;
+                    if(pending.containsKey("patrolWriter")){
+                        replay=CoopWorldEvidence.resumePatrol(data,battle,actor,digest,
+                                receiptVersion(pending,(String)pending.get("encounter")));
+                        if(replay==null||!validPatrol(pending,replay)
+                                || !hooks.resumeOriginalPatrol(CoopWorldEvidence.result(replay),(String)pending.get("target")))return;
+                    }else{
+                        replay=CoopWorldEvidence.resumeEdits(data,battle,actor,digest,
+                                id->hooks.worldVersion(id,(String)pending.get("encounter")));
+                        if (replay==null) return;
+                        if (!CoopWorldEvidence.editsComplete(data,battle)
+                                && !hooks.applyWitnessed(CoopWorldEvidence.nativeResult(pending,CoopWorldEvidence.result(replay)))) return;
+                    }
+                    CoopWorldEvidence.writeFinished(data,replay);
+                    CoopWorldEvidence.applied(data,replay);
+                }
+            }
+        }
+        if (CoopDelegatedReceipt.has(data,battle)) {
+            if (CoopDelegatedReceipt.confirmed(data,actor,battle,digest)) releaseWorldAwards(battle);
+            sendWorldReceipt(actor,battle,digest);return;
+        }
+        if (!CoopWorldEvidence.known(data,battle)) return;
+        var row=CoopWorldEvidence.read(data,battle);
+        if (!actor.equals(row.get("actor")) || !digest.equals(row.get("digest"))) return;
+        String target=(String)row.get("target"),encounter=(String)row.get("encounter");
+        if (rooms.values().stream().anyMatch(x->!battle.equals(x.id) && !x.campaignEnded
+                && x.fault.isEmpty() && CoopWorldEvidence.targets(row).stream().anyMatch(x.encounterTargets::contains))) return;
+        var award=historicalAward(battle,row);
+        if (award==null || !hooks.permitMatches(award,false)) return;
+        if ("DIKTAT".equals(row.get("mission")) && (!CoopWorldEvidence.PENDING.equals(row.get("state"))
+                || !validPatrol(row,new CoopMessages.Message(CoopMessages.Type.BATTLE_RESULT,(String)row.get("session"),
+                Long.parseLong((String)row.get("sequence")),0,(String)row.get("payload"),actor)))) return;
+        var live=rooms.get(battle);
+        if (live!=null && live.targetDefeatReceived && !live.targetCasualties.isEmpty()
+                && !row.containsKey("mission") && !row.containsKey("station") && "WIN".equals(row.get("outcome"))
+                && !CoopWorldEvidence.bindDefeat(data,battle,digest,
+                        live.closedReturnExpired ? live.closedTargetProof : hooks.pinned(target,encounter),
+                        live.targetCasualties,live.primaryTargetDestroyed)) return;
+        var original=CoopWorldEvidence.begin(data,battle,actor,digest,
+                receiptVersion(row,encounter));
+        if (original==null) {
+            // WORLD_REVIEW can be the only surviving authenticated commit. PREPARE
+            // alone cannot enter this path. Do not recreate authority after expiry.
+            if (live!=null && !live.campaignEnded && live.next.isEmpty() && sealedReturn(live)
+                    && actor.equals(live.authority) && encounter.equals(live.encounter)
+                    && "AWAIT_TARGET_PROOF".equals(CoopWorldEvidence.read(data,battle).get("state")))
+                live.committedProof=digest;
+            return;
+        }
+        // Any uncertain partial native write leaves APPLYING isolated. Never guess which side effects ran.
+        if (!hooks.applyWitnessed(CoopWorldEvidence.nativeResult(CoopWorldEvidence.read(data,battle),CoopWorldEvidence.result(original)))) return;
+        CoopWorldEvidence.writeFinished(data,original);
+        CoopWorldEvidence.applied(data,original);
+        releaseWorldAwards(battle);
+        sendWorldReceipt(actor,battle,digest);
+    }
+
+    private void sendWorldReceipt(String actor,String battle,String digest) {
+        var peer=ready(actor);
+        if (peer==null || !CoopDelegatedReceipt.confirmed(CoopPursuitOrders.data(),actor,battle,digest)) return;
+        var body=fields("WORLD_RECEIPT",battle);
+        body.put("lease",peer.peerSessionId());
+        body.put("digest",digest);
+        send(actor,body);
+    }
+    static boolean recorded(Map<String,Object> data,String battle) {
+        return data!=null && (CoopDelegatedReceipt.has(data,battle)
+                || data.get(JOURNAL) instanceof Map<?,?> old && old.containsKey(battle+":phase"));
+    }
+    boolean campaignResultAllowed(CoopMessages.Message message) {
+        if (!roomHost()) return true;
+        var payload=CoopMessages.payload(message);
+        String battle=payload.requiredString("battleId");
+        if (!Objects.equals(message.sessionId(),session.sessionId())
+                || !payload.requiredString("engagingPlayerId").equals(message.senderId())) return false;
+        var sector=Global.getSector();
+        var data=sector==null ? null : sector.getPersistentData();
+        if (CoopDelegatedReceipt.has(data,battle)) {
+            sendWorldReceipt(message.senderId(),battle,CoopDelegatedReceipt.signature(message));
+            return false;
+        }
+        Room r=rooms.get(battle);
+        if (r==null) return !recorded(data,battle);
+        if (data==null) return false;
+        var peer=ready(message.senderId());
+        return r.binding!=null && peer!=null && r.fault.isEmpty() && !r.campaignEnded && r.next.isEmpty()
+                && r.authority.equals(message.senderId()) && r.binding.usesLease(r.authority,peer.peerSessionId())
+                && !r.missingUntil.containsKey(r.authority) && sealedReturn(r)
+                && "READY".equals(journal().get(battle+":settlement"))
+                && r.model.outcome().equals(payload.requiredString("outcome"));
+    }
+    void worldApplied(CoopMessages.Message msg) {
+        String battle=CoopDelegatedReceipt.id(msg);
+        var room=rooms.get(battle);
+        if (room==null || room.binding==null || !room.authority.equals(msg.senderId())
+                || !sealedReturn(room) || !room.model.outcome().equals(CoopMessages.payload(msg).requiredString("outcome"))) return;
+        CoopDelegatedReceipt.seal(CoopPursuitOrders.data(),msg);
+        releaseWorldAwards(battle);
+        campaignResultApplied(battle);
+        sendWorldReceipt(msg.senderId(),battle,CoopDelegatedReceipt.signature(msg));
+    }
     /** UI classification only; authenticated BEGIN/END handling still owns all bookkeeping. */
     boolean replicaBattleNotice(CoopMessages.Message message){
         if(!roomHost()||message.type()!=CoopMessages.Type.BATTLE_BEGIN
@@ -2081,7 +3329,12 @@ public final class CoopDelegatedBattleCoordinator {
                 &&r.binding.replicas().contains(owner)
                 &&Objects.equals(peer.peerSessionId(),r.binding.leases().get(owner))
                 &&r.location!=null&&!r.location.isBlank()&&r.location.equals(p.requiredString("locationName"))
-                &&targets.stream().anyMatch(id->id.equals(r.target)||r.encounterTargets.contains(id)))return true;
+                &&targets.stream().anyMatch(id->id.equals(r.target)||r.encounterTargets.contains(id))){
+            String id=p.requiredString("battleId");
+            if(CoopBattleIdentity.belongsTo(id,message.sessionId(),owner)&&!r.withdrawn.contains(owner))
+                r.replicaIds.putIfAbsent(owner,id);
+            return true;
+        }
         return false;
     }
     CoopMessages.Message presence(CoopMessages.Message message){if(!roomHost()||message.type()!=CoopMessages.Type.BATTLE_BEGIN)return message;
@@ -2090,8 +3343,14 @@ public final class CoopDelegatedBattleCoordinator {
                 &&room.authority.equals(notice.requiredString("playerId"))&&ready(room.authority)!=null
                 &&Objects.equals(ready(room.authority).peerSessionId(),room.binding.leases().get(room.authority))
                 &&room.model.phase()!=CoopBattleTransition.Phase.CLOSED) {
-            for (String id : notice.requiredString("npcFleetIds").split(",")) {
-                if (!CoopEncounterTargetHolds.validId(id)) continue;
+            var announced=Arrays.asList(notice.requiredString("npcFleetIds").split(","));
+            if (announced.stream().anyMatch(id->!CoopEncounterTargetHolds.validId(id)
+                    || !room.target.equals(id) && (contested(room,id) || room.nativeAllyBaselines.containsKey(id)
+                       || !room.preparedNativeAllies.getOrDefault(id,"").isEmpty())))
+                return CoopMessages.battleBegin(message.sessionId(),message.seq(),message.sentAtMillis(),room.id,
+                    room.authority,notice.requiredString("locationName"),notice.requiredString("enemySummary"),"",
+                    CoopMessages.BattleKind.valueOf(notice.requiredString("kind"))).withSenderId(message.senderId());
+            for (String id : announced) {
                 if (room.encounterTargets.size() < 256) room.encounterTargets.add(id);
                 if (room.nativeOpponents.size() < 2) room.nativeOpponents.add(id);
             }
@@ -2100,5 +3359,5 @@ for(Room r:rooms.values())if(r.binding!=null&&r.binding.replicas().contains(mess
     void retireLocal(){if(local==null)return;if(!localClosed)throw new IllegalStateException("previous delegated return not closed");local=null;localStationBaseline=null;localParent="";restoredParent="";localFault=false;pursuit=null;}
     void localClosed(){localClosed=true;}
     void reportFault(String reason){if(local==null)return;localFault=true;pursuit=null;var body=fields("FAULT",local.battleId());body.put("reason",reason);send("",body);hooks.fault(reason);}
-    void clear(){if(local!=null)hooks.releasePatrol(local.battleId());rooms.values().forEach(room->{if(room.binding!=null)hooks.releaseNativeAllies(room.binding);});rooms.clear();nextHealth=0;hostFrameWatchResumedAt=0;pendingPatrolMenus.clear();pendingPatrolDamage.clear();pendingDefeats.clear();pendingSurvivors.clear();pendingPartialSurvivors.clear();pendingPursuitPairs.clear();pendingWingLosses.clear();pendingNativeAllyOutcomes.clear();nextDefeatRetry=0;localEncounterTargets.clear();local=null;localStationBaseline=null;localParent="";restoredParent="";localFault=false;localClosed=false;pursuit=null;invitation=null;waiting="";}
+    void clear(){cancelledReturn="";shownCasualties.clear();if(local!=null)hooks.releasePatrol(local.battleId());rooms.values().forEach(room->{if(room.binding!=null)hooks.releaseNativeAllies(room.binding);});rooms.clear();nextHealth=0;hostFrameWatchResumedAt=0;pendingPatrolMenus.clear();pendingPatrolDamage.clear();pendingDefeats.clear();pendingSurvivors.clear();pendingPartialSurvivors.clear();pendingPursuitPairs.clear();pendingWingLosses.clear();pendingNativeAllyOutcomes.clear();pendingMilestoneLosses.clear();nextDefeatRetry=0;wingRound=wingRoster="";wingConfirmed=false;nextWingReport=0;localEncounterTargets.clear();local=null;localStationBaseline=null;localParent="";restoredParent="";localFault=false;localClosed=false;pursuit=null;invitation=null;waiting="";}
 }

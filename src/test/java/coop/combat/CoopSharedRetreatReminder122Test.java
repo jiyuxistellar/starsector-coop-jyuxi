@@ -48,7 +48,13 @@ class CoopSharedRetreatReminder122Test {
     }
 
     @TestFactory Stream<DynamicTest> automaticPopupFollowsTheSharedRoster() {
-        return IntStream.rangeClosed(2, 4).mapToObj(seats -> DynamicTest.dynamicTest(seats + " seats", () -> {
+        return reminders(4);
+    }
+
+    @TestFactory Stream<DynamicTest> smallRoomReminders() { return reminders(3); }
+
+    Stream<DynamicTest> reminders(int max) {
+        return IntStream.rangeClosed(2, max).mapToObj(seats -> DynamicTest.dynamicTest(seats + " seats", () -> {
             var battle = activeBattle(seats);
             ShipAPI ally = ally();
             assertTrue(CoopCombatAllySurvival.suppressReminder(engine(ally), AUTHORITY, battle,

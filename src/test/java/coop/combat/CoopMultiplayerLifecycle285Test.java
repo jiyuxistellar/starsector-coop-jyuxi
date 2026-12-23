@@ -24,6 +24,110 @@ class CoopMultiplayerLifecycle285Test {
  static void own(CoopBattleBridge bridge,CombatEngineAPI engine,String player)throws Exception{var method=CoopBattleBridge.class.getDeclaredMethod("rememberCommittedScene",CombatEngineAPI.class,String.class);method.setAccessible(true);method.invoke(bridge,engine,player);}
  static String renew(Rig r,End e){r.h.session.peerRegistry().markReconnecting(e.id());r.h.session.hostAcceptGuest(new CoopPlayerInfo(e.id(),"G"),3);r.h.session.hostAcceptHandshakeForPeer(e.id());r.h.session.peerRegistry().recordSeedLock(e.id(),123,"seed","fp");String lease=r.h.session.peerRegistry().find(e.id()).orElseThrow().peerSessionId();e.session.guestAcceptHandshake(r.h.session.sessionId(),lease);e.session.recordSeedLock(123,"seed","fp");r.h.net.connected.add(e.id());return lease;}
  static void loss(Rig r,String id,End owner){assertTrue(r.h.co.relayControl(CoopMessages.allyBattleResult(r.h.session.sessionId(),1,r.now.get(),"shared:"+id+":"+owner.id(),r.a.id(),new CoopAllyBattleOutcome(owner.id(),List.of(),List.of())).withSenderId(r.a.id())));}
+
+ @Test void rotatingEitherPursuitLeaseDoesNotRestartTheOtherBattle() {
+  try (var r = new Rig()) {
+   String first = r.invite("npc");
+   r.active(first);
+   r.action(first, r.a, CoopMessages.BattleTransitionAction.RETURN_BEGIN);
+   loss(r, first, r.b);
+   r.action(first, r.b, CoopMessages.BattleTransitionAction.RETURN_READY);
+   r.action(first, r.a, CoopMessages.BattleTransitionAction.RETURN_COMMIT);
+   r.a.co.localClosed();
+   r.b.co.localClosed();
+   assertTrue(r.a.co.requestPursuit());
+   r.deliver(r.a, r.h);
+   health(r, 1001);
+   var pursuit = r.a.co.binding();
+   assertNotEquals(first, pursuit.battleId());
+   assertEquals(Set.of(r.a.id(), r.b.id()), pursuit.players());
+   r.active(pursuit.battleId());
+
+   r.h.originalPersonal="other-npc";r.h.missionActor=r.c.id();
+   r.c.protectedTarget = "other-npc";
+   r.c.requestedPatrolSeq = 2;
+   assertTrue(r.h.co.offerPersonalEncounter("other-npc", r.c.id(), 2, "independent", "Magec"));
+   r.deliver(r.h, r.c);
+   var independent = r.c.co.binding();
+   assertNotNull(independent);
+   r.action(independent.battleId(), r.c, CoopMessages.BattleTransitionAction.START);
+   r.action(independent.battleId(), r.c, CoopMessages.BattleTransitionAction.COMMIT);
+   assertTrue(r.h.co.engaged(r.c.id()));
+
+   var peerRecovery = new CoopPeerRecoveryRuntime(60_000);
+   var sid = r.h.session.sessionId();
+   var membership = r.h.session.peerRegistry();
+   var recoveryContext = new CoopPeerRecoveryRuntime.Context(true, true, r.a.id(), sid);
+   var secondaryWindow = peerRecovery.disconnected(recoveryContext, r.b.id(),
+       id -> membership.find(id).orElse(null), 2001, 12);
+   assertNotNull(secondaryWindow);
+   String priorReplicaLease = r.b.session.peerSessionId();
+   r.b.net.online = false;
+   r.h.net.connected.remove(r.b.id());
+   membership.markReconnecting(r.b.id());
+   health(r, 2001);
+   assertFalse(r.a.co.replicaLeases().containsKey(r.b.id()));
+   assertTrue(r.a.co.localReady());
+   assertSame(independent, r.c.co.binding());
+   assertTrue(peerRecovery.provesTail(recoveryContext, sid, r.b.id(), 12,
+       id -> membership.find(id).orElse(null), r.now::get));
+   assertFalse(peerRecovery.provesTail(recoveryContext, sid, r.b.id(), 13,
+       id -> membership.find(id).orElse(null), r.now::get));
+
+   String replicaLease = renew(r, r.b);
+   r.b.net.online = true;
+   assertNotEquals(priorReplicaLease, replicaLease);
+   assertEquals(secondaryWindow, peerRecovery.registry()
+       .completeResumeWithRotatedLease(r.b.id(), sid, priorReplicaLease, replicaLease, 3001).orElseThrow());
+   health(r, 3001);
+   assertEquals(pursuit.battleId(), r.a.co.binding().battleId());
+   assertEquals(r.a.co.binding(), r.b.co.binding());
+   assertTrue(r.b.co.localReady());
+   assertTrue(r.h.co.engaged(r.c.id()));
+
+   String priorAuthorityLease = r.a.session.peerSessionId();
+   r.a.net.online = false;
+   r.h.net.connected.remove(r.a.id());
+   membership.markReconnecting(r.a.id());
+   health(r, 4001);
+   assertFalse(r.b.co.localReady(), "the replica waits for the original authority");
+   assertSame(independent, r.c.co.binding());
+   assertTrue(r.h.co.engaged(r.c.id()));
+   r.action(independent.battleId(), r.c, CoopMessages.BattleTransitionAction.RETURN_BEGIN);
+   r.action(independent.battleId(), r.c, CoopMessages.BattleTransitionAction.RETURN_COMMIT);
+   assertEquals(1,r.h.settled);
+   r.originalResult(independent,"WIN");
+   assertEquals(2, r.h.settled, "the separate battle can settle during the pursuit outage");
+   assertTrue(r.h.co.engaged(r.b.id()));
+   assertFalse(r.h.co.engaged(r.c.id()));
+
+   String authorityLease = renew(r, r.a);
+   r.a.net.online = true;
+   health(r, 5001);
+   assertNotEquals(priorAuthorityLease, authorityLease);
+   assertEquals(pursuit.battleId(), r.b.co.binding().battleId());
+   assertEquals(pursuit.players(), r.b.co.binding().players());
+   assertEquals(Map.of(r.a.id(), authorityLease, r.b.id(), replicaLease), r.b.co.binding().leases());
+   assertEquals(r.a.co.binding(), r.b.co.binding());
+   assertTrue(r.b.co.localReady());
+   assertTrue(r.a.co.localReady());
+   assertEquals(independent.leases().get(r.c.id()), r.c.session.peerSessionId());
+   for (String lease : List.of(priorReplicaLease, replicaLease)) {
+    var input = new CoopCombatInputCommand(sid, pursuit.battleId(), r.b.id(), lease, 1, 1,
+        new CoopBattleEntityId(r.b.id(), "deployed-ship").wireKey(), 0, 0, 0, 1, -1, false, false, "");
+    var packet = CoopMessages.datagram(sid, r.b.id(), CoopMessages.Type.COMBAT_INPUT, 1, 1, input.encodeBody());
+    assertTrue(r.h.co.relayDatagram(r.b.id(), CoopMessages.parseDatagram(packet)));
+    assertEquals(lease.equals(replicaLease) ? 1 : 0, r.h.net.udp.size());
+   }
+   assertEquals(r.a.id(), r.h.net.udp.get(0).to());
+   r.action(pursuit.battleId(), r.a, CoopMessages.BattleTransitionAction.RETURN_BEGIN);
+   loss(r, pursuit.battleId(), r.b);
+   r.action(pursuit.battleId(), r.b, CoopMessages.BattleTransitionAction.RETURN_READY);
+   r.action(pursuit.battleId(), r.a, CoopMessages.BattleTransitionAction.RETURN_COMMIT);
+   assertEquals(3, r.h.settled);
+  }
+ }
+
  @TestFactory List<DynamicTest> replicaReconnectKeepsOtherPlayersAndSameSceneThenReturnsAndPursues(){var tests=new ArrayList<DynamicTest>();for(int n:new int[]{3,4})tests.add(DynamicTest.dynamicTest("room="+n,()->{try(var r=new Rig()){
   String battle=enter(r,n);var original=r.a.co.binding();String old=r.b.session.peerSessionId();r.h.session.peerRegistry().markReconnecting(r.b.id());r.h.net.connected.remove(r.b.id());health(r,1001);
   assertFalse(r.a.co.faulted());assertEquals(original.authority(),r.a.co.binding().authority());assertFalse(r.a.co.replicaLeases().containsKey(r.b.id()));if(n==4)assertEquals(r.c.session.peerSessionId(),r.a.co.replicaLeases().get(r.c.id()));
@@ -86,7 +190,14 @@ class CoopMultiplayerLifecycle285Test {
    public boolean sendToPeerIfConnected(String to,CoopMessages.Message message){if(reject[0]&&message.type()==CoopMessages.Type.DELEGATED_BATTLE){var body=CoopMessages.payload(message);if(body.optionalString("action","").equals("FORWARD")&&body.optionalString("type","").equals("BATTLE_TRANSITION")){var raw=new CoopMessages.Message(CoopMessages.Type.BATTLE_TRANSITION,message.sessionId(),1,1,body.requiredString("payload"));if(CoopMessages.parseBattleTransition(raw).action()==CoopMessages.BattleTransitionAction.RETURN_COMMIT)return false;}}return super.sendToPeerIfConnected(to,message);}
   };net.connected.addAll(r.h.net.connected);r.h.net=net;r.h.co=new CoopDelegatedBattleCoordinator(net,r.h.session,r.now::get,r.h);
   String battle=enter(r,3);r.h.net.connected.remove(r.b.id());r.h.session.peerRegistry().markReconnecting(r.b.id());health(r,1001);health(r,2001);r.action(battle,r.a,CoopMessages.BattleTransitionAction.RETURN_BEGIN);loss(r,battle,r.b);r.action(battle,r.a,CoopMessages.BattleTransitionAction.RETURN_COMMIT);r.h.net.wire.clear();renew(r,r.b);reject[0]=true;r.action(battle,r.b,CoopMessages.BattleTransitionAction.RETURN_READY);r.h.net.wire.clear();r.now.set(4001);r.h.co.tick(null);assertTrue(r.h.net.wire.stream().anyMatch(w->w.to().equals(r.b.id())&&w.m().type()==CoopMessages.Type.DELEGATED_BATTLE&&CoopMessages.payload(w.m()).optionalString("terminal","").equals("1")),"a rejected COMMIT cannot permanently suppress original-scene recovery");
-  reject[0]=false;r.action(battle,r.b,CoopMessages.BattleTransitionAction.RETURN_READY);r.h.net.wire.clear();r.now.set(7001);r.h.co.tick(null);assertTrue(r.h.net.wire.isEmpty(),"successfully queued sealed completion ends periodic replay for that lease");
+  reject[0]=false;r.action(battle,r.b,CoopMessages.BattleTransitionAction.RETURN_READY);r.h.net.wire.clear();r.now.set(7001);r.h.co.tick(null);// A roster refresh to the authority is independent of terminal replay for B.
+  for(var packet:r.h.net.wire) {
+   assertEquals(r.a.id(),packet.to());
+   assertEquals(CoopMessages.Type.DELEGATED_BATTLE,packet.m().type());
+   assertEquals("LEASES",CoopMessages.payload(packet.m()).requiredString("action"));
+  }
+  assertTrue(r.h.net.wire.stream().noneMatch(w->w.to().equals(r.b.id())),
+          "successfully queued sealed completion ends periodic replay for that lease");
  }finally{if(old==null)System.clearProperty(key);else System.setProperty(key,old);}}
 
 }

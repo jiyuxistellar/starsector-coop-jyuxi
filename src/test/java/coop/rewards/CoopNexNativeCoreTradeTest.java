@@ -66,10 +66,10 @@ class CoopNexNativeCoreTradeTest {
             seller.picker.pickedCargo(selection.cargo);
             seller.picker.pickedCargo(selection.cargo);
             var reputationUpdate = actorIndex == 0 ? CoopMessages.Type.REP_DELTA : CoopMessages.Type.GUEST_REP_DELTA;
-            assertEquals(2, actor.net.queue.stream().filter(wire -> wire.message().type() == reputationUpdate).count());
+            assertEquals(actorIndex == 0 ? 2 : 0, actor.net.queue.stream().filter(wire -> wire.message().type() == reputationUpdate).count());
             rig.deliver(true);
             long duplicates = rig.worlds.values().stream().mapToLong(world -> world.reliableRelay.duplicates()).sum();
-            assertEquals(2L * (actorIndex == 0 ? playerCount - 1 : playerCount), duplicates);
+            assertEquals(actorIndex == 0 ? 2L * (playerCount - 1) : 0, duplicates);
 
             for (var end : rig.ends) {
                 var world = rig.worlds.get(end);
@@ -80,8 +80,8 @@ class CoopNexNativeCoreTradeTest {
                 assertEquals(3f, world.stock.goods.get("beta_core"));
                 assertEquals(20f, world.stock.goods.get("supplies"));
                 assertEquals(isSeller ? 2 : 0, world.stock.removals);
-                assertEquals(.11f, world.relations.get("hegemony"), .0001f);
-                assertEquals(.0275f, world.personRep, .0001f);
+                assertEquals(actorIndex == 0 || isSeller ? .11f : 0f, world.relations.getOrDefault("hegemony", 0f), .0001f);
+                assertEquals(actorIndex == 0 || isSeller ? .0275f : 0f, world.personRep, .0001f);
                 assertFalse(end.world.saved.containsKey("coop.sharedRewardPools.v1"));
                 var ledgers = end.world.saved.entrySet().stream()
                         .filter(entry -> entry.getKey().startsWith("coop.career.commerce.")).toList();
@@ -108,6 +108,11 @@ class CoopNexNativeCoreTradeTest {
             System.out.printf("NEX_NATIVE_CORE_MATRIX players=%d actor=%s credits=63000 duplicateRelaysDropped=%d PASS%n",
                     playerCount, actorIndex == 0 ? "host" : "guest-" + actorIndex, duplicates);
         }
+    }
+
+    @Test void twoNexGuestsKeepTheirOwnSalesAcrossInterleavedConfirmations() {
+        assertNotNull(findNex());
+        CoopD11DNNativeCoreTradeTest.verifyInterleavedTurnIns(CoopNexNativeCoreTradeTest::enableNex);
     }
 
     private static void enableNex() {

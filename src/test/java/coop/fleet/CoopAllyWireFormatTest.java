@@ -121,6 +121,43 @@ class CoopAllyWireFormatTest {
     }
 
     @Test
+    void anOwnerSkillOnlyRevisionTravelsWithTheReliableRosterAndCanBeRequestedAgain() {
+        // A hired officer pilots the ship. Changing the player's skill cannot change its captain.
+        var ships = List.of(member("m1", 4, "steady", "helmsmanship:1"));
+        var before = snapshot(true, ships, "", 15);
+        var learned = snapshot(true, ships, "derelict_contingent:1", 15);
+        var switched = snapshot(true, ships, "hull_restoration:1", 15);
+        var levelled = snapshot(true, ships, "hull_restoration:1", 16);
+        var cache = new CoopRosterCache();
+        cache.accept(CoopFleetRoster.of(before));
+        for (var change : List.of(learned, switched, levelled, before)) {
+            var tick = CoopFleetSnapshot.Tick.decode(CoopFleetSnapshot.Tick.of(change).encode());
+            assertFalse(cache.matches(tick.fleetHash16()));
+            var received = CoopFleetRoster.decode(CoopFleetRoster.of(change).encode());
+            cache.accept(received);
+            assertTrue(cache.matches(tick.fleetHash16()));
+            assertEquals(change.commander(), cache.compose(tick, "p1", "Ayo", 2).commander());
+            assertEquals(CoopFleetSnapshot.computeFleetHash(ships),
+                    CoopFleetSnapshot.computeFleetHash(received.members()));
+        }
+    }
+
+    @Test
+    void missingCommanderKeepsOnlyTheSameOwnersSkillsAndARealEmptyHeaderClearsThem() {
+        var ships = List.of(member("m1", 0, "", ""));
+        var cache = new CoopRosterCache();
+        cache.accept(CoopFleetRoster.of(snapshot(true, ships, "derelict_contingent:1", 15)));
+        cache.accept(new CoopFleetRoster("p1", "Ayo", "player", "old", ships));
+        assertEquals("derelict_contingent:1", cache.current().commanderSkills());
+        cache.accept(CoopFleetRoster.of(snapshot(true, ships, "", 15)));
+        assertEquals("", cache.current().commanderSkills());
+        cache.accept(CoopFleetRoster.of(snapshot(true, ships, "hull_restoration:1", 15)));
+        cache.accept(new CoopFleetRoster("p2", "Guest", "player", "old", ships));
+        assertEquals(0, cache.current().commanderLevel());
+        assertEquals("", cache.current().commanderSkills());
+    }
+
+    @Test
     void anOfficerChangeMovesTheStructuralHash() {
         // The mirror builds a PersonAPI at roster-build time and never touches it again, so a skill
         // point spent or an officer moved has to force a rebuild or it reaches the mirror never.
@@ -172,6 +209,29 @@ class CoopAllyWireFormatTest {
         return new CoopFleetSnapshot.Member(id, "falcon", "falcon_Assault", "Ship " + id,
                 captainLevel > 0 ? "Hanan Yusuf" : "", 0.8f, 0.9f, "", "", "", false,
                 captainLevel, personality, skills);
+    }
+
+    @org.junit.jupiter.api.TestFactory
+    java.util.stream.Stream<org.junit.jupiter.api.DynamicTest> industrialCapstonesStayWithTheirOwnerInAllFourSeats(){
+        return java.util.stream.IntStream.range(0,16).mapToObj(mask->org.junit.jupiter.api.DynamicTest.dynamicTest("HABC industry mask "+mask,()->{
+            var ids=List.of("H","A","B","C");
+            var ships=List.of(member("same-ship-design",4,"steady","helmsmanship:1"));
+            for(int observer=0;observer<4;observer++){
+                var received=new java.util.HashMap<String,CoopRosterCache>();
+                for(int sender=3;sender>=0;sender--){
+                    if(sender==observer)continue;
+                    String id=ids.get(sender), skill=(mask & (1<<sender))==0?"":"derelict_contingent:1";
+                    var data=CoopFleetSnapshot.create(id,id,"loc",1f,2f,3f,4f,"player",true,SENSORS,ships,true,skill,15);
+                    var tick=CoopFleetSnapshot.Tick.decode(CoopFleetSnapshot.Tick.of(data).encode());
+                    var cache=new CoopRosterCache();received.put(id,cache);
+                    cache.accept(CoopFleetRoster.decode(CoopFleetRoster.of(data).encode()));
+                    assertTrue(cache.matches(tick.fleetHash16()));assertEquals(skill,cache.compose(tick,id,id,2).commanderSkills());
+                }
+                for(var entry:received.entrySet()){
+                    int seat=ids.indexOf(entry.getKey());assertEquals((mask & (1<<seat))==0?"":"derelict_contingent:1",entry.getValue().current().commanderSkills());
+                }
+            }
+        }));
     }
 
     private static CoopFleetSnapshot snapshot(boolean allyAllowed,

@@ -123,7 +123,7 @@ class CoopNativeShipAsset312Test {
                 protected void append(org.apache.log4j.spi.LoggingEvent e){if(e.getThrowableInformation()!=null)commandErrors.add(e.getThrowableInformation().getThrowable());}
                 public void close(){}public boolean requiresLayout(){return false;}
             };
-            org.apache.log4j.Logger.getLogger("com.fs.starfarer.campaign.rules.oOOO").addAppender(logger);
+            org.apache.log4j.Logger.getLogger(coop.Rc8Fixture.EXPRESSION).addAppender(logger);
         }
         void publish(){task.publish();}
         void postInput(){new CoopHostMarketUiClock(()->true,()->false,()->protection.tick(sector)).processCampaignInputPreFleetControl(List.of());}
@@ -131,14 +131,14 @@ class CoopNativeShipAsset312Test {
             // Generic contact acceptance calls these two native immediate-transaction accepts
             // before ContactPostAccept. HijackOperation2 transfers assets before its final accept.
             if(!id.equals("hijack"))((BaseHubMission)task).accept(dialog,map);
-            var type=Class.forName("com.fs.starfarer.campaign.rules.oOOO",true,CoopBarReturnMemory297Test.nativeLoader);
+            var type=Class.forName(coop.Rc8Fixture.EXPRESSION,true,CoopBarReturnMemory297Test.nativeLoader);
             var row=rows.getJSONObject(id);var lines=row.getJSONArray("assets");
             for(int i=0;i<lines.length();i++){
                 Object expression=type.getConstructor(String.class).newInstance(lines.getString(i));
                 type.getMethod("execute",String.class,InteractionDialogAPI.class,Map.class).invoke(expression,row.getString("ruleId"),dialog,map);
             }
         }
-        @Override public void close(){org.apache.log4j.Logger.getLogger("com.fs.starfarer.campaign.rules.oOOO").removeAppender(logger);protection.release();Global.setSector(oldSector);Global.setFactory(oldFactory);Global.setSettings(oldSettings);}
+        @Override public void close(){org.apache.log4j.Logger.getLogger(coop.Rc8Fixture.EXPRESSION).removeAppender(logger);protection.release();Global.setSector(oldSector);Global.setFactory(oldFactory);Global.setSettings(oldSettings);}
     }
     interface Task {void publish();}
     static final class Freighter extends HandMeDownFreighter implements Task {

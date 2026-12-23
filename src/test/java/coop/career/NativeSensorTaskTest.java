@@ -9,6 +9,7 @@ import java.util.function.BiFunction;
 
 import com.fs.starfarer.api.Global;
 import com.fs.starfarer.api.campaign.CampaignFleetAPI;
+import com.fs.starfarer.api.campaign.CampaignClockAPI;
 import com.fs.starfarer.api.campaign.CargoAPI;
 import com.fs.starfarer.api.campaign.FactionAPI;
 import com.fs.starfarer.api.campaign.InteractionDialogAPI;
@@ -23,11 +24,16 @@ import com.fs.starfarer.api.campaign.FleetDataAPI;
 import com.fs.starfarer.api.campaign.econ.EconomyAPI;
 import com.fs.starfarer.api.campaign.econ.MarketAPI;
 import com.fs.starfarer.api.impl.campaign.ids.Tags;
+import com.fs.starfarer.api.impl.campaign.CoreReputationPlugin.CustomRepImpact;
+import com.fs.starfarer.api.impl.campaign.CoreReputationPlugin.MissionCompletionRep;
+import com.fs.starfarer.api.impl.campaign.CoreReputationPlugin.RepActionEnvelope;
+import com.fs.starfarer.api.impl.campaign.CoreReputationPlugin.RepRewards;
 import com.fs.starfarer.api.impl.campaign.intel.AnalyzeEntityMissionIntel;
 import com.fs.starfarer.api.impl.campaign.intel.BaseMissionIntel;
 import com.fs.starfarer.api.ui.IntelUIAPI;
 import com.fs.starfarer.api.util.Misc;
 import com.fs.starfarer.api.util.MutableValue;
+import coop.fleet.CoopGuestMirrorHandle;
 import coop.testing.ApiProxies;
 import coop.testing.ProxyDefaults;
 import org.junit.jupiter.api.Test;
@@ -146,6 +152,7 @@ class NativeSensorTaskTest {
             var hostTransfers = new CareerTransfers(original.save, "host");
             var authority = new NativeSensorTask(original.sector, "host", hostTransfers);
             assertEquals("host", authority.observe(task, id));
+            float deadline = task.getDuration();
             assertEquals("已登记原生委托操作", authority.execute(task, id, "host", original.fleet, "SENSOR_OFFER_HANDOFF"));
             assertEquals("已登记原生委托操作", authority.execute(task, id, "guest-a", original.fleet, "SENSOR_TAKE_HANDOFF"));
             assertTrue(authority.choices(task, id, "guest-b", original.fleet).isEmpty());
@@ -155,10 +162,10 @@ class NativeSensorTaskTest {
             assertTrue(NativeSensorTask.blocksStock(original.sector, original.site));
 
             var restored = new NativeSensorTask(original.sector, "host", hostTransfers);
-            task.setElapsedDays(task.getDuration());
+            task.setElapsedDays(deadline);
             assertEquals("委托归属、期限或目标条件已变化",
                     restored.execute(task, id, "guest-a", original.fleet, "SENSOR_RUN_PACKAGE"));
-            task.setElapsedDays(task.getDuration() - 0.25f);
+            task.setElapsedDays(deadline - 0.25f);
             original.interruptTargetCleanup = true;
             assertThrows(IllegalStateException.class,
                     () -> restored.execute(task, id, "guest-a", original.fleet, "SENSOR_RUN_PACKAGE"));
@@ -204,6 +211,119 @@ class NativeSensorTaskTest {
         }
     }
 
+    @Test void aGuestAcceptsTheOriginalPostingAndCanOnlyCompleteItsOwnExactTarget() {
+        var previousSector = Global.getSector();
+        var previousSettings = Global.getSettings();
+        try {
+            var host = new NativePosting();
+            Global.setSector(host.sector);
+            Global.setSettings(ApiProxies.whiteSettings());
+            var first = new AnalyzeEntityMissionIntel(host.site);
+            var other = new AnalyzeEntityMissionIntel(host.otherSite);
+            first.setPlayerVisibleTimestamp(1000L);
+            other.setPlayerVisibleTimestamp(1000L);
+            CoopGuestMirrorHandle.publish("A", host.fleetAt(host.otherSite));
+            CoopGuestMirrorHandle.publish("B", host.fleetAt(host.site));
+            var original = host.career();
+            original.scan();
+            String id = NativeCareerMissions.savedIdentity(host.sector, first);
+            String otherId = NativeCareerMissions.savedIdentity(host.sector, other);
+            assertNotEquals(id, otherId);
+            var board = board(host, original);
+            var a = card(original, "A", id);
+            var b = card(original, "B", id);
+            assertEquals(List.of(NativeSensorTask.ACCEPT), a.choices().stream().map(CareerBoard.Choice::id).toList());
+            assertEquals("原生传感器分析委托已接取", board.apply("A", "a-accept", id, a.revision(), NativeSensorTask.ACCEPT));
+            assertTrue(board.apply("B", "b-stale", id, b.revision(), NativeSensorTask.ACCEPT).contains("变化"));
+            assertTrue(first.isAccepted());
+            assertSame(first, host.targetMemory.get("$aem_eventRef"));
+            assertTrue(NativeSensorTask.blocksStock(host.sector, host.site));
+            assertFalse(NativeSensorTask.blocksStock(host.sector, host.otherSite));
+            assertTrue(card(original, "A", id).choices().isEmpty());
+            assertTrue(card(original, "B", id).choices().isEmpty());
+
+            var oldFleet = CoopGuestMirrorHandle.current("A");
+            CoopGuestMirrorHandle.clearIfSame("A", oldFleet);
+            var recovered = host.career();
+            recovered.scan();
+            assertEquals("A", card(recovered, "A", id).owner());
+            assertTrue(card(recovered, "A", id).choices().isEmpty());
+            CoopGuestMirrorHandle.publish("A", host.fleetAt(host.site));
+            var scan = card(recovered, "A", id);
+            var reopened = board(host, recovered);
+            assertEquals("已登记原生委托操作", reopened.apply("A", "a-run", id, scan.revision(), "SENSOR_RUN_PACKAGE"));
+            assertEquals("已登记原生委托操作", reopened.apply("A", "a-run", id, scan.revision(), "SENSOR_RUN_PACKAGE"));
+            assertTrue(first.isCompleted());
+            assertTrue(other.isPosted());
+            assertFalse(host.targetMemory.contains("$aem_eventRef"));
+            assertEquals(0f, host.credits.get());
+            assertEquals(0, host.reputationAwards);
+
+            var transfers = new CareerTransfers(host.save, "host");
+            assertEquals(2, transfers.pending("A").size());
+            assertTrue(transfers.pending("B").isEmpty());
+            var guestSave = new NativePosting();
+            Global.setSector(guestSave.sector);
+            for (var effect : transfers.pending("A")) {
+                assertEquals("REFUSED", new CareerTransfers(guestSave.save, "guest").apply("B", effect, guestSave.fleet));
+                assertEquals("APPLIED", new CareerTransfers(guestSave.save, "guest").apply("A", effect, guestSave.fleet));
+                assertEquals("APPLIED", new CareerTransfers(guestSave.save, "guest").apply("A", effect, guestSave.fleet));
+                transfers.acknowledge("A", effect.id(), "APPLIED");
+            }
+            assertEquals(first.getMissionResult().payment, guestSave.credits.get());
+            assertEquals(RepRewards.HIGH, guestSave.standing, .00001f);
+            assertEquals(1, guestSave.reputationAwards);
+            assertEquals(0, host.reputationAwards);
+
+            Global.setSector(host.sector);
+            recovered.scan();
+            CoopGuestMirrorHandle.publish("B", host.fleetAt(host.otherSite));
+            var expiry = card(recovered, "B", otherId);
+            float deadline = other.getDuration();
+            assertEquals("原生传感器分析委托已接取", reopened.apply("B", "b-accept", otherId, expiry.revision(), NativeSensorTask.ACCEPT));
+            var staleScan = card(recovered, "B", otherId);
+            other.setElapsedDays(deadline);
+            other.advanceImpl(0f);
+            assertTrue(other.isAccepted());
+            recovered.scan();
+            assertTrue(other.isFailed());
+            assertTrue(reopened.apply("B", "b-expired", otherId, staleScan.revision(), "SENSOR_RUN_PACKAGE").contains("变化"));
+            assertEquals(0, host.reputationAwards);
+            assertEquals(1, transfers.pending("B").size());
+            var penalty = transfers.pending("B").get(0);
+            assertEquals(NativeSensorTask.REPUTATION, penalty.kind());
+            assertTrue(penalty.id().endsWith(".timeout"));
+            var expiredSave = new NativePosting();
+            Global.setSector(expiredSave.sector);
+            assertEquals("REFUSED", new CareerTransfers(expiredSave.save, "guest").apply("A", penalty, expiredSave.fleet));
+            assertEquals("APPLIED", new CareerTransfers(expiredSave.save, "guest").apply("B", penalty, expiredSave.fleet));
+            assertEquals("APPLIED", new CareerTransfers(expiredSave.save, "guest").apply("B", penalty, expiredSave.fleet));
+            assertEquals(-RepRewards.TINY, expiredSave.standing, .00001f);
+            assertEquals(1, expiredSave.reputationAwards);
+            assertEquals(0f, expiredSave.credits.get());
+            Global.setSector(host.sector);
+            assertEquals("B", card(recovered, "B", otherId).owner());
+            assertEquals("完成", card(recovered, "A", id).state());
+        } finally {
+            CoopGuestMirrorHandle.clear();
+            Global.setSector(previousSector);
+            Global.setSettings(previousSettings);
+        }
+    }
+
+    private static CareerBoard.Card card(NativeCareerMissions career, String actor, String id) {
+        return career.cards(actor).stream().filter(row -> id.equals(row.id())).findFirst().orElseThrow();
+    }
+
+    private static CareerBoard board(NativePosting host, NativeCareerMissions career) {
+        return new CareerBoard(host.save, new CareerBoard.Actions() {
+            @Override public List<CareerBoard.Card> view(String player) { return career.cards(player); }
+            @Override public String execute(String player, CareerBoard.Card card, String choice) {
+                return career.execute(player, card, choice);
+            }
+        });
+    }
+
     private static final class NativePosting {
         final Map<String, Object> save = new HashMap<>();
         final List<IntelInfoPlugin> intel = new ArrayList<>();
@@ -232,6 +352,7 @@ class NativeSensorTaskTest {
             default -> null;
         });
         int reputationAwards;
+        float standing;
         boolean clickable = true;
         final SectorEntityToken site = proxy(SectorEntityToken.class, (method, args) -> switch (method) {
             case "getName" -> "Survey array";
@@ -244,6 +365,17 @@ class NativeSensorTaskTest {
             case "hasTag" -> !clickable && Tags.NON_CLICKABLE.equals(args[0]);
             default -> null;
         });
+        final com.fs.starfarer.api.campaign.rules.MemoryAPI otherMemory = ApiProxies.memory(new HashMap<>());
+        final SectorEntityToken otherSite = proxy(SectorEntityToken.class, (method, args) -> switch (method) {
+            case "getName" -> "Survey array";
+            case "getId" -> "other-native-target";
+            case "getLocation", "getLocationInHyperspace" -> new Vector2f(5000f, 500f);
+            case "getContainingLocation" -> location;
+            case "getMemoryWithoutUpdate" -> otherMemory;
+            case "isAlive" -> true;
+            default -> null;
+        });
+        final FactionAPI player = proxy(FactionAPI.class, (name, args) -> "getRelationship".equals(name) ? standing : null);
         final FactionAPI faction = proxy(FactionAPI.class, (method, args) -> switch (method) {
             case "getId", "getDisplayName" -> "independent";
             default -> null;
@@ -270,12 +402,29 @@ class NativeSensorTaskTest {
             case "getMemoryWithoutUpdate" -> global;
             case "getEconomy" -> economy;
             case "getFaction" -> faction;
-            case "getEntityById" -> "native-target".equals(args[0]) ? site : null;
+            case "getPlayerFaction" -> player;
+            case "getEntityById" -> "native-target".equals(args[0]) ? site : "other-native-target".equals(args[0]) ? otherSite : null;
             case "getIntelManager" -> manager;
             case "getPlayerFleet" -> fleet;
-            case "adjustPlayerReputation" -> { reputationAwards++; yield new ReputationAdjustmentResult(0.1f); }
+            case "getClock" -> proxy(CampaignClockAPI.class, (access, input) -> "convertToDays".equals(access) ? input[0] : null);
+            case "adjustPlayerReputation" -> {
+                var reason = ((RepActionEnvelope) args[0]).param;
+                float adjustment = reason instanceof CustomRepImpact custom ? custom.delta : ((MissionCompletionRep) reason).successDelta;
+                standing += adjustment;
+                reputationAwards++;
+                yield new ReputationAdjustmentResult(adjustment);
+            }
             default -> null;
         });
+
+        CampaignFleetAPI fleetAt(SectorEntityToken target) {
+            return proxy(CampaignFleetAPI.class, (method, args) -> switch (method) {
+                case "isAlive" -> true;
+                case "getLocation" -> target.getLocation();
+                case "getContainingLocation" -> location;
+                default -> null;
+            });
+        }
 
         NativeCareerMissions career() {
             var transfers = new CareerTransfers(save, "host");

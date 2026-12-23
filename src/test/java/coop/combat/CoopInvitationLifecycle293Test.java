@@ -324,6 +324,10 @@ class CoopInvitationLifecycle293Test {
             var targetSite = new AtomicReference<LocationAPI>();
             var target = api(CampaignFleetAPI.class, (m, a) -> switch (m) {
                 case "getId" -> "96ae";
+                case "isAlive" -> true;
+                case "getFleetData" -> api(FleetDataAPI.class, (op, argv) -> op.equals("getMembersListCopy")
+                        ? List.of(api(com.fs.starfarer.api.fleet.FleetMemberAPI.class, (method, ignored) ->
+                                method.equals("getId") ? "smok-original" : null)) : null);
                 case "getName" -> "Scuttle's Fleet";
                 case "getContainingLocation" -> targetSite.get();
                 default -> null;

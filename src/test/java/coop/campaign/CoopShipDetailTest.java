@@ -151,10 +151,7 @@ class CoopShipDetailTest {
 
     @Test
     void anExtraHullModIsADifferentShip() {
-        // This is the documented one-cycle s-mod instability: an s-modded built-in gains a permaMods
-        // entry after one round trip. It is a difference in the set's *contents*, not its order, so
-        // it still reads unequal for exactly one rebuild -- the same answer the old string
-        // comparison gave, deliberately left alone here.
+        // Reordering is harmless, adding a permanent hull mod changes the stored ship.
         CoopShipDetail extraMod = new CoopShipDetail("member-77", "ISS Regret", "enforcer_Assault",
                 "enforcer_dhull", 0.42f, 12, 8,
                 List.of("dmod_engine", "dmod_armor", "heavyarmor", "converted_hangar"),

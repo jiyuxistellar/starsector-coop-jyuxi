@@ -638,7 +638,7 @@ public final class CoopColonySync {
      * carries before a {@code COLONY_FOUNDED} and again after a {@code COLONY_ABANDONED} — is never
      * registered with the economy, so the economy lookup only ever answers for a live colony.
      */
-    static MarketAPI resolveMarket(String planetId, String marketId) {
+    public static MarketAPI resolveMarket(String planetId, String marketId) {
         try {
             SectorAPI sector = Global.getSector();
             if (sector == null) {

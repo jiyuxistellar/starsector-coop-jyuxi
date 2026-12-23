@@ -4,7 +4,6 @@ import com.fs.starfarer.api.Global;
 import com.fs.starfarer.api.campaign.CampaignFleetAPI;
 import com.fs.starfarer.api.campaign.SectorAPI;
 import com.fs.starfarer.api.campaign.rules.MemKeys;
-import com.fs.starfarer.api.characters.MutableCharacterStatsAPI;
 import com.fs.starfarer.api.impl.campaign.missions.academy.GADeliverVIP;
 import com.fs.starfarer.api.util.Misc;
 import coop.combat.CoopBattleBridge;
@@ -35,6 +34,7 @@ final class CoopAcademyVipMercDecoy {
         Deal with(String state) { return new Deal(id, player, fleet, payment, state); }
         String wire() { return json(Map.of("id", id, "player", player, "fleet", fleet, "payment", payment, "state", state)); }
         CareerTransfers.Effect fee() { return new CareerTransfers.Effect(id + ".fee", player, KIND, OPTION, "", -1); }
+        CareerTransfers.Effect refund() { return NativeStoryPointReceipt.refund(fee()); }
         CareerTransfers.Effect credits() {
             return new CareerTransfers.Effect(id + ".credits", player, "CREDITS", "", "", payment);
         }
@@ -52,14 +52,16 @@ final class CoopAcademyVipMercDecoy {
 
     static boolean isChoice(String choice) { return choice.startsWith(CHOICE); }
 
-    static boolean valid(String item, String payload, int quantity) {
-        return OPTION.equals(item) && payload.isEmpty() && quantity == -1;
+    static boolean valid(String id, String item, String payload, int quantity) {
+        if (!OPTION.equals(item) || !payload.isEmpty()) return false;
+        String fee = "vipMercDecoy\\.[a-f0-9-]{36}\\.fee";
+        return quantity == -1 && id.matches(fee) || quantity == 1 && id.matches(fee + "\\.refund");
     }
 
     static Offer offer(SectorAPI sector, GADeliverVIP mission, String id, String player,
                        CampaignFleetAPI actor, ResearchCustody.Entry custody) {
         if (!CoopAcademyVipSurrender.carrierCanAct(sector, mission, id, player, actor, custody)
-                || journal(sector).containsKey(id) || journal(sector).size() >= 4096) return null;
+                || journal(sector).containsKey(id)) return null;
         CampaignFleetAPI merc = null;
         for (var marker : mission.getData(GADeliverVIP.Stage.DELIVER_VIP).important) {
             if (!(marker.entity instanceof CampaignFleetAPI fleet)
@@ -91,7 +93,8 @@ final class CoopAcademyVipMercDecoy {
         if (deal == null || !player.equals(deal.player())) return "";
         return switch (deal.state()) {
             case "FEE" -> "佣兵诱饵等待剧情点回执";
-            case "DEPARTING", "REVIEW" -> "佣兵诱饵结果待核对";
+            case "DEPARTING", "DEPARTURE_REVIEW", "REVIEW" -> "佣兵诱饵结果待核对";
+            case "REFUND" -> "佣兵诱饵未执行，等待本人剧情点退款";
             case "COMMITTED" -> "佣兵已撤离，贵宾仍需继续运输";
             default -> "";
         };
@@ -101,8 +104,16 @@ final class CoopAcademyVipMercDecoy {
                         CareerTransfers transfers) {
         var saved = journal(sector);
         var deal = Deal.from(saved.get(id));
-        if (deal == null || "REVIEW".equals(deal.state())) return;
+        if (deal == null || List.of("REVIEW", "DEPARTURE_REVIEW").contains(deal.state())) return;
         if ("COMMITTED".equals(deal.state())) { transfers.queue(deal.credits()); return; }
+        if ("REFUND".equals(deal.state())) {
+            transfers.queue(deal.refund());
+            if ("APPLIED".equals(transfers.status(deal.refund().id()))) {
+                custody.rejectDelivery(id, deal.player());
+                saved.remove(id);
+            }
+            return;
+        }
         if ("FEE".equals(deal.state())) {
             switch (transfers.status(deal.fee().id())) {
                 case "PENDING" -> { transfers.queue(deal.fee()); return; }
@@ -112,26 +123,64 @@ final class CoopAcademyVipMercDecoy {
             }
         }
         var merc = exactMercenary(mission, deal);
-        if (merc == null) { saved.put(id, deal.with("REVIEW").wire()); return; }
+        if (merc == null) { stopBeforeSettlement(saved, id, deal, transfers); return; }
         var memory = merc.getMemoryWithoutUpdate();
+        if (!deal.id().equals(memory.get(DEPARTURE)) && deal.id().equals(memory.get(DEPARTURE + "Intent"))
+                && memory.getBoolean(Misc.FLEET_RETURNING_TO_DESPAWN)) memory.set(DEPARTURE, deal.id());
         if (!deal.id().equals(memory.get(DEPARTURE))) {
             var entry = custody.get(id);
             if (!CoopAcademyVipDelivery.carrying(sector, mission) || entry == null || !entry.deliveryPending()
                     || !deal.player().equals(entry.holder()) || !deal.player().equals(entry.executor())
                     || !merc.isAlive() || merc.getContainingLocation() == null
                     || memory.getBoolean(Misc.FLEET_RETURNING_TO_DESPAWN)) {
-                saved.put(id, deal.with("REVIEW").wire());
+                stopBeforeSettlement(saved, id, deal, transfers);
                 return;
             }
             var bridge = CoopBattleBridge.active();
             if (merc.getBattle() != null || bridge != null && bridge.blocksPostBattleOverlap(merc)) return;
             saved.put(id, deal.with("DEPARTING").wire());
+            memory.set(DEPARTURE + "Intent", deal.id());
             CoopAcademyVipSurrender.prepareDeparture(merc);
+            if (!memory.getBoolean(Misc.FLEET_RETURNING_TO_DESPAWN)) return;
             memory.set(DEPARTURE, deal.id());
         }
         custody.rejectDelivery(id, deal.player());
         saved.put(id, deal.with("COMMITTED").wire());
         transfers.queue(deal.credits());
+    }
+
+    private static void stopBeforeSettlement(Map<String, String> saved, String id, Deal deal, CareerTransfers transfers) {
+        if ("FEE".equals(deal.state())) {
+            saved.put(id, deal.with("REFUND").wire());
+            transfers.queue(deal.refund());
+        } else saved.put(id, deal.with("DEPARTURE_REVIEW").wire());
+    }
+
+    static boolean pending(SectorAPI sector, String id) {
+        var row = Deal.from(journal(sector).get(id));
+        return row != null && !"COMMITTED".equals(row.state());
+    }
+
+    static boolean reviewable(SectorAPI sector, String id, String actor) {
+        var row = Deal.from(journal(sector).get(id));
+        return row != null && row.player().equals(actor)
+                && List.of("REVIEW", "DEPARTING", "DEPARTURE_REVIEW", "REFUND").contains(row.state());
+    }
+
+    static void recheck(SectorAPI sector, GADeliverVIP mission, String id, ResearchCustody custody, CareerTransfers transfers) {
+        var saved = journal(sector);
+        var row = Deal.from(saved.get(id));
+        if (row == null) return;
+        if ("REFUND".equals(row.state())) {
+            transfers.recheck(row.refund());
+            advance(sector, mission, id, custody, transfers);
+            return;
+        }
+        if (transfers.recheck(row.fee()) || "APPLIED".equals(transfers.status(row.fee().id()))) {
+            String state = List.of("DEPARTING", "DEPARTURE_REVIEW").contains(row.state()) ? "DEPARTING" : "FEE";
+            saved.put(id, row.with(state).wire());
+            advance(sector, mission, id, custody, transfers);
+        }
     }
 
     private static CampaignFleetAPI exactMercenary(GADeliverVIP mission, Deal deal) {
@@ -148,37 +197,6 @@ final class CoopAcademyVipMercDecoy {
 
     static String applyFee(CareerTransfers.Effect effect, String hash, CampaignFleetAPI fleet,
                            Map<String, String> receipts) {
-        var sector = Global.getSector();
-        if (sector == null || fleet == null || sector.getPlayerFleet() != fleet) return "WAIT";
-        var stats = sector.getPlayerStats();
-        if (stats == null || !stats.isPlayerStats()) return "WAIT";
-        String raw = receipts.get(effect.id());
-        if (raw != null) {
-            var previous = CoopJson.parseObject(raw);
-            if (!hash.equals(previous.get("hash"))) return "REVIEW";
-            if (!"APPLYING".equals(previous.get("state"))) return (String) previous.get("state");
-            return expected(stats, previous) ? finish(receipts, effect.id(), hash, "APPLIED") : "REVIEW";
-        }
-        if (stats.getStoryPoints() < 1) return finish(receipts, effect.id(), hash, "REFUSED");
-        if (Global.getSettings() == null) return "WAIT";
-        // RC8's option key has no configured bonus. Its native fallback is zero.
-        if (Float.compare(Global.getSettings().getBonusXP(OPTION), 0f) != 0)
-            return finish(receipts, effect.id(), hash, "REFUSED");
-        var expected = Map.<String, Object>of("hash", hash, "state", "APPLYING",
-                "points", stats.getStoryPoints() - 1, "bonus", stats.getBonusXp(), "deferred", stats.getDeferredBonusXp());
-        receipts.put(effect.id(), json(expected));
-        stats.spendStoryPoints(1, false, null, false, 0f, "在贵宾运输任务中以诱饵骗过佣兵");
-        return expected(stats, expected) ? finish(receipts, effect.id(), hash, "APPLIED") : "REVIEW";
-    }
-
-    private static boolean expected(MutableCharacterStatsAPI stats, Map<String, Object> proof) {
-        return stats.getStoryPoints() == ((Number) proof.get("points")).intValue()
-                && stats.getBonusXp() == ((Number) proof.get("bonus")).longValue()
-                && stats.getDeferredBonusXp() == ((Number) proof.get("deferred")).longValue();
-    }
-
-    private static String finish(Map<String, String> receipts, String id, String hash, String state) {
-        receipts.put(id, json(Map.of("hash", hash, "state", state)));
-        return state;
+        return NativeStoryPointReceipt.apply(effect, hash, fleet, receipts, actor -> true, "在贵宾运输任务中以诱饵骗过佣兵");
     }
 }

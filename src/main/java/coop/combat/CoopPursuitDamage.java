@@ -20,10 +20,10 @@ import java.util.function.Function;
 
 /** Exact original NPC losses and the native post-engagement state of the remaining ships. */
 record CoopPursuitDamage(Set<String> lost, Map<String, Ship> survivors) {
-    private static final int MAX_SHIPS = 256;
+    static final int MAX_SHIPS = coop.save.CoopGuestSnapshotRecoveryExecutor.MAX_SHIPS;
     // NPC set snapshots use the same 0.001 precision for CR and hull on the guest mirror.
     private static final int STATE_SCALE = 1000;
-    private static final int MAX_WIRE = 64_000;
+    private static final int MAX_WIRE = CoopDelegatedBattleCoordinator.ROUND_CASUALTY_CHARS;
 
     record Ship(int cr, int hull) {
         Ship {

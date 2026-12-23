@@ -35,7 +35,9 @@ class CoopHandshakeFlowEquivalence311Test {
     @AfterEach void clean(){Global.setSector(null);coop.ui.CoopSessionIntelFeed.uninstall();coop.presence.CoopPresenceRegistry.clear();}
     @FunctionalInterface interface Action { void run(Rig r)throws Throwable; }
     record Scenario(String id,boolean host,String mode,Action action) { }
-    @TestFactory Stream<DynamicTest> handshakeAndSeedScenarios(){
+    @TestFactory Stream<DynamicTest> handshakeAndSeedScenarios(){ return handshakeAndSeedScenarios(4); }
+    @TestFactory Stream<DynamicTest> smallHandshake() { return handshakeAndSeedScenarios(3); }
+    private Stream<DynamicTest> handshakeAndSeedScenarios(int max) {
         var cases=new ArrayList<Scenario>();
         for(String mode:List.of("valid","not-connected","already-sent","already-valid","before-lobby","manifest-throw","iron-guest"))
             cases.add(new Scenario("send-manifest-"+mode,false,mode,r->{
@@ -45,7 +47,7 @@ class CoopHandshakeFlowEquivalence311Test {
                 r.start();r.call("maybeSendHandshakeManifest");
                 assertEquals(Set.of("valid","iron-guest").contains(mode)?1:0,count(r.net,CoopMessages.Type.HANDSHAKE_MANIFEST));
             }));
-        for(int players:List.of(2,3,4))for(String mode:List.of("valid-primary","valid-secondary","no-proof","accepted-socket","foreign","host-iron","guest-iron","bad-manifest","proof-fails","lease-vanishes","returning","wrong-old-window","expired-window")){
+        for(int players:java.util.stream.IntStream.rangeClosed(2,max).toArray())for(String mode:List.of("valid-primary","valid-secondary","no-proof","accepted-socket","foreign","host-iron","guest-iron","bad-manifest","proof-fails","lease-vanishes","returning","wrong-old-window","expired-window")){
             if(players==2&&Set.of("valid-secondary","returning","wrong-old-window","expired-window").contains(mode))continue;
             int n=players;
             cases.add(new Scenario("receive-manifest-"+players+"-"+mode,true,mode,r->{
@@ -97,7 +99,7 @@ class CoopHandshakeFlowEquivalence311Test {
                     if(mode.equals("birth-roundtrip"))assertEquals("minted-campaign",r.stored.get());
                 }
             }));
-        for(int guests:List.of(2,3))cases.add(new Scenario("late-seed-offers-"+(guests+1),true,"late-offers",r->{
+        for(int guests:java.util.stream.IntStream.range(2,max).toArray())cases.add(new Scenario("late-seed-offers-"+(guests+1),true,"late-offers",r->{
             r.host(guests,true,false);r.start();r.call("maybeSendSeedLockRequest");
             assertEquals(1,count(r.net,CoopMessages.Type.SEED_LOCK_REQUEST));
             assertEquals(true,OwnedState.get(r.pump,"seedLockRequestSent"));
@@ -120,7 +122,7 @@ class CoopHandshakeFlowEquivalence311Test {
                 assertEquals(accepted?1:0,count(r.net,CoopMessages.Type.SEED_LOCK_ACK));
                 if(mode.equals("fresh-reject")||mode.equals("mismatch-reject"))assertTrue(r.session.rejectTerminal());
             }));
-        for(int players:List.of(2,3,4))for(String mode:List.of("primary-ok","secondary-ok","wrong-session","foreign","before-handshake","bad-fingerprint","no-offer")){
+        for(int players:java.util.stream.IntStream.rangeClosed(2,max).toArray())for(String mode:List.of("primary-ok","secondary-ok","wrong-session","foreign","before-handshake","bad-fingerprint","no-offer")){
             if(players==2&&mode.equals("secondary-ok"))continue;
             int n=players;
             cases.add(new Scenario("seed-ack-"+players+"-"+mode,true,mode,r->{
@@ -146,13 +148,13 @@ class CoopHandshakeFlowEquivalence311Test {
         }
         for(String mode:List.of("guest-reject","guest-before-handshake","host-primary","host-secondary","host-foreign","host-before-handshake"))
             cases.add(new Scenario("seed-reject-"+mode,mode.startsWith("host"),mode,r->{
-                if(r.host)r.host(3,!mode.equals("host-before-handshake"),!mode.equals("host-before-handshake"));else r.guest(true,!mode.equals("guest-before-handshake"));
+                if(r.host)r.host(max-1,!mode.equals("host-before-handshake"),!mode.equals("host-before-handshake"));else r.guest(true,!mode.equals("guest-before-handshake"));
                 String peer=mode.equals("host-secondary")?"guest-2":mode.equals("host-foreign")?"foreign":r.host?G:H;
                 r.net.remoteSenderId=peer;r.start();r.call("handleSeedLockReject",CoopMessages.seedLockReject(SID,500,900,"sectorFingerprint: host=A guest=B").withSenderId(peer));
                 if(mode.equals("host-secondary")){assertEquals(SID,r.session.sessionId());assertTrue(r.session.peerRegistry().find(peer).isEmpty());}
             }));
         for(boolean host:List.of(true,false))cases.add(new Scenario("close-retains-handshake-"+(host?"host":"guest"),host,"close",r->{
-            if(host)r.host(3,true,true);else r.guest(true,true);
+            if(host)r.host(max-1,true,true);else r.guest(true,true);
             OwnedState.set(r.pump,"handshakeManifestSent",true);OwnedState.set(r.pump,"seedLockRequestSent",true);
             OwnedState.set(r.pump,"guestSeedLockAcked",true);OwnedState.set(r.pump,"mintedCampaignId","uncommitted-campaign");
             OwnedState.set(r.pump,"birthLobbyCampaignId","birth-campaign");OwnedState.set(r.pump,"birthLobbySessionId","birth-session");

@@ -195,6 +195,11 @@ public final class CoopDatagramWatermark {
         return watermarkByStream.size();
     }
 
+    void resetSender(String senderToken) {
+        watermarkByStream.keySet().removeIf(key -> key.senderId().equals(senderToken));
+        highWaterBySender.remove(senderToken);
+    }
+
     /** Clears all watermarks (session teardown). */
     public void reset() {
         watermarkByStream.clear();

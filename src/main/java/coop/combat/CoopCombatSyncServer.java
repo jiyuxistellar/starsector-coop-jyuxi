@@ -5,7 +5,9 @@ import java.util.*;
 import java.util.function.*;
 /** Recipient congestion and recovery only. The existing combat engine remains the sole authority. */
 final class CoopCombatSyncServer implements AutoCloseable {
- interface Port {void control(String target,CoopCombatSyncJson data);boolean datagram(String target,String packet);CoopNetService.PeerPressure pressure(String target);List<CoopCombatEncodeWorker.Input> recovery(long now);default boolean input(CoopCombatInputCommand command,long now){return false;}}
+ interface Port {
+  default void deployment(String player,String lease,List<String> page){}
+  void control(String target,CoopCombatSyncJson data);boolean datagram(String target,String packet);CoopNetService.PeerPressure pressure(String target);List<CoopCombatEncodeWorker.Input> recovery(long now);default boolean input(CoopCombatInputCommand command,long now){return false;}}
  private static final class Peer {
   final CoopCombatPeerSyncState state;final CoopCombatEntityStream.Sender.Cursor cursor=new CoopCombatEntityStream.Sender.Cursor();
   final ArrayDeque<String> pending=new ArrayDeque<>();final ArrayDeque<Integer> sampleSizes=new ArrayDeque<>();int pendingBytes;long pendingAt;
@@ -21,7 +23,29 @@ final class CoopCombatSyncServer implements AutoCloseable {
  private long successfulCaptureTick=-1,successfulCaptureAt=-1;
  private final java.util.zip.Deflater compressor=new java.util.zip.Deflater(java.util.zip.Deflater.BEST_SPEED);
  CoopCombatSyncServer(String session,String battle,String authority,CoopCombatEntityStream.Sender source,Port port){this.session=session;this.battle=battle;this.authority=authority;this.source=source;this.port=port;this.epoch=source.epoch;}
- void recipients(Map<String,String> leases,long now){peers.entrySet().removeIf(e->!leases.containsKey(e.getKey())||!e.getValue().state.lease.equals(leases.get(e.getKey())));for(var e:leases.entrySet())if(!peers.containsKey(e.getKey())){if(peers.size()>=3)throw new IllegalArgumentException("sync recipient limit");var state=new CoopCombatPeerSyncState(e.getKey(),e.getValue(),session,battle,epoch);state.lastApplied=state.lastReport=state.windowStart=now;var peer=new Peer(state);if(latest!=null){peer.baselinePending=true;peer.awaitingBaseline=true;peer.privateStream=true;state.mode=CoopCombatPeerSyncState.Mode.HELD;state.failure="recipient renewed after authority capture; fresh authority baseline pending";}peers.put(e.getKey(),peer);}}
+ void recipients(Map<String,String> leases,long now){
+  // Validate the whole update before evicting even a single live route or its recovery cursor.
+  if(leases.size()>CoopNetStartupConfig.MAX_GUESTS_V1)throw new IllegalArgumentException("sync guest recipient limit");
+  for(var e:leases.entrySet()){
+   if(e.getKey()==null||e.getKey().isBlank()||e.getKey().equals(authority)||e.getValue()==null||e.getValue().isBlank())
+    throw new IllegalArgumentException("invalid sync guest identity or lease");
+  }
+  peers.entrySet().removeIf(e->!e.getValue().state.lease.equals(leases.get(e.getKey())));
+  for(var e:leases.entrySet()){
+   if(peers.containsKey(e.getKey()))continue;
+   var state=new CoopCombatPeerSyncState(e.getKey(),e.getValue(),session,battle,epoch);
+   state.lastApplied=state.lastReport=state.windowStart=now;
+   var peer=new Peer(state);
+   if(latest!=null){
+    peer.baselinePending=true;
+    peer.awaitingBaseline=true;
+    peer.privateStream=true;
+    state.mode=CoopCombatPeerSyncState.Mode.HELD;
+    state.failure="recipient renewed after authority capture; fresh authority baseline pending";
+   }
+   peers.put(e.getKey(),peer);
+  }
+ }
  boolean readyForInput(String player,String lease){var p=peers.get(player);return p!=null&&Objects.equals(lease,p.state.lease)&&!p.awaitingBaseline&&p.transfer==null&&p.state.mode!=CoopCombatPeerSyncState.Mode.RECOVERING&&p.state.mode!=CoopCombatPeerSyncState.Mode.HELD;}
  void requireBaselines(long now){for(var p:peers.values()){p.transfer=null;p.baselinePending=true;p.awaitingBaseline=true;p.privateStream=true;p.pending.clear();p.sampleSizes.clear();p.pendingBytes=0;p.state.mode=CoopCombatPeerSyncState.Mode.HELD;p.state.failure="authority connection renewed; fresh baseline required";}}
  CoopCombatPeerSyncState state(String player){var p=peers.get(player);return p==null?null:p.state;}
@@ -139,7 +163,16 @@ final class CoopCombatSyncServer implements AutoCloseable {
  private void request(String player,long now,String trigger){var p=peers.get(player);if(p!=null)begin(p,now,false,trigger);}
  void handle(CoopMessages.Message message,long now){if(!session.equals(message.sessionId()))return;var p=peers.get(message.senderId());if(p==null)return;var data=new CoopCombatSyncJson(message.payloadJson());if(!battle.equals(data.getString("battleId"))||!epoch.equals(data.getString("epoch"))||!p.state.lease.equals(data.getString("lease"))||!authority.equals(data.getString("target")))return;
   String action=data.getString("action");
-  if(action.equals("REPORT")){long ack=data.getLong("eventAck");if(ack>events.sequence())return;p.state.report(data.getLong("received"),data.getLong("applied"),data.getLong("simulation"),latest==null?0:latest.simulationMillis(),data.getLong("oldestMs"),data.getInt("depth"),data.getLong("bytes"),ack,data.getLong("applyUs"),now);p.state.reportedP50=data.getLong("p50");p.state.reportedP95=data.getLong("p95");p.state.reportedP99=data.getLong("p99");p.state.remoteReceivedLocal=data.getLong("receivedLocal");p.state.remoteAppliedLocal=data.getLong("appliedLocal");}
+  if(action.equals("REPORT")){long ack=data.getLong("eventAck");if(ack>events.sequence())return;
+   long prior=p.state.appliedTick;
+   p.state.report(data.getLong("received"),data.getLong("applied"),data.getLong("simulation"),latest==null?0:latest.simulationMillis(),data.getLong("oldestMs"),data.getInt("depth"),data.getLong("bytes"),ack,data.getLong("applyUs"),now);p.state.reportedP50=data.getLong("p50");p.state.reportedP95=data.getLong("p95");p.state.reportedP99=data.getLong("p99");p.state.remoteReceivedLocal=data.getLong("receivedLocal");p.state.remoteAppliedLocal=data.getLong("appliedLocal");
+   // Legacy reports carry no page. A stale/repeated report cannot initiate deployment.
+   if(latest!=null&&p.state.appliedTick>prior&&p.state.appliedTick<=latest.authorityTick()
+           &&readyForInput(p.state.player,p.state.lease)){
+    var page=CoopDeploymentReport.page(data,p.state.baselineVersion);
+    if(!page.isEmpty())port.deployment(p.state.player,p.state.lease,page);
+   }
+  }
   else if(action.equals("EVENT_ACK")){long ack=data.getLong("sequence");if(ack>=p.state.eventAck&&ack<=events.sequence())p.state.eventAck=ack;}
   else if(action.equals("INPUT")){var command=CoopCombatInputCommand.decodeBody(data.getString("command"));if(command.sessionId().equals(session)&&command.battleId().equals(battle)&&command.playerId().equals(p.state.player)&&command.peerSessionId().equals(p.state.lease)&&readyForInput(command.playerId(),command.peerSessionId())&&port.input(command,now))send(p,"INPUT_ACK",new CoopCombatSyncJson().put("sequence",command.inputSequence()));}
   else if(action.equals("REQUEST")){

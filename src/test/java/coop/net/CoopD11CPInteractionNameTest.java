@@ -48,7 +48,7 @@ class CoopD11CPInteractionNameTest {
   assertEquals(List.of("客机甲正在与此地点交互：空间站","房主名字正在与此地点交互：空间站"),messages);
  }
  @Test void hostLostRaceAlsoRetainsTheActualVisitorIdentity()throws Exception{
-  var p=pump("H");gate(p).applyAccepted(new CoopInteractionClaim("station","B","空间站",1));call(p,"beginLocalInteraction",new Class[]{String.class,String.class},"station","空间站");
+  var p=pump("H");gate(p).applyAccepted(new CoopInteractionClaim("station","B","空间站",1));call(p,"beginLocalInteraction",new Class[]{String.class,String.class,String.class},"station","空间站","");
   var messages=new ArrayList<String>();var ui=api(CampaignUIAPI.class,(m,a)->{if(m.equals("addMessage"))messages.add((String)a[0]);return null;});call(p,"forceCloseRejectedDialog",new Class[]{CampaignUIAPI.class,InteractionDialogAPI.class,String.class,String.class},ui,null,"station","空间站");assertTrue(messages.get(0).startsWith("客机乙"));assertEquals("B",gate(p).holderOf("station"));
  }
  @Test void fourthPlayerUsesTheirOwnRosterName()throws Exception{

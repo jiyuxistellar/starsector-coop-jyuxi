@@ -43,7 +43,7 @@ class CoopAbilityEffectApplierTest {
     void abilitiesWithNoHostSideEffectAreReportedAsUnhandled() {
         assertEquals(CoopAbilityEffectApplier.Decision.SKIP_UNHANDLED,
                 CoopAbilityEffectApplier.decide("remote_survey", true));
-        assertEquals(CoopAbilityEffectApplier.Decision.SKIP_UNHANDLED,
+        assertEquals(CoopAbilityEffectApplier.Decision.ACTIVATE_ON_MIRROR,
                 CoopAbilityEffectApplier.decide("generate_slipsurge", true));
         assertEquals(CoopAbilityEffectApplier.Decision.SKIP_UNHANDLED,
                 CoopAbilityEffectApplier.decide("some_mod_ability", true));

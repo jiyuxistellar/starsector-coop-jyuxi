@@ -8,6 +8,7 @@ import com.fs.starfarer.api.impl.campaign.intel.BaseIntelPlugin;
 import com.fs.starfarer.api.ui.*;
 import coop.fleet.CoopLocations;
 import coop.fleet.CoopMirrorTags;
+import coop.seed.CoopWorldIdentityRegistry;
 import java.util.*;
 import org.json.*;
 
@@ -80,7 +81,9 @@ public final class CoopHostBountySync {
     }
     public static List<Row> capture(SectorAPI sector) {
         var result=new ArrayList<Row>();
+        var world = CoopWorldIdentityRegistry.currentOrNull(sector);
         for(var b:nativeBounties(sector)){
+            if (!b.isPlayerVisible()) continue;
             var fleet=b.getFleet();if(fleet==null||fleet.getId()==null||fleet.isDespawning())continue;
             var clue=b.getHideoutLocation();
             var loc=clue!=null&&clue.getContainingLocation()!=null?clue.getContainingLocation():fleet.getContainingLocation();
@@ -98,8 +101,21 @@ public final class CoopHostBountySync {
                         spec.getHullSize()==null?"":spec.getHullSize().name(),1));
             }
             var flagship=fleet.getFlagship();
+            String system = "";
+            String lead = "";
+            if (world == null) {
+                if (loc != null) system = loc.getId();
+                if (clue != null) lead = clue.getId();
+            } else {
+                try {
+                    system = world.locationKey(loc);
+                    lead = world.entityKey(clue);
+                } catch (IllegalArgumentException unavailable) {
+                    // Keep the published description when a clue has no shared navigation address.
+                }
+            }
             result.add(new Row("bounty:"+fleet.getId(),b.getName(),fleet.getId(),
-                    loc==null?"":loc.getId(),clue==null?"":clue.getId(),Math.max(0,b.getBountyCredits()),
+                    system,lead,Math.max(0,b.getBountyCredits()),
                     Math.max(0,b.getDuration()-b.getElapsedDays()),loc==null?"":loc.getName(),
                     clue==null?"":clue.getName(),fleet.getFaction()==null?"":fleet.getFaction().getDisplayName(),
                     flagship==null?"":flagship.getShipName(),
@@ -239,7 +255,7 @@ public final class CoopHostBountySync {
         @Override public void createSmallDescription(TooltipMakerAPI info,float width,float height){
             Row row=description();
             String portrait=loadedPortrait(row.portrait());if(!portrait.isEmpty())info.addImage(portrait,Math.min(width,128),128,10);
-            info.addPara("主机发布的联合悬赏，完成后每位联机玩家各获得一份完整赏金；舰船与材料另按参战者分配。",10);
+            info.addPara("主机发布的联合悬赏。原目标被击败后，确认参战的玩家各获得一份赏金。",10);
             info.addPara("赏金："+(long)row.credits()+"；剩余："+(int)Math.ceil(row.days())+" 天",10);
             String name=row.systemName();
             if(name.isBlank()){var loc=CoopLocations.byId(Global.getSector(),row.location());name=loc==null?"位置情报待同步":Objects.toString(loc.getName(),"位置情报待同步");}
@@ -260,9 +276,12 @@ public final class CoopHostBountySync {
             Row row=description();
             var sector=Global.getSector();if(sector==null)return null;
             var location=CoopLocations.byId(sector,row.location());
-            var clue=row.clue().isEmpty()?null:sector.getEntityById(row.clue());
-            if(clue!=null&&clue.getContainingLocation()!=null&&row.location().equals(clue.getContainingLocation().getId()))return clue;
-            if(location!=null&&!row.clue().isEmpty()){clue=location.getEntityById(row.clue());if(clue!=null)return clue;}
+            var clue=row.clue().isEmpty()?null:CoopWorldIdentityRegistry.resolveEntity(sector,row.clue());
+            if(clue!=null&&clue.getContainingLocation()!=null&&(location==null
+                    ? row.location().equals(clue.getContainingLocation().getId()) : location==clue.getContainingLocation()))return clue;
+            if(location!=null&&!row.clue().isEmpty()&&!coop.seed.CoopWorldIdentity.reserved(row.clue())){
+                clue=location.getEntityById(row.clue());if(clue!=null)return clue;
+            }
             if(location!=null&&location.getFleets()!=null)for(var fleet:location.getFleets())
                 if(fleet.getMemoryWithoutUpdate()!=null&&row.fleet().equals(fleet.getMemoryWithoutUpdate().getString(CoopMirrorTags.NPC_MIRROR_TAG)))return fleet;
             return location instanceof StarSystemAPI system?system.getCenter():null;

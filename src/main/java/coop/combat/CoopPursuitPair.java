@@ -11,7 +11,7 @@ import java.util.TreeSet;
 record CoopPursuitPair(List<CoopEncounterTargetHolds.PursuitWing> wings, Set<String> primaryRoster,
                        CoopPursuitDamage primaryDamage, Map<String, CoopPursuitDamage> supportingDamage,
                        Map<String, String> allies, String singletonState) {
-    private static final int MAX_WIRE = 60_000;
+    private static final int MAX_WIRE = CoopDelegatedBattleCoordinator.ROUND_CASUALTY_CHARS;
     private static final String ALLIES_PREFIX = "a:";
     private static final String SINGLETON_PREFIX = "s:";
 
@@ -51,7 +51,7 @@ record CoopPursuitPair(List<CoopEncounterTargetHolds.PursuitWing> wings, Set<Str
             if (hit != null && !wing.state().equals(CoopPursuitDamage.fingerprint(hit.survivors())))
                 throw new IllegalArgumentException("invalid supporting pursuit damage");
         }
-        if (!targets.containsAll(supportingDamage.keySet()) || primaryRoster.isEmpty() || primaryRoster.size() > 256
+        if (!targets.containsAll(supportingDamage.keySet()) || primaryRoster.isEmpty() || primaryRoster.size() > CoopPursuitDamage.MAX_SHIPS
                 || primaryRoster.stream().anyMatch(id -> !CoopPursuitDamage.validId(id))
                 || primaryDamage != null && (!primaryRoster.equals(primaryDamage.survivors().keySet())
                 || !primaryState.equals(CoopPursuitDamage.fingerprint(primaryDamage.survivors()))))
@@ -82,6 +82,7 @@ record CoopPursuitPair(List<CoopEncounterTargetHolds.PursuitWing> wings, Set<Str
     static CoopPursuitPair parse(String wire) {
         if (wire.isEmpty() || wire.length() > MAX_WIRE) throw new IllegalArgumentException("restored pursuit group size");
         var parts = CoopCombatStringListCodec.unpack(wire);
+        if (parts.isEmpty()) throw new IllegalArgumentException("empty restored pursuit group");
         Map<String, Object> allies = Map.of();
         if (parts.get(0).startsWith(ALLIES_PREFIX)) {
             allies = coop.net.CoopJson.parseObject(parts.remove(0).substring(ALLIES_PREFIX.length()));
@@ -95,7 +96,7 @@ record CoopPursuitPair(List<CoopEncounterTargetHolds.PursuitWing> wings, Set<Str
         int count = Integer.parseInt(parts.get(0));
         int primaryIndex = count * 4 + 1;
         if (count < 0 || count > CoopEncounterTargetHolds.MAX_SUPPORTING || parts.size() <= primaryIndex
-                || parts.size() > primaryIndex + 257) throw new IllegalArgumentException("restored pursuit group size");
+                || parts.size() > primaryIndex + 1 + CoopPursuitDamage.MAX_SHIPS) throw new IllegalArgumentException("restored pursuit group size");
         var wings = new ArrayList<CoopEncounterTargetHolds.PursuitWing>(count);
         var supporting = new LinkedHashMap<String, CoopPursuitDamage>();
         for (int i = 1; i < primaryIndex; i += 4) {

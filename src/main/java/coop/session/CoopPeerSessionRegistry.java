@@ -12,18 +12,19 @@ import java.util.UUID;
 import static coop.util.CoopText.requireText;
 
 /**
- * Per-peer lifecycle state for the planned multi-guest session model (Phase 27).
+ * Per-peer lifecycle state for the V1 multi-guest session runtime.
  *
- * <p>The current V1 gameplay path still admits one remote player. This registry is the first
- * extracted part of the N-peer model: each remote player has an independent connection status,
- * handshake result and seed-lock record, instead of those facts inevitably sharing the singleton
- * fields on {@link CoopSessionState}. Keeping the model separate lets it be exercised without the
- * Starsector engine and gives the pump a clear migration target.
+ * <p>The V1 runtime supports up to three remote guest seats, for four total players including the
+ * host. Each remote player has an independent connection status, handshake result and
+ * seed-lock record rather than sharing the legacy singleton compatibility fields on
+ * {@link CoopSessionState}. Keeping the model separate lets lifecycle policy be exercised without
+ * the Starsector engine.
  *
- * <p><b>This class alone does not enable multiplayer.</b> Message dispatch, player-fleet mirrors,
- * pause arbitration, guest-originated world mutations and reconnect handling must all be made
- * sender-aware before a host can safely set {@code coop.maxGuests} above one. The runtime option is
- * intentionally still clamped to one until those changes and their integration tests are complete.
+ * <p><b>This class alone does not enable multiplayer.</b> The transport, message dispatch, player-fleet
+ * mirrors, pause arbitration, guest-originated world mutations and reconnect handling must all use
+ * the same authenticated player IDs. The production caller supplies the configured capacity, which
+ * is clamped by {@link coop.net.CoopNetStartupConfig#MAX_GUESTS_V1}; the target capacity of four
+ * guests is reserved for a future five-player mode and is not enabled by this V1 registry default.
  *
  * <p>Iteration order is join order. Snapshots are immutable copies; callers never receive the
  * registry's mutable peer rows.
@@ -97,10 +98,14 @@ public final class CoopPeerSessionRegistry {
     }
 
     private final int capacity;
+    private long membershipVersion;
+
+    /** Local admission/removal revision. A retry or lease change is not a new member. */
+    public synchronized long membershipVersion() { return membershipVersion; }
     private final LinkedHashMap<String, Peer> peers = new LinkedHashMap<>();
 
     public CoopPeerSessionRegistry() {
-        this(MAX_GUESTS_TARGET);
+        this(coop.net.CoopNetStartupConfig.MAX_GUESTS_V1);
     }
 
     /**
@@ -138,6 +143,7 @@ public final class CoopPeerSessionRegistry {
             return false;
         }
         peers.put(player.playerId(), new Peer(player.name()));
+        membershipVersion++;
         return true;
     }
 
@@ -229,7 +235,9 @@ public final class CoopPeerSessionRegistry {
 
     /** Removes one peer after its reconnect grace expires or the host rejects the membership. */
     public synchronized boolean remove(String playerId) {
-        return peers.remove(normalizeId(playerId)) != null;
+        if (peers.remove(normalizeId(playerId)) == null) return false;
+        membershipVersion++;
+        return true;
     }
 
     public synchronized Optional<PeerSnapshot> find(String playerId) {
@@ -275,6 +283,7 @@ public final class CoopPeerSessionRegistry {
     }
 
     public synchronized void clear() {
+        if (!peers.isEmpty()) membershipVersion++;
         peers.clear();
     }
 

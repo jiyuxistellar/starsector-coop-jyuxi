@@ -33,7 +33,44 @@ public final class CoopEncounterTargetHolds {
 
     private record DamageAttempt(String round, CoopPursuitDamage damage) {}
 
-    private record Hold(String root, CampaignFleetAPI fleet, String engineId, Boolean priorAi, Boolean priorDespawn) {
+    static java.util.List<String> rosterVersion(CampaignFleetAPI fleet) {
+        try {
+            var data=fleet.getFleetData();
+            if (data==null) return null;
+            var members=data.getMembersListCopy();
+            if (members==null) return null;
+            var roster=new java.util.TreeSet<String>();
+            for (var member:members) {
+                String id=member==null ? null : member.getId();
+                if (id==null || id.isBlank() || !roster.add(id)) return null;
+            }
+            return List.copyOf(roster);
+        } catch (RuntimeException | LinkageError unavailable) {
+            return null;
+        }
+    }
+    /** Stable scalar facts only. Never walk native fleet graphs while XStream is preparing a save. */
+    public static Map<String,Object> savedVersions(Map<String,Object> data) {
+        var result=new java.util.TreeMap<String,Object>();
+        if (!data.containsKey(SAVE_KEY)) return result;
+        if (!(data.get(SAVE_KEY) instanceof Map<?,?> rows)) throw new IllegalStateException("目标占用表损坏");
+        for (var entry:rows.entrySet()) {
+            if (!(entry.getKey() instanceof String id) || !(entry.getValue() instanceof List<?> row)
+                    || row.size()<3 || !(row.get(0) instanceof CampaignFleetAPI fleet))
+                throw new IllegalStateException("无法识别保存中的遭遇目标");
+            var ships=rosterVersion(fleet);
+            if (ships==null) throw new IllegalStateException("无法核验目标舰队 "+id);
+            result.put(id,List.of(java.util.Objects.toString(fleet.getId(),""),fleet.isAlive(),fleet.isDespawning(),
+                    Boolean.TRUE.equals(row.get(1)),Boolean.TRUE.equals(row.get(2)),row.size(),ships));
+        }
+        return result;
+    }
+
+    private record Hold(String root, CampaignFleetAPI fleet, String engineId, Boolean priorAi, Boolean priorDespawn,
+                        java.util.List<String> initial) {
+        Hold(String root, CampaignFleetAPI fleet, String engineId, Boolean priorAi, Boolean priorDespawn) {
+            this(root,fleet,engineId,priorAi,priorDespawn,rosterVersion(fleet));
+        }
         List<Object> save() {
             var row = new ArrayList<>();
             row.add(fleet);
@@ -165,7 +202,7 @@ public final class CoopEncounterTargetHolds {
             var members = ((List<?>)entry.getValue()).stream().map(String.class::cast).toList();
             var set = Set.copyOf(members);
             if (wings.stream().noneMatch(wing -> wing.target().equals(id)) || set.size() != members.size()
-                    || set.isEmpty() || set.size() > 256 || set.stream().anyMatch(member -> !CoopPursuitDamage.validId(member)))
+                    || set.isEmpty() || set.stream().anyMatch(member -> !CoopPursuitDamage.validId(member)))
                 throw new IllegalArgumentException("invalid stored supporting loss");
             result.put(id, set);
         }
@@ -227,12 +264,20 @@ public final class CoopEncounterTargetHolds {
         return proof.allies().get(query.ally()).equals(state.fingerprint()) ? state : null;
     }
 
+    // Preflight both namespaces for the whole restored group before installing any live hold.
+    private boolean availableForAdoption(java.util.Set<String> aliases,String key,CampaignFleetAPI fleet) {
+        String engine=fleet.getId();
+        return key!=null && !key.isBlank() && aliases.add(key) && forTarget(key)==null
+                && (engine==null || key.equals(engine) || !engine.isBlank() && aliases.add(engine) && forTarget(engine)==null)
+                && targets.values().stream().noneMatch(hold->hold.fleet()==fleet);
+    }
+
     boolean adopt(SectorAPI current,String session,String host,String owner,PursuitOption option,CampaignFleetAPI fleet,long now){
         if(fleet==null||!pursuits(current,session,host,owner,now).contains(option))return false;
         if(current!=sector){clear();sector=current;}
         var row=saved(current,false).get(option.target());
-        if(row==null||row.get(0)!=fleet||targets.containsKey(option.target())
-                ||targets.values().stream().anyMatch(hold->hold.fleet()==fleet))return false;
+        var aliases=new java.util.HashSet<String>();
+        if(row==null||row.get(0)!=fleet||!availableForAdoption(aliases,option.target(),fleet))return false;
         var proof = survivor(row);
         if (proof == null) return false;
         var group = new LinkedHashMap<String, Hold>();
@@ -241,8 +286,7 @@ public final class CoopEncounterTargetHolds {
         for (var supporting : proof.wings()) {
             var wingRow = saved(current, false).get(supporting.target());
             if (wingRow == null || !(wingRow.get(0) instanceof CampaignFleetAPI wing)
-                    || !identities.add(wing) || targets.containsKey(supporting.target())
-                    || targets.values().stream().anyMatch(hold -> hold.fleet() == wing)) return false;
+                    || !identities.add(wing) || !availableForAdoption(aliases,supporting.target(),wing)) return false;
             group.put(supporting.target(), new Hold(option.encounter(), wing, wing.getId(),
                     (Boolean)wingRow.get(1), (Boolean)wingRow.get(2)));
         }
@@ -400,6 +444,16 @@ public final class CoopEncounterTargetHolds {
         }
     }
 
+    boolean validInitial(SectorAPI current,String root,String target,CampaignFleetAPI fleet) {
+        var old=targets.get(target);
+        if (current==null || current!=sector || old==null || !old.root().equals(root) || fleet!=old.fleet()
+                || !fleet.isAlive() || fleet.isDespawning() || fleet.isPlayerFleet() || fleet.getBattle()!=null
+                || !java.util.Objects.equals(fleet.getId(),old.engineId()) || old.initial()==null
+                || old.initial().isEmpty() || !old.initial().equals(rosterVersion(fleet))) return false;
+        var row=saved(current,false).get(target);
+        return row!=null && !row.isEmpty() && row.get(0)==fleet;
+    }
+
     boolean hold(SectorAPI current, String root, String target, CampaignFleetAPI fleet) {
         if (current == null || fleet == null || current.getPersistentData() == null) return false;
         if (current != sector) {
@@ -407,11 +461,14 @@ public final class CoopEncounterTargetHolds {
             sector = current;
         }
         var existing = targets.get(target);
-        if (existing != null) return root.equals(existing.root()) && fleet == existing.fleet() && fleet.isAlive();
+        if (existing != null) return root.equals(existing.root()) && fleet == existing.fleet()
+                && fleet.isAlive() && !fleet.isDespawning() && java.util.Objects.equals(existing.engineId(),fleet.getId());
+        // Application ids and engine ids share one lookup space. Neither may shadow an earlier alias.
+        if (forTarget(target)!=null || fleet.getId()!=null && targets.containsKey(fleet.getId())) return false;
         if (!fleet.isAlive() || fleet.isDespawning() || fleet.isPlayerFleet() || fleet.getBattle() != null
                 || restored(current,target,fleet)) return false;
         for (var hold : targets.values()) {
-            if (fleet == hold.fleet()) return false;
+            if (fleet == hold.fleet() || fleet.getId()!=null && fleet.getId().equals(hold.engineId())) return false;
         }
 
         var held = new Hold(root, fleet, fleet.getId(), fleet.isDoNotAdvanceAI(), fleet.isNoAutoDespawn());
@@ -467,6 +524,20 @@ public final class CoopEncounterTargetHolds {
 
     boolean holdSupportingFleets(SectorAPI current, String encounter, Map<String, CampaignFleetAPI> fleetGroup) {
         if (current != sector || fleetGroup.isEmpty() || fleetGroup.size() > MAX_SUPPORTING) return false;
+        var aliases=new java.util.HashSet<String>();
+        for (var e:fleetGroup.entrySet()) {
+            var fleet=e.getValue();
+            if (fleet==null || e.getKey()==null || e.getKey().isBlank() || !aliases.add(e.getKey())
+                    || !fleet.isAlive() || fleet.isDespawning() || fleet.isPlayerFleet() || fleet.getBattle()!=null) return false;
+            String raw=fleet.getId();
+            if (raw!=null && !raw.equals(e.getKey()) && !aliases.add(raw)) return false;
+            var byName=forTarget(e.getKey());
+            if (byName==null && restored(current,e.getKey(),fleet)) return false;
+            var byId=raw==null?null:forTarget(raw);
+            if (byName!=null && (targets.get(e.getKey())!=byName || !encounter.equals(byName.root())
+                    || byName.fleet()!=fleet || !java.util.Objects.equals(raw,byName.engineId()))
+                    || byId!=null && byId!=byName) return false;
+        }
         var installed = new ArrayList<String>();
         boolean allHeld = false;
         try {
@@ -495,6 +566,24 @@ public final class CoopEncounterTargetHolds {
 
     boolean blocked(CampaignFleetAPI fleet) {
         return targets.values().stream().anyMatch(hold -> hold.fleet() == fleet);
+    }
+
+    private final Map<Hold,CoopWorldEvidence.Observation> proofs=new java.util.IdentityHashMap<>();
+    // The fleet stays in the campaign simulation under an exclusive AI hold. The clocks
+    // on its repair trackers continue. Rebase CR only within the original native instance.
+    String compareHeld(String root,String target,CampaignFleetAPI fleet,CoopWorldEvidence.Observation current) {
+        var held=forTarget(target);
+        if (held==null || !root.equals(held.root()) || current.version().isEmpty()) return current.version();
+        // While the native hold is live, a re-created fleet with an identical id and
+        // roster is not the reserved object. Await the original before permitting edits.
+        if (held.fleet()!=fleet) return "";
+        var prior=proofs.putIfAbsent(held,current);
+        if (prior==null || prior.version().equals(current.version()) || !prior.sameBody(current)) return current.version();
+        return prior.version();
+    }
+    CoopWorldEvidence.Observation pinned(String root,String target) {
+        var held=targets.get(target);
+        return held!=null && root.equals(held.root()) ? proofs.get(held) : null;
     }
 
     boolean heldByAnother(String root, String target) {
@@ -539,6 +628,7 @@ public final class CoopEncounterTargetHolds {
 
     private void releaseTarget(String key,long now) {
         var hold = targets.remove(key);
+        if (hold!=null) proofs.remove(hold);
         verifiedDamageChanges.remove(key);
         var row=saved(sector,false).get(key);
         var proof=row==null?null:survivor(row);
@@ -558,6 +648,7 @@ public final class CoopEncounterTargetHolds {
 
     static void clearSavedHolds(SectorAPI sector,long now) {
         if (sector == null || sector.getPersistentData() == null) return;
+        CoopPursuitOrders.loaded(sector);
         var data = saved(sector, false);
         boolean retained=false;
         var wings = retainedWings(sector, now, false);
@@ -579,6 +670,14 @@ public final class CoopEncounterTargetHolds {
 
     static boolean restored(SectorAPI sector,String target,CampaignFleetAPI fleet){
         if(sector==null||sector.getPersistentData()==null)return false;
+        if (CoopWorldEvidence.blocked(sector.getPersistentData(),target)
+                || fleet!=null && CoopWorldEvidence.blocked(sector.getPersistentData(),fleet.getId())) return true;
+        return pendingOutsideWorldJournal(sector,target,fleet);
+    }
+
+    static boolean pendingOutsideWorldJournal(SectorAPI sector,String target,CampaignFleetAPI fleet) {
+        if (CoopPursuitOrders.blocked(sector.getPersistentData(),target)
+                || fleet!=null && CoopPursuitOrders.blocked(sector.getPersistentData(),fleet.getId())) return true;
         var rows = saved(sector, false);
         for(var entry:rows.entrySet()){
             var row=entry.getValue();
@@ -594,7 +693,9 @@ public final class CoopEncounterTargetHolds {
 
     private static boolean matchesFleet(String savedTarget, List<Object> row, String target, CampaignFleetAPI fleet) {
         return row != null && row.get(0) instanceof CampaignFleetAPI held
-                && (held == fleet || savedTarget.equals(target) || target != null && target.equals(held.getId()));
+                && (held == fleet || savedTarget.equals(target) || target != null && target.equals(held.getId())
+                    || fleet!=null && fleet.getId()!=null
+                        && (fleet.getId().equals(savedTarget) || fleet.getId().equals(held.getId())));
     }
 
     private static Set<String> retainedWings(SectorAPI sector, long now, boolean loadedOnly) {
@@ -782,11 +883,11 @@ public final class CoopEncounterTargetHolds {
     }
 
     private static Survivor survivor(List<Object> row){
-        if(row.size()!=4||!(row.get(3) instanceof String raw)||raw.length()>80_000)return null;
+        if(row.size()!=4||!(row.get(3) instanceof String raw)||raw.length()>8 * 1024 * 1024)return null;
         try{
             var fields=CoopJson.parseObject(raw);
             var roster=((List<?>)fields.get("roster")).stream().map(String.class::cast).toList();
-            if(roster.isEmpty()||roster.size()>256||roster.stream().anyMatch(member->!CoopPursuitDamage.validId(member))
+            if(roster.isEmpty()||roster.size()>CoopPursuitDamage.MAX_SHIPS||roster.stream().anyMatch(member->!CoopPursuitDamage.validId(member))
                     ||Set.copyOf(roster).size()!=roster.size())return null;
             var wings = decodeWings(fields.getOrDefault("wings", List.of()), fields.getOrDefault("wing", List.of()));
             var wingLosses = decodeWingLosses(fields.getOrDefault("wingLosses", Map.of()), wings);

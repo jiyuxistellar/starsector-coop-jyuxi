@@ -203,7 +203,7 @@ public record CoopFleetSnapshot(String playerId, String username, String locatio
                                            String commanderSkills, int commanderLevel) {
         List<Member> safeMembers = members == null ? List.of() : members;
         return new CoopFleetSnapshot(playerId, username, locationId, x, y, velocityX, velocityY,
-                factionId, transponderOn, sensors, computeFleetHash(safeMembers), safeMembers,
+                factionId, transponderOn, sensors, computeFleetHash(safeMembers, commanderSkills, commanderLevel), safeMembers,
                 allyAllowed, commanderSkills, commanderLevel);
     }
 
@@ -240,6 +240,10 @@ public record CoopFleetSnapshot(String playerId, String username, String locatio
      * together with cosmetic action text under the same floor.
      */
     public static String computeFleetHash(List<Member> members) {
+        return computeFleetHash(members, "", 0);
+    }
+
+    private static String computeFleetHash(List<Member> members, String commanderSkills, int commanderLevel) {
         List<Member> safe = members == null ? List.of() : members;
         List<Member> sorted = new ArrayList<>(safe.size());
         for (int index : canonicalOrderIndexes(safe)) {
@@ -269,6 +273,12 @@ public record CoopFleetSnapshot(String playerId, String username, String locatio
                     .append('|').append(member.captainPersonality())
                     .append('|').append(member.captainSkills());
             if(!member.combatLoadout().isEmpty())canonical.append('|').append(member.combatLoadout());
+        }
+        // The UDP tick and the reliable roster must agree on the owner character as well as the ships.
+        // This lets the existing roster resend repair a lost skill-only update.
+        if (commanderLevel > 0 || (commanderSkills != null && !commanderSkills.isEmpty())) {
+            canonical.append("\n@commander|").append(Math.max(0, commanderLevel))
+                    .append('|').append(normalize(commanderSkills));
         }
         return CoopChecksum.sha256Text(canonical.toString());
     }
@@ -320,6 +330,10 @@ public record CoopFleetSnapshot(String playerId, String username, String locatio
     /** The first {@link #WIRE_HASH_CHARS} of {@link #fleetHash}; what the wire and the cache compare. */
     public String fleetHash16() {
         return hash16(fleetHash);
+    }
+
+    public CoopOfficerSkills.Commander commander() {
+        return new CoopOfficerSkills.Commander(commanderSkills, commanderLevel);
     }
 
     /** {@link #fleetHash16()} for a hash that arrived from somewhere else; shorter strings pass through. */

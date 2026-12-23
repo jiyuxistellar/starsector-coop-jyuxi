@@ -52,6 +52,10 @@ final class CoopCombatParticipantDeployer {
         return false;
     }
 
+    void recordPresence(CoopHostedParticipation presence) {
+        for (String key:deployedRemoteEntityIds) presence.observed(key);
+    }
+
     void retainPlayers(Set<String> players) {
         if (!closed) remoteDeploymentRequests.entrySet().removeIf(e -> !players.contains(e.getValue()));
     }

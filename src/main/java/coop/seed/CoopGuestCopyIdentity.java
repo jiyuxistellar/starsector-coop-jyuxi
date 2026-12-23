@@ -2,6 +2,7 @@ package coop.seed;
 
 import com.fs.starfarer.api.Global;
 import com.fs.starfarer.api.SettingsAPI;
+import coop.save.CoopOfflineFleetArchive;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
@@ -11,6 +12,9 @@ public final class CoopGuestCopyIdentity {
     private CoopGuestCopyIdentity() {}
 
     public static String resolve(String savedId) throws IOException {
+        var sector = Global.getSector();
+        if (sector != null && !CoopOfflineFleetArchive.recoveredHost(sector.getPersistentData(), savedId).isEmpty())
+            return savedId;
         SettingsAPI settings = Global.getSettings();
         String file = fileFor(savedId);
         if (settings == null || !settings.fileExistsInCommon(file)) return savedId;

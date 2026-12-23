@@ -31,7 +31,7 @@ class CoopD11BTAllySurvivalTest {
   Class<?> type=state.getMethod("getWarroom").getReturnType();
   Object ui=unsafe.allocateInstance(state),room=unsafe.allocateInstance(type);
   var field=state.getDeclaredField("warroom");field.setAccessible(true);field.set(ui,room);
-  var timer=type.getDeclaredField("if.String$do");timer.setAccessible(true);
+  var timer=type.getDeclaredField(coop.Rc8Fixture.name("if.String$do","öÕOo00"));timer.setAccessible(true);
   var latch=type.getDeclaredField("øÖOo00");latch.setAccessible(true);
   int popups=0;
   // Native frame order: a stale deployed non-ally resets the latch; no living

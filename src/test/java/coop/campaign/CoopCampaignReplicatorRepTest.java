@@ -111,10 +111,50 @@ class CoopCampaignReplicatorRepTest {
                 "sindrian_diktat", -.20f, null));
         assertEquals(.60f, CoopPersonalReputation.project(f.sector, "other-guest", CoopRepDelta.TargetType.FACTION,
                 "sindrian_diktat", .60f, .60f));
-        assertTrue(f.wire.sent.isEmpty());
+        // The periodic non-player sync is mandatory, and cannot carry personal deltas.
+        assertEquals(1,f.wire.sent.size());
+        var poll=f.wire.sent.get(0);
+        assertEquals(CoopMessages.Type.FACTION_REL_DELTA,poll.type());
+        assertEquals("ASK",CoopMessages.requiredPayloadString(poll,"diplomacySync"));
+        assertEquals(java.util.Set.of("diplomacySync","lease","nonce","after","term","proof"),
+                CoopMessages.payload(poll).raw().keySet());
 
         f.replicator.onPlayerReputationChange("sindrian_diktat", .02f);
-        assertEquals(CoopMessages.Type.GUEST_REP_DELTA, f.wire.sent.get(0).type());
+        assertEquals(2,f.wire.sent.size());
+        assertEquals(CoopMessages.Type.GUEST_REP_DELTA, f.wire.sent.get(1).type());
+    }
+
+    @Test
+    void lateMatchingDiplomacyDoesNotCertifyARejectedOrHalfWrittenNativeLine() {
+        for(String status:java.util.List.of("APPLYING","REVIEW","UNCERTAIN")){
+            for(float value:new float[]{.1f,.4f,.2f}){
+                var f=new GuestStanding();
+                Global.setSector(f.sector);
+                var rows=new HashMap<String,String>();
+                String id="original.military-standing.0";
+                rows.put(id,coop.compat.CoopNexCommandLedger.json(Map.of("state",status,"target",
+                    CoopRepDelta.relationshipKey(CoopRepDelta.TargetType.PERSON,"p_contact"),
+                    "proof","original","before","0.1","after","0.4")));
+                f.save.put("coop.personalReputation.v1.guest-player",rows);
+                f.contactStanding.rel=value;
+                assertEquals(value,CoopPersonalReputation.project(f.sector,"guest-player",
+                    CoopRepDelta.TargetType.PERSON,"p_contact",.6f,value),.00001f);
+                assertEquals("REVIEW",CoopPersonalReputation.capturePerson(f.sector,"guest-player",id,
+                    "original",f.contact,.30f,RepLevel.COOPERATIVE,()->{throw new AssertionError("unguarded replay");}));
+                assertEquals(.60f,CoopPersonalReputation.project(f.sector,"other",CoopRepDelta.TargetType.PERSON,
+                    "p_contact",.60f,.60f),.0001f);
+            }
+        }
+    }
+
+    @Test void noInferenceFromASeparateAdjustmentWithTheSameFinalAmount(){
+        var f=new GuestStanding();
+        Global.setSector(f.sector);
+        assertEquals("REVIEW",CoopPersonalReputation.capturePerson(f.sector,"guest-player","contract",
+                "original",f.contact,.3f,RepLevel.COOPERATIVE,()->{f.contactStanding.rel+=.1f;return true;}));
+        f.contactStanding.rel+=.2f;
+        assertEquals("REVIEW",CoopPersonalReputation.capturePerson(f.sector,"guest-player","contract",
+                "original",f.contact,.3f,RepLevel.COOPERATIVE,()->{throw new AssertionError("second grant");}));
     }
 
     private static final class GuestStanding {

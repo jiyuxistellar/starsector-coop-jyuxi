@@ -1,0 +1,2 @@
+name,id,tags,planetary,decivRemove,script,desc,icon,order
+坎塔的保护,coop_kanta_protection,,,TRUE,coop.career.HamatsuKantaProtection$Condition,保护由这座殖民地的所属玩家取得。,graphics/icons/markets/respite40.png,1375

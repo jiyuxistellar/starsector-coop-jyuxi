@@ -11,6 +11,13 @@ import static coop.combat.CoopCombatEngineReplicaTest.api;
 import static coop.combat.CoopDelegatedBattleCoordinatorTest.set;
 import static org.junit.jupiter.api.Assertions.*;
 class CoopD11CFReturnExitTest {
+ @Test void aSealedDisengagementEndsOnlyTheReplicaAndCannotTurnIntoVictory(){
+  var e=new Engine();var exit=new CoopCombatReturnExit();
+  assertTrue(exit.request(e.api,"withdrew","DISENGAGED"));
+  assertTrue(exit.request(e.api,"withdrew","DISENGAGED"));
+  assertFalse(exit.request(e.api,"withdrew","WIN"));
+  assertEquals(1,e.ends);
+ }
  static class Engine {
   boolean paused=true,hold=true;int ends;FleetSide side;boolean fail;
   final CombatEngineAPI api=api(CombatEngineAPI.class,(m,a)->switch(m){

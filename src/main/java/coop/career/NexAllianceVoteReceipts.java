@@ -26,7 +26,6 @@ final class NexAllianceVoteReceipts {
     private static final String PREFIX = "nex-alliance-receipt.";
     private static final String VOTE_CLASS = "exerelin.campaign.intel.AllianceVoteIntel";
     private static final String REFERENCES = "coop.career.nexAllianceVoteRefs.v1";
-    private static final int LIMIT = 512;
 
     private enum Result {
         WAR("原生宣战议案已通过"), PEACE("原生议和议案已通过"), FAIL("原生议案未通过");
@@ -94,12 +93,12 @@ final class NexAllianceVoteReceipts {
     void observe(String alliance, String label, Set<String> members, IntelInfoPlugin vote) {
         try {
             if (!supported() || !VOTE_CLASS.equals(vote.getClass().getName()) || vote.isEnded()
-                    || alliance == null || alliance.isBlank() || members.isEmpty() || members.size() > 128
+                    || alliance == null || alliance.isBlank() || members.isEmpty()
                     || references.values().stream().anyMatch(source -> source == vote)) return;
             var factions = members.stream().filter(id -> id != null && !id.isBlank() && sector.getFaction(id) != null)
                     .sorted().toList();
             Result result = nativeResult(vote);
-            if (result == null || factions.size() != members.size() || !roomForReceipt()) return;
+            if (result == null || factions.size() != members.size()) return;
             var id = UUID.randomUUID().toString();
             var name = label == null ? "" : label.replace('\0', ' ');
             if (name.length() > 150) name = name.substring(0, 150);
@@ -144,7 +143,7 @@ final class NexAllianceVoteReceipts {
         String faction = commission.isEmpty() ? Factions.PLAYER : commission;
         return saved.values().stream().map(Receipt::decode).filter(receipt -> receipt.visibleAt() >= 0L)
                 .filter(receipt -> host.equals(player) || receipt.members().contains(faction))
-                .sorted(Comparator.comparingLong(Receipt::visibleAt).reversed().thenComparing(Receipt::id)).limit(32)
+                .sorted(Comparator.comparingLong(Receipt::visibleAt).reversed().thenComparing(Receipt::id))
                 .map(receipt -> CareerBoard.Card.of(PREFIX + receipt.id(), 9, receipt.name() + " · 原生联盟表决",
                         "原生议事结果", "", "", receipt.result().label, receipt.alliance(), List.of())).toList();
     }
@@ -160,16 +159,6 @@ final class NexAllianceVoteReceipts {
         if (war.equals(actual)) return Result.WAR;
         if (peace.equals(actual)) return Result.PEACE;
         return fail.equals(actual) ? Result.FAIL : null;
-    }
-
-    private boolean roomForReceipt() {
-        if (saved.size() < LIMIT) return true;
-        var oldest = saved.values().stream().map(Receipt::decode)
-                .filter(receipt -> receipt.visibleAt() >= 0L && !references.containsKey(receipt.id()))
-                .min(Comparator.comparingLong(Receipt::visibleAt).thenComparing(Receipt::id)).orElse(null);
-        if (oldest == null) return false;
-        saved.remove(oldest.id());
-        return true;
     }
 
     private boolean supported() {

@@ -28,8 +28,9 @@ record NativeContractMissions(NativeSensorTask sensor, NativeProcurementHandoff 
         switch (kind) {
             case SENSOR -> {
                 var mission = (AnalyzeEntityMissionIntel) intel;
-                if (sensor.canAccept(player, mission)) choices.add(new Choice(NativeSensorTask.ACCEPT, "接取原生传感器分析委托"));
-                choices.addAll(sensor.choices(mission, id, player, fleet.apply(player)));
+                var actor = fleet.apply(player);
+                if (sensor.canAccept(player, actor, mission, id)) choices.add(new Choice(NativeSensorTask.ACCEPT, "接取原生传感器分析委托"));
+                choices.addAll(sensor.choices(mission, id, player, actor));
             }
             case PROCUREMENT -> choices.addAll(procurement.choices((ProcurementMission) intel, id, player,
                     fleet.apply(player), market -> docked.test(player, market)));
@@ -58,7 +59,7 @@ record NativeContractMissions(NativeSensorTask sensor, NativeProcurementHandoff 
     }
     NativeReply execute(String player, Card card, String choice, IntelInfoPlugin intel) {
         if (NativeSensorTask.ACCEPT.equals(choice)) {
-            return new NativeReply(NativeSensorTask.exact(intel) && sensor.accept(player, (AnalyzeEntityMissionIntel) intel, card.id())
+            return new NativeReply(NativeSensorTask.exact(intel) && sensor.accept(player, fleet.apply(player), (AnalyzeEntityMissionIntel) intel, card.id())
                     ? "原生传感器分析委托已接取" : "原生传感器分析委托不可接取");
         }
         if (sensor.handles(choice)) {

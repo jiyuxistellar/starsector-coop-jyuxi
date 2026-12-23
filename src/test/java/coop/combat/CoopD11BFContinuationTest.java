@@ -19,7 +19,7 @@ class CoopD11BFContinuationTest {
   BattleAPI battle=api(BattleAPI.class,(m,a)->null);
   Menu menu=new Menu(api(FleetEncounterContextPlugin.class,(m,a)->m.equals("getBattle")?battle:null));
   CoopFleetInteractionDialogWrapper wrapper=new CoopFleetInteractionDialogWrapper(menu,null);
-  OptionPanelAPI panel=api(OptionPanelAPI.class,(m,a)->switch(m){case "hasOption"->options.contains(a[0]);case "getSavedOptionList"->new ArrayList<>(options);case "clearOptions"->{options.clear();yield null;}case "addOption"->{options.add(a[1]);yield null;}case "restoreSavedOptions"->{options.addAll((List<?>)a[0]);restored++;yield null;}default->null;});
+  OptionPanelAPI panel=api(OptionPanelAPI.class,(m,a)->switch(m){case "hasOption"->options.contains(a[0]);case "removeOption"->{options.remove(a[0]);yield null;}case "getSavedOptionList"->new ArrayList<>(options);case "clearOptions"->{options.clear();yield null;}case "addOption"->{options.add(a[1]);yield null;}case "restoreSavedOptions"->{options.addAll((List<?>)a[0]);restored++;yield null;}default->null;});
   InteractionDialogAPI dialog=api(InteractionDialogAPI.class,(m,a)->switch(m){case "getPlugin"->wrapper;case "getOptionPanel"->panel;default->null;});
  }
  static CoopMessages.Message choice(CoopDelegatedBattleCoordinatorTest.Rig r,String sender,String token,String option){return new CoopMessages.Message(CoopMessages.Type.ENCOUNTER_CONTINUATION,r.h.session.sessionId(),10,10,new org.json.JSONObject(Map.of("action","SELECT","token",token,"choices",option)).toString(),sender);}

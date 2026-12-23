@@ -5,6 +5,8 @@ import com.fs.starfarer.api.campaign.comm.IntelInfoPlugin;
 import com.fs.starfarer.api.campaign.econ.MarketAPI;
 import com.fs.starfarer.api.impl.campaign.fleets.RouteManager;
 import com.fs.starfarer.api.impl.campaign.intel.events.BaseEventIntel;
+import com.fs.starfarer.api.impl.campaign.intel.events.HostileActivityEventIntel;
+import com.fs.starfarer.api.impl.campaign.intel.events.RemnantHostileActivityFactor;
 import com.fs.starfarer.api.impl.campaign.intel.group.BlockadeFGI;
 import com.fs.starfarer.api.impl.campaign.intel.group.FGRaidAction;
 import com.fs.starfarer.api.impl.campaign.intel.group.FleetGroupIntel;
@@ -16,11 +18,27 @@ import com.fs.starfarer.api.impl.campaign.intel.raid.RaidIntel;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
-import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 final class NativeCrisisStatus {
-    record Status(String market, String detail) {}
+    record Status(String market, List<String> pages) {
+        String detail() { return pages.isEmpty() ? "" : pages.get(0); }
+    }
+
+    private static Status status(String market, List<String> entries) {
+        var pages = new ArrayList<String>();
+        var detail = new StringBuilder();
+        for (String entry : entries) {
+            if (detail.length() > 0 && detail.length() + entry.length() + 3 > 1000) {
+                pages.add(detail.toString());
+                detail.setLength(0);
+            }
+            if (detail.length() > 0) detail.append(" · ");
+            detail.append(entry);
+        }
+        if (detail.length() > 0) pages.add(detail.toString());
+        return new Status(market,List.copyOf(pages));
+    }
 
     static Status inspect(IntelInfoPlugin intel, RouteManager routes) {
         if (intel instanceof HegemonyInspectionIntel inspection) {
@@ -31,7 +49,7 @@ final class NativeCrisisStatus {
         }
         if (intel instanceof FleetGroupIntel group) return group(group);
         if (intel instanceof BaseEventIntel event) return event(event);
-        return new Status("", "");
+        return new Status("",List.of());
     }
 
     private static Status raid(RaidIntel raid, MarketAPI market, Enum<?> outcome, RouteManager routes) {
@@ -48,7 +66,7 @@ final class NativeCrisisStatus {
                     .map(RouteManager.RouteData::getActiveFleet);
             addFleets(details, fleets);
         }
-        return new Status(marketId(market), String.join(" · ", details));
+        return status(marketId(market),details);
     }
 
     private static Status group(FleetGroupIntel group) {
@@ -65,15 +83,15 @@ final class NativeCrisisStatus {
                     .filter(MarketAPI::isInEconomy).distinct().toList();
             if (markets.size() == 1) market = markets.get(0);
             if (markets.size() > 1) {
-                var names = markets.stream().map(MarketAPI::getName).map(name -> shorten(name, 48))
-                        .filter(name -> !name.isBlank()).distinct().sorted().limit(6).collect(Collectors.joining("、"));
-                if (!names.isBlank()) details.add("目标市场 " + names);
+                markets.stream().map(MarketAPI::getName).map(name -> shorten(name,48))
+                        .filter(name -> !name.isBlank()).distinct().sorted().forEach(name -> details.add("目标市场 " + name));
             }
         }
         addMarket(details, market);
         if (group.isAborted() || group.isFailed()) details.add("攻势已停止");
         else if (group.isSucceeded()) details.add("攻势已完成");
-        else if (!group.isEnding() && !group.isEnded() && payload != null && payload.getId() != null) {
+        else if (!group.isEnding() && !group.isEnded() && payload != null && payload.getId() != null
+                && (group.isSpawnedFleets() || group.getRoute() != null)) {
             if (action != payload) addEta(details, group.getETAUntil(payload.getId()));
             else if (payload instanceof FGRaidAction raid && !raid.isActionFinished()) {
                 float days = raid.getEstimatedDaysToComplete();
@@ -81,7 +99,7 @@ final class NativeCrisisStatus {
             }
         }
         addFleets(details, group.getFleets().stream());
-        return new Status(marketId(market), String.join(" · ", details));
+        return status(marketId(market),details);
     }
 
     private static Status event(BaseEventIntel event) {
@@ -89,13 +107,28 @@ final class NativeCrisisStatus {
         var stage = event.getLastActiveStage(true);
         if (stage != null && stage.id instanceof Enum<?> id) details.add("危机阶段 " + id.name());
         for (var factor : event.getFactors()) {
-            if (details.size() >= 9) break;
             if (!factor.shouldShow(event)) continue;
             String name = shorten(factor.getDesc(event), 90);
             String progress = shorten(factor.getProgressStr(event), 20);
-            if (!name.isBlank()) details.add(name + " " + progress);
+            if (factor instanceof RemnantHostileActivityFactor && progress.isBlank()) {
+                progress = "+" + factor.getProgress(event);
+            }
+            if (!name.isBlank()) details.add(progress.isBlank() ? name : name + " " + progress);
         }
-        return new Status("", String.join(" · ", details));
+        MarketAPI target = remnantWarningTarget(event);
+        addMarket(details,target);
+        return status(marketId(target),details);
+    }
+
+    private static MarketAPI remnantWarningTarget(BaseEventIntel event) {
+        if (!(event instanceof HostileActivityEventIntel)) return null;
+        var stage = event.getDataFor(HostileActivityEventIntel.Stage.HA_EVENT);
+        if (stage == null || !(stage.rollData instanceof HostileActivityEventIntel.HAERandomEventData roll)
+                || roll.isReset || !(roll.factor instanceof RemnantHostileActivityFactor)
+                || !(roll.custom instanceof MarketAPI market) || !market.isInEconomy()
+                || !market.isPlayerOwned()) return null;
+        var nexus = RemnantHostileActivityFactor.getRemnantNexus(market.getStarSystem());
+        return nexus != null && nexus.isAlive() && !nexus.isDespawning() ? market : null;
     }
 
     private static String marketId(MarketAPI market) {
@@ -111,11 +144,10 @@ final class NativeCrisisStatus {
     }
 
     private static void addFleets(List<String> details, Stream<CampaignFleetAPI> fleets) {
-        String visible = fleets.filter(Objects::nonNull).filter(CampaignFleetAPI::isAlive)
+        fleets.filter(Objects::nonNull).filter(CampaignFleetAPI::isAlive)
                 .filter(CampaignFleetAPI::isVisibleToPlayerFleet).map(CampaignFleetAPI::getName)
-                .map(name -> shorten(name, 52)).filter(name -> !name.isBlank()).distinct().sorted().limit(6)
-                .collect(Collectors.joining("、"));
-        if (!visible.isBlank()) details.add("已发现舰队 " + visible);
+                .map(name -> shorten(name,52)).filter(name -> !name.isBlank()).distinct().sorted()
+                .forEach(name -> details.add("已发现舰队 " + name));
     }
 
     private static String shorten(String text, int limit) {

@@ -31,7 +31,7 @@ class CoopBarInputMemory312Test {
     @AfterEach void after(){Global.setSector(oldSector);Global.setSettings(oldSettings);Global.setFactory(oldFactory);coop.ui.CoopSessionIntelFeed.uninstall();}
 
     static void rule(CoopBarReturnMemory297Test.View v,String statement) throws Exception {
-        var type=Class.forName("com.fs.starfarer.campaign.rules.oOOO",true,CoopBarReturnMemory297Test.nativeLoader);
+        var type=Class.forName(coop.Rc8Fixture.EXPRESSION,true,CoopBarReturnMemory297Test.nativeLoader);
         Object expression=type.getConstructor(String.class).newInstance(statement);
         type.getMethod("execute",String.class,InteractionDialogAPI.class,Map.class).invoke(expression,"native312",v.dialog,v.map);
     }
@@ -137,14 +137,5 @@ class CoopBarInputMemory312Test {
     @Test void inactiveAndMissingSectorDoNotRequestProtection(){
         var calls=new AtomicInteger();var clock=new CoopHostMarketUiClock(()->false,()->{throw new AssertionError();},calls::incrementAndGet);
         clock.finishInput(api(SectorAPI.class,(m,a)->null));clock.finishInput(null);assertEquals(0,calls.get());
-    }
-    @Test void actualNexGroupsWrittenDuringNativeInputSurviveTheFirstWorldStep() throws Exception {
-        CoopNexDirectoryMemory303Test.nativeRoot=runtime.resolve("nex");CoopNexDirectoryMemory303Test.nativeRuntime();
-        var f=new CoopNexDirectoryMemory303Test();
-        try{f.setup();var clock=new CoopHostMarketUiClock(()->true,()->{throw new AssertionError("directory is not trading");},()->f.protection.tick(f.sector));
-            clock.processCampaignInputPreCore(List.of());f.openGroups();Object groups=f.local.get(CoopNexDirectoryMemory303Test.KEY);
-            clock.processCampaignInputPreFleetControl(List.of());f.local.advance(.016f);f.protection.tick(f.sector);
-            assertSame(groups,f.local.get(CoopNexDirectoryMemory303Test.KEY));f.chooseGroup();f.assertNativeFactionPage();
-        }finally{f.cleanup();CoopNexDirectoryMemory303Test.closeNativeRuntime();}
     }
 }

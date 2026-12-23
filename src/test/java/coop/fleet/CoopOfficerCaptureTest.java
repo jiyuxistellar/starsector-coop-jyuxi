@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Map;
 
 import static coop.testing.ProxyDefaults.defaultValue;
+import static coop.testing.ApiProxies.proxy;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 /**
@@ -28,6 +29,38 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
  * gameplay behind it.
  */
 class CoopOfficerCaptureTest {
+
+    @Test
+    void aFailedCommanderReadIsDistinctFromRespeccingAndSkillOrderIsStable() {
+        var unreadable = person(15, "steady", null);
+        var empty = person(15, "steady", List.of());
+        var reversed = person(15, "steady", skills("navigation", 1f, "derelict_contingent", 1f));
+        var ordered = person(15, "steady", skills("derelict_contingent", 1f, "navigation", 1f));
+        assertEquals(CoopOfficerSkills.Commander.UNKNOWN, commanderOf(unreadable));
+        assertEquals(new CoopOfficerSkills.Commander("", 15), commanderOf(empty));
+        assertEquals(commanderOf(ordered), commanderOf(reversed));
+    }
+
+    private static CoopOfficerSkills.Commander commanderOf(PersonAPI person) {
+        return CoopFleetSnapshotFactory.captureCommander(proxy(CampaignFleetAPI.class,
+                (method, args) -> method.equals("getCommander") ? person : null));
+    }
+
+    @Test
+    void respecRemovesTheOldCapstoneAndKeepsTheOtherLearnedSkills() {
+        var writes = new LinkedHashMap<String, Float>();
+        var refresh = new ArrayList<Boolean>();
+        var stats = proxy(MutableCharacterStatsAPI.class, (method, args) -> switch (method) {
+            case "getSkillsCopy" -> skills("derelict_contingent", 1f, "navigation", 1f);
+            case "getSkillLevel" -> args[0].equals("navigation") ? 1f : 0f;
+            case "setSkillLevel" -> writes.put((String) args[0], (Float) args[1]);
+            case "refreshCharacterStatsEffects" -> refresh.add((Boolean) args[0]);
+            default -> null;
+        });
+        CoopFleetMirror.replaceSkills(stats, 15, Map.of("hull_restoration", 1, "navigation", 1));
+        assertEquals(Map.of("derelict_contingent", 0f, "hull_restoration", 1f), writes);
+        assertEquals(List.of(false), refresh);
+    }
 
     @Test
     void thePlayerPathStreamsTheOfficer() {

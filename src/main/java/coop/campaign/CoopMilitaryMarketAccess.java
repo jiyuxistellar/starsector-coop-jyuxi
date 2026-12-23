@@ -106,10 +106,14 @@ final class CoopMilitaryMarketAccess extends MilitarySubmarketPlugin {
         return false;
     }
 
+    boolean permitsCommodity(String id, TransferAction action) {
+        return !isIllegalOnSubmarket(id, action);
+    }
+
     private boolean permitsSale(CoopMarketSync.ItemKind kind, String id, int quantity,
                                 String detail, CoopStoredShipDetails hulls) {
         if (kind == CoopMarketSync.ItemKind.COMMODITY) {
-            return !isIllegalOnSubmarket(id, TransferAction.PLAYER_SELL);
+            return permitsCommodity(id, TransferAction.PLAYER_SELL);
         }
         // The native market has no additional sale requirements for stocked non-ship assets.
         if (kind != CoopMarketSync.ItemKind.SHIP) return true;

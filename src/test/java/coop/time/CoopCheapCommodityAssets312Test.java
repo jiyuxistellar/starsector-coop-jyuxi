@@ -64,7 +64,13 @@ class CoopCheapCommodityAssets312Test {
         }
         void worldStep()throws Exception{v.clock.processCampaignInputPreFleetControl(List.of());v.worldFrame();v.protection.tick(v.sector);use();}
         boolean condition(String expression)throws Exception{
-            var type=Class.forName("com.fs.starfarer.campaign.rules.oOOO",true,CoopBarReturnMemory297Test.nativeLoader);
+            var loader=CoopBarReturnMemory297Test.nativeLoader;
+            Class<?> type;
+            try {
+                type=Class.forName(coop.Rc8Fixture.EXPRESSION,true,loader);
+            } catch (ClassNotFoundException differentCoreMapping) {
+                type=Class.forName("com.fs.starfarer.campaign.rules.A",true,loader);
+            }
             return (boolean)type.getMethod("isTrueFor",String.class,InteractionDialogAPI.class,Map.class).invoke(type.getConstructor(String.class).newInstance(expression),"cheapComPostAccept",dialog,v.map);
         }
         void checkAffordability(){use();enabled.put("contact_acceptBar",true);assertTrue(new DoCanAffordCheck().execute("cheapComOfferTextLocalBar",dialog,Misc.tokenize("$cheapCom_totalPrice contact_acceptBar true"),v.map));}

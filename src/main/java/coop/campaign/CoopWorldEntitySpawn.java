@@ -37,7 +37,7 @@ import static coop.util.CoopText.requireText;
  */
 public record CoopWorldEntitySpawn(String coopEntityId, String entityType, String locationId,
                                    float x, float y, float velocityX, float velocityY,
-                                   Map<String, Integer> contents, String factionId,
+                                   Map<String, ? extends Number> contents, String factionId,
                                    String consumedEntityId, Orbit orbit) {
 
     /** Memory key both clients set on a replicated entity so it can be matched across the session. */
@@ -96,7 +96,7 @@ public record CoopWorldEntitySpawn(String coopEntityId, String entityType, Strin
     /** The cargo-pod shape (Phase 12d): neutral faction, nothing consumed, fixed position. */
     public CoopWorldEntitySpawn(String coopEntityId, String entityType, String locationId,
                                 float x, float y, float velocityX, float velocityY,
-                                Map<String, Integer> contents) {
+                                Map<String, ? extends Number> contents) {
         this(coopEntityId, entityType, locationId, x, y, velocityX, velocityY, contents,
                 "", "", Orbit.NONE);
     }
@@ -108,15 +108,17 @@ public record CoopWorldEntitySpawn(String coopEntityId, String entityType, Strin
         orbit = orbit == null ? Orbit.NONE : orbit;
         entityType = requireText(entityType, "entityType");
         locationId = CoopDelimited.normalize(locationId);
-        Map<String, Integer> copy = new LinkedHashMap<>();
+        Map<String, Number> copy = new LinkedHashMap<>();
         if (contents != null) {
-            for (Map.Entry<String, Integer> entry : contents.entrySet()) {
+            for (var entry : contents.entrySet()) {
                 if (entry.getKey() == null || entry.getKey().isBlank() || entry.getValue() == null) {
                     continue;
                 }
-                if (entry.getValue() > 0) {
-                    copy.put(entry.getKey().trim(), entry.getValue());
-                }
+                String key = entry.getKey().trim();
+                double amount = entry.getValue().doubleValue();
+                if (!Double.isFinite(amount) || amount <= 0 || amount > Integer.MAX_VALUE) continue;
+                if (amount == (int) amount) copy.put(key, (int) amount);
+                else if (key.startsWith("COMMODITY:") && (float) amount > 0f) copy.put(key, (float) amount);
             }
         }
         contents = Map.copyOf(copy);
@@ -144,7 +146,9 @@ public record CoopWorldEntitySpawn(String coopEntityId, String entityType, Strin
         List<String> ids = new ArrayList<>(contents.keySet());
         ids.sort(String::compareTo);
         for (String id : ids) {
-            out.append('\n').append(CoopDelimited.field(id)).append('|').append(contents.get(id));
+            var quantity = contents.get(id);
+            out.append('\n').append(CoopDelimited.field(id)).append('|').append(quantity.intValue());
+            if (quantity instanceof Float exact) out.append('|').append(Float.toHexString(exact));
         }
         return out.toString();
     }
@@ -161,13 +165,18 @@ public record CoopWorldEntitySpawn(String coopEntityId, String entityType, Strin
             throw new IllegalArgumentException("Declared " + count + " content stacks but only "
                     + (lines.length - 1) + " lines present");
         }
-        Map<String, Integer> contents = new LinkedHashMap<>();
+        Map<String, Number> contents = new LinkedHashMap<>();
         for (int i = 0; i < count; i++) {
             List<String> fields = CoopDelimited.split(lines[i + 1]);
             if (fields.size() < 2) {
                 throw new IllegalArgumentException("Cargo stack record needs 2 fields");
             }
-            contents.put(fields.get(0), Integer.parseInt(fields.get(1).trim()));
+            String key = fields.get(0);
+            if (fields.size() >= 3 && key.startsWith("COMMODITY:")) {
+                contents.put(key, Float.parseFloat(fields.get(2).trim()));
+            } else {
+                contents.put(key, Integer.parseInt(fields.get(1).trim()));
+            }
         }
         Orbit orbit = header.size() > 13
                 ? new Orbit(header.get(10), Float.parseFloat(header.get(11)),

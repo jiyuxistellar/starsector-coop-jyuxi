@@ -11,6 +11,8 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.util.Collections;
 import java.util.List;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 /**
  * Runs the star system the guest is parked in at the host's full frame rate, so it simulates at the
@@ -93,8 +95,8 @@ public final class CoopFullFidelitySystemDriver {
     private static MethodHandle advanceEvenIfPausedHandle;
     private static MethodHandle setActiveThisFrameHandle;
 
-    private static String drivenSystemId = "";
-    private static String drivenSystemName = "";
+    private static final Map<String, LocationAPI> targets = new LinkedHashMap<>();
+    private static final Map<String, LocationAPI> driven = new LinkedHashMap<>();
     private static float lastFrameDelta;
     private static boolean tickedSinceFrameBoundary;
     private static boolean saveInProgress;
@@ -140,7 +142,7 @@ public final class CoopFullFidelitySystemDriver {
         if (frameDelta > 0f) {
             lastFrameDelta = frameDelta;
         }
-        if (!tickedSinceFrameBoundary && !drivenSystemId.isEmpty()) {
+        if (!tickedSinceFrameBoundary && !driven.isEmpty()) {
             release("drive tick stopped");
         }
         tickedSinceFrameBoundary = false;
@@ -156,7 +158,11 @@ public final class CoopFullFidelitySystemDriver {
      * frame of latency and blur. Every other non-current location keeps the smoother.
      */
     public static String drivenLocationId() {
-        return drivenSystemId;
+        return driven.isEmpty() ? "" : driven.keySet().iterator().next();
+    }
+
+    static boolean drives(LocationAPI location) {
+        return location != null && driven.containsValue(location);
     }
 
     /** True once a resolve or drive failure has taken the feature out for this process. */
@@ -195,71 +201,44 @@ public final class CoopFullFidelitySystemDriver {
     // ---- Drive ------------------------------------------------------------------------------------
 
     private static void runTick(SectorAPI sector) throws Throwable {
-        boolean enabled = ENABLED;
-        // The cheap hard stops gate the location resolve, in the same precedence order
-        // CoopSystemDriveState.classify uses (kill switch, then save, then fast advance), so a frame
-        // that cannot drive anything does not go looking for the guest. Ordering is load-bearing only
-        // in that a stop condition must not be overtaken; the decision below still runs unchanged and
-        // still emits the release transition, because beginSave() and the classifier own that.
-        boolean fastAdvance = inFastAdvance(sector);
-        boolean canDrive = enabled && !permanentlyDisabled && !saveInProgress && !fastAdvance;
-        LocationAPI guestSystem = canDrive ? guestLocation() : null;
-        boolean hyperspace = guestSystem != null && guestSystem.isHyperspace();
-        String guestId = guestSystem == null || hyperspace ? "" : coop.seed.CoopWorldIdentityRegistry.locationKey(guestSystem);
-        boolean engineAdvanced = !guestId.isEmpty() && activeThisFrame(guestSystem);
-
-        CoopSystemDriveState.Decision decision = CoopSystemDriveState.decide(new CoopSystemDriveState.Input(
-                enabled,
-                permanentlyDisabled,
-                true,
-                saveInProgress,
-                fastAdvance,
-                guestId,
-                hyperspace,
-                currentLocationId(sector),
-                engineAdvanced,
-                drivenSystemId));
-
-        if (decision.stoppedDriving()) {
-            CoopLog.info(CoopFullFidelitySystemDriver.class,
-                    "Coop full-fidelity drive released for " + drivenSystemName
-                            + " (" + decision.outcome() + ")");
-            drivenSystemId = "";
-            drivenSystemName = "";
-        }
-        if (!decision.owns()) {
+        if (!ENABLED || permanentlyDisabled || saveInProgress || inFastAdvance(sector)) {
+            release("drive suspended");
             return;
         }
-        if (!resolveHandles(sector, guestSystem)) {
-            return;
+        targets.clear();
+        CoopGuestMirrorHandle.visitLiveFleets(CoopFullFidelitySystemDriver::collectSystem);
+        String hostId = currentLocationId(sector);
+        targets.remove(hostId);
+        driven.keySet().retainAll(targets.keySet());
+        for (var entry : targets.entrySet()) {
+            String id = entry.getKey();
+            LocationAPI system = entry.getValue();
+            var decision = CoopSystemDriveState.decide(new CoopSystemDriveState.Input(
+                    ENABLED, permanentlyDisabled, true, false, false, id, false, hostId,
+                    activeThisFrame(system), driven.get(id) == system ? id : ""));
+            if (!decision.owns() || !resolveHandles(sector, system) || !dodgeEnginePhaseSlot(sector, system)) {
+                driven.remove(id);
+                continue;
+            }
+            if (driven.put(id, system) != system) {
+                CoopLog.info(CoopFullFidelitySystemDriver.class, "Coop full-fidelity drive engaged for " + nameOf(system));
+            }
+            if (decision.advanceNow()) advanceAsCurrentLocation(sector, system);
         }
-        if (decision.startedDriving()) {
-            drivenSystemId = decision.driveSystemId();
-            drivenSystemName = nameOf(guestSystem);
-            CoopLog.info(CoopFullFidelitySystemDriver.class,
-                    "Coop full-fidelity drive engaged for " + drivenSystemName
-                            + " (guest present, host elsewhere)");
-        } else if (decision.outcome() == CoopSystemDriveState.Outcome.ENGINE_ADVANCED) {
-            // The phase dodge below should make this unreachable. If it fires, the engine and this mod
-            // both advanced the system this frame -- skipping ours is what keeps time from doubling.
-            CoopLog.warn(CoopFullFidelitySystemDriver.class,
-                    "Coop full-fidelity drive skipped a frame in " + drivenSystemName
-                            + ": engine advanced it on its own phase slot");
-        }
+    }
 
-        dodgeEnginePhaseSlot(sector, guestSystem);
-        // The dodge can hand the system back (it left the engine's list, or there is no free slot). If
-        // it did, this frame belongs to the engine again and advancing here would double it.
-        if (decision.advanceNow() && !drivenSystemId.isEmpty()) {
-            advanceAsCurrentLocation(sector, guestSystem);
-        }
+    private static void collectSystem(CampaignFleetAPI fleet) {
+        LocationAPI location = fleet.getContainingLocation();
+        if (location == null || location.isHyperspace()) return;
+        String id = coop.seed.CoopWorldIdentityRegistry.locationKey(location);
+        if (id != null && !id.isEmpty()) targets.putIfAbsent(id, location);
     }
 
     /**
      * Moves the driven system to a list position whose phase slot the engine will not reach on this
      * frame or the next, so its stride advance never fires while we own it.
      */
-    private static void dodgeEnginePhaseSlot(SectorAPI sector, LocationAPI system) throws Throwable {
+    private static boolean dodgeEnginePhaseSlot(SectorAPI sector, LocationAPI system) throws Throwable {
         List<?> systems = (List<?>) starSystemsGetter.invoke(sector);
         if (systems == null) {
             throw new IllegalStateException("engine star system list is null");
@@ -268,21 +247,21 @@ public final class CoopFullFidelitySystemDriver {
         if (index < 0) {
             // Not in the engine's list at all: another mod removed it, or it was despawned. Hand it
             // back rather than advance an orphan.
-            release("system left the engine list");
-            return;
+            return false;
         }
         long frame = (long) frameGetter.invoke(sector);
         if (!CoopSystemPhaseSlots.firesSoon(index, frame)) {
-            return;
+            return true;
         }
-        int target = CoopSystemPhaseSlots.pickSafeIndex(index, systems.size(), frame);
+        int target = CoopSystemPhaseSlots.pickSafeIndex(index, systems.size(), frame,
+                candidate -> !targets.containsValue(systems.get(candidate)));
         if (target < 0) {
             // Fewer systems than distinct slots needed. Cannot happen in a generated sector; if it
             // does, stop rather than let the stride advance land on top of ours.
-            release("no free phase slot");
-            return;
+            return false;
         }
         Collections.swap(systems, index, target);
+        return true;
     }
 
     /**
@@ -315,12 +294,11 @@ public final class CoopFullFidelitySystemDriver {
     }
 
     private static void release(String reason) {
-        if (!drivenSystemId.isEmpty()) {
-            CoopLog.info(CoopFullFidelitySystemDriver.class,
-                    "Coop full-fidelity drive released for " + drivenSystemName + " (" + reason + ")");
+        if (!driven.isEmpty()) {
+            CoopLog.info(CoopFullFidelitySystemDriver.class, "Coop full-fidelity drive released " + driven.keySet() + " (" + reason + ")");
         }
-        drivenSystemId = "";
-        drivenSystemName = "";
+        driven.clear();
+        targets.clear();
     }
 
     private static void disablePermanently(String message, Throwable cause) {
@@ -402,20 +380,6 @@ public final class CoopFullFidelitySystemDriver {
     }
 
     // ---- Engine reads (all best-effort) -----------------------------------------------------------
-
-    /**
-     * Where the guest is. Reads the O(1) mirror handle rather than scanning the sector: this runs
-     * every frame, and the scan it replaces ran even on a host with no guest connected (see
-     * {@link CoopGuestMirrorHandle}).
-     */
-    private static LocationAPI guestLocation() {
-        try {
-            CampaignFleetAPI mirror = CoopGuestMirrorHandle.current();
-            return mirror == null ? null : mirror.getContainingLocation();
-        } catch (RuntimeException | LinkageError ex) {
-            return null;
-        }
-    }
 
     private static String currentLocationId(SectorAPI sector) {
         try {

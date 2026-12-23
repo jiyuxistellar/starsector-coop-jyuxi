@@ -34,7 +34,16 @@ class CoopD11DFDelegatedPursuitTest {
   String battle=r.invite();r.active(battle);var matrix=new CoopD11DFRoomLifecycleMatrixTest();matrix.finishDelegated(r,r.a,List.of(r.b),battle);
   var fake=CoopMessages.battleBegin(r.h.session.sessionId(),1,1,battle,r.a.id(),"Corvus","fake","foreign-enemy",CoopMessages.BattleKind.ENGAGE_GUEST).withSenderId(r.c.id());r.h.co.presence(fake);
   var body=new org.json.JSONObject().put("action","PURSUIT").put("battle",battle).put("target","foreign-enemy");
-  assertThrows(IllegalArgumentException.class,()->r.h.co.handle(new CoopMessages.Message(CoopMessages.Type.DELEGATED_BATTLE,r.h.session.sessionId(),100,100,body.toString(),r.a.id())));assertNull(r.h.binding);
+  // A stale or missing lease is dropped first. The actual owner still cannot import an alien target.
+  var old=new CoopMessages.Message(CoopMessages.Type.DELEGATED_BATTLE,r.h.session.sessionId(),100,100,body.toString(),r.a.id());
+  r.h.co.handle(old);
+  assertNull(r.h.binding);
+  assertFalse(CoopPursuitOrders.chosen(r.saved,battle));
+  body.put("lease",r.a.session.peerSessionId());
+  var live=new CoopMessages.Message(CoopMessages.Type.DELEGATED_BATTLE,r.h.session.sessionId(),101,101,body.toString(),r.a.id());
+  assertThrows(IllegalArgumentException.class,()->r.h.co.handle(live));
+  assertNull(r.h.binding);
+  assertFalse(CoopPursuitOrders.chosen(r.saved,battle));
  }}
  @Test void outsiderCannotRequestTheActualParticipantsPursuit()throws Exception{try(var r=new Rig()){
   String battle=r.invite();r.active(battle);var matrix=new CoopD11DFRoomLifecycleMatrixTest();matrix.finishDelegated(r,r.a,List.of(r.b),battle);

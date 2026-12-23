@@ -79,7 +79,7 @@ final class CoopAcademyVipMercSurrender {
         if (sector.getClock() == null || sector.getScripts() == null || sector.getListenerManager() == null
                 || sector.getIntelManager() == null || Global.getFactory() == null
                 || !CoopAcademyVipSurrender.carrierCanAct(sector, mission, id, player, actor, custody)
-                || deals(sector).containsKey(id) || deals(sector).size() >= 4096) return null;
+                || deals(sector).containsKey(id)) return null;
         var fleet = mercenary(mission, player, null);
         if (fleet == null || !CoopAcademyVipSurrender.isReadyIntercept(fleet, actor, player, MERC)) return null;
         var kanta = kanta(sector);
@@ -183,9 +183,9 @@ final class CoopAcademyVipMercSurrender {
             deal = store(journal, id, deal.next(Phase.REVIEW));
         }
         if (deal.phase() == Phase.PENALTIES) {
-            String penaltyId = id + REPUTATION_SUFFIX;
-            transfers.queue(new CareerTransfers.Effect(penaltyId, deal.owner(), REPUTATION, "kanta", Factions.PIRATES, 1));
-            switch (transfers.status(penaltyId)) {
+            var penalty = penalty(id, deal);
+            transfers.queue(penalty);
+            switch (transfers.status(penalty.id())) {
                 case "APPLIED" -> deal = store(journal, id, deal.next(Phase.DONE));
                 case "REFUSED", "REVIEW" -> deal = store(journal, id, deal.next(Phase.REVIEW));
                 default -> { return; }
@@ -193,6 +193,28 @@ final class CoopAcademyVipMercSurrender {
         }
         if (deal.phase() == Phase.DONE && deal.payment() > 0) {
             transfers.queue(new CareerTransfers.Effect(id + ".vipMercSurrender", deal.owner(), "CREDITS", "", "", deal.payment()));
+        }
+    }
+
+    private static CareerTransfers.Effect penalty(String id, Deal deal) {
+        return new CareerTransfers.Effect(id + REPUTATION_SUFFIX, deal.owner(), REPUTATION, "kanta", Factions.PIRATES, 1);
+    }
+
+    static boolean reviewable(SectorAPI sector, String id, String actor) {
+        var row = Deal.read(deals(sector).get(id));
+        return row != null && row.phase() == Phase.REVIEW && row.owner().equals(actor);
+    }
+
+    static void recheck(SectorAPI sector, GADeliverVIP mission, String id, ResearchCustody custody, CareerTransfers transfers) {
+        var journal = deals(sector);
+        var row = Deal.read(journal.get(id));
+        var entry = custody.get(id);
+        if (mission.getCurrentStage() != GADeliverVIP.Stage.FAILED || entry == null
+                || !"FAILED".equals(entry.state()) || !row.owner().equals(entry.holder())) return;
+        var fee = penalty(id, row);
+        if ("APPLIED".equals(transfers.status(fee.id())) || transfers.recheck(fee)) {
+            store(journal, id, row.next(Phase.PENALTIES));
+            advance(sector, mission, id, custody, transfers);
         }
     }
 
@@ -218,15 +240,15 @@ final class CoopAcademyVipMercSurrender {
             String state = CoopPersonalReputation.applyPerson(sector, effect.player(), id + ".person", hash,
                     person, -.25f, RepLevel.VENGEFUL);
             if ("WAIT".equals(state)) return state;
-            row = write(receipts, id, row.next("APPLIED".equals(state) ? ActorPhase.FACTION : ActorPhase.REVIEW));
+            row = write(receipts, id, row.next("APPLIED".equals(state) ? ActorPhase.FACTION : ActorPhase.PERSON));
         }
         if (row.phase() == ActorPhase.FACTION) {
             String state = CoopPersonalReputation.applyFaction(sector, effect.player(), id + ".faction", hash,
                     Factions.PIRATES, -.10f, RepLevel.VENGEFUL);
             if ("WAIT".equals(state)) return state;
-            row = write(receipts, id, row.next("APPLIED".equals(state) ? ActorPhase.APPLIED : ActorPhase.REVIEW));
+            row = write(receipts, id, row.next("APPLIED".equals(state) ? ActorPhase.APPLIED : ActorPhase.FACTION));
         }
-        return row.phase().name();
+        return row.phase() == ActorPhase.APPLIED ? "APPLIED" : "REVIEW";
     }
 
     private static ActorReceipt write(Map<String, String> journal, String id, ActorReceipt row) {

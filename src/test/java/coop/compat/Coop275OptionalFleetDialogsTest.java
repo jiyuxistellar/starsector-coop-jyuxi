@@ -98,7 +98,11 @@ class Coop275OptionalFleetDialogsTest {
         var nativeRow = Class.forName("com.fs.starfarer.ui.newui.OoOO$o").getConstructor(String.class, Object.class, java.awt.Color.class, String.class)
                 .newInstance("加入战斗", OptionId.ENGAGE, java.awt.Color.WHITE, null);
         var rows = new IdentityHashMap<Object, Object>(); rows.put(raw(Class.forName("com.fs.starfarer.ui.n")), nativeRow);
-        var field = panelClass.getDeclaredField("void.String$if"); field.setAccessible(true); field.set(panel, rows);
+        var maps = java.util.Arrays.stream(panelClass.getDeclaredFields())
+                .filter(f -> f.getGenericType().getTypeName().equals(
+                    "java.util.Map<com.fs.starfarer.ui.n, com.fs.starfarer.ui.newui.OoOO$o>")).toList();
+        assertEquals(1,maps.size());
+        var field=maps.get(0); field.setAccessible(true); field.set(panel, rows);
         assertTrue(panel.hasOption(OptionId.ENGAGE)); assertTrue(panel.optionHasConfirmDelegate(OptionId.ENGAGE));
         for (var plugin : List.of(raw(NexFleetInteractionDialogPluginImpl.class), raw(MagicBountyFleetInteractionDialogPlugin.class))) {
             var wrapped = new CoopFleetInteractionDialogWrapper(plugin, null); wrapped.attachExisting(dialog(panel));

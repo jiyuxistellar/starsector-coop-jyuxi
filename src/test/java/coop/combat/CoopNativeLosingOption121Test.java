@@ -26,6 +26,8 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /** Calls concrete RC8 losingPath, optionSelected and cleanUpBattle through headless API boundaries. */
 class CoopNativeLosingOption121Test {
+    private static final String NEX_DIALOG = "exerelin.campaign.battle.NexFleetInteractionDialogPluginImpl";
+
     private enum Route {
         DIRECT, REPUTATION_PAGE, STATION_RETURN, HOST_SURVIVED, WIN, UNKNOWN, CONFIRMATION,
         REPLACED, ACTIVE, MULTIPLE_OPTIONS
@@ -36,6 +38,11 @@ class CoopNativeLosingOption121Test {
     }
 
     @TestFactory Collection<DynamicTest> nativeLossExitInAuditedNexRooms() {
+        try {
+            Class.forName(NEX_DIALOG, false, getClass().getClassLoader());
+        } catch (ClassNotFoundException vanillaProfile) {
+            return List.of();
+        }
         return rounds(List.of("0.12.2D", "0.12.2d"));
     }
 
@@ -279,9 +286,60 @@ class CoopNativeLosingOption121Test {
         }));
     }
 
+    @Test void cancelledParentExitBelongsToOriginalNativeVictoryOnly() throws Exception {
+        SectorAPI before=Global.getSector();
+        SettingsAPI old=Global.getSettings();
+        FactoryAPI oldFactory=Global.getFactory();
+        try {
+            for (String version:List.of("stock","0.12.2d")) {
+                boolean vanilla=version.equals("stock");
+                if (!vanilla) {
+                    try { Class.forName(NEX_DIALOG,false,getClass().getClassLoader()); }
+                    catch (ClassNotFoundException noMod) { continue; }
+                }
+                installSettings(version);
+                Global.setFactory(api(FactoryAPI.class, (name,args)->"createCrewComposition".equals(name)
+                        ? api(CrewCompositionAPI.class,(m,a)->null) : null));
+                var page=new CoopD11BFContinuationTest.UI();
+                var campaign=api(CampaignUIAPI.class,(m,a)->m.equals("getCurrentInteractionDialog")?page.dialog:null);
+                var fleetData=api(FleetDataAPI.class,(m,a)->"getMembersListCopy".equals(m)?List.of():null);
+                var fleet=api(CampaignFleetAPI.class,(m,a)->"getFleetData".equals(m)?fleetData:null);
+                Global.setSector(api(SectorAPI.class,(m,a)->m.equals("getCampaignUI")?campaign:m.equals("getPlayerFleet")?fleet:null));
+                var cfg=new FleetInteractionDialogPluginImpl.FIDConfig();
+                var nativeMenu=vanilla ? new FleetInteractionDialogPluginImpl(cfg) : constructNex(cfg);
+                boolean[] won={false};
+                var context=new FleetEncounterContext() {
+                    @Override public boolean didPlayerWinMostRecentBattleOfEncounter(){ return won[0]; }
+                };
+                set(nativeMenu,"context",context);
+                page.wrapper=new coop.compat.CoopFleetInteractionDialogWrapper(nativeMenu,null);
+                page.wrapper.attachExisting(page.dialog);
+                page.options.clear();
+                page.options.addAll(List.of(OptionId.CONTINUE_INTO_BATTLE,OptionId.PURSUE,OptionId.FORCE_ENGAGE));
+                assertFalse(page.wrapper.resumeParentSettlement(()->true,()->fail("lost parent")));
+                won[0]=true;
+                boolean[] live={false};
+                assertFalse(page.wrapper.resumeParentSettlement(()->live[0],()->fail("wrong order")));
+                live[0]=true;
+                assertFalse(page.wrapper.resumeParentSettlement(()->true,()->fail("no native settlement")));
+                assertFalse(page.options.contains(OptionId.LET_THEM_GO));
+                page.options.add(OptionId.RECOVERY_CONTINUE);
+                assertTrue(page.wrapper.resumeParentSettlement(()->live[0],()->fail("premature close")));
+                assertEquals(Set.of(OptionId.RECOVERY_CONTINUE),page.options);
+                assertFalse(page.wrapper.resumeParentSettlement(()->true,()->fail("duplicate")));
+                live[0]=false;
+                page.wrapper.optionSelected("stale",OptionId.RECOVERY_CONTINUE);
+                page.wrapper.optionSelected("old",OptionId.CONTINUE_INTO_BATTLE);
+                assertFalse(page.wrapper.hasRequestedNativeBattleEntry());
+                assertEquals(Set.of(OptionId.RECOVERY_CONTINUE),page.options);
+                System.out.println("PARENT_RETURN held-before-click profile="+version+" option=RECOVERY_CONTINUE");
+            }
+        } finally { Global.setSector(before);Global.setSettings(old);Global.setFactory(oldFactory); }
+    }
+
     private static FleetInteractionDialogPluginImpl constructNex(FleetInteractionDialogPluginImpl.FIDConfig config)
             throws ReflectiveOperationException {
-        var type = Class.forName("exerelin.campaign.battle.NexFleetInteractionDialogPluginImpl");
+        var type = Class.forName(NEX_DIALOG);
         return (FleetInteractionDialogPluginImpl) type.getConstructor(FleetInteractionDialogPluginImpl.FIDConfig.class)
                 .newInstance(config);
     }

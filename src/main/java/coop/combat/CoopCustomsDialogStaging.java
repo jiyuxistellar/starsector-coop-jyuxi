@@ -73,7 +73,7 @@ public final class CoopCustomsDialogStaging {
         // mirror carries FLEET_IGNORES_OTHER_FLEETS permanently (it closes the battle pull-in path),
         // so it is cleared for the encounter and put back by {@link #restoreEngagementShield} when
         // the encounter closes -- see that method for why nothing else ever restores it.
-        unsetFlag(mem, out, MemFlags.FLEET_IGNORES_OTHER_FLEETS);
+        if (!returnShield(mem)) unsetFlag(mem, out, MemFlags.FLEET_IGNORES_OTHER_FLEETS);
         unsetFlag(mem, out, MemFlags.MEMORY_KEY_IGNORE_PLAYER_COMMS);
         unsetFlag(mem, out, MemFlags.MEMORY_KEY_PATROL_ALLOW_TOFF);
         setFlag(mem, out, MemFlags.FLEET_DO_NOT_IGNORE_PLAYER, true);
@@ -128,12 +128,17 @@ public final class CoopCustomsDialogStaging {
         }
         StringBuilder out = new StringBuilder();
         boolean allyAllowed = CoopNpcThreatWatcher.allyAllowed(mirror);
-        if (allyAllowed) {
+        if (allyAllowed && !returnShield(mem)) {
             unsetFlag(mem, out, MemFlags.FLEET_IGNORES_OTHER_FLEETS);
         } else {
             setFlag(mem, out, MemFlags.FLEET_IGNORES_OTHER_FLEETS, true);
         }
         return out.toString().trim();
+    }
+
+    private static boolean returnShield(MemoryAPI memory) {
+        try { return memory.getBoolean(CoopMirrorTags.POST_BATTLE_OVERLAP); }
+        catch (RuntimeException | LinkageError ignored) { return false; }
     }
 
     /** Log line naming any precondition that would make the rules path fall through silently. */

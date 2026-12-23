@@ -18,6 +18,7 @@ import java.util.function.BiPredicate;
 public final class PersonalCommissions {
     public static final String BACK = "coopCommissionBack";
     public static final String LOCAL="$coopPersonalCommission";
+    static final String SALARY="commission-salary.";
     private static final Set<String> POSTS=Set.of(Ranks.POST_ADMINISTRATOR,Ranks.POST_BASE_COMMANDER,Ranks.POST_STATION_COMMANDER,Ranks.POST_OUTPOST_COMMANDER);
     private final SectorAPI sector;
     private final String host;
@@ -51,7 +52,7 @@ public final class PersonalCommissions {
 
     private int period(){var c=sector.getClock();return c.getCycle()*12+c.getMonth()-1;}
     private String name(String id){var f=sector.getFaction(id);return f==null?id:f.getDisplayName();}
-    private static boolean isIssuer(MarketAPI market, PersonAPI person) {
+    static boolean isIssuer(MarketAPI market, PersonAPI person) {
         return person != null && person.getPostId() != null && POSTS.contains(person.getPostId())
                 && person.getFaction() != null && market.getFactionId() != null && market.getFactionId().equals(person.getFaction().getId());
     }
@@ -94,9 +95,28 @@ public final class PersonalCommissions {
         String log=salaryLog(player);
         String details=f.isEmpty()?"未签约":"当前势力 "+name(f);
         if(!log.isEmpty())details+=" · "+log;
-        return List.of(Card.of(cardId(player),7,"个人势力委任",details,player,f,f.isEmpty()?"可签约":"已签约",
+        var rows=new ArrayList<Card>();
+        rows.add(Card.of(cardId(player),7,"个人势力委任",details,player,f,f.isEmpty()?"可签约":"已签约",
                 contracts.getOrDefault(player,"")+":"+period(),actions));
+        for (String id:transfers.disputed(player)) {
+            String raw=salaryReceipts.get(id);
+            if (raw==null) continue;
+            var r=CoopJson.parseObject(raw);
+            if (!player.equals(r.get("player"))) continue;
+            rows.add(Card.of(SALARY+CareerBoard.hash(id),7,"个人委任工资回执",
+                    name((String)r.get("faction"))+" · 账期 "+r.get("creditedPeriod")+" · "+r.get("credits")+" 信用点",
+                    player,id,"待核对",raw,List.of(new Choice("RECHECK","重读本人这一期的入账回执"))));
+        }
+        return rows;
     }
+    String recheckSalary(String player,Card card,String choice) {
+        if (!"RECHECK".equals(choice) || !cards(player).contains(card) || !card.id().equals(SALARY+CareerBoard.hash(card.target())))
+            return "工资记录已变化";
+        var row=CoopJson.parseObject(salaryReceipts.get(card.target()));
+        var effect=new CareerTransfers.Effect(card.target(),player,"CREDITS","","",((Number)row.get("credits")).intValue());
+        return transfers.recheck(effect) ? "已复核本人原账期工资" : "原账期付款凭据已变化";
+    }
+
     String execute(String player,Card card,String choice){
         String old=faction(contracts,player);
         if(choice.equals("RESIGN")&&!old.isEmpty()){
@@ -166,6 +186,12 @@ public final class PersonalCommissions {
 
     public static void awaitSnapshot(SectorAPI sector) {
         projectFaction(sector, "");
+    }
+
+    public static String localFaction(SectorAPI sector) {
+        var character = sector == null ? null : sector.getCharacterData();
+        var memory = character == null ? null : character.getMemoryWithoutUpdate();
+        return memory == null ? "" : Objects.toString(memory.getString(LOCAL),"");
     }
 
     static void project(SectorAPI sector, Card contract) {

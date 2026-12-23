@@ -2,6 +2,7 @@ package coop.career;
 
 import com.fs.starfarer.api.Global;
 import com.fs.starfarer.api.campaign.CampaignFleetAPI;
+import com.fs.starfarer.api.campaign.FactionAPI;
 import com.fs.starfarer.api.campaign.PersonImportance;
 import com.fs.starfarer.api.campaign.RepLevel;
 import com.fs.starfarer.api.campaign.SectorAPI;
@@ -186,6 +187,55 @@ final class CrisisTradePartnership {
         return playerFaction != null && !playerFaction.isAtBest(Factions.TRITACHYON, RepLevel.HOSTILE)
                 && TriTachyonHostileActivityFactor.isPlayerCounterRaidedTriTach()
                 && !TriTachyonDeal.hasDeal() && !TriTachyonDeal.brokeDeal() && TriTachyonDeal.get() == null;
+    }
+
+    static List<Integer> colonySizes(SectorAPI sector) {
+        int player=0, corporation=0;
+        for (var market:sector.getEconomy().getMarketsCopy()) {
+            if (market.hasCondition(Conditions.DECIVILIZED)) continue;
+            if (Factions.PLAYER.equals(market.getFactionId())) player+=market.getSize();
+            if (Factions.TRITACHYON.equals(market.getFactionId())) corporation+=market.getSize();
+        }
+        return List.of(player,corporation);
+    }
+
+    static void mirrorAccessibility(SectorAPI sector,boolean active,Object sizes) {
+        if (sector!=Global.getSector() || sector.getEconomy()==null) return;
+        int player=0, corporation=0;
+        if (active) {
+            if (!(sizes instanceof List<?> row) || row.size()!=2
+                    || !(row.get(0) instanceof Number first) || !(row.get(1) instanceof Number second)
+                    || first.longValue()<0 || first.longValue()>100_000 || second.longValue()<0 || second.longValue()>100_000)
+                return;
+            player=first.intValue();
+            corporation=second.intValue();
+        }
+        var localDeal=TriTachyonDeal.get();
+        if (localDeal!=null) sector.getEconomy().removeUpdateListener(localDeal);
+        var playerFaction=sector.getPlayerFaction();
+        var corporateFaction=sector.getFaction(Factions.TRITACHYON);
+        for (var market:sector.getEconomy().getMarketsCopy()) {
+            var access=market.getAccessibilityMod();
+            if (access==null) continue;
+            int counterpartSize=0;
+            FactionAPI counterpart=null;
+            if (Factions.TRITACHYON.equals(market.getFactionId())) {
+                counterpartSize=player;
+                counterpart=playerFaction;
+            } else if (Factions.PLAYER.equals(market.getFactionId())) {
+                counterpartSize=corporation;
+                counterpart=corporateFaction;
+            }
+            var modifier=access.getFlatBonus(TriTachyonDeal.ACCESS_MOD_ID);
+            if (counterpartSize==0 || counterpart==null) {
+                if (modifier!=null) access.unmodifyFlat(TriTachyonDeal.ACCESS_MOD_ID);
+            } else {
+                float value=counterpartSize*TriTachyonDeal.MARKET_SIZE_TO_ACCESSIBILITY;
+                String label="Strategic partnership with "+counterpart.getDisplayName();
+                if (modifier==null || modifier.value!=value || !label.equals(modifier.desc))
+                    access.modifyFlat(TriTachyonDeal.ACCESS_MOD_ID,value,label);
+            }
+        }
     }
 
     private Proposal current() { return Proposal.parse(journal.get(AGREEMENT)); }

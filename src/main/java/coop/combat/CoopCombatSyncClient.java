@@ -22,6 +22,11 @@ final class CoopCombatSyncClient implements AutoCloseable {
  private final ArrayDeque<Work> states=new ArrayDeque<>(),controls=new ArrayDeque<>();private final AtomicReference<Publication> completed=new AtomicReference<>();
  private CoopCombatEntityStream.Receiver receiver,staging;private volatile CoopCombatBaselineTransfer transfer;private int expectedEntities;
  private final LinkedHashMap<String,CoopCombatAuthorityFrame.Removal> tombstones=new LinkedHashMap<>();
+ private final CoopDeploymentReport nativeDeployment=new CoopDeploymentReport();
+ synchronized void sampleDeployment(List<String> members,long now){
+  if(closed || holding){nativeDeployment.clear();return;}
+  nativeDeployment.sample(members,epoch,base,now);
+ }
  private final Map<Long,CoopCombatInputCommand> important=new LinkedHashMap<>();private long nextImportant;
  private static final String DEPENDENCY_PENDING="reliable system state dependency pending";
  private record SignalWait(String entity,long tick,long at){}
@@ -34,6 +39,10 @@ final class CoopCombatSyncClient implements AutoCloseable {
  CoopCombatSyncClient(String session,String battle,String authority,String player,String lease,Consumer<CoopCombatSyncJson> out,boolean async){this(session,battle,authority,player,lease,out,async,System::nanoTime);}
  CoopCombatSyncClient(String session,String battle,String authority,String player,String lease,Consumer<CoopCombatSyncJson> out,boolean async,LongSupplier budgetClock){this.session=session;this.battle=battle;this.authority=authority;this.player=player;this.lease=lease;controlOut=out;asynchronous=async;profile=CoopCombatWorkPool.profile();stateLimit=async?256:STATE_LIMIT;stateBytes=async?1024*1024:STATE_BYTES;this.budgetClock=Objects.requireNonNull(budgetClock);executor=async?CoopCombatWorkPool.acquire():null;receiver=new CoopCombatEntityStream.Receiver(session,battle,authority);}
  boolean belongs(String s,String b,String a,String l){return session.equals(s)&&battle.equals(b)&&authority.equals(a)&&lease.equals(l);}
+ synchronized boolean backpressured(){
+  return !closed && !holding && !states.isEmpty() &&
+         (states.size() >= stateLimit*3/4 || queueBytes >= stateBytes*3L/4);
+ }
  synchronized void accept(String body,int chunk,long serial,long now){
   if(closed||holding)return;long bytes=body.length()*2L;
   // The network pump may deliver 256 frames before the first game-thread poll, while
@@ -124,14 +133,16 @@ final class CoopCombatSyncClient implements AutoCloseable {
  synchronized void tick(long now){if(closed)return;start();if(appliedEvent>lastEventAck&&now>=nextEventAck&&!epoch.isEmpty()){send("EVENT_ACK",new CoopCombatSyncJson().put("sequence",appliedEvent));lastEventAck=appliedEvent;nextEventAck=now+50;}if(!appliedToken.isEmpty()&&now>=nextBaselineAck){send("ACK",new CoopCombatSyncJson().put("token",appliedToken).put("base",appliedBase));baselineAckQueued(now);nextBaselineAck=now+1000;}if(now>=nextImportant&&!epoch.isEmpty()){int budget=4;for(var command:important.values()){if(budget--<=0)break;send("INPUT",new CoopCombatSyncJson().put("command",command.encodeBody()));}nextImportant=now+250;}
 if(transfer!=null&&now-lastControl>15000){holding=requestNeeded=true;failure="baseline transfer timeout";}
   if(requestNeeded&&now>=nextRequest&&!epoch.isEmpty()){send("REQUEST",new CoopCombatSyncJson().put("reason",failure).put("base",base));nextRequest=now+3000;}
-  if(now>=nextReport&&appliedTick>=0){long oldest=0;if(!states.isEmpty())oldest=Math.max(0,(System.nanoTime()-states.peek().entered)/1_000_000);send("REPORT",new CoopCombatSyncJson().put("received",Math.max(receivedTick,appliedTick)).put("applied",appliedTick).put("simulation",appliedSim).put("oldestMs",oldest).put("depth",states.size()+controls.size()).put("bytes",queueBytes+controlBytes).put("eventAck",appliedEvent).put("applyUs",percentile(.95)).put("p50",percentile(.5)).put("p95",percentile(.95)).put("p99",percentile(.99)).put("replaced",replacements).put("receivedLocal",receivedLocal).put("appliedLocal",appliedLocal).put("decodeWallNs",decodeWallNs).put("decodeCpuNs",decodeCpuNs).put("decodeAssists",assists).put("assistedWork",assistedWork).put("assistWallNs",assistWallNs).put("stateQueuePeak",stateQueuePeak).put("queueBytesPeak",queueBytesPeak).put("queueOverflows",overflows));nextReport=now+1000;}
+  if(now>=nextReport&&appliedTick>=0){long oldest=0;if(!states.isEmpty())oldest=Math.max(0,(System.nanoTime()-states.peek().entered)/1_000_000);var report=new CoopCombatSyncJson().put("received",Math.max(receivedTick,appliedTick)).put("applied",appliedTick).put("simulation",appliedSim).put("oldestMs",oldest).put("depth",states.size()+controls.size()).put("bytes",queueBytes+controlBytes).put("eventAck",appliedEvent).put("applyUs",percentile(.95)).put("p50",percentile(.5)).put("p95",percentile(.95)).put("p99",percentile(.99)).put("replaced",replacements).put("receivedLocal",receivedLocal).put("appliedLocal",appliedLocal).put("decodeWallNs",decodeWallNs).put("decodeCpuNs",decodeCpuNs).put("decodeAssists",assists).put("assistedWork",assistedWork).put("assistWallNs",assistWallNs).put("stateQueuePeak",stateQueuePeak).put("queueBytesPeak",queueBytesPeak).put("queueOverflows",overflows);
+   if(!holding)nativeDeployment.attach(report,epoch,base,now);
+   send("REPORT",report);nextReport=now+1000;}
  }
  synchronized void applicationCost(long micros){if(closed)return;applyTimes[(sampleCursor++&511)]=Math.max(0,micros)+publicationCostUs;publicationCostUs=0;sampleCount=Math.min(applyTimes.length,sampleCount+1);}
  private long percentile(double p){if(sampleCount==0)return 0;var copy=Arrays.copyOf(applyTimes,sampleCount);Arrays.sort(copy);return copy[Math.min(copy.length-1,(int)Math.ceil(copy.length*p)-1)];}
  synchronized void overloaded(String reason){if(closed)return;states.clear();queueBytes=0;holding=requestNeeded=true;failure=reason;}
  String epoch(){return epoch;}
  synchronized boolean retiredEpoch(String value){return retiredEpochs.contains(value);}
- synchronized void discardPausedInput(){important.clear();}
+ synchronized void discardPausedInput(){important.clear();nativeDeployment.clear();}
  boolean holding(){return holding;}String failure(){return failure;}
  @Override public synchronized void close(){if(closed)return;closed=true;states.clear();controls.clear();completed.set(null);if(asynchronous)CoopCombatWorkPool.release();}
 }

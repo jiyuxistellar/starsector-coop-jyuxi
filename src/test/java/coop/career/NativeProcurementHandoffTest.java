@@ -6,6 +6,7 @@ import java.util.function.BiFunction;
 
 import com.fs.starfarer.api.Global;
 import com.fs.starfarer.api.campaign.*;
+import com.fs.starfarer.api.campaign.econ.EconomyAPI;
 import com.fs.starfarer.api.campaign.econ.MarketAPI;
 import com.fs.starfarer.api.campaign.comm.IntelManagerAPI;
 import com.fs.starfarer.api.campaign.rules.MemoryAPI;
@@ -22,7 +23,7 @@ import org.lwjgl.util.vector.Vector2f;
 import static org.junit.jupiter.api.Assertions.*;
 
 class NativeProcurementHandoffTest {
-    private enum HostState { LAST_DAY, EXPIRED, REMOVED }
+    private enum HostState { LAST_DAY, EXPIRED, REMOVED, REPLACED_MARKET, TRANSFERRED_MARKET }
 
     @Test
     void nativeLocalContractRestoresLegacySaveAndSettlesOnlyTheGuestWithTheGoods() throws Exception {
@@ -40,6 +41,16 @@ class NativeProcurementHandoffTest {
     }
 
     @Test
+    void sameIdReplacementMarketCannotConsumeTheOriginalContractCargo() throws Exception {
+        runDelivery(HostState.REPLACED_MARKET, true, true);
+    }
+
+    @Test
+    void changeOfMarketGovernmentBeforeTheDebitReceiptKeepsTheOriginalDelivery() throws Exception {
+        runDelivery(HostState.TRANSFERRED_MARKET, true, true);
+    }
+
+    @Test
     void remoteContactReceivesTheCargoAtItsOwnDockAfterReload() throws Exception {
         runDelivery(HostState.LAST_DAY, true, false);
     }
@@ -54,8 +65,9 @@ class NativeProcurementHandoffTest {
         runDelivery(HostState.LAST_DAY, false, true);
     }
 
-    @Test
-    void onlyOneActorCanReplaceAnOfflineCarrierBeforeCargoDebitStarts() throws Exception {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = HostState.class, names = {"LAST_DAY", "EXPIRED", "REPLACED_MARKET"})
+    void onlyOneActorCanReplaceAnOfflineCarrierBeforeCargoDebitStarts(HostState state) throws Exception {
         var beforeSector = Global.getSector();
         var beforeFactory = Global.getFactory();
         var beforeSettings = Global.getSettings();
@@ -95,7 +107,21 @@ class NativeProcurementHandoffTest {
             assertTrue(transfers.pending("C").isEmpty());
             var debit = transfers.pending("B").get(0);
             transfers.acknowledge("B", debit.id(), "APPLIED");
+            if (state == HostState.EXPIRED) mission.getData(ProcurementMission.Stage.TALK_TO_PERSON).elapsed = 60.01f;
+            if (state == HostState.REPLACED_MARKET) host.registeredMarket = new Room().market;
             adapter.advance(mission, "procure");
+            if (state != HostState.LAST_DAY) {
+                var refund = transfers.pending("B").get(0);
+                assertEquals("COMMODITY", refund.kind());
+                assertEquals(10, refund.quantity());
+                assertTrue(transfers.pending("A").isEmpty());
+                assertTrue(transfers.pending("C").isEmpty());
+                assertFalse(NativeProcurementHandoff.routedPayout(host.sector, mission));
+                transfers.acknowledge("B", refund.id(), "APPLIED");
+                adapter.advance(mission, "procure");
+                assertTrue(transfers.pending("B").isEmpty());
+                return;
+            }
             assertTrue(NativeProcurementHandoff.routedPayout(host.sector, mission));
             assertEquals(300, transfers.pending("B").get(0).quantity());
             assertTrue(transfers.pending("A").isEmpty());
@@ -188,6 +214,8 @@ class NativeProcurementHandoffTest {
             assertEquals(4f, guest.supplies);
             Global.setSector(host.sector);
             mission.getData(ProcurementMission.Stage.TALK_TO_PERSON).elapsed = state == HostState.EXPIRED ? 60.01f : 60f;
+            if (state == HostState.REPLACED_MARKET) host.registeredMarket = new Room().market;
+            if (state == HostState.TRANSFERRED_MARKET) host.market.setFactionId("hegemony");
             NativeCareerMissions scanner = null;
             if (state == HostState.REMOVED) {
                 host.visibleMission = null;
@@ -202,7 +230,7 @@ class NativeProcurementHandoffTest {
             if (scanner != null) scanner.scan();
             else host.adapter(effects).advance(mission, "procure");
             var settlement = effects.pending("A").get(0);
-            boolean refund = state != HostState.LAST_DAY;
+            boolean refund = state != HostState.LAST_DAY && state != HostState.TRANSFERRED_MARKET;
             if (refund) {
                 assertEquals("COMMODITY", settlement.kind());
                 assertEquals(10, settlement.quantity());
@@ -276,6 +304,7 @@ class NativeProcurementHandoffTest {
         final MutableValue credits = new MutableValue();
         ProcurementMission visibleMission;
         String dockId;
+        String marketFaction = "independent";
         float supplies = 14;
         int potentialContactChecks;
         long now = 100L;
@@ -320,11 +349,14 @@ class NativeProcurementHandoffTest {
                 m.equals("getEntryForPerson") ? api(CommDirectoryEntryAPI.class, (n,b) -> null) : null);
         final MarketAPI market = api(MarketAPI.class, (m,a) -> switch (m) {
             case "getId" -> dockId;
+            case "getFactionId" -> marketFaction;
+            case "setFactionId" -> { marketFaction = (String)a[0]; yield null; }
             case "isInEconomy" -> true;
             case "getPrimaryEntity" -> target;
             case "getCommDirectory" -> directory;
             default -> null;
         });
+        MarketAPI registeredMarket = market;
         final FactionAPI faction = api(FactionAPI.class, (m,a) -> switch (m) {
             case "getId" -> "independent";
             case "isPlayerFaction" -> { potentialContactChecks++; yield true; }
@@ -351,6 +383,7 @@ class NativeProcurementHandoffTest {
             case "getPlayerFleet" -> fleet;
             case "getMemoryWithoutUpdate" -> global;
             case "getPersistentData" -> save;
+            case "getEconomy" -> api(EconomyAPI.class, (n,b) -> "getMarket".equals(n) && registeredMarket.getId().equals(b[0]) ? registeredMarket : null);
             case "adjustPlayerReputation" -> {
                 reputationRecipients.add(a[1]);
                 yield new ReputationActionResponsePlugin.ReputationAdjustmentResult(0f);

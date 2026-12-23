@@ -114,6 +114,27 @@ class CoopAcademyProbePatherTest {
         assertEquals(List.of(f.host), f.observersProtected);
     }
 
+    @Test void olderTriggerUsesItsOwnTerrainAndActsOnlyForTheAssignedPlayer() throws Exception {
+        var stock = f.originalTrigger();
+        var location = proxy(LocationAPI.class, (name, args) -> null);
+        var terrain = proxy(CampaignTerrainAPI.class, (name, args) -> switch (name) {
+            case "getContainingLocation" -> location;
+            case "getLocationInHyperspace" -> new Vector2f();
+            default -> null;
+        });
+        NativeContactProductionLifecycleTest.field(GAProbePackage.class, f.probe, "object", terrain);
+        stock.setCondition(new com.fs.starfarer.api.impl.campaign.missions.hub.BaseHubMission.AlwaysTrueChecker());
+        assertTrue(CoopAcademyProbe.supported(f.probe));
+        CoopAcademyProbePather.bind(f.probe, "A");
+        for (String seat : List.of("B", "C")) {
+            CoopGuestMirrorHandle.publish(seat, f.actor);
+            assertFalse(stock.getCondition().conditionsMet());
+            CoopGuestMirrorHandle.clear();
+        }
+        CoopGuestMirrorHandle.publish("A", f.actor);
+        assertTrue(stock.getCondition().conditionsMet());
+    }
+
     @ParameterizedTest
     @ValueSource(ints = {0, 1, 2, 3, 4})
     void fiveStockResponsesUseTheActualFleetAndOnlyTheCarriersLocalCargoOrEthos(int index) {
@@ -165,6 +186,59 @@ class CoopAcademyProbePatherTest {
         assertEquals(index == 4, Misc.flagHasReason(f.patherMemory, MemFlags.MEMORY_KEY_MAKE_AGGRESSIVE, "generic"));
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = {3, 4})
+    void earlyExpiryReversesACommittedLocalResponseWhenTheNativePatherHasNotReceivedIt(int response) {
+        f.createPather();
+        var ledger = new CareerTransfers(f.saved, "room");
+        var option = CoopAcademyProbePather.choices(f.sector, f.probe, "probe", "A", f.actor).get(response);
+        assertTrue(CoopAcademyProbePather.begin(f.sector, f.probe, "probe", "A", f.actor, option.id(), ledger));
+        var debit = ledger.pending("A").get(0);
+        Global.setSector(f.guestSector);
+        assertEquals("APPLIED", new CareerTransfers(f.guestSaved, "room").apply("A", debit, f.actor));
+        if (response == 3) {
+            assertEquals(1, f.shipCargo.get(Commodities.FUEL));
+            assertEquals(2, f.shipCargo.get(Commodities.SUPPLIES));
+            f.shipCargo.put(Commodities.FUEL, 0);
+            f.shipCargo.put(Commodities.SUPPLIES, 1);
+        }
+
+        Global.setSector(f.sector);
+        f.probe.addFailureStages(Stage.FAILED);
+        f.probe.setCurrentStage(Stage.FAILED, null, null);
+        assertFalse(f.probe.getResult().success);
+        ledger.acknowledge("B", debit.id(), "APPLIED");
+        CoopAcademyProbePather.advance(f.sector, f.probe, "probe", ledger);
+        assertEquals(List.of(debit), ledger.pending("A"));
+        ledger.acknowledge("A", debit.id(), "APPLIED");
+        CoopAcademyProbePather.advance(f.sector, f.probe, "probe", new CareerTransfers(f.saved, "room"));
+        assertEquals(List.of(debit.id() + ".refund"), ledger.pending("A").stream().map(CareerTransfers.Effect::id).toList());
+        var refund = ledger.pending("A").get(0);
+        assertFalse(f.patherMemory.getBoolean("$gaProbe_finishedEncounter"));
+        assertFalse(Misc.flagHasReason(f.patherMemory, MemFlags.MEMORY_KEY_MAKE_HOSTILE, "generic"));
+        assertEquals(0f, f.personRep);
+        assertEquals(0f, f.factionRep);
+
+        Global.setSector(f.guestSector);
+        f.fleets.clear();
+        assertEquals("REFUSED", new CareerTransfers(f.guestSaved, "room").apply("B", refund, f.actor));
+        assertEquals("APPLIED", new CareerTransfers(f.guestSaved, "room").apply("A", refund, f.actor));
+        assertEquals("APPLIED", new CareerTransfers(f.guestSaved, "room").apply("A", refund, f.actor));
+        assertEquals(response == 3 ? 50 : 51, f.shipCargo.get(Commodities.FUEL));
+        assertEquals(response == 3 ? 21 : 22, f.shipCargo.get(Commodities.SUPPLIES));
+        assertEquals(0f, f.ethos.getFloat("$ethosHumanitarian"));
+        assertEquals(0f, f.ethos.getFloat("$ethosMercy"));
+        assertEquals(0f, f.ethos.getFloat("$ethosRuthless"));
+        Global.setSector(f.sector);
+        ledger.acknowledge("A", refund.id(), "APPLIED");
+        CoopAcademyProbePather.advance(f.sector, f.probe, "probe", ledger);
+        CoopAcademyProbePather.advance(f.sector, f.probe, "probe", ledger);
+        assertFalse(CoopAcademyProbePather.pending(f.sector, "probe"));
+        assertTrue(ledger.pending("A").isEmpty());
+        assertTrue(ledger.pending("B").isEmpty());
+        assertTrue(ledger.pending("H").isEmpty());
+    }
+
     private static final class Probe extends GAProbePackage {
         Probe() {
             setMissionId("gaProbe");
@@ -202,6 +276,10 @@ class CoopAcademyProbePatherTest {
             case "removeCommodity" -> {
                 shipCargo.compute((String) args[0], (key, previous) -> previous - Math.round((Float) args[1]));
                 if (failFuel && Commodities.FUEL.equals(args[0])) throw new IllegalStateException("interrupted after fuel debit");
+                yield null;
+            }
+            case "addCommodity" -> {
+                shipCargo.merge((String) args[0], Math.round((Float) args[1]), Integer::sum);
                 yield null;
             }
             default -> null;
@@ -242,6 +320,7 @@ class CoopAcademyProbePatherTest {
             case "getPlayerFleet" -> host;
             case "getFaction" -> playerFaction;
             case "getHyperspace" -> hyper;
+            case "getIntelManager" -> proxy(com.fs.starfarer.api.campaign.comm.IntelManagerAPI.class, (method, values) -> null);
             case "adjustPlayerReputation" -> {
                 float delta = ((CustomRepImpact) ((RepActionEnvelope) args[0]).param).delta;
                 if (args[1] == commander) personRep += delta;

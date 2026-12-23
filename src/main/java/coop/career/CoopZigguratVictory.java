@@ -77,11 +77,21 @@ public final class CoopZigguratVictory extends BaseCommandPlugin {
                 "target", target, "member", flagship.getId())));
     }
 
-    private static boolean soleStockFlagship(CampaignFleetAPI fleet, FleetMemberAPI flagship) {
+    static boolean soleStockFlagship(CampaignFleetAPI fleet, FleetMemberAPI flagship) {
         if (!stockFlagship(flagship) || flagship.getId() == null || flagship.getId().isBlank()
                 || fleet.getFleetData() == null) return false;
         var members = fleet.getFleetData().getMembersListCopy();
         return members != null && members.size() == 1 && members.get(0) == flagship;
+    }
+
+    static boolean holdsRecoveredHull(SectorAPI sector, String actor, CampaignFleetAPI fleet) {
+        var victories = CareerBoard.table(sector.getPersistentData(), VICTORIES);
+        for (var row : victories.entrySet()) {
+            var receipt = CoopJson.parseObject(row.getValue());
+            if (actor.equals(receipt.get("owner")) && receipt.get("wreck") instanceof String wreck && !wreck.isBlank()
+                    && CoopZigguratRecovery.owns(fleet, CoopZigguratRecovery.memberId(row.getKey()))) return true;
+        }
+        return false;
     }
 
     /** The caller has authenticated the producer and checked encounter locks. Run before despawning the stock target. */
@@ -236,7 +246,7 @@ public final class CoopZigguratVictory extends BaseCommandPlugin {
                 && stockConfiguration(fleet) && (!fleet.isAlive() || fleet.isEmpty());
     }
 
-    private static boolean stockConfiguration(CampaignFleetAPI fleet) {
+    static boolean stockConfiguration(CampaignFleetAPI fleet) {
         var memory = fleet.getMemoryWithoutUpdate();
         var source = memory == null ? null : memory.get(MemFlags.FLEET_INTERACTION_DIALOG_CONFIG_OVERRIDE_GEN);
         return source != null && source.getClass() == TTBlackSite.ZigFIDConfig.class;

@@ -57,10 +57,10 @@ class CoopMilitaryBountyPreviewTest {
             var second = new Fleet();
             second.failAddition = true;
             assertThrows(IllegalStateException.class,
-                    () -> room.offers.reserve(room.mission, "original", List.of(first.api, second.api)));
+                    () -> room.offers.reserve(SAVED_PREVIEW, room.mission, "original", List.of(first.api, second.api)));
             assertTrue(room.data.containsKey(SAVED_PREVIEW));
             assertTrue(first.tag);
-            assertFalse(room.offers.reserve(new Mission(), "later", List.of(new Fleet().api)));
+            assertFalse(room.offers.reserve(SAVED_PREVIEW, new Mission(), "later", List.of(new Fleet().api)));
 
             var reloaded = new CoopMilitaryBountyOffers(room.sector, "host", () -> 10L, (player, market) -> false);
             reloaded.advance();
@@ -71,6 +71,54 @@ class CoopMilitaryBountyPreviewTest {
             assertTrue(room.data.isEmpty());
             assertEquals(1, room.mission.aborted);
         }
+    }
+
+    @Test
+    void differentSourcesCanReserveIndependentlyAndRecoverTogether() {
+        try (var room = new Room()) {
+            var first = new Fleet();
+            var second = new Fleet();
+            var third = new Fleet();
+            String east = SAVED_PREVIEW + ".east";
+            String west = SAVED_PREVIEW + ".west";
+            String north = SAVED_PREVIEW + ".north";
+            assertTrue(room.offers.reserve(east, room.mission, "a", List.of(first.api)));
+            assertTrue(room.offers.reserve(west, new Mission(), "b", List.of(second.api)));
+            assertFalse(room.offers.reserve(east, new Mission(), "c", List.of(third.api)));
+            assertTrue(room.offers.reserve(north, new Mission(), "c", List.of(third.api)));
+            first.failRemoval = true;
+            room.offers.advance();
+            assertTrue(first.tag);
+            assertFalse(second.tag);
+            assertFalse(third.tag);
+            first.failRemoval = false;
+            room.offers.advance();
+            assertTrue(room.data.isEmpty());
+        }
+    }
+
+    @Test
+    void settledContractsDoNotTakeUpTheNativeBountyQuota() {
+        try (var room = new Room()) {
+            var rows = CareerBoard.table(room.data,"guestMilitaryBounties");
+            for (int index = 0; index < 512; index++) {
+                String id = java.util.UUID.randomUUID().toString();
+                rows.put("finished-" + index,new CoopGuestMilitaryBounty.Contract(id,"host","A","finished-"+index,
+                        "flagship-"+index,1000,0,1L,"","",false,"PAID").encode());
+            }
+            assertTrue(CoopGuestMilitaryBounty.hasCapacity(room.sector));
+            assertEquals(512,CoopGuestMilitaryBounty.contracts(room.sector,"A").size());
+            assertTrue(CoopGuestMilitaryBounty.contracts(room.sector,"B").isEmpty());
+        }
+    }
+
+    @Test
+    void nativeUnderworldCreatorIdsAreScopedToTheirOwnContractType() {
+        for (String creator : List.of("CBTrader","CBPatrol","CBMercUW")) {
+            assertTrue(CoopVanillaRemnantBounty.knownCreatorId("ucb",creator));
+            assertFalse(CoopVanillaRemnantBounty.knownCreatorId("mcb",creator));
+        }
+        assertFalse(CoopVanillaRemnantBounty.knownCreatorId("ucb","CBRemnant"));
     }
 
     private static final class Fleet {

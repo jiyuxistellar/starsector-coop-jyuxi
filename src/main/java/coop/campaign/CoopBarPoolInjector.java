@@ -208,6 +208,7 @@ public final class CoopBarPoolInjector {
         private final List<String> injected = new ArrayList<>();
 
         private final Map<String, RetainedOffer> retained = new HashMap<>();
+        private final Map<String, PortsideBarEvent> retainedPersonal = new HashMap<>();
         private final Map<HubMissionBarEventWrapper, ShownOffer> shown = new HashMap<>();
         private CoopActiveBarOffer active;
         private EnginePool(PortsideBarData data, List<CoopMissionBoardSync.Entry> offers) {
@@ -219,6 +220,12 @@ public final class CoopBarPoolInjector {
             Map<String, CoopMissionBoardSync.Entry> incoming = new HashMap<>();
             for (var offer : offers) incoming.put(offer.missionId(), offer);
             for (var event : snapshot) {
+                if (CoopPersonalBarOffer.isPersonal(event)) {
+                    var entry = incoming.get(event.getBarEventId());
+                    if (entry != null && Long.valueOf(entry.contentSeed()).equals(CoopBarSync.readEventSeed(event)))
+                        retainedPersonal.put(event.getBarEventId(), event);
+                    continue;
+                }
                 if (!(event instanceof HubMissionBarEventWrapper wrapper)) continue;
                 var id = wrapper.getBarEventId();
                 var visible = ShownOffer.capture(wrapper);
@@ -264,7 +271,14 @@ public final class CoopBarPoolInjector {
         public boolean append(CoopMissionBoardSync.Entry entry) {
             var carried = retained.get(entry.missionId());
             PortsideBarEvent event = carried != null && carried.stillOwned()
-                    ? carried.wrapper() : construct(entry);
+                    ? carried.wrapper() : retainedPersonal.get(entry.missionId());
+            if (event == null) event = construct(entry);
+            if (CoopPersonalBarOffer.isPersonal(event)) {
+                var sector = Global.getSector();
+                String owner = coop.career.CoopCareerIntel.activeLocalPlayer(sector);
+                if (owner != null && CoopPersonalBarOffer.consumed(sector.getPersistentData(),
+                        coop.seed.CoopSeedSync.currentCampaignId(), owner, entry.missionId(), entry.contentSeed())) return true;
+            }
             if (event == null) {
                 return false;
             }
@@ -395,6 +409,8 @@ public final class CoopBarPoolInjector {
      */
     private PortsideBarEvent construct(CoopMissionBoardSync.Entry entry) {
         try {
+            var personal = CoopPersonalBarOffer.create(entry);
+            if (personal != null) return personal;
             if (MISSION_WRAPPER_KIND.equals(entry.eventKind())) {
                 return new HubMissionBarEventWrapper(entry.missionId());
             }

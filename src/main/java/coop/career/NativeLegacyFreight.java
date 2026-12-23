@@ -139,11 +139,16 @@ public final class NativeLegacyFreight {
         float elapsed = mission.getElapsedDays();
         var destination = mission.getEvent().getDestination();
         return Float.isFinite(elapsed) && elapsed >= 0 && elapsed < Float.valueOf(quote.deadline())
-                && destination.isInEconomy() && !destination.isHidden() && destination.getPrimaryEntity() != null;
+                && originalMarket(destination);
     }
 
-    private static boolean at(CampaignFleetAPI fleet, Predicate<String> docked, MarketAPI market) {
-        return fleet != null && fleet.isAlive() && fleet.getBattle() == null && market.isInEconomy() && !market.isHidden()
+    private boolean originalMarket(MarketAPI market) {
+        return market != null && market.isInEconomy() && !market.isHidden() && market.getPrimaryEntity() != null
+                && sector.getEconomy() != null && sector.getEconomy().getMarket(market.getId()) == market;
+    }
+
+    private boolean at(CampaignFleetAPI fleet, Predicate<String> docked, MarketAPI market) {
+        return fleet != null && fleet.isAlive() && fleet.getBattle() == null && originalMarket(market)
                 && docked.test(market.getId()) && NativeCareerMissions.near(fleet, market.getPrimaryEntity());
     }
 
@@ -247,14 +252,15 @@ public final class NativeLegacyFreight {
         boolean live = row.quote().equals(quote(mission)) && live(mission, row.quote());
         switch (row.phase()) {
             case FUNDING -> {
+                boolean available = live && originalMarket(mission.getEvent().getMarket());
                 if (!transfers.isQueued(row.funding().id())) {
-                    if (!live) { store(id, row.with(row.payer(), Phase.LOCAL)); return; }
+                    if (!available) { store(id, row.with(row.payer(), Phase.LOCAL)); return; }
                     transfers.queue(row.funding());
                 }
                 String status = transfers.status(row.funding().id());
                 if ("PENDING".equals(status)) return;
                 Phase next = switch (status) {
-                    case "APPLIED" -> live ? Phase.OFFERED : Phase.REFUNDING;
+                    case "APPLIED" -> available ? Phase.OFFERED : Phase.REFUNDING;
                     case "REFUSED" -> Phase.LOCAL;
                     default -> Phase.REVIEW;
                 };
@@ -269,6 +275,9 @@ public final class NativeLegacyFreight {
                 }
             }
             case COMMITTING -> commit(mission, id, row, live);
+            case REVIEW -> {
+                if (recorded(mission, id, row)) commit(mission, id, row, false);
+            }
             case REFUNDING -> {
                 var refund = row.refund();
                 transfers.queue(refund);
@@ -288,9 +297,12 @@ public final class NativeLegacyFreight {
             try {
                 finishNative(mission, id, row.quote());
             } catch (RuntimeException | LinkageError ex) {
-                store(id, row.with(row.holder(), Phase.REVIEW));
-                CoopLog.warn(getClass(), "Native freight delivery requires reconciliation", ex);
-                return;
+                if (!recorded(mission, id, row)) {
+                    store(id, row.with(row.holder(), Phase.REVIEW));
+                    CoopLog.warn(getClass(), "Native freight delivery requires reconciliation", ex);
+                    return;
+                }
+                CoopLog.warn(getClass(), "Native freight completed before its final callback failed", ex);
             }
         }
         transfers.queue(row.reward());

@@ -1,6 +1,7 @@
 package coop.career;
 
 import com.fs.starfarer.api.Global;
+import com.fs.starfarer.api.SettingsAPI;
 import com.fs.starfarer.api.campaign.CampaignClockAPI;
 import com.fs.starfarer.api.campaign.CampaignFleetAPI;
 import com.fs.starfarer.api.campaign.CampaignUIAPI;
@@ -9,6 +10,7 @@ import com.fs.starfarer.api.campaign.LocationAPI;
 import com.fs.starfarer.api.campaign.SectorAPI;
 import com.fs.starfarer.api.campaign.SectorEntityToken.VisibilityLevel;
 import com.fs.starfarer.api.campaign.comm.IntelManagerAPI;
+import com.fs.starfarer.api.campaign.econ.EconomyAPI;
 import com.fs.starfarer.api.campaign.econ.MarketAPI;
 import com.fs.starfarer.api.campaign.rules.MemoryAPI;
 import com.fs.starfarer.api.impl.campaign.fleets.RouteManager;
@@ -26,6 +28,8 @@ import coop.net.CoopMessageTransport;
 import coop.net.CoopMessages;
 import coop.session.CoopPlayerInfo;
 import coop.session.CoopSessionState;
+import coop.testing.ApiProxies;
+import coop.testing.ProxyDefaults;
 import exerelin.campaign.intel.Nex_PunitiveExpeditionIntel;
 import exerelin.campaign.intel.hostileactivity.NexHostileActivityEventIntel;
 import exerelin.campaign.intel.hostileactivity.PoliceRaidFGI;
@@ -36,6 +40,7 @@ import org.lwjgl.util.vector.Vector2f;
 
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -46,9 +51,17 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class CrisisInterceptionsTest {
     private SectorAPI previous;
+    private SettingsAPI previousSettings;
 
-    @BeforeEach void rememberSector() { previous = Global.getSector(); }
-    @AfterEach void restoreSector() { Global.setSector(previous); }
+    @BeforeEach void rememberSector() {
+        previous = Global.getSector();
+        previousSettings = Global.getSettings();
+        Global.setSettings(ApiProxies.whiteSettings());
+    }
+    @AfterEach void restoreSector() {
+        Global.setSector(previous);
+        Global.setSettings(previousSettings);
+    }
 
     @Test void realInspectionOffersOnlyItsExactVisibleLiveFleetToTheNearbyActor() throws Exception {
         var f = new Fixture();
@@ -69,6 +82,10 @@ class CrisisInterceptionsTest {
         hidden.fleet.seen = true;
         assertEquals(List.of("convoy"), CrisisInterceptions.cards(f.sector, f.player.api, "A", Map.of("raid-a", raid.intel))
                 .stream().map(CareerBoard.Card::target).toList());
+        var oldTarget = raid.intel.getTarget();
+        f.markets.put(oldTarget.getId(), hidden.intel.getTarget());
+        assertTrue(CrisisInterceptions.cards(f.sector, f.player.api, "A", Map.of("raid-a", raid.intel)).isEmpty());
+        f.markets.put(oldTarget.getId(), oldTarget);
         f.routes.getRoute("known", raid.fleet.api).setCustom(BaseRaidStage.STRAGGLER);
         assertTrue(CrisisInterceptions.cards(f.sector, f.player.api, "A", Map.of("raid-a", raid.intel)).isEmpty());
         assertEquals(8, NativeCareerMissions.group(PerseanLeagueBlockade.class.getName()));
@@ -153,6 +170,7 @@ class CrisisInterceptionsTest {
 
     private static final class Fixture {
         final Map<String, Object> saved = new LinkedHashMap<>();
+        final Map<String, MarketAPI> markets = new LinkedHashMap<>();
         final List<CampaignFleetAPI> fleets = new ArrayList<>(), contacts = new ArrayList<>();
         final LocationAPI location = proxy(LocationAPI.class, (name, args) -> name.equals("getFleets") ? fleets : null);
         final Fleet player = new Fleet(location, "player", "", 0f);
@@ -163,7 +181,8 @@ class CrisisInterceptionsTest {
         Fixture() {
             fleets.add(player.api);
             var manager = proxy(IntelManagerAPI.class, (name, args) -> name.equals("getIntel") ? List.of() : null);
-            var memory = proxy(MemoryAPI.class, (name, args) -> name.equals("get") && RouteManager.KEY.equals(args[0]) ? routes : null);
+            var economy = proxy(EconomyAPI.class, (name, args) -> name.equals("getMarket") ? markets.get(args[0]) : null);
+            var memory = ApiProxies.memory(new HashMap<>(Map.of(RouteManager.KEY, routes)));
             var clock = proxy(CampaignClockAPI.class, (name, args) -> name.equals("getTimestamp") ? 0L : null);
             var ui = proxy(CampaignUIAPI.class, (name, args) -> switch (name) {
                 case "getCurrentCoreTab" -> tab;
@@ -177,8 +196,9 @@ class CrisisInterceptionsTest {
             sector = proxy(SectorAPI.class, (name, args) -> switch (name) {
                 case "getPlayerFleet" -> player.api;
                 case "getIntelManager" -> manager;
-                case "getMemoryWithoutUpdate" -> memory;
+                case "getMemoryWithoutUpdate", "getPlayerMemoryWithoutUpdate" -> memory;
                 case "getClock" -> clock;
+                case "getEconomy" -> economy;
                 case "getCampaignUI" -> ui;
                 case "getPersistentData" -> saved;
                 default -> null;
@@ -190,7 +210,12 @@ class CrisisInterceptionsTest {
             var access = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
             access.setAccessible(true);
             var inspection = (HegemonyInspectionIntel) ((sun.misc.Unsafe) access.get(null)).allocateInstance(HegemonyInspectionIntel.class);
-            var market = proxy(MarketAPI.class, (name, args) -> name.equals("isInEconomy") || name.equals("isPlayerOwned") ? true : null);
+            var market = proxy(MarketAPI.class, (name, args) -> switch (name) {
+                case "getId" -> source + "-colony";
+                case "isInEconomy", "isPlayerOwned" -> true;
+                default -> null;
+            });
+            markets.put(market.getId(), market);
             field(HegemonyInspectionIntel.class, inspection, "target", market);
             field(RaidIntel.class, inspection, "failStage", -1);
             field(RaidIntel.class, inspection, "sid", source);
@@ -272,7 +297,10 @@ class CrisisInterceptionsTest {
                 (instance, method, args) -> switch (method.getName()) {
                     case "hashCode" -> System.identityHashCode(instance);
                     case "equals" -> instance == args[0];
-                    default -> implementation.apply(method.getName(), args);
+                    default -> {
+                        Object value = implementation.apply(method.getName(), args);
+                        yield value == null ? ProxyDefaults.defaultValue(method.getReturnType()) : value;
+                    }
                 }));
     }
 }

@@ -13,7 +13,8 @@ final class CoopTcpSnapshotFrames {
     private CoopTcpSnapshotFrames() {}
 
     static boolean supports(CoopMessages.Type type) {
-        return type == CoopMessages.Type.NPC_FLEET_SET || type == CoopMessages.Type.BATTLE_ENTRY;
+        return type == CoopMessages.Type.NPC_FLEET_SET || type == CoopMessages.Type.BATTLE_ENTRY
+                || type == CoopMessages.Type.GUEST_SNAPSHOT;
     }
 
     static boolean isPart(String frame) {

@@ -15,6 +15,16 @@ public final class CareerTradeReceipts {
 
     private CareerTradeReceipts() {}
 
+    public static void observePlanetkillerStorage(SectorAPI sector,String player,com.fs.starfarer.api.campaign.econ.MarketAPI market) {
+        NativePlanetkillerOwnership.openStorage(sector,player,market);
+    }
+
+    public record PlanetkillerStorageMove(String mark,boolean deposited) {}
+
+    public static PlanetkillerStorageMove planetkillerStorage(SectorAPI sector,String player,PlayerMarketTransaction transaction) {
+        return NativePlanetkillerOwnership.storageTransaction(sector,player,transaction);
+    }
+
     public static void market(SectorAPI sector, String player, PlayerMarketTransaction transaction) {
         if (sector == null || player == null || player.isBlank() || transaction == null
                 || transaction.getMarket() == null || transaction.getSubmarket() == null) return;
@@ -25,6 +35,18 @@ public final class CareerTradeReceipts {
         addShips(items, transaction.getShipsSold(), "SELL");
         put(sector, player, UUID.randomUUID().toString(), "MARKET", transaction.getMarket().getId(),
                 transaction.getSubmarket().getSpecId(), transaction.getCreditValue(), items);
+    }
+
+    public static void checkout(SectorAPI sector, String player, String receipt, String market, String shop,
+                                float credits, Map<String, Float> quantities, Map<String, Integer> ships) {
+        List<Map<String, Object>> items = new ArrayList<>();
+        quantities.forEach((key,quantity) -> {
+            int separator = key.indexOf(':');
+            String kind = separator < 0 ? "RESOURCES" : key.substring(0,separator);
+            items.add(item(quantity > 0f ? "BUY" : "SELL",kind,key.substring(separator + 1),Math.abs(quantity)));
+        });
+        ships.forEach((id,quantity) -> items.add(item(quantity > 0 ? "BUY" : "SELL", "SHIP", id, Math.abs(quantity))));
+        put(sector,player,receipt,"MARKET",market,shop,credits,items);
     }
 
     private static void addStacks(List<Map<String, Object>> items, CargoAPI cargo, String action) {

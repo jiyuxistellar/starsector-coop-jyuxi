@@ -19,6 +19,7 @@ import com.fs.starfarer.api.impl.campaign.ids.Entities;
 import com.fs.starfarer.api.impl.campaign.ids.Factions;
 import com.fs.starfarer.api.impl.campaign.ids.MemFlags;
 import com.fs.starfarer.api.impl.campaign.ids.Tags;
+import com.fs.starfarer.api.impl.campaign.missions.academy.GAProjectZiggurat;
 import com.fs.starfarer.api.impl.campaign.procgen.SalvageEntityGenDataSpec;
 import com.fs.starfarer.api.impl.campaign.procgen.StarSystemGenerator;
 import com.fs.starfarer.api.impl.campaign.rulecmd.salvage.special.ShipRecoverySpecial.PerShipData;
@@ -168,6 +169,72 @@ class CoopZigguratNativeHostVictoryTest {
         assertTrue(CoopEncounterRounds.defeat(f.save, "solo", "boss").returnSettled());
         assertTrue(CoopEncounterRounds.casualties(f.save, "solo", "boss").returnSettled());
         assertEquals("C", f.entities.get(0).getMemoryWithoutUpdate().get(CoopZigguratVictory.REMOTE_OWNER));
+    }
+
+    @Test
+    void aLostAttemptAndUnrelatedPursuitCannotClaimTheWreckWhichTheOriginalGuestRecoversAfterReconnect() throws Exception {
+        var f = new RemoteCampaign();
+        var authority = f.reloadedSector(f.target);
+        CoopZigguratVictory.beginGuestSolo(authority, "loss-permit", "lost-attempt", "A", "boss");
+        CoopZigguratVictory.applyGuestSoloReturn(authority, new CoopBattleResult("lost-attempt", "A", "LOSS",
+                5, List.of("boss"), List.of()));
+        assertFalse(f.global.getBoolean(TTBlackSite.DEFEATED_ZIGGURAT_KEY));
+        assertTrue(f.entities.isEmpty());
+
+        CoopEncounterRounds.seal(f.save, "battle", "", "A", "A", Set.of("A", "B"), Set.of("boss"));
+        CoopEncounterRounds.seal(f.save, "unauthorized-pursuit", "battle", "B", "B", Set.of("B", "C"), Set.of("boss"));
+        CoopEncounterRounds.confirmDefeat(f.save, "unauthorized-pursuit", "B", "boss", 52);
+        CoopEncounterRounds.confirmCasualties(f.save, "unauthorized-pursuit", "B", "boss", 52, Set.of("flagship"));
+        CoopZigguratVictory.applyRemote(authority, "unauthorized-pursuit", "boss", f.target);
+        assertTrue(f.entities.isEmpty());
+
+        var rejoined = f.reloadedSector(f.target);
+        var pursuit = CoopEncounterRounds.seal(f.save, "pursuit", "battle", "A", "A", Set.of("A", "B"), Set.of("boss"));
+        assertEquals("battle", pursuit.encounter());
+        assertEquals("A", pursuit.initiator());
+        assertNull(CoopEncounterRounds.confirmDefeat(f.save, "pursuit", "B", "boss", 67));
+        CoopEncounterRounds.confirmDefeat(f.save, "pursuit", "A", "boss", 67);
+        CoopEncounterRounds.confirmCasualties(f.save, "pursuit", "A", "boss", 67, Set.of("flagship"));
+        CoopZigguratVictory.applyRemote(rejoined, "pursuit", "boss", f.target);
+        CoopZigguratVictory.applyRemote(rejoined, "pursuit", "boss", f.target);
+        assertEquals(1, f.spawnCalls);
+        var wreck = f.entities.get(0);
+        assertEquals("A", wreck.getMemoryWithoutUpdate().get(CoopZigguratVictory.REMOTE_OWNER));
+        String memberId = CoopZigguratRecovery.memberId("boss");
+        assertEquals(memberId, wreck.getMemoryWithoutUpdate().get(CoopZigguratRecovery.OWNER_MEMBER));
+
+        var transfers = new CareerTransfers(f.save, "room");
+        var roster = new CareerEntitlements(f.save, transfers, null);
+        CoopZigguratRecovery.offer(rejoined, roster, (actor, member) -> false, held -> true);
+        assertTrue(roster.cards("A").isEmpty());
+        assertTrue(f.global.getBoolean(GAProjectZiggurat.SCANNED_ZIGGURAT));
+        assertTrue(f.global.getBoolean(TTBlackSite.DEFEATED_ZIGGURAT_KEY));
+        var afterReturn = f.reloadedSector(null);
+        CoopEncounterRounds.settleCasualtyReturn(f.save, "pursuit", "A", "boss");
+        CoopEncounterRounds.settleDefeatReturn(f.save, "pursuit", "A", "boss");
+        CoopZigguratRecovery.offer(afterReturn, roster, (actor, member) -> false, held -> false);
+        for (String spectator : List.of("H", "B", "C")) assertTrue(roster.cards(spectator).isEmpty());
+        var card = roster.cards("A").get(0);
+        assertTrue(roster.execute("B", card, "CLAIM").contains("无法领取"));
+        assertTrue(roster.execute("A", card, "CLAIM").contains("正在核对"));
+        var award = transfers.pending("A").get(0);
+        assertEquals(memberId, award.item());
+        var personalSave = new HashMap<String, Object>();
+        var original = CoopZigguratEncounterTest.stockFlagship(memberId);
+        var fleet = proxy(CampaignFleetAPI.class, Map.of("getFleetData",
+                proxy(FleetDataAPI.class, Map.of("getMembersListCopy", List.of(original)))));
+        // This seat had already recovered the original through the native salvage screen before losing its receipt.
+        Global.setSector(proxy(SectorAPI.class, Map.of("getPersistentData", personalSave, "getPlayerFleet", fleet)));
+        assertEquals("REFUSED", new CareerTransfers(personalSave, "room").apply("B", award, fleet));
+        assertEquals("APPLIED", new CareerTransfers(personalSave, "room").apply("A", award, fleet));
+        assertEquals("APPLIED", new CareerTransfers(personalSave, "room").apply("A", award, fleet));
+        assertEquals(List.of(original), fleet.getFleetData().getMembersListCopy());
+        Global.setSector(afterReturn);
+        transfers.acknowledge("A", award.id(), "APPLIED");
+        var coldRoster = new CareerEntitlements(f.save, new CareerTransfers(f.save, "room"), null);
+        coldRoster.advance();
+        assertEquals("已处理", coldRoster.cards("A").get(0).state());
+        assertEquals(1, f.spawnCalls);
     }
 
     @Test

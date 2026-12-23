@@ -172,14 +172,19 @@ public final class CoopRoundDefeatProof {
 
     static Set<FleetMemberAPI> casualties(BattleAPI battle, EngagementResultAPI result,
                                                    CampaignFleetAPI fleet) {
-        if (battle == null || result == null || fleet == null || !result.didPlayerWin()) return Set.of();
+        if (result == null || !result.didPlayerWin()) return Set.of();
+        return opponentCasualties(battle,result,fleet);
+    }
+
+    static Set<FleetMemberAPI> opponentCasualties(BattleAPI battle,EngagementResultAPI result,CampaignFleetAPI fleet) {
+        if (battle == null || result == null || fleet == null) return Set.of();
         List<CampaignFleetAPI> enemies = battle.getNonPlayerSideSnapshot();
         if (enemies == null || enemies.stream().noneMatch(candidate -> candidate == fleet)) return Set.of();
-        EngagementResultForFleetAPI loser = result.getLoserResult();
-        if (loser == null) return Set.of();
+        var opposition = result.didPlayerWin() ? result.getLoserResult() : result.getWinnerResult();
+        if (opposition == null) return Set.of();
         Set<FleetMemberAPI> casualties = Collections.newSetFromMap(new IdentityHashMap<>());
-        addCasualties(casualties, loser.getDestroyed(), battle, fleet);
-        addCasualties(casualties, loser.getDisabled(), battle, fleet);
+        addCasualties(casualties, opposition.getDestroyed(), battle, fleet);
+        addCasualties(casualties, opposition.getDisabled(), battle, fleet);
         return casualties;
     }
 

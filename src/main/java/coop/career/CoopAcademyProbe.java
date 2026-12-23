@@ -56,6 +56,7 @@ public final class CoopAcademyProbe extends BaseCommandPlugin {
     private static final String GAVE = "$gavePackageToPlayer";
     private static final String DEFEAT = "gaProbeScavengerDefeated";
     private static final String PATHER_FLEET = "$gaProbe_patherMissionInProgress";
+    private static final java.lang.invoke.VarHandle ORIGINAL_PROBE=LegacyRuinsRelay.field(GAProbePackage.class,"probe",SectorEntityToken.class);
     private static final int MAX_CREDITS = 100_000_000;
 
     private record Trace(String owner, String fleet, String system, long at, List<String> members) {
@@ -107,6 +108,7 @@ public final class CoopAcademyProbe extends BaseCommandPlugin {
     }
 
     private static Variation variant(GAProbePackage mission) {
+        recoverObjective(Global.getSector(),mission);
         var temporary = interactionData(mission);
         if (temporary == null) return null;
         Object nativeValue = temporary.get("$gaProbe_variation");
@@ -123,10 +125,23 @@ public final class CoopAcademyProbe extends BaseCommandPlugin {
     }
 
     private static boolean validExplosion(GAProbePackage mission) {
-        return noPatherEncounter(mission) || CoopAcademyProbePather.authentic(mission);
+        return mission.getCurrentStage() == Stage.RETURN_TO_ACADEMY || mission.getCurrentStage() == Stage.COMPLETED
+                || noPatherEncounter(mission) || CoopAcademyProbePather.authentic(mission);
     }
 
     static boolean supported(GAProbePackage mission) { return variant(mission) != null; }
+
+    static boolean assignmentSupported(SectorAPI sector, GAProbePackage mission) {
+        if (!supported(mission)) return false;
+        if (mission.getCurrentStage() != Stage.GO_TO_PROBE) return true;
+        var probe = originalProbe(mission);
+        return probe != null && probe.isAlive() && sector.getEntityById(TARGET_ID) == probe;
+    }
+
+    static boolean missingUnvisitedProbe(SectorAPI sector, GAProbePackage mission) {
+        return active(sector,mission,Stage.GO_TO_PROBE) && sector.getEntityById(TARGET_ID) == null
+                && !sector.getMemoryWithoutUpdate().getBoolean(CARRYING) && !sector.getMemoryWithoutUpdate().getBoolean(SCAVENGED);
+    }
 
     static String pickupChoice(GAProbePackage mission) {
         var branch = variant(mission);
@@ -201,6 +216,20 @@ public final class CoopAcademyProbe extends BaseCommandPlugin {
             probe = marker.entity;
         }
         return probe;
+    }
+
+    static void recoverObjective(SectorAPI sector,GAProbePackage mission) {
+        if (sector==null || ORIGINAL_PROBE==null || !active(sector,mission,Stage.GO_TO_PROBE)
+                || sector.getMemoryWithoutUpdate().getBoolean(CARRYING) || sector.getMemoryWithoutUpdate().getBoolean(SCAVENGED)) return;
+        var live=sector.getEntityById(TARGET_ID);
+        if (live==null || !live.isAlive() || live.getMemoryWithoutUpdate()==null) return;
+        var saved=(SectorEntityToken)ORIGINAL_PROBE.get(mission);
+        if (saved!=null && saved!=live || saved==null && LegacyAcademyPlanet.originalMarker(mission,TARGET)!=live.getMemoryWithoutUpdate()) return;
+        var markers=mission.getData(Stage.GO_TO_PROBE).important.stream().filter(row->TARGET.equals(row.flag)).toList();
+        if (markers.size()>1 || markers.size()==1 && (markers.get(0).entity!=live || markers.get(0).memory!=live.getMemoryWithoutUpdate())) return;
+        ORIGINAL_PROBE.set(mission,live);
+        if (markers.isEmpty()) mission.makeImportant(live,TARGET,Stage.GO_TO_PROBE);
+        else if (!live.getMemoryWithoutUpdate().getBoolean(TARGET)) live.getMemoryWithoutUpdate().set(TARGET,true);
     }
 
     private static boolean active(SectorAPI sector, GAProbePackage mission, Stage stage) {
@@ -626,6 +655,17 @@ public final class CoopAcademyProbe extends BaseCommandPlugin {
     static void advance(SectorAPI sector, GAProbePackage mission, String id, ResearchCustody custody, CareerTransfers transfers) {
         CoopAcademyProbeEarly.advance(sector, mission, id, custody, transfers);
         CoopAcademyProbePather.advance(sector, mission, id, transfers);
+        if (failed(sector, mission, id)) {
+            var entry = custody.get(id);
+            if (entry != null && entry.deliveryPending()) custody.rejectDelivery(id, entry.executor());
+            pickups(sector).remove(id);
+            deliveries(sector).remove(id);
+            combatPickups(sector).remove(id);
+            observations(sector).remove(id);
+            traces(sector).remove(id);
+            earlyFights(sector).remove(id);
+            return;
+        }
         advanceTrace(sector, mission, id);
         advanceScavengerCombat(sector, mission, id, custody);
         receive(sector, mission, id, custody);
@@ -665,6 +705,12 @@ public final class CoopAcademyProbe extends BaseCommandPlugin {
         deliveries(sector).remove(id, raw);
         observations(sector).remove(id);
         traces(sector).remove(id);
+    }
+
+    static boolean failed(SectorAPI sector, GAProbePackage mission, String id) {
+        var result = mission.getResult();
+        return mission.getCurrentStage() == Stage.FAILED && result != null && !result.success
+                && id.equals(NativeCareerMissions.savedIdentity(sector, mission));
     }
 
     private static boolean validReport(SectorAPI sector, String id, ResearchCustody.Entry held, String player) {

@@ -20,6 +20,7 @@ import com.fs.starfarer.api.impl.campaign.missions.hub.MissionTrigger.TriggerAct
 import com.fs.starfarer.api.impl.campaign.missions.hub.MissionTrigger.TriggerActionContext;
 import com.fs.starfarer.api.util.Misc;
 import coop.campaign.CoopStoryChainGate;
+import coop.combat.CoopBattleBridge;
 import coop.fleet.CoopGuestMirrorHandle;
 import coop.net.CoopConnectionRole;
 import coop.net.CoopNetStartupConfig;
@@ -110,8 +111,11 @@ public final class CoopKallichorePatrol {
         if (target == null) target = memory.get(CoopAcademyProbePather.OWNER);
         if (target == null) target = memory.get(NativeTransverseJump.OWNER);
         if (target == null) target = memory.get(NativeZigguratPostPatrol.OWNER);
+        if (target == null) target = memory.get(HamatsuReturn.PURSUIT_OWNER);
+        if (target == null) target = memory.get(CoopMissionPursuit.OWNER);
+        if (target == null) target = memory.get(CoopDistressDecoys.OWNER);
         if (!(target instanceof String owner)) return true;
-        return actor != null && CoopGuestMirrorHandle.current(owner) == actor;
+        return actor != null && NexMissionTravel.returnActor(Global.getSector(),owner) == actor;
     }
 
     // Older saves can identify the carrier from the pending native trigger or its native important fleet.
@@ -129,6 +133,100 @@ public final class CoopKallichorePatrol {
             }
         }
         return runners.size() == 1 ? runners.iterator().next() : null;
+    }
+
+    static boolean encounterHeld(GAKallichore mission) {
+        var bridge = CoopBattleBridge.active();
+        for (var marker : mission.getData(GAKallichore.Stage.RETURN_TO_ACADEMY).important) {
+            if (marker.entity instanceof CampaignFleetAPI fleet && isPursuit(fleet)
+                    && (fleet.getBattle() != null || bridge != null && bridge.holdsEncounterTarget(fleet))) return true;
+        }
+        return false;
+    }
+
+    public static CampaignFleetAPI originalPursuit(SectorAPI sector, String id) {
+        var global = sector == null ? null : sector.getMemoryWithoutUpdate();
+        if (global == null || !(global.get("$gaKA_ref") instanceof GAKallichore mission)
+                || mission.getCurrentStage() != GAKallichore.Stage.RETURN_TO_ACADEMY) return null;
+        for (var marker : mission.getData(GAKallichore.Stage.RETURN_TO_ACADEMY).important) {
+            if (marker.entity instanceof CampaignFleetAPI fleet && id.equals(fleet.getId()) && isPursuit(fleet)) return fleet;
+        }
+        return null;
+    }
+
+    /** Link the exact mission reference to the original native patrol, never an actor-supplied id. */
+    public static String delegatedIdentity(SectorAPI sector,String target,String actor,boolean arm) {
+        var fleet=originalPursuit(sector,target);
+        if (fleet==null || !belongsTo(fleet,actor) || !fleet.isAlive() || fleet.isDespawning()
+                || fleet.getBattle()!=null || !(sector.getPersistentData().get(NativeCareerMissions.REFERENCES)
+                instanceof java.util.Map<?,?> refs)) return "";
+        var mission=sector.getMemoryWithoutUpdate().get("$gaKA_ref");
+        String key=null;
+        for (var e:refs.entrySet()) if (e.getValue()==mission) {
+            if (key!=null || !(e.getKey() instanceof String k) || k.isBlank()) return "";
+            key=k;
+        }
+        if (key==null) return "";
+        var mem=fleet.getMemoryWithoutUpdate();
+        String tag="$coopOriginalArchivePatrol";
+        if (arm && mem.get(tag)==null) mem.set(tag,java.util.UUID.randomUUID().toString());
+        if (!(mem.get(tag) instanceof String token) || token.isBlank()) return "";
+        return coop.handshake.CoopChecksum.sha256Text(coop.compat.CoopNexCommandLedger.json(
+                java.util.List.of("ARCHIVE",key,actor,target,token)));
+    }
+
+    public static boolean belongsTo(CampaignFleetAPI pursuit, String player) {
+        return player.equals(pursuit.getMemoryWithoutUpdate().get(OWNER));
+    }
+
+    static void follow(GAKallichore mission, String player) {
+        for (var trigger : mission.getTriggers()) {
+            if (!trigger.getStages().equals(Set.of(GAKallichore.Stage.RETURN_TO_ACADEMY))) continue;
+            var condition = trigger.getCondition();
+            if (condition instanceof GuestRange previous && !previous.follows(player)) {
+                var actions = trigger.getActions();
+                int position = uniqueAction(trigger, GuestPosition.class);
+                int order = uniqueAction(trigger, GuestIntercept.class);
+                if (position < 0 || order < 0) continue;
+                var original = ((GuestIntercept) actions.get(order)).original(OWNER);
+                if (original == null) continue;
+                actions.set(position, ((GuestPosition) actions.get(position)).forPlayer(player));
+                actions.set(order, new GuestIntercept(player, original));
+                trigger.setCondition(new GuestRange(player, previous.original()));
+            } else if (condition instanceof GuestPresence previous && !player.equals(previous.player)) {
+                int position = uniqueAction(trigger, GuestPosition.class);
+                if (position < 0) continue;
+                var actions = trigger.getActions();
+                actions.set(position, ((GuestPosition) actions.get(position)).forPlayer(player));
+                trigger.setCondition(new GuestPresence(player));
+            }
+        }
+        var actor = mirror(player);
+        if (actor == null || !actor.isAlive() || actor.getLocation() == null || encounterHeld(mission)) return;
+        for (var marker : mission.getData(GAKallichore.Stage.RETURN_TO_ACADEMY).important) {
+            if (marker.entity instanceof CampaignFleetAPI fleet && isPursuit(fleet)) retarget(fleet, actor, player);
+        }
+    }
+
+    private static boolean isPursuit(CampaignFleetAPI fleet) {
+        var memory = fleet.getMemoryWithoutUpdate();
+        return memory != null && memory.getBoolean("$gaKA_patrol") && memory.get(OWNER) instanceof String;
+    }
+
+    private static void retarget(CampaignFleetAPI patrol, CampaignFleetAPI actor, String player) {
+        if (!patrol.isAlive() || patrol.isDespawning() || Misc.isFleetReturningToDespawn(patrol)) return;
+        var order = patrol.getCurrentAssignment();
+        if (order == null || order.getAssignment() != FleetAssignment.INTERCEPT || order.getOnCompletion() != null) return;
+        var memory = patrol.getMemoryWithoutUpdate();
+        if (order.getTarget() != actor) {
+            float remaining = order.getMaxDurationInDays() - order.getElapsedDays();
+            if (!Float.isFinite(remaining) || remaining <= 0f) return;
+            patrol.removeFirstAssignment();
+            patrol.addAssignmentAtStart(FleetAssignment.INTERCEPT, actor, remaining, null);
+            memory.set(FleetAIFlags.PLACE_TO_LOOK_FOR_TARGET, new Vector2f(actor.getLocation()), remaining);
+            if (patrol.getAI() instanceof ModularFleetAIAPI ai && ai.getTacticalModule() != null) ai.getTacticalModule().setTarget(actor);
+        }
+        if (!player.equals(memory.get(OWNER))) memory.set(OWNER, player);
     }
 
     static CampaignFleetAPI mirror(String player) {
@@ -162,6 +260,10 @@ public final class CoopKallichorePatrol {
             this.original = original;
         }
 
+        BaseHubMission.InHyperRangeOfEntityChecker original() { return original; }
+
+        boolean follows(String actor) { return player.equals(actor); }
+
         @Override public boolean conditionsMet() {
             var actor = mirror(player);
             if (actor == null) return standalone() && original.conditionsMet();
@@ -184,6 +286,8 @@ public final class CoopKallichorePatrol {
             this.distance = distance;
             this.original = original;
         }
+
+        GuestPosition forPlayer(String player) { return new GuestPosition(player, anchor, arc, distance, original); }
 
         @Override public void doAction(TriggerActionContext context) {
             var actor = mirror(player);
@@ -219,6 +323,8 @@ public final class CoopKallichorePatrol {
             this.original = original;
             this.ownerFlag = ownerFlag;
         }
+
+        TriggerAction original(String expectedFlag) { return expectedFlag.equals(ownerFlag) ? original : null; }
 
         @Override public void doAction(TriggerActionContext context) {
             var actor = mirror(player);

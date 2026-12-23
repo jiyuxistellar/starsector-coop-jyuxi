@@ -5,6 +5,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
  * Pure decision half of the Phase 13 skeleton-mutation capture: a client polls the pollable skeleton
@@ -78,6 +79,7 @@ public final class CoopSkeletonMutationWatcher {
     public static final String RUINS_EXPLORED_FLAG = "$ruinsExplored";
 
     private final Map<String, String> objectiveOwners = new LinkedHashMap<>();
+    private final Map<String, Integer> objectiveFlags = new LinkedHashMap<>();
     private final Map<String, String> gateStates = new LinkedHashMap<>();
     private final Map<String, String> surveyLevels = new LinkedHashMap<>();
     private final Map<String, String> ruinsExplored = new LinkedHashMap<>();
@@ -95,6 +97,13 @@ public final class CoopSkeletonMutationWatcher {
         objectivesSeeded = true;
         return flips;
     }
+
+    boolean noteObjectiveFlags(String entityId,int flags,boolean announceInitial) {
+        var prior = objectiveFlags.put(entityId,flags);
+        return prior == null ? announceInitial && flags != 0 : prior != flags;
+    }
+
+    void retainObjectiveFlags(Set<String> present) { objectiveFlags.keySet().retainAll(present); }
 
     /**
      * Diffs {@code entityId -> } {@link #encodeGateState} against the remembered map. On the seeding
@@ -161,6 +170,7 @@ public final class CoopSkeletonMutationWatcher {
     /** Forgets every baseline so the next poll re-seeds silently (session end / reconnect). */
     public void clear() {
         objectiveOwners.clear();
+        objectiveFlags.clear();
         gateStates.clear();
         surveyLevels.clear();
         ruinsExplored.clear();

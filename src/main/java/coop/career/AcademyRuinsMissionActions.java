@@ -19,27 +19,33 @@ record AcademyRuinsMissionActions(SectorAPI sector, String host, Predicate<Strin
     static final String RECOVER_DATA="RECOVER_DATA";
     static final String TRANSMIT_DATA="TRANSMIT_DATA";
     boolean dataStillHeld(Object intel, ResearchCustody.Entry entry) {
-        return intel instanceof CoopAcademyRuinsMission ruins && entry != null
+        return intel instanceof GADataFromRuins ruins && LegacyRuinsRelay.managed(ruins) && entry != null
                 && "GET_IN_COMMS_RANGE".equals(entry.stage()) && ruins.getCurrentStage() == GADataFromRuins.Stage.GET_IN_COMMS_RANGE
                 && sector.getMemoryWithoutUpdate().get(CoopAcademyRuinsMission.REFERENCE) == intel
                 && sector.getMemoryWithoutUpdate().getBoolean("$gaData_gotData");
     }
-    boolean canRecoverData(Object intel, String owner, ResearchCustody.Entry entry, String player) {
-        if (!(intel instanceof CoopAcademyRuinsMission ruins) || entry == null || !"BEFORE".equals(entry.state())
+    boolean canRecoverData(String id, Object intel, String owner, ResearchCustody.Entry entry, String player) {
+        if (!(intel instanceof GADataFromRuins ruins) || !LegacyRuinsRelay.managed(ruins) || entry == null || !"BEFORE".equals(entry.state())
                 || !owner.isEmpty() && !owner.equals(player)) return false;
-        return sector.getMemoryWithoutUpdate().get(CoopAcademyRuinsMission.REFERENCE) == intel
-                && NativeCareerMissions.near(fleet.apply(player), ruins.recoveryTarget());
+        return sector.getMemoryWithoutUpdate().get(CoopAcademyRuinsMission.REFERENCE) == intel && !ruinsPending(id)
+                && NativeCareerMissions.near(availableFleet(player), LegacyRuinsRelay.target(ruins));
     }
     boolean ruinsPending(String id) {
         return CoopAcademyRuinsDistraction.pending(sector, id) || CoopAcademyRuinsGroundRaid.pending(sector, id)
                 || CoopAcademyRuinsParley.pending(sector, id);
     }
 
-    boolean canTransmitData(Object intel, ResearchCustody.Entry entry, String player) {
-        return dataStillHeld(intel, entry) && custody.deliverable(entry, player)
-                && CoopAcademyRuinsMission.inCommRange(sector, fleet.apply(player));
+    boolean canTransmitData(String id, Object intel, ResearchCustody.Entry entry, String player) {
+        return dataStillHeld(intel, entry) && custody.deliverable(entry, player) && !ruinsPending(id)
+                && CoopAcademyRuinsMission.inCommRange(sector, availableFleet(player));
     }
-    String encounterChoices(Card row, String player, CoopAcademyRuinsMission ruins,
+
+    private CampaignFleetAPI availableFleet(String player) {
+        var actor = fleet.apply(player);
+        return actor != null && actor.isAlive() && !actor.isDespawning() && !actor.isInHyperspaceTransition()
+                && actor.getBattle() == null && (host.equals(player) || connected.test(player)) ? actor : null;
+    }
+    String encounterChoices(Card row, String player, GADataFromRuins ruins,
                                             ResearchCustody.Entry record, List<Choice> opts) {
         opts.addAll(CoopAcademyRuinsParley.choices(sector, ruins, row.id(), player, fleet.apply(player), record));
         if (CoopAcademyRuinsDistraction.available(sector, ruins, row.id(), player, fleet.apply(player), record))
@@ -64,7 +70,7 @@ record AcademyRuinsMissionActions(SectorAPI sector, String host, Predicate<Strin
     }
 
     private NativeReply groundRaid(String player, Card card, IntelInfoPlugin intel) {
-        if (player.equals(host) || !connected.test(player) || !(intel instanceof CoopAcademyRuinsMission mission)
+        if (player.equals(host) || !connected.test(player) || !(intel instanceof GADataFromRuins mission)
                 || !CoopAcademyRuinsGroundRaid.begin(sector, mission, card.id(), player, fleet.apply(player), custody, transfers)) {
             return new NativeReply("遗迹、附近敌情或执行权限已变化");
         }
@@ -72,26 +78,27 @@ record AcademyRuinsMissionActions(SectorAPI sector, String host, Predicate<Strin
     }
 
     private NativeReply distract(String player, Card card, IntelInfoPlugin intel) {
-        if (player.equals(host) || !connected.test(player) || !(intel instanceof CoopAcademyRuinsMission mission))
+        if (player.equals(host) || !connected.test(player) || !(intel instanceof GADataFromRuins mission))
             return new NativeReply("遗迹或执行权已变化");
         return new NativeReply(CoopAcademyRuinsDistraction.begin(sector, mission, card.id(), player, fleet.apply(player), custody, transfers)
                 ? "等待本人补给和剧情点回执" : "遗迹或执行权已变化");
     }
 
     private NativeReply parley(String player, Card card, String choice, IntelInfoPlugin intel) {
-        if (player.equals(host) || !connected.test(player) || !(intel instanceof CoopAcademyRuinsMission mission))
+        if (player.equals(host) || !connected.test(player) || !(intel instanceof GADataFromRuins mission))
             return new NativeReply("原版海盗会谈或研究执行人已变化");
         return new NativeReply(CoopAcademyRuinsParley.apply(sector, mission, card.id(), player, fleet.apply(player),
                 custody.get(card.id()), transfers, choice));
     }
 
     private NativeReply recover(String player, Card card, IntelInfoPlugin intel) {
-        if (!canRecoverData(intel, card.owner(), custody.get(card.id()), player)) return new NativeReply("遗迹或任务归属已变化");
+        if (!canRecoverData(card.id(), intel, card.owner(), custody.get(card.id()), player))
+            return new NativeReply("遗迹或任务归属已变化");
         var actor = fleet.apply(player);
         if (CoopAcademyRuinsMission.adjacentThreat(actor)) return new NativeReply("附近敌舰使资料回收暂时无法进行");
         owners.putIfAbsent(card.id(), player);
         sector.getMemoryWithoutUpdate().set("$gaData_gotData", true);
-        var mission = (CoopAcademyRuinsMission) intel;
+        var mission = (GADataFromRuins) intel;
         mission.checkStageChangesAndTriggers(null, null);
         if (mission.getCurrentStage() == GADataFromRuins.Stage.GET_IN_COMMS_RANGE) {
             custody.observe(card.id(), GADataFromRuins.Stage.GET_IN_COMMS_RANGE.name(), true, true, player);
@@ -102,13 +109,18 @@ record AcademyRuinsMissionActions(SectorAPI sector, String host, Predicate<Strin
     }
 
     private NativeReply transmit(String player, Card card, IntelInfoPlugin intel) {
-        if (!canTransmitData(intel, custody.get(card.id()), player)) return new NativeReply("通讯中继范围或交付权已变化");
-        var mission = (CoopAcademyRuinsMission) intel;
-        mission.setCurrentStage(GADataFromRuins.Stage.COMPLETED, null, null);
-        if (mission.getCurrentStage() != GADataFromRuins.Stage.COMPLETED) {
-            throw new IllegalStateException("Native ruins data delivery did not complete");
+        if (!canTransmitData(card.id(), intel, custody.get(card.id()), player) || !custody.beginDelivery(card.id(), player))
+            return new NativeReply("通讯中继范围或交付权已变化");
+        resumeDelivery(card.id(), (GADataFromRuins) intel);
+        return new NativeReply(custody.deliveryPending(card.id()) ? "已提交遗迹资料，等待原委托回执" : "遗迹资料已传回学院");
+    }
+
+    void resumeDelivery(String id, GADataFromRuins mission) {
+        var record = custody.get(id);
+        if (record == null || !LegacyRuinsRelay.managed(mission)) return;
+        if (record.deliveryPending() && dataStillHeld(mission, record)) {
+            mission.setCurrentStage(GADataFromRuins.Stage.COMPLETED, null, null);
         }
-        custody.delivered(card.id());
-        return new NativeReply("遗迹资料已传回学院");
+        custody.confirmNativeDelivery(id, host, mission);
     }
 }

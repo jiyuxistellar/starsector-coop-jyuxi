@@ -14,10 +14,13 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.LinkedHashMap;
+import java.util.UUID;
 
 import static com.fs.starfarer.api.impl.campaign.intel.punitive.PunitiveExpeditionIntel.PunExOutcome.AVERTED;
 
 final class CrisisActions {
+    static final String FAVOR = "EXPEDITION_FAVOR";
     private static final Set<String> IN_PROGRESS = Set.of("PAY", "REFUND", "REFUNDED", "APPLYING", "AVERTING");
 
     private final CareerTransfers transfers;
@@ -47,7 +50,8 @@ final class CrisisActions {
         for (var entry : live.entrySet()) {
             if (!(entry.getValue() instanceof PunitiveExpeditionIntel intel) || !open(intel)) continue;
             String raw = requests.get(entry.getKey());
-            String state = raw == null ? "" : (String) CoopJson.parseObject(raw).get("state");
+            var prior = raw == null ? Map.<String,Object>of() : CoopJson.parseObject(raw);
+            String state = (String) prior.getOrDefault("state", "");
             int quote = price(intel);
             String status = switch (state) {
                 case "" -> "远征集结中";
@@ -55,42 +59,79 @@ final class CrisisActions {
                 case "REFUNDED" -> "费用已退回";
                 default -> "等待结算";
             };
-            List<Choice> choices = state.isEmpty()
-                    ? List.of(new Choice("BRIBE", "支付 " + quote + " 信用点和 1 故事点")) : List.of();
+            List<Choice> choices = state.isEmpty() || refunded(prior)
+                    ? List.of(new Choice("BRIBE", "支付 " + quote + " 信用点和 1 故事点"),
+                            new Choice("FAVORS", "动用本人关系阻止远征（要求" + PEAvertInteractionDialogPluginImpl.MIN_REP.getDisplayName() + "，消耗 " + Math.round(100 * PEAvertInteractionDialogPluginImpl.REP_COST) + " 点声望）")) : List.of();
             String target = intel.getTarget() == null ? "" : intel.getTarget().getId();
-            result.add(Card.of("crisis." + entry.getKey(), 8, intel.getSmallDescriptionTitle(), "费用由提出贿赂的玩家支付",
-                    "", target, status, intel.getRouteSourceId() + "|" + quote, choices));
+            result.add(Card.of("crisis." + entry.getKey(), 8, intel.getSmallDescriptionTitle(), "信用点、故事点或势力声望由行动者承担",
+                    "", target, status, intel.getRouteSourceId() + "|" + quote + "|" + prior.getOrDefault("attempt", ""), choices));
         }
         return result;
     }
 
     String request(String player, String id, PunitiveExpeditionIntel intel) {
-        if (!open(intel) || requests.containsKey(id)) return "该远征已有决定";
-        requests.put(id, CoopNexCommandLedger.json(Map.of("owner", player, "cost", price(intel),
-                "state", "PAY", "route", intel.getRouteSourceId())));
-        return "正在核对本人的信用点和故事点";
+        return request(player, id, intel, "BRIBE");
+    }
+
+    String request(String player, String id, PunitiveExpeditionIntel intel, String choice) {
+        if (!open(intel) || !Set.of("BRIBE", "FAVORS").contains(choice)) return "该远征已有决定";
+        var prior = requests.get(id);
+        if (prior != null && !refunded(CoopJson.parseObject(prior))) return "该远征已有决定";
+        var row = new LinkedHashMap<String,Object>();
+        row.put("owner", player);
+        row.put("cost", price(intel));
+        row.put("state", "PAY");
+        row.put("route", intel.getRouteSourceId());
+        if ("FAVORS".equals(choice)) {
+            if (intel.getFaction() == null || intel.getFaction().getId() == null) return "远征势力已变化";
+            row.put("faction", intel.getFaction().getId());
+        }
+        if (prior != null) row.put("attempt", UUID.randomUUID().toString());
+        requests.put(id, CoopNexCommandLedger.json(row));
+        return "FAVORS".equals(choice) ? "正在核对本人对远征势力的声望" : "正在核对本人的信用点和故事点";
+    }
+
+    private static boolean refunded(Map<String,Object> row) {
+        return "REFUNDED".equals(row.get("state")) && "yes".equals(row.get("confirmedRefund"));
+    }
+
+    static boolean validFavor(String id, String faction, String payload, int amount) {
+        return id.startsWith("crisis.") && !faction.isBlank() && payload.isEmpty()
+                && (id.endsWith(".favor") && amount == -1 || id.endsWith(".undoFavor") && amount == 1);
+    }
+
+    static String applyFavor(CareerTransfers.Effect effect, String hash) {
+        var sector = com.fs.starfarer.api.Global.getSector();
+        if (effect.quantity() < 0) {
+            return coop.campaign.CoopPersonalReputation.spendFactionFavor(sector, effect.player(), effect.id(), hash,
+                    effect.item(), PEAvertInteractionDialogPluginImpl.REP_COST, PEAvertInteractionDialogPluginImpl.MIN_REP);
+        }
+        return coop.campaign.CoopPersonalReputation.applyFaction(sector, effect.player(), effect.id(), hash,
+                effect.item(), PEAvertInteractionDialogPluginImpl.REP_COST, null);
     }
 
     void advance(Map<String, ?> live) {
         for (String id : List.copyOf(requests.keySet())) {
             var row = CoopJson.parseObject(requests.get(id));
             String state = (String) row.get("state");
-            if (!IN_PROGRESS.contains(state)) continue;
+            if (!IN_PROGRESS.contains(state) || refunded(row)) continue;
 
             String owner = (String) row.get("owner");
             int cost = ((Number) row.get("cost")).intValue();
-            String prefix = "crisis." + id;
-            var money = new CareerTransfers.Effect(prefix + ".credits", owner, "CREDITS", "", "", -cost);
-            var point = new CareerTransfers.Effect(prefix + ".point", owner, "STORY", "", "", -1);
+            String prefix = "crisis." + id + (row.containsKey("attempt") ? "." + row.get("attempt") : "");
+            String faction = (String) row.get("faction");
+            var payment = faction == null ? new CareerTransfers.Effect(prefix + ".credits", owner, "CREDITS", "", "", -cost)
+                    : new CareerTransfers.Effect(prefix + ".favor", owner, FAVOR, faction, "", -1);
+            var point = faction == null ? new CareerTransfers.Effect(prefix + ".point", owner, "STORY", "", "", -1) : null;
             var intel = live.get(id) instanceof PunitiveExpeditionIntel nativeIntel ? nativeIntel : null;
-            String credits = transfers.status(money.id());
-            String story = transfers.status(point.id());
+            String paid = transfers.status(payment.id());
+            String story = point == null ? "APPLIED" : transfers.status(point.id());
 
-            if ("PAY".equals(state) && open(intel) && matchesRoute(row, intel) && price(intel) == cost
-                    && canPay(credits) && canPay(story)) {
-                transfers.queue(money);
-                transfers.queue(point);
-                if ("PENDING".equals(credits) || "PENDING".equals(story)) continue;
+            if ("PAY".equals(state) && open(intel) && matchesRoute(row, intel) && validTerms(intel, cost, faction)
+                    && canPay(paid) && canPay(story)) {
+                transfers.queue(payment);
+                if (point != null) transfers.queue(point);
+                if ("PENDING".equals(paid) || "PENDING".equals(story)) continue;
 
                 row.put("route", intel.getRouteSourceId());
                 saveState(id, row, "APPLYING");
@@ -99,8 +140,8 @@ final class CrisisActions {
             if ("APPLYING".equals(state)) {
                 // Legacy APPLYING can be resumed while the original expedition is visibly still open.
                 // If it has closed we cannot attribute a native result to these debits.
-                if (!"APPLIED".equals(credits) || !"APPLIED".equals(story)
-                        || !open(intel) || !matchesRoute(row, intel) || price(intel) != cost) {
+                if (!"APPLIED".equals(paid) || !"APPLIED".equals(story)
+                        || !open(intel) || !matchesRoute(row, intel) || !validTerms(intel, cost, faction)) {
                     saveState(id, row, "REVIEW");
                     continue;
                 }
@@ -112,7 +153,7 @@ final class CrisisActions {
                 state = "AVERTING";
             }
             if ("AVERTING".equals(state)) {
-                if (!"APPLIED".equals(credits) || !"APPLIED".equals(story)) {
+                if (!"APPLIED".equals(paid) || !"APPLIED".equals(story)) {
                     saveState(id, row, "REVIEW");
                 } else {
                     finishAverting(id, row, intel);
@@ -122,14 +163,22 @@ final class CrisisActions {
 
             // Older saves marked a refund complete when its transfers were only queued.
             if ("PAY".equals(state)) saveState(id, row, "REFUND");
-            credits = refundStatus(money, prefix + ".refundCredits");
-            story = refundStatus(point, prefix + ".refundPoint");
-            if ("PENDING".equals(credits) || "PENDING".equals(story)) {
+            paid = refundStatus(payment, prefix + (faction == null ? ".refundCredits" : ".undoFavor"));
+            story = point == null ? "APPLIED" : refundStatus(point, prefix + ".refundPoint");
+            if ("PENDING".equals(paid) || "PENDING".equals(story)) {
                 saveState(id, row, "REFUND");
             } else {
-                saveState(id, row, "APPLIED".equals(credits) && "APPLIED".equals(story) ? "REFUNDED" : "REVIEW");
+                if ("APPLIED".equals(paid) && "APPLIED".equals(story)) {
+                    row.put("confirmedRefund", "yes");
+                    row.put("state", "REFUNDED");
+                    requests.put(id, CoopNexCommandLedger.json(row));
+                } else saveState(id, row, "REVIEW");
             }
         }
+    }
+
+    private static boolean validTerms(PunitiveExpeditionIntel intel, int cost, String faction) {
+        return faction == null ? price(intel) == cost : intel.getFaction() != null && faction.equals(intel.getFaction().getId());
     }
 
     private static boolean matchesRoute(Map<String, Object> row, PunitiveExpeditionIntel intel) {
@@ -176,7 +225,7 @@ final class CrisisActions {
         String status = transfers.status(debit.id());
         if ("REFUSED".equals(status)) return "APPLIED";
         if (!"APPLIED".equals(status)) return status;
-        transfers.queue(new CareerTransfers.Effect(refundId, debit.player(), debit.kind(), "", "", -debit.quantity()));
+        transfers.queue(new CareerTransfers.Effect(refundId, debit.player(), debit.kind(), debit.item(), "", -debit.quantity()));
         return transfers.status(refundId);
     }
 

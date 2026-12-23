@@ -2,15 +2,19 @@ package coop.career;
 
 import com.fs.starfarer.api.Global;
 import com.fs.starfarer.api.campaign.CampaignFleetAPI;
+import com.fs.starfarer.api.campaign.FleetDataAPI;
 import com.fs.starfarer.api.campaign.InteractionDialogAPI;
 import com.fs.starfarer.api.campaign.LocationAPI;
 import com.fs.starfarer.api.campaign.SectorAPI;
 import com.fs.starfarer.api.campaign.rules.MemoryAPI;
+import com.fs.starfarer.api.combat.ShipHullSpecAPI;
+import com.fs.starfarer.api.fleet.FleetMemberAPI;
+import com.fs.starfarer.api.impl.campaign.ids.MemFlags;
 import com.fs.starfarer.api.impl.campaign.missions.academy.GAProjectZiggurat;
 import com.fs.starfarer.api.impl.campaign.missions.hub.BaseHubMission.ImportanceData;
 import com.fs.starfarer.api.impl.campaign.missions.hub.BaseHubMission.StageData;
+import com.fs.starfarer.api.impl.campaign.world.TTBlackSite;
 import coop.career.fixtures.CareerEngineFixture;
-import coop.fleet.CoopMirrorTags;
 import coop.fleet.CoopNpcFleetSetSnapshot;
 import coop.fleet.CoopNpcFleetSnapshot;
 import coop.testing.ApiProxies;
@@ -37,8 +41,8 @@ class CoopZigguratEncounterTest {
         Global.setFactory(CareerEngineFixture.factory());
         try {
             var boss = fleet("stock-z", alpha, 100);
-            boss.getMemoryWithoutUpdate().set(CoopMirrorTags.NPC_MIRROR_TAG, "stock-z");
-            CoopZigguratEncounter.retainNativeMirrorContext(boss);
+            boss.getMemoryWithoutUpdate().set("$ziggurat", true);
+            boss.getMemoryWithoutUpdate().set(MemFlags.FLEET_INTERACTION_DIALOG_CONFIG_OVERRIDE_GEN, new TTBlackSite.ZigFIDConfig());
             var mission = new ScanMission();
             var marker = new ImportanceData();
             marker.flag = "$gaPZ_ziggurat";
@@ -77,9 +81,16 @@ class CoopZigguratEncounterTest {
     }
 
     private static CampaignFleetAPI fleet(String id, LocationAPI loc, float x) {
+        var member = stockFlagship(id + "-member");
         return proxy(CampaignFleetAPI.class, Map.of("getId", id, "getContainingLocation", loc,
                 "getLocation", new Vector2f(x, 0), "isAlive", true,
+                "getFlagship", member, "getFleetData", proxy(FleetDataAPI.class, Map.of("getMembersListCopy", List.of(member))),
                 "getMemoryWithoutUpdate", ApiProxies.memory(new HashMap<>())));
+    }
+
+    static FleetMemberAPI stockFlagship(String id) {
+        return proxy(FleetMemberAPI.class, Map.of("getId", id, "getShipName", "TTS Xenorphica",
+                "getHullSpec", proxy(ShipHullSpecAPI.class, Map.of("getBaseHullId", "ziggurat"))));
     }
 
     private static <T> T proxy(Class<T> type, Map<String, Object> values) {

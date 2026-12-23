@@ -2,6 +2,7 @@ package coop.testing;
 
 import com.fs.starfarer.api.SettingsAPI;
 import com.fs.starfarer.api.campaign.SectorAPI;
+import com.fs.starfarer.api.campaign.SectorEntityToken;
 import com.fs.starfarer.api.campaign.listeners.ListenerManagerAPI;
 import com.fs.starfarer.api.campaign.rules.MemoryAPI;
 
@@ -107,8 +108,14 @@ public final class ApiProxies {
                         yield null;
                     }
                     case "get" -> values.get((String) args[0]);
+                    case "getEntity" -> values.get((String) args[0]) instanceof SectorEntityToken entity ? entity : null;
+                    case "getString" -> values.get((String) args[0]) instanceof String value ? value : null;
                     case "contains" -> values.containsKey((String) args[0]);
+                    case "getKeys" -> new java.util.HashSet<>(values.keySet());
                     case "getBoolean" -> Boolean.TRUE.equals(values.get((String) args[0]));
+                    case "getInt" -> values.get((String) args[0]) instanceof Number number ? number.intValue() : 0;
+                    case "getLong" -> values.get((String) args[0]) instanceof Number number ? number.longValue() : 0L;
+                    case "getFloat" -> values.get((String) args[0]) instanceof Number number ? number.floatValue() : 0f;
                     case "toString" -> "Memory" + values;
                     case "hashCode" -> System.identityHashCode(proxy);
                     case "equals" -> proxy == args[0];

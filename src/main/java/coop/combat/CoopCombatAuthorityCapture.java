@@ -191,7 +191,7 @@ public final class CoopCombatAuthorityCapture {
         var projectiles = new ArrayList<>(safeProjectiles(engine));
         missileEnds.observeNativeExplosions(projectiles, missiles, lifecycleMillis, this::noteMissileEnd);
         missileEnds.observe(missiles, lifecycleMillis, missile -> noteMissileEnd(missile, missile.didDamage()));
-        updateShipLiveness(ships, player, owner);
+        updateShipLiveness(engine, ships, player, owner);
         nativeStates.clear();
 
         var frame = new SampledFrame(ships.size() + missiles.size() + projectiles.size());
@@ -243,8 +243,56 @@ public final class CoopCombatAuthorityCapture {
         return ships;
     }
 
-    private void updateShipLiveness(List<ShipAPI> ships, ShipAPI playerShip,
+    // Native RC8 may retire the tactical object before the next network sample.
+    // Classify the original fleet member, never the name or a full-retreat command.
+    private final java.util.Set<String> withdrawnIds=new HashSet<>();
+    private static java.util.Set<String> withdrawnMembers(CombatEngineAPI engine) {
+        var keys=new HashSet<String>();
+        for(int side=0;side<=1;side++){
+            var manager=engine.getFleetManager(side);
+            if(manager==null)continue;
+            var escaped=manager.getRetreatedCopy();
+            if(escaped==null || escaped.isEmpty())continue;
+            var disabled=manager.getDisabledCopy();
+            var destroyed=manager.getDestroyedCopy();
+            if(disabled==null || destroyed==null)continue;
+            for(var member:escaped)if(member!=null && !member.isFighterWing()
+                    && member.getId()!=null && !member.getId().isBlank())keys.add(side+"/"+member.getId());
+            for(var member:disabled)if(member!=null)keys.remove(side+"/"+member.getId());
+            for(var member:destroyed)if(member!=null)keys.remove(side+"/"+member.getId());
+        }
+        return keys;
+    }
+    private static boolean withdrawn(ShipAPI ship,java.util.Set<String> keys) {
+        if(keys.isEmpty() || ship==null || ship.isFighter() || ship.getParentStation()!=null
+                || ship.getStationSlot()!=null || ship.getFleetMemberId()==null)return false;
+        return keys.contains(ship.getOriginalOwner()+"/"+ship.getFleetMemberId());
+    }
+    private final java.util.Set<String> fieldedMembers=new HashSet<>();
+    int deployedEscapes(CombatEngineAPI engine) {
+        var escaped=withdrawnMembers(engine);
+        return (int)fieldedMembers.stream().filter(escaped::contains).count();
+    }
+    private void retireWithdrawn(String id) {
+        if(removedEntityIds.contains(id) && !withdrawnIds.contains(id))return;
+        if(withdrawnIds.add(id))coop.util.CoopLog.info(CoopCombatAuthorityCapture.class,
+                "Coop native retreat round="+battleId+" entity="+id+" tick="+currentTick);
+        missingSinceMillis.remove(id);
+        noteRemoval(id,false);
+    }
+    private void updateShipLiveness(CombatEngineAPI engine,List<ShipAPI> ships, ShipAPI playerShip,
                                     Function<ShipAPI, String> remoteOwnerEntityId) {
+        var escaped=withdrawnMembers(engine);
+        for(var s:ships)if(s!=null && s.getOriginalOwner()==0 && !s.isFighter() && !s.isDrone()
+                && !s.isStationModule() && !s.isShuttlePod() && s.getFleetMemberId()!=null
+                && !s.getFleetMemberId().isBlank() && engine.isEntityInPlay(s) && !withdrawn(s,escaped))
+            fieldedMembers.add("0/"+s.getFleetMemberId());
+        if(!escaped.isEmpty()||!withdrawnIds.isEmpty())ships.removeIf(ship->{
+            if (ship==null)return false;
+            String id=shipEntityId(ship,playerShip,remoteOwnerEntityId);
+            if(withdrawn(ship,escaped))retireWithdrawn(id);
+            return withdrawnIds.contains(id);
+        });
         Map<String,Boolean> currentShips = new java.util.LinkedHashMap<>();
         for (ShipAPI ship : ships) {
             if (ship == null) continue;
@@ -259,10 +307,12 @@ public final class CoopCombatAuthorityCapture {
         }
         for (var previous : previousShips.entrySet()) if (!currentShips.containsKey(previous.getKey())) {
             ShipAPI old=previousShipObjects.get(previous.getKey());
+            if(withdrawnIds.contains(previous.getKey()))continue;
+            if(withdrawn(old,escaped)){retireWithdrawn(previous.getKey());continue;}
             // A phase/teleport plugin may temporarily remove a live ship from the engine list.
             // Omission is not a death certificate or a permanent retirement of its stable ID.
             if(old!=null && (!safeBoolean(old::isAlive,true) || safeBoolean(old::isHulk,false)))noteRemoval(previous.getKey(),true);
-            else if(old!=null && safeBoolean(old::isRetreating,false))noteRemoval(previous.getKey(),false);
+            else if(old!=null && safeBoolean(old::isRetreating,false))retireWithdrawn(previous.getKey());
             else {
                 currentShips.put(previous.getKey(),true);
                 Long absent=missingSinceMillis.putIfAbsent(previous.getKey(),lifecycleMillis);
@@ -379,6 +429,9 @@ public final class CoopCombatAuthorityCapture {
         prepareScope(engine,session,battle,authority,cut,now,mapper);
         var player=safePlayerShip(engine);int side=player==null?0:safeOwner(player,0);long sim=Math.max(0,Math.round(safeFloat(()->engine.getTotalElapsedTime(false),0)*1000f));
         var all=new ArrayList<ShipAPI>(engine.getShips());var included=Collections.newSetFromMap(new IdentityHashMap<ShipAPI,Boolean>());included.addAll(all);for(var old:previousShipObjects.values())if(old!=null&&!included.contains(old)&&old.isAlive()&&!old.isHulk()){all.add(old);included.add(old);}
+        var escaped=withdrawnMembers(engine);
+        all.removeIf(ship->ship!=null && (withdrawn(ship,escaped)
+                || !withdrawnIds.isEmpty() && withdrawnIds.contains(shipEntityId(ship,player,mapper))));
         var pages=new ArrayList<CoopCombatEncodeWorker.Input>();var entities=new ArrayList<CoopCombatAuthorityFrame.EntityState>();var details=new ArrayList<CoopCombatAuthorityFrame.ShipState>();var weapons=new ArrayList<CoopCombatAuthorityFrame.WeaponState>();var runtime=new LinkedHashMap<String,CoopCombatNativeRuntime.State>();
         var beamIds=new IdentityHashMap<ShipAPI,String>();for(var ship:all)if(ship!=null)beamIds.put(ship,shipEntityId(ship,player,mapper));
         var beamsByShip=new java.util.HashMap<String,List<CoopCombatAuthorityFrame.BeamState>>();if(engine.getBeams()!=null)for(var beam:engine.getBeams())if(beam!=null&&beam.getSource()!=null&&beamIds.containsKey(beam.getSource())&&beam.getFrom()!=null&&beam.getTo()!=null){var color=beam.getCoreColor();var state=new CoopCombatAuthorityFrame.BeamState(beam.getFrom().x,beam.getFrom().y,beam.getTo().x,beam.getTo().y,Math.max(0,Math.min(1000,beam.getWidth())),color==null?0xffffffff:color.getRGB(),Math.max(0,Math.min(1,beam.getBrightness())),beamIds.get(beam.getSource()),slotId(beam.getWeapon()));beamsByShip.computeIfAbsent(state.sourceEntityId(),k->new ArrayList<>()).add(state);}
@@ -449,7 +502,7 @@ public final class CoopCombatAuthorityCapture {
         phaseDiagnostics.clear();missingSinceMillis.clear();
         detachDamageListener();
         missileEnds.clear();recentMissileEnds.clear();missileEndMillis.clear();
-        recentHits.clear();hitMillis.clear();lifecycleMillis=0; previousShips.clear(); previousShipObjects.clear(); removedEntityIds.clear(); pendingRemovals.clear(); removalAcks.clear();
+        recentHits.clear();hitMillis.clear();lifecycleMillis=0; previousShips.clear(); previousShipObjects.clear(); withdrawnIds.clear(); fieldedMembers.clear(); removedEntityIds.clear(); pendingRemovals.clear(); removalAcks.clear();
         removalRecipients = java.util.Set.of();
         currentRemoteOwnerMapper = null;
         transientIds.clear(); observedShots.clear();observedShotMillis.clear();

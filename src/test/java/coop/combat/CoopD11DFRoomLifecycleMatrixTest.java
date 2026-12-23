@@ -32,7 +32,7 @@ class CoopD11DFRoomLifecycleMatrixTest {
  void neutral(Rig r){Global.setSector(api(SectorAPI.class,(m,a)->m.equals("getPersistentData")?r.saved:null));}
  void shopping(Rig r,End e)throws Exception{var shop=new CoopD11CSStationInitialTest.UI(e,r,"shop");var ui=api(CampaignUIAPI.class,(m,a)->m.equals("getCurrentInteractionDialog")?shop.dialog:null);Global.setSector(api(SectorAPI.class,(m,a)->m.equals("getCampaignUI")?ui:m.equals("getPersistentData")?r.saved:null));assertTrue(coop.time.CoopMarketTradePolicy.localDeclinesBattleInvitation());}
  static CoopMessages.Message transition(Rig r,CoopBattleTransition t,End actor,CoopMessages.BattleTransitionAction a,String target){return CoopMessages.battleTransition(r.h.session.sessionId(),100,r.now.get(),t.transitionId(),t.battleId(),a,a==CoopMessages.BattleTransitionAction.RETURN_BEGIN?"WIN":"matrix","enemy","Corvus",target).withSenderId(actor.id());}
- static CoopMessages.Message offer(End h,End to,CoopBattleTransition t){return h.net.wire.stream().filter(w->w.to().equals(to.id())&&w.m().type()==CoopMessages.Type.BATTLE_TRANSITION&&CoopMessages.parseBattleTransition(w.m()).transitionId().equals(t.transitionId())&&CoopMessages.parseBattleTransition(w.m()).action()==CoopMessages.BattleTransitionAction.OFFER).map(Wire::m).reduce((a,b)->b).orElseThrow();}
+ static CoopMessages.Message offer(End h,End to,CoopBattleTransition t){return h.net.wire.stream().filter(w->(w.to().equals(to.id()) || (w.to().isEmpty() && h.session.peerRegistry().snapshot().size()==1 && h.session.remotePlayerId().equals(to.id())))&&w.m().type()==CoopMessages.Type.BATTLE_TRANSITION&&CoopMessages.parseBattleTransition(w.m()).transitionId().equals(t.transitionId())&&CoopMessages.parseBattleTransition(w.m()).action()==CoopMessages.BattleTransitionAction.OFFER).map(Wire::m).reduce((a,b)->b).orElseThrow();}
  void run(Case c)throws Exception{try(var r=new Rig()){
   var all=new ArrayList<>(List.of(r.h,r.a,r.b,r.c));if(c.count==3){r.h.session.removePeer(r.c.id());r.h.net.connected.remove(r.c.id());all.remove(3);}
   r.h.session.recordSeedLock(123,"seed","fp");var expected=new LinkedHashSet<String>();int mask=0;for(int i=0;i<c.count;i++)if(c.choices.get(i)==Choice.JOIN){expected.add(all.get(i).id());mask|=1<<i;}
@@ -49,7 +49,10 @@ class CoopD11DFRoomLifecycleMatrixTest {
  View ordinary(End e,Rig r,String targetId)throws Exception{
   View v=new View();v.bridge=CoopD11BQPursuitTest.fresh(e,r);v.options=new LinkedHashSet<>(List.of(OptionId.ENGAGE,OptionId.LEAVE));
   v.battle=api(BattleAPI.class,(m,a)->m.equals("isInvolved")?true:null);
-  var player=api(CampaignFleetAPI.class,(m,a)->m.equals("getBattle")?v.battle:m.equals("isHostileTo")?true:null);
+  var credits=new com.fs.starfarer.api.util.MutableValue(1000);
+  var cargo=api(CargoAPI.class,(m,a)->m.equals("getCredits")?credits:m.equals("getSupplies")?42f:null);
+  var stats=api(com.fs.starfarer.api.characters.MutableCharacterStatsAPI.class,(m,a)->m.equals("getStoryPoints")?3:null);
+  var player=api(CampaignFleetAPI.class,(m,a)->m.equals("getBattle")?v.battle:m.equals("isHostileTo")?true:m.equals("getCargo")?cargo:null);
   var memory=api(com.fs.starfarer.api.campaign.rules.MemoryAPI.class,(m,a)->m.equals("contains")?"$coopNpcFleetId".equals(a[0]):m.equals("get")?targetId:null);
   var target=api(CampaignFleetAPI.class,(m,a)->switch(m){case "getId"->targetId;case "getBattle"->v.battle;case "getMemoryWithoutUpdate"->memory;case "isHostileTo"->true;default->null;});
   var context=api(FleetEncounterContextPlugin.class,(m,a)->m.equals("getBattle")?v.battle:null);
@@ -57,7 +60,7 @@ class CoopD11DFRoomLifecycleMatrixTest {
   var panel=api(OptionPanelAPI.class,(m,a)->switch(m){case "hasOption"->v.options.contains(a[0]);case "getSavedOptionList"->new ArrayList<>(v.options);case "clearOptions"->{v.options.clear();yield null;}case "addOption"->{v.options.add(a[1]);yield null;}case "restoreSavedOptions"->{v.options.addAll((List<?>)a[0]);yield null;}default->null;});
   var plugin=new AtomicReference<InteractionDialogPlugin>();v.dialog=api(InteractionDialogAPI.class,(m,a)->switch(m){case "getPlugin"->plugin.get();case "setPlugin"->{plugin.set((InteractionDialogPlugin)a[0]);yield null;}case "getInteractionTarget"->target;case "getOptionPanel"->panel;default->null;});
   v.wrapper=CoopFleetInteractionCampaignPlugin.wrap(v.bridge,menu);plugin.set(v.wrapper);v.wrapper.attachExisting(v.dialog);
-  var ui=api(CampaignUIAPI.class,(m,a)->m.equals("getCurrentInteractionDialog")?v.dialog:null);v.sector=api(SectorAPI.class,(m,a)->m.equals("getPlayerFleet")?player:m.equals("getCampaignUI")?ui:m.equals("getPersistentData")?r.saved:null);return v;
+  var ui=api(CampaignUIAPI.class,(m,a)->m.equals("getCurrentInteractionDialog")?v.dialog:null);v.sector=api(SectorAPI.class,(m,a)->m.equals("getPlayerFleet")?player:m.equals("getPlayerStats")?stats:m.equals("getCampaignUI")?ui:m.equals("getPersistentData")?r.saved:null);return v;
  }
  View station(End e,Rig r)throws Exception{var s=new CoopD11CSStationInitialTest.UI(e,r,"local-station");var v=new View();v.bridge=s.bridge;v.wrapper=s.wrapper.continuationGate();v.dialog=s.dialog;v.options=s.options;v.calls=()->s.nativeCalls.size();var ui=api(CampaignUIAPI.class,(m,a)->m.equals("getCurrentInteractionDialog")?v.dialog:null);v.sector=api(SectorAPI.class,(m,a)->m.equals("getCampaignUI")?ui:m.equals("getPersistentData")?r.saved:null);return v;}
  void standard(Rig r,List<End> all,Case c,Set<String> expected)throws Exception{
@@ -90,18 +93,38 @@ class CoopD11DFRoomLifecycleMatrixTest {
   // Rebind API dialog to its actual bridge wrapper rather than use an unrelated launch menu.
   post.dialog.setPlugin(post.wrapper);post.options.clear();post.options.addAll(List.of(OptionId.PURSUE,OptionId.LET_THEM_GO));
   Global.setSector(post.sector);((Map<InteractionDialogAPI,String>)get(bridge,"encounterDialogInitiators")).put(post.dialog,all.get(c.origin).id());((Map<InteractionDialogAPI,Set<String>>)get(bridge,"encounterDialogPlayers")).put(post.dialog,expected);
+  // This post-battle dialog is a new API object. Supply the binding made by the native return callback.
+  ((Map<BattleAPI,String>)get(bridge,"encounterInitiators")).put(post.battle,all.get(c.origin).id());
+  set(bridge,"witnessedNativeReturnDialog",post.dialog);set(bridge,"witnessedNativeReturnScene",prior.battleId());
   set(bridge,"sharedEncounterInitiator",all.get(c.origin).id());
   if(c.origin==0)post.wrapper.optionSelected("追击",OptionId.PURSUE);
   else{bridge.refreshEncounterContinuation(post.dialog);assertTrue(bridge.blockSharedGuestSettlementOption(post.dialog,OptionId.PURSUE));var token=r.h.net.wire.stream().filter(w->w.to().equals(all.get(c.origin).id())&&w.m().type()==CoopMessages.Type.ENCOUNTER_CONTINUATION&&CoopCombatEngineReplica.unpack(CoopMessages.payload(w.m()).requiredString("choices")).contains("PURSUE")).map(w->CoopMessages.payload(w.m()).requiredString("token")).reduce((a,b)->b).orElseThrow();bridge.handle(CoopD11BFContinuationTest.choice(r,all.get(c.origin).id(),token,"PURSUE"));}
   var next=(CoopBattleTransition)get(bridge,"sharedBattleTransition");assertNotSame(prior,next);assertEquals(0,post.calls.getAsInt(),"native pursuit must wait for inherited ACCEPT/START");
   var guests=new LinkedHashSet<>(expected);guests.remove(r.h.id());assertEquals(guests,next.participantPlayerIds());
-  assertTrue(r.h.net.wire.stream().filter(w->w.m().type()==CoopMessages.Type.BATTLE_TRANSITION&&CoopMessages.parseBattleTransition(w.m()).transitionId().equals(next.transitionId())).allMatch(w->guests.contains(w.to())),"pursuit cannot reinvite a prior refusal/shopper/non-responder");
+  assertTrue(r.h.net.wire.stream().filter(w->w.m().type()==CoopMessages.Type.BATTLE_TRANSITION&&CoopMessages.parseBattleTransition(w.m()).transitionId().equals(next.transitionId())).allMatch(w->guests.contains(w.to()) || (c.count==2 && w.to().isEmpty() && guests.equals(Set.of(r.h.session.remotePlayerId())))),"pursuit cannot reinvite a prior refusal/shopper/non-responder");
   for(var e:all)if(guests.contains(e.id())){
    var b=CoopD11BQPursuitTest.fresh(e,r);set(b,"sharedBattleTransition",copyClosed(r,prior,r.h.id(),guests));((List<String>)get(b,"sharedTransitionNpcFleetIds")).add(c.station?"guard":"npc");
    neutral(r);b.handle(offer(r.h,e,next));assertEquals("",get(b,"consentTransitionId"));assertEquals(next.transitionId(),get(b,"consentGrantedTransitionId"));
    Global.setSector(post.sector);for(var w:e.net.wire)if(w.m().type()==CoopMessages.Type.BATTLE_TRANSITION)bridge.handle(w.m());
   }
-  Global.setSector(post.sector);post.wrapper.advance(.016f);assertEquals(1,post.calls.getAsInt());assertEquals(all.get(c.origin).id(),get(bridge,"sharedEncounterInitiator"));closeStandard(next,r,guests);
+  Global.setSector(post.sector);post.wrapper.advance(.016f);assertEquals(1,post.calls.getAsInt());assertEquals(all.get(c.origin).id(),get(bridge,"sharedEncounterInitiator"));if(c.count>3)closeStandard(next,r,guests);
+  else {
+   var hook=CoopBattleBridge.class.getDeclaredMethod("applyTransitionAction",CoopBattleTransition.Action.class,String.class,String.class,long.class,String.class);
+   hook.setAccessible(true);
+   for (String id:guests)assertEquals(true,hook.invoke(bridge,CoopBattleTransition.Action.SCENE_READY,id,"",r.now.get(),"scene"));
+   assertEquals(true,hook.invoke(bridge,CoopBattleTransition.Action.COMMIT,r.h.id(),"",r.now.get(),"entry"));
+   var order=CoopPursuitOrders.read(r.saved,c.station?"guard":"npc",prior.battleId());
+   assertEquals(CoopPursuitOrders.ENTERED,order.get("phase"));
+   assertEquals("CONFIRMED_FREE",order.get("nativeDispatch"));
+   assertEquals(order.get("nativeBefore"),order.get("nativeAfter"));
+   assertEquals(next.battleId(),order.get("holder"));
+   assertEquals(expected,new HashSet<>((List<?>)order.get("occupied")));
+   assertEquals(false,hook.invoke(bridge,CoopBattleTransition.Action.COMMIT,r.h.id(),"",r.now.get(),"retry"));
+   next.apply(CoopBattleTransition.Action.RETURN_BEGIN,r.h.id(),"WIN",r.now.get());
+   for(var id:guests)next.apply(CoopBattleTransition.Action.RETURN_READY,id,"API campaign return",r.now.get());
+   next.apply(CoopBattleTransition.Action.RETURN_COMMIT,r.h.id(),"",r.now.get());
+   assertEquals(CoopBattleTransition.Phase.CLOSED,next.phase());
+  }
  }
  CoopBattleTransition copyClosed(Rig r,CoopBattleTransition source,String authority,Set<String> guests){var t=new CoopBattleTransition(r.h.session.sessionId(),source.transitionId(),source.battleId(),authority,guests,1);t.apply(CoopBattleTransition.Action.OFFER,authority,"",1);for(var id:guests)t.apply(CoopBattleTransition.Action.ACCEPT,id,"",1);t.apply(CoopBattleTransition.Action.START,authority,"",1);for(var id:guests)t.apply(CoopBattleTransition.Action.SCENE_READY,id,"",1);t.apply(CoopBattleTransition.Action.COMMIT,authority,"",1);t.apply(CoopBattleTransition.Action.RETURN_BEGIN,authority,"WIN",1);for(var id:guests)t.apply(CoopBattleTransition.Action.RETURN_READY,id,"",1);t.apply(CoopBattleTransition.Action.RETURN_COMMIT,authority,"",1);return t;}
  void delegated(Rig r,List<End> all,Case c,Set<String> expected)throws Exception{

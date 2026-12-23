@@ -33,6 +33,7 @@ import com.fs.starfarer.api.impl.campaign.CoreReputationPlugin.CustomRepImpact;
 import com.fs.starfarer.api.impl.campaign.CoreReputationPlugin.RepActionEnvelope;
 import com.fs.starfarer.api.impl.campaign.ids.Factions;
 import com.fs.starfarer.api.impl.campaign.missions.DelayedFleetEncounter;
+import com.fs.starfarer.api.impl.campaign.missions.JailbreakMission;
 import com.fs.starfarer.api.impl.campaign.missions.academy.GADeliverVIP;
 import com.fs.starfarer.api.impl.campaign.missions.hub.HubMissionWithTriggers;
 import com.fs.starfarer.api.impl.campaign.missions.hub.MissionTrigger;
@@ -52,7 +53,9 @@ import coop.session.CoopSessionState;
 import coop.testing.ApiProxies;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DynamicTest;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestFactory;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.lwjgl.util.vector.Vector2f;
@@ -63,6 +66,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.stream.Stream;
 
 import static coop.career.CoopGuestGateTransitTest.proxy;
 import static org.junit.jupiter.api.Assertions.*;
@@ -121,6 +125,81 @@ class NativeKantaRetaliationTest {
     }
 
     private enum Placement { IN_TRANSIT, LEAVING_SYSTEM, JUMP_IN }
+
+    @TestFactory Stream<DynamicTest> stockRaidPursuitKeepsItsInitiatorAcrossMirrors() {
+        return List.of("A","B","C").stream().flatMap(actor -> List.of("dcom","tabo").stream().map(mission ->
+                DynamicTest.dynamicTest(actor+" "+mission,()->{
+            var world=new Fixture();Global.setSector(world.sector);
+            world.coreNear="tabo".equals(mission);
+            var pending=new DelayedFleetEncounter(new Random(12L),mission);
+            pending.setDelayMedium();
+            if(world.coreNear)pending.setLocationCoreOnly(true,Factions.INDEPENDENT);
+            else pending.setLocationInnerSector(false,Factions.INDEPENDENT);
+            pending.beginCreate();pending.triggerSetStandardAggroInterceptFlags();
+            CoopDelayedMissionPursuit.run(world.sector,mission,actor,Factions.INDEPENDENT,pending::endCreate);
+            assertEquals(List.of(pending),world.scripts);
+            world.openSpawnWindow(pending);
+            var condition=world.checker(pending);
+            var wrong=actor.equals("A")?"B":"A";
+            CoopGuestMirrorHandle.clear();CoopGuestMirrorHandle.publish(wrong,world.observer);
+            world.hyperNow=true;world.position.set(1700,0);world.velocity.set(500,0);
+            assertFalse(condition.conditionsMet());
+            CoopGuestMirrorHandle.publish(actor,world.guest);assertTrue(condition.conditionsMet());
+            var context=new MissionTrigger.TriggerActionContext(pending);context.fleet=world.patrol;
+            pending.getTriggers().get(0).getActions().stream()
+                    .filter(a->a.getClass().getName().equals(CoopDelayedMissionPursuit.class.getName()+"$Placement"))
+                    .findFirst().orElseThrow().doAction(context);
+            assertSame(world.guest,world.interceptTarget);
+            assertFalse(CoopKallichorePatrol.canFollow(world.patrol,world.host));
+            assertFalse(CoopKallichorePatrol.canFollow(world.patrol,world.observer));
+            var script=world.patrolScripts.stream().filter(CoopMissionPursuit.class::isInstance).findFirst().orElseThrow();
+            CoopGuestMirrorHandle.clearIfSame(actor,world.guest);script.advance(0.2f);
+            assertFalse(CoopKallichorePatrol.canFollow(world.patrol,world.guest));
+            CoopGuestMirrorHandle.clearIfSame(wrong,world.observer);
+            CoopGuestMirrorHandle.publish(actor,world.observer);script.advance(0.2f);
+            assertSame(world.observer,world.interceptTarget);
+            assertTrue(CoopKallichorePatrol.canFollow(world.patrol,world.observer));
+        })));
+    }
+
+    @TestFactory Stream<DynamicTest> jailbreakApproachMatchesTheCarrierAndNotTheHost() {
+        return List.of("A","B","C").stream().map(actor->DynamicTest.dynamicTest(actor+" jailbreak",()->{
+            var world=new Fixture();Global.setSector(world.sector);
+            var original=new JailbreakMission();original.setMissionId("jabr");original.setGenRandom(new Random(9L));
+            FourPlayerFieldReviewTest.field(original,"currentStage",JailbreakMission.Stage.RETURN);
+            original.beginEnteredLocationTrigger(world.system,JailbreakMission.Stage.RETURN);
+            var anchor=proxy(SectorEntityToken.class,(n,a)->switch(n){
+                case "getLocation" -> new Vector2f(500,0);case "getContainingLocation" -> world.system;default -> null;
+            });
+            original.triggerPickLocationTowardsPlayer(anchor,90f,2000f);
+            original.triggerOrderFleetInterceptPlayer();original.triggerFleetStopPursuingPlayerUnlessInStage(JailbreakMission.Stage.RETURN);
+            original.endTrigger();
+            world.saved.put(NativeCareerMissions.REFERENCES,Map.of("jailbreak",original));
+            world.saved.put(CoopSeedSync.PERSISTENT_LOCAL_PLAYER_ID,"H");
+            var owners=CareerBoard.table(world.saved,"owners");
+            owners.put("jailbreak",actor);
+            NexMissionTravel.bindJailbreakReturn(original,actor);
+            var trigger=original.getTriggers().get(0);
+            String successor=actor.equals("B")?"A":"B";
+            CoopGuestMirrorHandle.clear();CoopGuestMirrorHandle.publish(successor,world.observer);
+            assertFalse(trigger.getCondition().conditionsMet());
+            NexMissionTravel.bindJailbreakReturn(original,successor);assertTrue(trigger.getCondition().conditionsMet());
+            NexMissionTravel.bindJailbreakReturn(original,actor);assertFalse(trigger.getCondition().conditionsMet());
+            CoopGuestMirrorHandle.publish(actor,world.guest);assertTrue(trigger.getCondition().conditionsMet());
+            world.position.set(900,0);
+            var context=new MissionTrigger.TriggerActionContext(original);context.fleet=world.patrol;
+            for(var action:trigger.getActions())action.doAction(context);
+            assertNotNull(context.coordinates);assertTrue(context.coordinates.x>500);assertSame(world.system,context.containingLocation);
+            assertSame(world.guest,world.interceptTarget);
+            assertFalse(CoopKallichorePatrol.canFollow(world.patrol,world.host));
+            assertFalse(CoopKallichorePatrol.canFollow(world.patrol,world.observer));
+            var pursuit=world.patrolScripts.stream().filter(CoopMissionPursuit.class::isInstance).findFirst().orElseThrow();
+            owners.put("jailbreak",successor);pursuit.advance(0.2f);
+            assertSame(world.observer,world.interceptTarget);assertEquals(successor,world.patrolMemory.get(CoopMissionPursuit.OWNER));
+            owners.put("jailbreak","H");pursuit.advance(0.2f);
+            assertSame(world.host,world.interceptTarget);assertEquals("H",world.patrolMemory.get(CoopMissionPursuit.OWNER));
+        }));
+    }
 
     @ParameterizedTest
     @EnumSource(Placement.class)
@@ -370,7 +449,7 @@ class NativeKantaRetaliationTest {
 
     private static final class Fixture {
         long now;
-        boolean hyperNow;
+        boolean hyperNow, coreNear;
         int transitions, gateOpened;
         int departures, personAdjustments, factionAdjustments;
         boolean interruptPersonRep;
@@ -402,6 +481,7 @@ class NativeKantaRetaliationTest {
             case "getJumpPoints", "getEntities" -> List.of(jump);
             case "getEntityById" -> gates.get(args[0]);
             case "getFleets" -> localFleets;
+            case "hasTag" -> coreNear;
             case "addEntity" -> { patrolLocation = (LocationAPI) systemIdentity(); yield null; }
             default -> null;
         });
@@ -443,7 +523,7 @@ class NativeKantaRetaliationTest {
             default -> null;
         });
         final IntelManagerAPI intel = proxy(IntelManagerAPI.class, (name, args) -> null);
-        final EconomyAPI economy = proxy(EconomyAPI.class, (name, args) -> name.equals("getMarketsCopy") ? List.of() : null);
+        final EconomyAPI economy = proxy(EconomyAPI.class, (name, args) -> name.equals("getMarketsCopy") ? nearCoreMarkets() : null);
         final FactionAPI faction = faction(Factions.INDEPENDENT);
         final FactionAPI pirateFaction = faction(Factions.PIRATES);
         final FactionAPI playerFaction = faction(Factions.PLAYER);
@@ -544,12 +624,21 @@ class NativeKantaRetaliationTest {
             return (NativeKantaRetaliation) scripts.get(0);
         }
 
-        void openSpawnWindow(NativeKantaRetaliation retaliation) {
+        private List<MarketAPI> nearCoreMarkets() {
+            if(!coreNear)return List.of();
+            return List.of(proxy(MarketAPI.class,(n,a)->switch(n){
+                case "getContainingLocation","getStarSystem" -> system;
+                case "getLocation","getLocationInHyperspace" -> new Vector2f();case "getFaction" -> faction;
+                default -> null;
+            }));
+        }
+
+        void openSpawnWindow(DelayedFleetEncounter retaliation) {
             retaliation.setCurrentStage(DelayedFleetEncounter.Stage.SPAWN_FLEET, null, null);
             retaliation.getData(DelayedFleetEncounter.Stage.SPAWN_FLEET).elapsed = 50f;
         }
 
-        DelayedFleetEncounter.CanSpawnFleetConditionChecker checker(NativeKantaRetaliation retaliation) {
+        DelayedFleetEncounter.CanSpawnFleetConditionChecker checker(DelayedFleetEncounter retaliation) {
             return assertInstanceOf(DelayedFleetEncounter.CanSpawnFleetConditionChecker.class, retaliation.getTriggers().get(0).getCondition());
         }
 

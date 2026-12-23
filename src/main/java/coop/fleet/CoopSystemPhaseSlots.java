@@ -115,13 +115,17 @@ public final class CoopSystemPhaseSlots {
      * @return a position to swap with, or {@code -1} if the list is too small to hold a safe slot
      */
     public static int pickSafeIndex(int currentIndex, int size, long frame) {
+        return pickSafeIndex(currentIndex, size, frame, ignored -> true);
+    }
+
+    static int pickSafeIndex(int currentIndex, int size, long frame, java.util.function.IntPredicate available) {
         if (size <= 0 || currentIndex < 0 || currentIndex >= size) {
             return -1;
         }
         long bestHeadroom = -1L;
         int tied = 0;
         for (int candidate = 0; candidate < size; candidate++) {
-            if (candidate == currentIndex) {
+            if (candidate == currentIndex || !available.test(candidate)) {
                 continue;
             }
             long headroom = framesUntilFires(candidate, frame);
@@ -142,7 +146,7 @@ public final class CoopSystemPhaseSlots {
         int wanted = (int) Math.floorMod(Math.floorDiv(frame, (long) STRIDE), (long) tied);
         int seen = 0;
         for (int candidate = 0; candidate < size; candidate++) {
-            if (candidate == currentIndex) {
+            if (candidate == currentIndex || !available.test(candidate)) {
                 continue;
             }
             if (framesUntilFires(candidate, frame) == bestHeadroom && seen++ == wanted) {

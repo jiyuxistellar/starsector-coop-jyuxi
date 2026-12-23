@@ -28,6 +28,12 @@ import java.util.function.BiFunction;
 import static org.junit.jupiter.api.Assertions.*;
 
 class CareerChannelRecoveryEdgeTest {
+    private final com.fs.starfarer.api.SettingsAPI oldSettings=com.fs.starfarer.api.Global.getSettings();
+    @org.junit.jupiter.api.BeforeEach void settings(){
+        com.fs.starfarer.api.Global.setSettings(coop.testing.ApiProxies.whiteSettings());
+    }
+    @org.junit.jupiter.api.AfterEach void restoreSettings(){com.fs.starfarer.api.Global.setSettings(oldSettings);}
+
     @Test
     void newerCampaignInSameSectorDoesNotReceiveOldPendingAction() {
         var guest = new Guest();
@@ -142,6 +148,7 @@ class CareerChannelRecoveryEdgeTest {
             session.guestAcceptLobby("lobby", new CoopPlayerInfo("host", "Host"));
             session.guestAcceptHandshake("first-session", "first-lease");
             session.recordSeedLock(1, "seed", "fingerprint");
+            session.releaseLobby();
             channel = new CareerChannel(net, session, () -> now, () -> true, () -> sector);
         }
 

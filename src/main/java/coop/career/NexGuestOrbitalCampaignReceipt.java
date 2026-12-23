@@ -27,7 +27,6 @@ final class NexGuestOrbitalCampaignReceipt {
     private static final String PENDING = "nex.guestInvasions.remoteOrbitalPending";
     private static final String CONFIRMED = "nex.guestInvasions.remoteOrbitalConfirmed";
     private static final String PINS = "coop.nex.guestInvasions.remoteOrbitalPins.v1";
-    private static final int MAX_PENDING = 128;
 
     private NexGuestOrbitalCampaignReceipt() {}
 
@@ -55,12 +54,10 @@ final class NexGuestOrbitalCampaignReceipt {
                 || sector.getEconomy() == null) return;
         var data = sector.getPersistentData();
         var pending = CareerBoard.table(data, PENDING);
-        if (pending.size() >= MAX_PENDING) {
-            for (String id : List.copyOf(pending.keySet())) {
-                if (sector.getClock().getElapsedDaysSince(Proof.read(pending.get(id)).at()) > 180f) discard(data, id, pending);
-            }
+        for (String id : List.copyOf(pending.keySet())) {
+            if (sector.getClock().getElapsedDaysSince(Proof.read(pending.get(id)).at()) > 180f) discard(data, id, pending);
         }
-        if (pending.containsKey(round.id()) || pending.size() >= MAX_PENDING) return;
+        if (pending.containsKey(round.id())) return;
         NexGuestInvasions.OrbitalSubject exact = null;
         OrbitalStation exactIndustry = null;
         CampaignFleetAPI exactStation = null;
@@ -82,7 +79,7 @@ final class NexGuestOrbitalCampaignReceipt {
                     || industry.isDisrupted() || !industry.isFunctional() || industry.getStationFleet() != station
                     || market.getIndustry(industry.getId()) != industry || !target.equals(CoopStationFleetIdentity.id(station))) continue;
             var routes = manager.getRoutesForSource(intel.getRouteSourceId());
-            if (routes == null || routes.size() > 64) continue;
+            if (routes == null) continue;
             var sponsor = invoke(intel, "getFaction");
             if (sponsor == null) continue;
             boolean participating = false;

@@ -7,12 +7,14 @@ import com.fs.starfarer.api.campaign.InteractionDialogAPI;
 import com.fs.starfarer.api.campaign.PlanetAPI;
 import com.fs.starfarer.api.campaign.RepLevel;
 import com.fs.starfarer.api.campaign.SectorAPI;
+import com.fs.starfarer.api.campaign.SectorEntityToken;
 import com.fs.starfarer.api.campaign.ai.FleetAIFlags;
 import com.fs.starfarer.api.campaign.ai.ModularFleetAIAPI;
 import com.fs.starfarer.api.campaign.rules.MemoryAPI;
 import com.fs.starfarer.api.impl.campaign.CoreReputationPlugin.RepRewards;
 import com.fs.starfarer.api.impl.campaign.ids.Abilities;
 import com.fs.starfarer.api.impl.campaign.ids.Factions;
+import com.fs.starfarer.api.impl.campaign.ids.FleetTypes;
 import com.fs.starfarer.api.impl.campaign.ids.MemFlags;
 import com.fs.starfarer.api.impl.campaign.ids.People;
 import com.fs.starfarer.api.impl.campaign.missions.academy.GATransverseJump;
@@ -110,30 +112,87 @@ public final class NativeTransverseJump extends BaseCommandPlugin {
         if (memory == null || memory.get(REFERENCE) != mission || mission.getClass() != GATransverseJump.class
                 || !"gaTJ".equals(mission.getMissionId())
                 || mission.isEnded() || mission.isEnding()) return null;
+        var saved = repairOldTarget(sector,mission);
         PlanetAPI target = null;
         for (var row : mission.getData(Stage.GO_TO_OUTPOST).important) {
-            if (!PLANET.equals(row.flag) || !(row.entity instanceof PlanetAPI point)
-                    || point.getId() == null || sector.getEntityById(point.getId()) != point) continue;
+            if (row == null || !PLANET.equals(row.flag)) continue;
+            if (!(row.entity instanceof PlanetAPI point) || point.getId() == null
+                    || sector.getEntityById(point.getId()) != point) return null;
             if (target != null) return null;
             target = point;
         }
-        return target;
+        if (target != null) return saved == null || saved == target ? target : null;
+        // Some older saves retain the original mission target and patrols after losing the Intel marker.
+        return saved != null && saved.isAlive() && saved.getId() != null && sector.getEntityById(saved.getId()) == saved ? saved : null;
     }
 
-    private static Patrols originalPatrols(GATransverseJump mission, PlanetAPI target) {
+    private static PlanetAPI repairOldTarget(SectorAPI sector,GATransverseJump mission) {
+        var saved=CoopTransverseTarget.saved(mission);
+        if (saved==null && CoopTransverseTarget.PLANET!=null && mission.getCurrentStage()==Stage.GO_TO_OUTPOST) {
+            var live=LegacyAcademyPlanet.fromMarker(sector,mission,PLANET);
+            if (live==null || mission.getData(Stage.GO_TO_OUTPOST).important.stream().anyMatch(mark->PLANET.equals(mark.flag)
+                    && (mark.entity!=live || mark.memory!=live.getMemoryWithoutUpdate()))) return null;
+            CoopTransverseTarget.PLANET.set(mission,live);
+            restoreMarker(mission,live);
+            return live;
+        }
+        if (saved==null || mission.getCurrentStage()!=Stage.GO_TO_OUTPOST || saved.getId()==null
+                || sector.getEntityById(saved.getId())==saved) return saved;
+        var live=LegacyAcademyPlanet.replacement(sector,saved);
+        if (live==null) return saved;
+        var stage=mission.getData(Stage.GO_TO_OUTPOST);
+        var marks=stage.important.stream().filter(row->PLANET.equals(row.flag)).toList();
+        if (marks.size()>1 || marks.size()==1 && (marks.get(0).entity!=saved || marks.get(0).memory!=saved.getMemoryWithoutUpdate()))
+            return saved;
+        var conditions=new ArrayList<BaseHubMission.InHyperRangeOfEntityChecker>();
+        for (var trigger:mission.getTriggers()) {
+            if (!trigger.getStages().equals(Set.of(Stage.GO_TO_OUTPOST))) continue;
+            var checker=trigger.getCondition();
+            if (checker instanceof RescuerRange rescuer) checker=rescuer.stock;
+            if (!(checker instanceof BaseHubMission.InHyperRangeOfEntityChecker range)) continue;
+            if (range.getClass()!=BaseHubMission.InHyperRangeOfEntityChecker.class || range.entity!=saved
+                    || range.rangeLY!=3f || range.requirePlayerInHyperspace) return saved;
+            conditions.add(range);
+        }
+        stage.important.removeAll(marks);
+        CoopTransverseTarget.PLANET.set(mission,live);
+        for (var condition:conditions) condition.entity=live;
+        restoreMarker(mission,live);
+        return live;
+    }
+
+    private static final class CoopTransverseTarget {
+        private static final java.lang.invoke.VarHandle PLANET = field(GATransverseJump.class, "planet", PlanetAPI.class);
+        private static final java.lang.invoke.VarHandle SPAWN_POINT = field(
+                HubMissionWithTriggers.PickLocationAroundEntityAction.class, "entity", SectorEntityToken.class);
+        private static final java.lang.invoke.VarHandle PATROL_POINTS = field(
+                HubMissionWithTriggers.OrderFleetPatrolPointsAction.class, "patrolPoints", List.class);
+        private static final java.lang.invoke.VarHandle FLEET_FLAG = field(
+                HubMissionWithTriggers.SetFleetFlagAction.class, "flag", String.class);
+        private static java.lang.invoke.VarHandle field(Class<?> owner, String name, Class<?> type) {
+            try {
+                return java.lang.invoke.MethodHandles.privateLookupIn(owner, java.lang.invoke.MethodHandles.lookup())
+                        .findVarHandle(owner, name, type);
+            } catch (ReflectiveOperationException unavailable) { return null; }
+        }
+        static PlanetAPI saved(GATransverseJump mission) { return PLANET == null ? null : (PlanetAPI)PLANET.get(mission); }
+    }
+
+    private static Patrols originalPatrols(GATransverseJump mission, PlanetAPI target, boolean legacyConfirmed) {
         if (target == null || target.getStarSystem() == null || mission.getCurrentStage() != Stage.GO_TO_OUTPOST) return null;
         var system = target.getStarSystem();
         var points = system.getJumpPoints();
         if (points == null || points.size() < 2) return null;
         var pending = new ArrayList<MissionTrigger>();
+        Set<SectorEntityToken> exactPatrolPoints = Collections.newSetFromMap(new IdentityHashMap<>());
         for (var trigger : mission.getTriggers()) {
             if (!trigger.getStages().equals(Set.of(Stage.GO_TO_OUTPOST))) continue;
-            if (!(trigger.getCondition() instanceof BaseHubMission.InHyperRangeOfEntityChecker range)
-                    || range.getClass() != BaseHubMission.InHyperRangeOfEntityChecker.class || range.entity != target
-                    || range.rangeLY != 3f || range.requirePlayerInHyperspace
-                    || CoopKallichorePatrol.uniqueAction(trigger, HubMissionWithTriggers.SpawnFleetAtPickedLocationAction.class) < 0
-                    || CoopKallichorePatrol.uniqueAction(trigger, HubMissionWithTriggers.OrderFleetPatrolPointsAction.class) < 0) {
+            if (CoopKallichorePatrol.uniqueAction(trigger, HubMissionWithTriggers.SpawnFleetAtPickedLocationAction.class) < 0
+                    || CoopKallichorePatrol.uniqueAction(trigger, HubMissionWithTriggers.OrderFleetPatrolPointsAction.class) < 0)
                 return null;
+            if (stockRange(trigger, target) == null) {
+                var point = originalJumpPoint(trigger, points);
+                if (point == null || !exactPatrolPoints.add(point)) return null;
             }
             pending.add(trigger);
         }
@@ -143,8 +202,8 @@ public final class NativeTransverseJump extends BaseCommandPlugin {
             if (change instanceof BaseHubMission.VariableSet flag && MERC.equals(flag.key)
                     && (!flag.removeOnMissionOver || flag.memory == null || !spent.add(flag.memory))) return null;
         }
-        if (pending.size() + spent.size() != points.size()) return null;
-        if (spent.isEmpty()) return new Patrols(pending, List.of());
+        if (!legacyConfirmed && pending.size() + spent.size() != points.size() || pending.size() > points.size()) return null;
+        if (!legacyConfirmed && spent.isEmpty()) return new Patrols(pending, List.of());
         var present = new ArrayList<CampaignFleetAPI>();
         var presentIds = new HashSet<String>();
         var duplicatedIds = new HashSet<String>();
@@ -152,10 +211,12 @@ public final class NativeTransverseJump extends BaseCommandPlugin {
         for (var fleet : system.getFleets()) {
             if (!presentIds.add(fleet.getId())) duplicatedIds.add(fleet.getId());
             var memory = fleet.getMemoryWithoutUpdate();
-            if (!spent.contains(memory)) continue;
+            if (memory == null) continue;
+            boolean reasonMatches = Misc.flagHasReason(memory, MemFlags.MEMORY_KEY_LOW_REP_IMPACT, mission.getReason())
+                    && Misc.flagHasReason(memory, MemFlags.MEMORY_KEY_NO_REP_IMPACT, mission.getReason());
+            if (!spent.contains(memory) && !(legacyConfirmed && memory.getBoolean(MERC) && reasonMatches)) continue;
             if (!found.add(memory) || fleet.getId() == null || fleet.getId().isBlank() || !memory.getBoolean(MERC)
-                    || !Misc.flagHasReason(memory, MemFlags.MEMORY_KEY_LOW_REP_IMPACT, mission.getReason())
-                    || !Misc.flagHasReason(memory, MemFlags.MEMORY_KEY_NO_REP_IMPACT, mission.getReason())
+                    || !reasonMatches
                     || memory.contains(OWNER) || memory.contains(NATIVE_MISSION)) return null;
             present.add(fleet);
         }
@@ -163,16 +224,79 @@ public final class NativeTransverseJump extends BaseCommandPlugin {
         return new Patrols(pending, present);
     }
 
+    private static BaseHubMission.InHyperRangeOfEntityChecker stockRange(MissionTrigger trigger, PlanetAPI target) {
+        return trigger.getCondition() instanceof BaseHubMission.InHyperRangeOfEntityChecker range
+                && range.getClass() == BaseHubMission.InHyperRangeOfEntityChecker.class && range.entity == target
+                && range.rangeLY == 3f && !range.requirePlayerInHyperspace ? range : null;
+    }
+
+    private static SectorEntityToken originalJumpPoint(MissionTrigger trigger, List<SectorEntityToken> points) {
+        if (CoopTransverseTarget.SPAWN_POINT == null || CoopTransverseTarget.PATROL_POINTS == null
+                || CoopTransverseTarget.FLEET_FLAG == null) return null;
+        var spawn = onlyAction(trigger, HubMissionWithTriggers.PickLocationAroundEntityAction.class);
+        var order = onlyAction(trigger, HubMissionWithTriggers.OrderFleetPatrolPointsAction.class);
+        var create = onlyAction(trigger, HubMissionWithTriggers.CreateFleetAction.class);
+        if (spawn == null || order == null || create == null || create.params == null
+                || !Factions.MERCENARY.equals(create.params.factionId) || !Factions.INDEPENDENT.equals(create.faction)
+                || !FleetTypes.PATROL_LARGE.equals(create.params.fleetType)
+                || create.fSize != HubMissionWithTriggers.FleetSize.LARGE || create.fQuality != HubMissionWithTriggers.FleetQuality.VERY_HIGH)
+            return null;
+        long flags = trigger.getActions().stream().filter(action -> action.getClass() == HubMissionWithTriggers.SetFleetFlagAction.class
+                && MERC.equals(CoopTransverseTarget.FLEET_FLAG.get(action))).count();
+        var point = (SectorEntityToken) CoopTransverseTarget.SPAWN_POINT.get(spawn);
+        var patrol = (List<?>) CoopTransverseTarget.PATROL_POINTS.get(order);
+        return flags == 1 && points.stream().anyMatch(jump -> jump == point) && patrol.size() == 1 && patrol.get(0) == point ? point : null;
+    }
+
+    private static <T extends MissionTrigger.TriggerAction> T onlyAction(MissionTrigger trigger, Class<T> type) {
+        int index = CoopKallichorePatrol.uniqueAction(trigger, type);
+        return index < 0 ? null : type.cast(trigger.getActions().get(index));
+    }
+
+    private static boolean legacyConfirmed(SectorAPI sector, GATransverseJump mission, PlanetAPI target) {
+        String id = NativeCareerMissions.savedIdentity(sector,mission);
+        return id != null && target != null && target.getId().equals(CareerBoard.table(sector.getPersistentData(),"legacyTransverseTargets").get(id));
+    }
+
+    static boolean canConfirmOriginalRescue(SectorAPI sector, GATransverseJump mission, String id) {
+        var original = target(sector,mission);
+        return id.equals(NativeCareerMissions.savedIdentity(sector,mission)) && !bound(sector,id) && original != null
+                && originalPatrols(mission,original,true) != null && !canBind(sector,mission);
+    }
+
+    static boolean confirmOriginalRescue(SectorAPI sector, GATransverseJump mission, String id) {
+        if (!canConfirmOriginalRescue(sector,mission,id)) return false;
+        var original = target(sector,mission);
+        restoreMarker(mission,original);
+        CareerBoard.table(sector.getPersistentData(),"legacyTransverseTargets").put(id,original.getId());
+        return true;
+    }
+
+    static PlanetAPI savedObjective(GATransverseJump mission) { return CoopTransverseTarget.saved(mission); }
+
     static boolean canBind(SectorAPI sector, GATransverseJump mission) {
-        return originalPatrols(mission, target(sector, mission)) != null;
+        var planet = target(sector,mission);
+        return bindingPatrols(sector, mission, planet) != null;
+    }
+
+    private static Patrols bindingPatrols(SectorAPI sector, GATransverseJump mission, PlanetAPI planet) {
+        boolean reviewed = legacyConfirmed(sector, mission, planet);
+        var stock = originalPatrols(mission, planet, reviewed);
+        if (stock != null || reviewed || planet == null) return stock;
+        var remaining = originalPatrols(mission, planet, true);
+        // An old cleanup list may be missing a receipt although every native patrol is still identifiable.
+        return remaining != null && !remaining.present().isEmpty()
+                && remaining.pending().size() + remaining.present().size() == planet.getStarSystem().getJumpPoints().size()
+                ? remaining : null;
     }
 
     static boolean bind(SectorAPI sector, GATransverseJump mission, String id, String owner) {
         if (bound(sector, id) || !id.equals(NativeCareerMissions.savedIdentity(sector, mission))
                 || CoopKallichorePatrol.mirror(owner) == null) return false;
         var planet = target(sector, mission);
-        var patrols = originalPatrols(mission, planet);
-        if (patrols == null) return false;
+        var patrols = bindingPatrols(sector, mission, planet);
+        if (patrols == null || planet.getMemoryWithoutUpdate() == null) return false;
+        restoreMarker(mission, planet);
         routes(sector).put(id, new Route(owner, planet.getId(),
                 patrols.present().size() + patrols.pending().size(), false, false).saved());
         int index = 0;
@@ -180,11 +304,19 @@ public final class NativeTransverseJump extends BaseCommandPlugin {
             registerPatrol(sector, id, index++, owner, mission, fleet);
         }
         for (var trigger : patrols.pending()) {
-            var range = (BaseHubMission.InHyperRangeOfEntityChecker) trigger.getCondition();
+            var range = stockRange(trigger, planet);
+            if (range == null) range = new BaseHubMission.InHyperRangeOfEntityChecker(planet, 3f, false);
             trigger.setCondition(new RescuerRange(owner, range));
             trigger.getActions().add(new RegisterNativePatrol(id, index++, owner));
         }
         return true;
+    }
+
+    private static void restoreMarker(GATransverseJump mission, PlanetAPI planet) {
+        var marker = mission.getData(Stage.GO_TO_OUTPOST).important.stream()
+                .anyMatch(row -> row.entity == planet && PLANET.equals(row.flag));
+        if (!marker) mission.makeImportant(planet, PLANET, Stage.GO_TO_OUTPOST);
+        else if (!planet.getMemoryWithoutUpdate().getBoolean(PLANET)) planet.getMemoryWithoutUpdate().set(PLANET, true);
     }
 
     private static void registerPatrol(SectorAPI sector, String id, int index, String owner,
@@ -268,12 +400,13 @@ public final class NativeTransverseJump extends BaseCommandPlugin {
 
     static void advance(SectorAPI sector, GATransverseJump mission, String id, CareerEntitlements entitlements) {
         var route = route(sector, id);
-        if (route == null || !route.requested() || route.awarded()) return;
+        if (route == null || !route.requested()) return;
+        if (route.awarded() && mission.getCurrentStage() != Stage.RETURN_TO_ACADEMY) return;
         var actor = CoopKallichorePatrol.mirror(route.owner());
         var planet = target(sector, mission);
         var fleets = captured(sector, id, route);
         if (actor == null || planet == null || !planet.getId().equals(route.target()) || fleets == null
-                || !NativeCareerMissions.near(actor, planet) || actor.getBattle() != null) return;
+                || actor.getBattle() != null || !route.awarded() && !NativeCareerMissions.near(actor, planet)) return;
         var candidates = new ArrayList<CampaignFleetAPI>();
         var seen = new HashSet<String>();
         for (var fleet : planet.getStarSystem().getFleets()) {
@@ -282,6 +415,10 @@ public final class NativeTransverseJump extends BaseCommandPlugin {
             if (!seen.add(fleet.getId()) || flags == null || !flags.getBoolean(MERC) || flags.get(NATIVE_MISSION) != mission
                     || !route.owner().equals(flags.get(OWNER))) return;
             if (fleet.isAlive()) candidates.add(fleet);
+        }
+        if (route.awarded()) {
+            candidates.forEach(fleet -> resumeIntercept(fleet, actor));
+            return;
         }
         var memory = sector.getMemoryWithoutUpdate();
         if (mission.getCurrentStage() == Stage.GO_TO_OUTPOST) {
@@ -374,6 +511,21 @@ public final class NativeTransverseJump extends BaseCommandPlugin {
             fleet.addAssignmentAtStart(FleetAssignment.INTERCEPT, actor, INTERCEPT_DAYS, null);
         }
         memory.set(PURSUING, true);
+    }
+
+    private static void resumeIntercept(CampaignFleetAPI fleet, CampaignFleetAPI actor) {
+        var memory = fleet.getMemoryWithoutUpdate();
+        if (!memory.getBoolean(PURSUING) || !memory.getBoolean(MemFlags.MEMORY_KEY_MAKE_AGGRESSIVE)
+                || !memory.getBoolean(MemFlags.MEMORY_KEY_MAKE_AGGRESSIVE_ONE_BATTLE_ONLY) || fleet.getBattle() != null
+                || fleet.isDespawning() || actor.getLocation() == null) return;
+        var assignment = fleet.getCurrentAssignment();
+        if (assignment == null || assignment.getAssignment() != FleetAssignment.INTERCEPT || assignment.getTarget() == actor) return;
+        float remaining = assignment.getMaxDurationInDays() - assignment.getElapsedDays();
+        if (!Float.isFinite(remaining) || remaining <= 0f) return;
+        fleet.removeFirstAssignment();
+        memory.set(FleetAIFlags.PLACE_TO_LOOK_FOR_TARGET, new Vector2f(actor.getLocation()), remaining);
+        if (fleet.getAI() instanceof ModularFleetAIAPI ai && ai.getTacticalModule() != null) ai.getTacticalModule().setTarget(actor);
+        fleet.addAssignmentAtStart(FleetAssignment.INTERCEPT, actor, remaining, null);
     }
 
     static boolean valid(String item, String payload, int quantity) {

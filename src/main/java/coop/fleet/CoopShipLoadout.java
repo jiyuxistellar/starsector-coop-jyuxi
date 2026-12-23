@@ -13,9 +13,12 @@ public final class CoopShipLoadout {
     /** Engine save-time deflation must never resolve this fitted clone back to a stock _Hull. */
     static void protect(ShipVariantAPI variant, String memberId) {
         variant.setSource(VariantSource.REFIT);
-        variant.setHullVariantId(PRIVATE_VARIANT_PREFIX +
-                UUID.nameUUIDFromBytes(Objects.toString(memberId, "mirror").getBytes(StandardCharsets.UTF_8)));
+        variant.setHullVariantId(privateVariantId(memberId));
         variant.setOriginalVariant(null);
+    }
+    public static String privateVariantId(String memberId) {
+        return PRIVATE_VARIANT_PREFIX +
+                UUID.nameUUIDFromBytes(Objects.toString(memberId, "mirror").getBytes(StandardCharsets.UTF_8));
     }
     static boolean protectedVariant(ShipVariantAPI variant) {
         return variant != null && variant.getHullVariantId() != null
@@ -64,7 +67,9 @@ public final class CoopShipLoadout {
             StringJoiner ids=new StringJoiner(",");for(String slot:group.getSlots())ids.add(encode(slot));
             rows.add("G|"+group.getType().name()+"|"+(group.isAutofireOnByDefault()?"1":"0")+"|"+ids);
         }
-        if(rows.size()==1 && variant.getNumFluxVents()==0 && variant.getNumFluxCapacitors()==0)return "";
+        // An observed empty fit can mean the owner repaired the hull's last built-in D-mod.
+        // An empty wire field is reserved for an unavailable fit.
+        if(rows.size()==1 && mods==null && variant.getNumFluxVents()==0 && variant.getNumFluxCapacitors()==0)return "";
         String result=String.join("\n",rows);
         if(result.length()>16384 || rows.size()>256)throw new IllegalArgumentException("loadout exceeds roster budget");
         return result;
@@ -77,14 +82,29 @@ public final class CoopShipLoadout {
         if(header.length!=3 || !header[0].equals("L1"))throw new IllegalArgumentException("loadout version");
         int vents=Integer.parseInt(header[1]),caps=Integer.parseInt(header[2]);
         if(vents<0 || caps<0 || vents>1000 || caps>1000)throw new IllegalArgumentException("loadout flux");
-        ShipVariantAPI copy=member.getVariant().clone();copy.setSource(VariantSource.REFIT);
+        ShipVariantAPI original = member.getVariant();
+        ShipVariantAPI copy = original.clone();
+        if (copy == null || copy == original) throw new IllegalArgumentException("loadout requires a private variant");
+        copy.setSource(VariantSource.REFIT);
         Set<String> expectedMods=new HashSet<>();
         for(int i=1;i<rows.length;i++) {
             String[] row=rows[i].split("\\|",-1);
             if(row.length==2 && row[0].equals("H")) expectedMods.add(decode(row[1]));
         }
-        // Replace ordinary equipment on the private clone, rather than only accumulating it.
-        // Built-ins and permanent/story-point sets remain owned by the hullmod replicator.
+        // H rows contain the owner's effective mods. RC8 suppresses a built-in D-mod on repair.
+        // A stock clone otherwise puts it back and gives Derelict Operations a spurious discount.
+        var suppressed = copy.getSuppressedMods();
+        if (suppressed != null) for (String id : new ArrayList<>(suppressed)) {
+            if (expectedMods.contains(id)) copy.removeSuppressedMod(id);
+        }
+        var hull = copy.getHullSpec();
+        if (hull != null && hull.getBuiltInMods() != null) for (String id : hull.getBuiltInMods()) {
+            if (!expectedMods.contains(id)) copy.addSuppressedMod(id);
+        }
+        var permanent = copy.getPermaMods();
+        if (permanent != null) for (String id : new ArrayList<>(permanent)) {
+            if (!expectedMods.contains(id)) copy.removePermaMod(id);
+        }
         var ordinary=copy.getNonBuiltInHullmods();
         if(ordinary!=null) for(String mod:new ArrayList<>(ordinary))
             if(!expectedMods.contains(mod)) copy.removeMod(mod);

@@ -66,6 +66,24 @@ final class NativeEventideGuest {
         return true;
     }
 
+    NativeEventideBarInvitation pendingBarInvitation() {
+        return save.get(key + ".bar") instanceof String raw ? NativeEventideBarInvitation.read(CoopJson.parseObject(raw)) : null;
+    }
+
+    NativeEventideBarInvitation queueBarInvitation(NativeEventideBarInvitation invitation) {
+        var pending = pendingBarInvitation();
+        if (pending != null && pending.market().equals(invitation.market())) return pending;
+        save.put(key + ".bar", json(invitation.wire()));
+        return invitation;
+    }
+
+    boolean acknowledgeBarInvitation(String id) {
+        var pending = pendingBarInvitation();
+        if (pending == null || !pending.id().equals(id)) return false;
+        save.remove(key + ".bar");
+        return true;
+    }
+
     boolean install() {
         if (authorized == null || find() != null || Global.getSector() != sector) return false;
         var ui = sector.getCampaignUI();

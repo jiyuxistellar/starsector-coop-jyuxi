@@ -132,6 +132,26 @@ class CoopGuestSnapshotStoreTest {
     }
 
     @Test
+    void anIncompleteNewSaveKeepsTheLatestCompleteArchiveAndTheExplicitProtection() {
+        var data = new HashMap<String,Object>();
+        var pinned = named("A","manually protected",100);
+        var newer = named("A","newer complete",200);
+        var incomplete = named("A","summary only",300);
+        pinned.setFleetImage("old-complete");
+        newer.setFleetImage("new-complete");
+        CoopGuestSnapshotStore.publish("A",pinned);
+        assertTrue(CoopGuestSnapshotStore.writeInto(data));
+        CoopGuestSnapshotStore.protect(data,"A",pinned);
+        CoopGuestSnapshotStore.publish("A",newer);
+        assertTrue(CoopGuestSnapshotStore.writeInto(data));
+        CoopGuestSnapshotStore.publish("A",incomplete);
+        assertTrue(CoopGuestSnapshotStore.writeInto(data));
+        assertSame(incomplete,CoopGuestSnapshotStore.archived(data,"A",false));
+        assertSame(newer,CoopGuestSnapshotStore.lastComplete(data,"A"));
+        assertSame(pinned,CoopGuestSnapshotStore.archived(data,"A",true));
+    }
+
+    @Test
     void snapshotWithoutSessionIdentityIsRejected() {
         CoopGuestSnapshot invalid = new CoopGuestSnapshot();
         invalid.setPlayerId("player-a");

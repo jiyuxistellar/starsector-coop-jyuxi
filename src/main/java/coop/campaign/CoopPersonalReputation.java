@@ -20,9 +20,10 @@ public final class CoopPersonalReputation {
     private static final String SAVE_PREFIX = "coop.personalReputation.v1.";
     private static final int CAPACITY = 2048;
     private static final ThreadLocal<Target> MUTATING = new ThreadLocal<>();
+    private static final ThreadLocal<java.util.Set<Target>> NATIVE_PERSONAL = new ThreadLocal<>();
 
     private record Target(SectorAPI sector, CoopRepDelta.TargetType type, String id) { }
-    private enum State { APPLYING, APPLIED, REVIEW }
+    private enum State { APPLYING, APPLIED, REVIEW, UNCERTAIN, RETRY }
 
     private record Receipt(String fingerprint, String target, float before, float after, State state) {
         String encode() {
@@ -51,6 +52,15 @@ public final class CoopPersonalReputation {
         return apply(new Target(sector, CoopRepDelta.TargetType.FACTION, factionId), actor, receiptId, fingerprint,
                 delta, limit, () -> player.getRelationship(factionId),
                 () -> sector.adjustPlayerReputation(envelope(delta, limit), factionId) != null);
+    }
+
+    public static String spendFactionFavor(SectorAPI sector, String actor, String receiptId, String fingerprint,
+                                           String factionId, float cost, RepLevel minimum) {
+        if (sector == null || sector != Global.getSector() || sector.getFaction(factionId) == null) return "WAIT";
+        if (!rows(sector, actor, false).containsKey(receiptId)
+                && !sector.getFaction(factionId).isAtWorst(com.fs.starfarer.api.impl.campaign.ids.Factions.PLAYER, minimum))
+            return "REFUSED";
+        return applyFaction(sector, actor, receiptId, fingerprint, factionId, -cost, null);
     }
 
     public static String applyPerson(SectorAPI sector, String actor, String receiptId, String fingerprint,
@@ -84,15 +94,28 @@ public final class CoopPersonalReputation {
         } else {
             row = Receipt.read(rows.get(id));
             if (!fingerprint.equals(row.fingerprint()) || !key.equals(row.target())) return "REVIEW";
-            if (row.state() != State.APPLYING) return row.state().name();
-            if (!same(row.before(), row.after()) && same(standing, row.after())) return save(rows, id, row, State.APPLIED);
-            if (!same(standing, row.before())) return save(rows, id, row, State.REVIEW);
+            // A later total, including a host refresh, cannot prove who made an
+            // interrupted adjustment. Only an immediate, unchanged readback permits retry.
+            if (row.state() == State.APPLIED) return "APPLIED";
+            if (row.state() != State.RETRY) return "REVIEW";
+            row=new Receipt(fingerprint,key,standing,expected(standing,delta,limit),State.APPLYING);
+            rows.put(id,row.encode());
         }
 
         boolean complete;
         MUTATING.set(target);
         try {
             complete = stock.getAsBoolean();
+        } catch (RuntimeException | LinkageError failure) {
+            // Seal the original move before any later diplomacy event changes the same relationship.
+            State outcome=State.UNCERTAIN;
+            try {
+                float observed=(float)read.getAsDouble();
+                if (!same(row.before(),row.after()) && same(observed,row.after())) outcome=State.APPLIED;
+                else if (!same(row.before(),row.after()) && same(observed,row.before())) outcome=State.RETRY;
+            } catch (RuntimeException | LinkageError unreadable) { /* Keep isolated. */ }
+            save(rows,id,row,outcome);
+            throw failure;
         } finally {
             MUTATING.remove();
         }
@@ -102,7 +125,71 @@ public final class CoopPersonalReputation {
 
     static boolean isMutating(SectorAPI sector, CoopRepDelta.TargetType type, String id) {
         var target = MUTATING.get();
-        return target != null && target.sector() == sector && target.type() == type && target.id().equals(id);
+        var nativeTargets = NATIVE_PERSONAL.get();
+        return target != null && target.sector() == sector && target.type() == type && target.id().equals(id)
+                || nativeTargets != null && nativeTargets.contains(new Target(sector, type, id));
+    }
+
+    static boolean captureNativePair(SectorAPI sector, String actor, String action, PersonAPI person,
+                                     String faction, Runnable original) {
+        return captureNativePair(sector, actor, action, person, faction, false, original);
+    }
+
+    public static boolean captureNativeCoreTurnIn(SectorAPI sector, String actor, PersonAPI officer, Runnable original) {
+        if (officer == null || officer.getFaction() == null) return false;
+        return captureNativePair(sector, actor, "aiCoreTurnIn", officer, officer.getFaction().getId(), true, original);
+    }
+
+    private static boolean captureNativePair(SectorAPI sector, String actor, String action, PersonAPI person,
+                                             String faction, boolean repeatable, Runnable original) {
+        if (sector == null || sector != Global.getSector() || actor == null || actor.isBlank()
+                || sector.getPersistentData() == null || sector.getPlayerFaction() == null || faction == null
+                || sector.getFaction(faction) == null || NATIVE_PERSONAL.get() != null || MUTATING.get() != null)
+            return false;
+        var receipts = rows(sector, actor, true);
+        String factionReceipt = action + ".faction" + (repeatable ? "." + faction : "");
+        String personReceipt = action + ".person" + (repeatable && person != null ? "." + person.getId() : "");
+        if (!repeatable && (receipts.containsKey(factionReceipt) || receipts.containsKey(personReceipt) || receipts.size() > CAPACITY - 2))
+            return false;
+        var targets = new java.util.LinkedHashSet<Target>();
+        targets.add(new Target(sector, CoopRepDelta.TargetType.FACTION, faction));
+        float priorFaction = sector.getPlayerFaction().getRelationship(faction);
+        float priorPerson = 0;
+        if (person != null) {
+            if (person.getId() == null || person.getId().isBlank() || person.getRelToPlayer() == null) return false;
+            targets.add(new Target(sector, CoopRepDelta.TargetType.PERSON, person.getId()));
+            priorPerson = person.getRelToPlayer().getRel();
+        }
+        if (!Float.isFinite(priorFaction) || !Float.isFinite(priorPerson)) return false;
+        NATIVE_PERSONAL.set(java.util.Set.copyOf(targets));
+        try { original.run(); }
+        finally {
+            NATIVE_PERSONAL.remove();
+            recordNative(receipts, factionReceipt, CoopRepDelta.TargetType.FACTION, faction,
+                    priorFaction, sector.getPlayerFaction().getRelationship(faction), repeatable);
+            if (person != null)
+                recordNative(receipts, personReceipt, CoopRepDelta.TargetType.PERSON, person.getId(),
+                        priorPerson, person.getRelToPlayer().getRel(), repeatable);
+        }
+        return true;
+    }
+
+    private static void recordNative(Map<String, String> receipts, String action, CoopRepDelta.TargetType kind, String id,
+                                     float before, float after, boolean repeatable) {
+        if (!Float.isFinite(after)) return;
+        if (repeatable) {
+            if (same(before, after)) return;
+            String previous = receipts.get(action);
+            float delta = after - before;
+            if (previous != null) {
+                var recorded = Receipt.read(previous);
+                delta += recorded.after() - recorded.before();
+            }
+            before = 0f;
+            after = delta;
+        }
+        var fact = new Receipt(action, CoopRepDelta.relationshipKey(kind, id), before, after, State.APPLIED);
+        receipts.put(action, fact.encode());
     }
 
     static boolean hasPersonalStanding(SectorAPI sector, String actor, CoopRepDelta.TargetType type, String id) {
@@ -123,17 +210,9 @@ public final class CoopPersonalReputation {
             var entry = iterator.next();
             var row = Receipt.read(entry.getValue());
             if (!key.equals(row.target())) continue;
-            if (row.state() == State.APPLYING) {
-                if (!same(row.before(), row.after()) && same(live, row.after())) {
-                    row = row.at(State.APPLIED);
-                    entry.setValue(row.encode());
-                } else if (same(live, row.before())) {
-                    // The saved action never changed standing. A retry can start from the incoming value.
-                    iterator.remove();
-                } else {
-                    entry.setValue(row.at(State.REVIEW).encode());
-                }
-            }
+            // Quarantine only this actor/target. Do not erase a half-written change
+            // or manufacture a receipt while projecting the shared reputation.
+            if (row.state()!=State.APPLIED && row.state()!=State.RETRY) return live;
             if (row.state() == State.APPLIED) offset += row.after() - row.before();
         }
         return Math.max(-1f, Math.min(1f, canonical + offset));

@@ -132,7 +132,7 @@ class CoopNetPumpTest {
         assertEquals(1, service.sent.size());
         CoopMessages.Message hello = service.sent.get(0);
         assertEquals(CoopMessages.Type.LOBBY_HELLO, hello.type());
-        assertEquals("{\"playerId\":\"guest-player\",\"playerName\":\"Guest\"}", hello.payloadJson());
+        assertEquals("{\"rosterFlow\":\"2\",\"playerId\":\"guest-player\",\"playerName\":\"Guest\"}", hello.payloadJson());
         assertEquals(CoopLobbyState.GUEST_CONNECTING, session.connectionState());
     }
 
@@ -259,6 +259,36 @@ class CoopNetPumpTest {
     }
 
     @Test
+    void twoHellosWithTheSecondManifestFirstUseOnlyTheValidatedSeat() {
+        var service=new RecordingNetService(CoopConnectionRole.HOST,2);
+        var state=new CoopSessionState(new SequencedIds("lobby","host","session"));
+        state.startHost("Helm");
+        state.hostAcceptGuest(new CoopPlayerInfo("A","Aster"),2);
+        state.hostAcceptGuest(new CoopPlayerInfo("B","Birch"),2);
+        service.connectedPeerIds.addAll(java.util.Set.of("A","B"));
+        var manifest=emptyManifest("0.98a-RC8","commit-a");
+        var seed=new CoopSeedSync.SeedData(123456789L,"coop-seed","fingerprint-host");
+        var pump=new CoopNetPump(service,state,()->10000L,()->manifest,()->false,()->seed,()->"fingerprint-host");
+        String room=state.hostAcceptHandshakeForPeer("B");
+        service.markPeerProven("B");
+        pump.advance(0f);
+        assertEquals(room,state.sessionId());
+        assertEquals("A",state.remotePlayerId());
+        assertTrue(state.peerRegistry().find("B").orElseThrow().hasSeedLockOffer());
+        assertFalse(state.peerRegistry().find("A").orElseThrow().hasSeedLockOffer());
+        assertFalse(state.confirmPeerSeedLock("A"));
+        assertTrue(state.confirmPeerSeedLock("B"));
+        assertEquals(room,state.hostAcceptHandshakeForPeer("A"));
+        service.markPeerProven("A");
+        pump.advance(0f);
+        for(String id:java.util.List.of("A","B")){
+            assertEquals(1L,service.strictRoutes.getOrDefault(id,java.util.List.of()).stream()
+                    .filter(m->m.type()==CoopMessages.Type.SEED_LOCK_REQUEST && room.equals(m.sessionId())).count());
+        }
+        assertTrue(state.confirmPeerSeedLock("A"));
+    }
+
+    @Test
     void hostSendsSeedLockRequestAfterHandshakeAcceptance() {
         RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
         CoopSessionState session = new CoopSessionState(new SequencedIds("lobby-a", "host-player", "session-a"));
@@ -341,6 +371,37 @@ class CoopNetPumpTest {
         assertEquals(CoopMessages.Type.SEED_LOCK_REJECT, reject.type());
         assertEquals("seedString: host=MN-host guest=MN-guest",
                 CoopMessages.requiredPayloadString(reject, "reason"));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"true,bad","false,bad","true,missing","false,missing","true,number","false,number"})
+    void refuseWrongEpochBeforeIssuingOrAcceptingLease(boolean host,String mode) {
+        var service = new RecordingNetService(host?CoopConnectionRole.HOST:CoopConnectionRole.GUEST);
+        var session = new CoopSessionState();
+        if(host) {
+            session.startHost("Host");
+            session.hostAcceptGuest(new CoopPlayerInfo("guest-player","Guest"));
+        } else {
+            session.startGuest("Guest");
+            session.guestAcceptLobby("lobby-a",new CoopPlayerInfo("host-player","Host"));
+        }
+        var manifest=emptyManifest("0.98a-RC8","same");
+        var valid=host?CoopMessages.handshakeManifest(2,1,manifest,false)
+                :CoopMessages.handshakeResultAccept(2,1,"session-a","lease");
+        assertEquals(CoopMessages.ROOM_PROTOCOL_MAJOR,CoopMessages.payload(valid).requiredString("protocolMajor"));
+        String changed=valid.payloadJson().replace("\"protocolMajor\":\"1\",", switch(mode) {
+            case "bad" -> "\"protocolMajor\":\"99\",";
+            case "number" -> "\"protocolMajor\":1,";
+            default -> "";
+        });
+        service.inbound.add(new CoopMessages.Message(valid.type(),valid.sessionId(),2,1,changed));
+        var pump=new CoopNetPump(service,session,()->10L,()->manifest,()->false);
+        pump.advance(0f);
+        assertFalse(session.handshakeValidated());
+        assertNull(session.sessionId());
+        assertEquals(CoopLobbyState.REJECTED,session.connectionState());
+        if (host) assertTrue(CoopMessages.requiredPayloadString(service.sent.get(0),"diff").contains("主协议不兼容"));
+        else assertTrue(session.rejectTerminal());
     }
 
     @Test
@@ -459,6 +520,44 @@ class CoopNetPumpTest {
     }
 
     @Test
+    void debitOwnerClockWaitsForReconciliationWithoutLosingTheHostClock() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.GUEST);
+        CoopSessionState session = new CoopSessionState(() -> "guest-player");
+        session.startGuest("Guest");
+        session.guestAcceptLobby("lobby-a", new CoopPlayerInfo("host-player", "Host"));
+        session.guestAcceptHandshake("session-a");
+        session.recordSeedLock(123456789L, "coop-seed", "fingerprint-host");
+        CoopTimeLock.TimeSnapshot hostSnapshot =
+                new CoopTimeLock.TimeSnapshot(false, false, 222333444L, 17L, 1500L, "");
+        service.inbound.add(CoopMessages.timeSnapshot("session-a", 5L,
+                hostSnapshot.paused(),
+                hostSnapshot.fastForward(),
+                hostSnapshot.timestampMillis(),
+                hostSnapshot.campaignDay(),
+                hostSnapshot.sentAtMillis(),
+                hostSnapshot.pausedBy()));
+        RecordingTimeLock timeLock = new RecordingTimeLock(hostSnapshot);
+        CoopNetPump pump = new CoopNetPump(service, session, () -> 1600L,
+                () -> emptyManifest("0.98a-RC8", "commit-a"), () -> false,
+                () -> new CoopSeedSync.SeedData(1L, "unused", "unused"),
+                () -> "fingerprint-host",
+                () -> "coop-seed",
+                timeLock);
+
+        var sector = new RecordingSector(false);
+        Global.setSector(sector.proxy());
+        String hold = "coop.guestSnapshots.debrisHold.v1";
+        sector.persistentData.put(hold,"sealed by local cargo");
+        pump.advance(0f);
+        pump.advance(0f);
+        assertTrue(sector.paused);
+        assertTrue(timeLock.applied.isEmpty());
+        assertEquals("sealed by local cargo",sector.persistentData.remove(hold));
+        pump.advance(0f);
+        assertEquals(List.of(hostSnapshot),timeLock.applied);
+    }
+
+    @Test
     void guestAppliesLatestHostTimeSnapshotEveryFrame() {
         RecordingNetService service = new RecordingNetService(CoopConnectionRole.GUEST);
         CoopSessionState session = new CoopSessionState(() -> "guest-player");
@@ -503,7 +602,10 @@ class CoopNetPumpTest {
         pump.advance(0f);
         pump.advance(0f);
 
-        assertEquals(1, service.sent.size());
+        // The first frame also publishes the diplomacy baseline. Check both
+        // messages explicitly and reject any duplicate or unrelated packet.
+        assertEquals(List.of(CoopMessages.Type.PAUSE_INTENT,CoopMessages.Type.FACTION_REL_DELTA),
+                service.sent.stream().map(CoopMessages.Message::type).toList());
         CoopMessages.Message open = service.sent.get(0);
         assertEquals(CoopMessages.Type.PAUSE_INTENT, open.type());
         assertEquals("SCREEN", CoopMessages.requiredPayloadString(open, "source"));
@@ -513,8 +615,8 @@ class CoopNetPumpTest {
         ui.showingMenu = false;
         pump.advance(0f);
 
-        assertEquals(2, service.sent.size());
-        CoopMessages.Message close = service.sent.get(1);
+        assertEquals(3, service.sent.size());
+        CoopMessages.Message close = service.sent.get(2);
         assertEquals(CoopMessages.Type.PAUSE_INTENT, close.type());
         assertEquals("SCREEN", CoopMessages.requiredPayloadString(close, "source"));
         assertEquals("false", CoopMessages.requiredPayloadString(close, "paused"));
@@ -643,7 +745,8 @@ class CoopNetPumpTest {
 
         pump.advance(0f);
 
-        assertEquals(2, service.sent.size());
+        assertEquals(3, service.sent.size());
+        assertEquals(CoopMessages.Type.FACTION_REL_DELTA, service.sent.get(2).type());
         CoopMessages.Message pauseOpen = service.sent.get(0);
         assertEquals(CoopMessages.Type.PAUSE_INTENT, pauseOpen.type());
         assertEquals("SCREEN", CoopMessages.requiredPayloadString(pauseOpen, "source"));
@@ -657,12 +760,12 @@ class CoopNetPumpTest {
         ui.target = null;
         pump.advance(0f);
 
-        assertEquals(4, service.sent.size());
-        CoopMessages.Message pauseClose = service.sent.get(2);
+        assertEquals(5, service.sent.size());
+        CoopMessages.Message pauseClose = service.sent.get(3);
         assertEquals(CoopMessages.Type.PAUSE_INTENT, pauseClose.type());
         assertEquals("SCREEN", CoopMessages.requiredPayloadString(pauseClose, "source"));
         assertEquals("false", CoopMessages.requiredPayloadString(pauseClose, "paused"));
-        CoopMessages.Message release = service.sent.get(3);
+        CoopMessages.Message release = service.sent.get(4);
         assertEquals(CoopMessages.Type.INTERACTION_RELEASE, release.type());
         assertEquals("market-1", CoopMessages.requiredPayloadString(release, "entityId"));
         assertEquals("guest-player", CoopMessages.requiredPayloadString(release, "playerId"));
@@ -977,7 +1080,7 @@ class CoopNetPumpTest {
         Global.setSector(sector.proxy());
         RecordingFleet guestMirror = new RecordingFleet();
         guestMirror.locationId = "corvus";
-        coop.fleet.CoopGuestMirrorHandle.publish(guestMirror.proxy());
+        coop.fleet.CoopGuestMirrorHandle.publish("guest-player", guestMirror.proxy());
         try {
             AtomicLong now = new AtomicLong(1000L);
             CoopNetPump pump = pumpWithTimeLock(service, session, now::get, new RecordingTimeLock(
@@ -3607,6 +3710,30 @@ class CoopNetPumpTest {
         assertEquals(CoopHudState.STATUS_RECONNECTING, pump.hudState(false).status());
     }
 
+    @Test void campaignRejectAfterDismissalCannotFallThroughToInstallMismatch() throws Exception {
+        var net=new RecordingNetService(CoopConnectionRole.GUEST);
+        var session=new CoopSessionState(()->"B");
+        session.startGuest("Birch");
+        session.guestAcceptLobby("room",new CoopPlayerInfo("H","Helm"));
+        String text="campaignId: host=0981c873-b300-4f02-b6d9-542995f045b1 guest=<none>; this campaign is already in flight and this guest campaign is brand new";
+        session.rejectHandshake(text,true);
+        var pump=new CoopNetPump(net,session,()->1000L);
+        try {
+            var field=CoopNetPump.class.getDeclaredField("desyncReason");
+            field.setAccessible(true);
+            field.set(pump,coop.ui.CoopDesyncReason.classify(text,coop.ui.CoopDesyncReason.Source.SEED_LOCK));
+            assertNull(pump.connectingViewForTest().failure());
+            var close=CoopNetPump.class.getDeclaredMethod("onDesyncDialogClosed");
+            close.setAccessible(true);
+            close.invoke(pump);
+            assertNull(pump.connectingViewForTest().failure(),"S9 stale join dialog");
+            assertTrue(session.rejectTerminal());
+            assertTrue(pump.hudState(false).status().contains("COOP-SEED"));
+            session.rejectHandshake("mod list mismatch",true);
+            assertEquals(coop.ui.CoopConnectingDialog.Failure.VERSION_MISMATCH,pump.connectingViewForTest().failure());
+        } finally {pump.close();net.shutdown();}
+    }
+
     @Test
     void hudStateReportsARejectedHandshake() {
         RecordingNetService service = new RecordingNetService(CoopConnectionRole.GUEST);
@@ -3964,7 +4091,7 @@ class CoopNetPumpTest {
 
         // One batch, replay first: the order the live capture recorded.
         service.inbound.add(CoopMessages.creditsGrant("session-a", 26610L, 2000L,
-                "ledger-a", 5_000, "gift"));
+                "ledger-a", 5_000, "gift").withSenderId("host-player"));
         service.inbound.add(CoopMessages.sessionResumeAccept("session-a", 26773L, 2000L));
         pump.advance(0f);
 
@@ -3973,7 +4100,7 @@ class CoopNetPumpTest {
                 "the grant was held at the gate and released behind the accept, not destroyed");
         assertEquals(0, pump.graceBufferedPendingForTest());
         assertEquals(0, pump.reliableDuplicatesDropped(), "applied, not swallowed as a duplicate");
-        assertEquals(1, pump.appliedReliableSeqCount(null));
+        assertEquals(1, pump.appliedReliableSeqCount("host-player"));
         assertEquals(List.of(26610L), CoopMessages.parseReliableAckSeqs(
                 lastOfType(service, CoopMessages.Type.RELIABLE_ACK)),
                 "and the host is told, so it stops owing the grant");
@@ -4248,6 +4375,45 @@ class CoopNetPumpTest {
         assertNull(session.seedLong());
     }
 
+    /** DB 1.1 §3.1.1. A new process has no proof of the live occupant's lease. */
+    @Test
+    void unprovedRelaunchCannotEndAStartedCampaignReservation() {
+        RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
+        CoopSessionState session = activeHostSession();
+        AtomicLong now = new AtomicLong(1000L);
+        RecordingSector sector = new RecordingSector(false);
+        Global.setSector(sector.proxy());
+        CoopNetPump pump = hostInGraceWindow(service, session, now);
+        var original = session.peerRegistry().snapshot();
+        long deadline = now.get() + pump.reconnectCoordinatorForTest().remainingMillis(now.get());
+        now.set(deadline - 1);
+        var newcomer = new CoopPlayerInfo("guest-relaunched", "Guest");
+        service.inbound.add(CoopMessages.lobbyHello(1L, now.get(), newcomer));
+        pump.advance(0f);
+        assertTrue(pump.reconnectCoordinatorForTest().hostWaiting());
+        assertEquals(1, countOf(service, CoopMessages.Type.LOBBY_REJECT));
+        assertEquals(0, countOf(service, CoopMessages.Type.LOBBY_ACCEPT));
+        assertEquals(original, session.peerRegistry().snapshot());
+        assertEquals("session-a", session.sessionId());
+        assertTrue(sector.paused);
+        now.set(deadline);
+        pump.advance(0f);
+        assertFalse(pump.reconnectCoordinatorForTest().active());
+        assertNull(session.sessionId());
+        service.connected = true;
+        service.connectionGeneration++;
+        service.remoteSenderId = newcomer.playerId();
+        now.addAndGet(5000L);
+        pump.advance(0f);
+        service.inbound.add(CoopMessages.lobbyHello(3L, now.get(), newcomer).withSenderId(newcomer.playerId()));
+        pump.advance(0f);
+        assertEquals(1, countOf(service, CoopMessages.Type.LOBBY_ACCEPT),
+                "pending=" + service.inbound.size() + " connected=" + service.connected + " state=" + session.connectionState());
+        assertEquals("guest-relaunched", session.remotePlayerId());
+        assertFalse(session.handshakeValidated());
+        assertFalse(session.lobbyReleased());
+    }
+
     /**
      * The Phase 21 live-smoke defect. The guest JVM was killed mid-countdown, relaunched, loaded its
      * co-op save and knocked every 20 s; the host answered "session in reconnect grace" every time
@@ -4256,15 +4422,43 @@ class CoopNetPumpTest {
      * SESSION_RESUME_REQUEST is matched on - so the hello IS the rejoin.
      */
     @Test
+    void multiGuestHelloCannotSpendAnotherPlayersPreReleaseGrace() {
+        var service=new RecordingNetService(CoopConnectionRole.HOST,2) {
+            @Override public boolean isPeerConnected(String id){return connected&&"guest-player".equals(id);}
+            @Override public long peerConnectionGeneration(String id){return isPeerConnected(id)?connectionGeneration():0L;}
+        };
+        service.remoteSenderId="guest-player";
+        var session=lobbyHostSession();
+        AtomicLong now=new AtomicLong(1000L);
+        var pump=hostInGraceWindowWithOpenLobby(service,session,now);
+        var held=session.peerRegistry().snapshot();
+        var until=pump.reconnectCoordinatorForTest().remainingSeconds(now.get());
+        for(String name:List.of("B","B","C")){
+            now.addAndGet(2000);
+            service.inbound.add(CoopMessages.lobbyHello(now.get(),now.get(),new CoopPlayerInfo(name,"Guest")).withSenderId(name));
+            pump.advance(0f);
+            assertTrue(pump.reconnectCoordinatorForTest().hostWaiting());
+            assertEquals(held,session.peerRegistry().snapshot());
+            assertEquals("session-a",session.sessionId());
+        }
+        assertEquals(until-6,pump.reconnectCoordinatorForTest().remainingSeconds(now.get()));
+        assertEquals(0,countOf(service,CoopMessages.Type.LOBBY_ACCEPT));
+        assertEquals(3,countOf(service,CoopMessages.Type.LOBBY_REJECT));
+        service.inbound.add(coop.testing.TestSessions.sessionResumeRequest(pump.sessionStateForBridge(),"session-a",9999,now.get(),"guest-player"));
+        pump.advance(0f);
+        assertEquals(1,countOf(service,CoopMessages.Type.SESSION_RESUME_ACCEPT));
+        assertFalse(pump.reconnectCoordinatorForTest().active());
+        assertEquals("session-a",session.sessionId());
+    }
+
+    @Test
     void aRelaunchedPartnerEndsTheHostWaitOnItsFirstHelloAndGetsALobbyRound() {
         RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
-        CoopSessionState session = activeHostSession();
+        CoopSessionState session = lobbyHostSession();
         AtomicLong now = new AtomicLong(1000L);
-        RecordingSector sector = new RecordingSector(false);
-        Global.setSector(sector.proxy());
-        CoopNetPump pump = hostInGraceWindow(service, session, now);
+        CoopNetPump pump = hostInGraceWindowWithOpenLobby(service, session, now);
         assertTrue(pump.reconnectCoordinatorForTest().hostWaiting());
-        assertTrue(sector.paused, "the window holds the world");
+        assertTrue(pump.pauseCoordinatorForBridge().reconnectHold());
 
         // A fresh process: a new player id, no session id, and nothing it can say but a hello.
         now.addAndGet(20_000L);
@@ -4288,9 +4482,6 @@ class CoopNetPumpTest {
         // Not a desync: no dialog, and no [COOP-DOCTOR] marker behind it.
         assertFalse(pump.desyncDialogRequestedForTest());
         assertNull(pump.desyncReasonForTest());
-        // F2: the window's hold hands the clock straight over to the no-session hold, still owned
-        // by coop, so the world stays still until the new session is actually released.
-        assertTrue(sector.paused);
     }
 
     /** The same frame, in the log: one INFO line and nothing that reads as a failure. */
@@ -4299,9 +4490,9 @@ class CoopNetPumpTest {
         LogCapture appender = LogCapture.attach(CoopNetPump.class);
         try {
             RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
-            CoopSessionState session = activeHostSession();
+            CoopSessionState session = lobbyHostSession();
             AtomicLong now = new AtomicLong(1000L);
-            CoopNetPump pump = hostInGraceWindow(service, session, now);
+            CoopNetPump pump = hostInGraceWindowWithOpenLobby(service, session, now);
 
             now.addAndGet(20_000L);
             service.inbound.add(CoopMessages.lobbyHello(1L, now.get(),
@@ -5515,6 +5706,7 @@ class CoopNetPumpTest {
     }
 
     private static final class RecordingSector {
+        private final MemoryAPI memory = coop.testing.ApiProxies.memory(new java.util.LinkedHashMap<>());
         private boolean paused;
         private final RecordingCampaignUi campaignUi;
         private final RecordingFleet playerFleet;
@@ -5566,7 +5758,8 @@ class CoopNetPumpTest {
                             }
                             // Phase 21 red-team item 13 re-registers the intel pages off the stats
                             // tick; no manager is the headless answer and the pump has to take it.
-                            case "getIntelManager", "getClock", "getListenerManager" -> {
+                            case "getMemory", "getMemoryWithoutUpdate" -> { return memory; }
+                            case "getIntelManager", "getClock", "getListenerManager", "getStarSystem", "getPlayerStats", "getCharacterData" -> {
                                 return null;
                             }
                             // Native jump interception now registers before interaction detection.
@@ -5722,7 +5915,7 @@ class CoopNetPumpTest {
                         return switch (method.getName()) {
                             case "getId" -> id;
                             case "getName" -> name;
-                            case "getMarket" -> null; // This fixture is an ordinary entity, not a market alias.
+                            case "getCustomEntityType", "getMarket" -> null; // This fixture is an ordinary entity, not a market alias.
                             default -> throw new UnsupportedOperationException(method.getName());
                         };
                     });
@@ -5747,11 +5940,15 @@ class CoopNetPumpTest {
         RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
         CoopSessionState session = activeHostSession();
         Global.setSector(new RecordingSector(false).proxy());
+        CoopSeedSync.storeCampaignId("campaign-a");
+
         coop.save.CoopGuestSnapshot snapshot = new coop.save.CoopGuestSnapshot();
         snapshot.setSessionId("session-a");
+        snapshot.setCampaignId("campaign-a");
+        snapshot.setSeedString("coop-seed");
         snapshot.setPlayerId("guest-player");
         snapshot.setCredits(4242d);
-        service.inbound.add(CoopMessages.guestSnapshot("session-a", 9L, 1000L, snapshot.encodeBody()));
+        service.inbound.add(CoopMessages.guestSnapshot("session-a", 9L, 1000L, snapshot.encodeBody()).withSenderId("guest-player"));
         CoopNetPump pump = pumpWithTimeLock(service, session, () -> 1000L, new RecordingTimeLock(
                 new CoopTimeLock.TimeSnapshot(false, false, 222333444L, 17L, 1000L, "")));
         try {
@@ -5770,20 +5967,27 @@ class CoopNetPumpTest {
     void hostStoresGuestSnapshotsIndependentlyByAuthenticatedPeer() {
         RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
         CoopSessionState session = activeHostSession();
+        Global.setSector(new RecordingSector(false).proxy());
+        CoopSeedSync.storeCampaignId("campaign-a");
         session.hostAcceptGuest(new CoopPlayerInfo("guest-two", "Guest Two"), 4);
         session.hostAcceptHandshakeForPeer("guest-two");
         session.recordHostSeedLockOfferForPeer("guest-two", 123456789L,
                 "coop-seed", "fingerprint-host");
         assertTrue(session.confirmPeerSeedLock("guest-two"));
+        service.connectedPeerIds.addAll(List.of("guest-player", "guest-two"));
         CoopNetPump pump = livePump(service, session, () -> 1000L);
 
         coop.save.CoopGuestSnapshot first = new coop.save.CoopGuestSnapshot();
         first.setSessionId("session-a");
+        first.setCampaignId("campaign-a");
+        first.setSeedString("coop-seed");
         first.setPlayerId("guest-player");
         first.setPlayerName("Guest");
         first.setCredits(1111d);
         coop.save.CoopGuestSnapshot second = new coop.save.CoopGuestSnapshot();
         second.setSessionId("session-a");
+        second.setCampaignId("campaign-a");
+        second.setSeedString("coop-seed");
         second.setPlayerId("guest-two");
         second.setPlayerName("Guest Two");
         second.setCredits(2222d);
@@ -7386,12 +7590,32 @@ class CoopNetPumpTest {
     void aGuestMarketTransactionJoinsTheHostsMarketsTradedWithSet() {
         RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
         CoopSessionState session = activeHostSession();
+        var world = new RecordingSector(false);
+        var changes = new ArrayList<Integer>();
+        var cargo = stub(com.fs.starfarer.api.campaign.CargoAPI.class, (name,args) -> {
+            if (name.equals("addCommodity") || name.equals("removeCommodity")) {
+                assertEquals("supplies",args[0]);
+                changes.add((name.equals("addCommodity") ? 1 : -1) * ((Number)args[1]).intValue());
+            }
+            return null;
+        });
+        var shop = stub(com.fs.starfarer.api.campaign.econ.SubmarketAPI.class, (name,args) ->
+                name.equals("getCargoNullOk") || name.equals("getCargo") ? cargo : null);
+        world.markets.put("jangala", stub(com.fs.starfarer.api.campaign.econ.MarketAPI.class, (name,args) ->
+                switch (name) {
+                    case "getId" -> "jangala";
+                    case "hasSubmarket" -> "open_market".equals(args[0]);
+                    case "getSubmarket" -> "open_market".equals(args[0]) ? shop : null;
+                    default -> null;
+                }));
+        Global.setSector(world.proxy());
         CoopNetPump pump = livePump(service, session, () -> 1000L);
 
         service.inbound.add(CoopMessages.marketTxn("session-a", 9L, 1000L, "jangala", "open_market",
-                "COMMODITY", "supplies", 10, 0f, "guest-player"));
+                "COMMODITY", "supplies", 10, 0f, "guest-player").withSenderId("guest-player"));
         pump.advance(0f);
 
+        assertEquals(List.of(-10), changes, "a guest purchase removes ten units from host stock");
         assertEquals(List.of("jangala"),
                 pump.sessionStatsForTest().player("guest-player").marketsTradedWith());
         assertEquals(1, pump.sessionStatsForTest().marketsTradedWithUnionCount());
@@ -7696,14 +7920,18 @@ class CoopNetPumpTest {
     void theGuestsNetWorthIsTakenFromTheSnapshotThatCarriesIt() {
         RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
         CoopSessionState session = activeHostSession();
+        Global.setSector(new RecordingSector(false).proxy());
+        CoopSeedSync.storeCampaignId("campaign-a");
         CoopNetPump pump = livePump(service, session, () -> 1000L);
         coop.save.CoopGuestSnapshot snapshot = new coop.save.CoopGuestSnapshot();
         snapshot.setSessionId("session-a");
+        snapshot.setCampaignId("campaign-a");
+        snapshot.setSeedString("coop-seed");
         snapshot.setPlayerId("guest-player");
         snapshot.setPlayerName("Guest");
         snapshot.setCredits(4242d);
 
-        service.inbound.add(CoopMessages.guestSnapshot("session-a", 8L, 1000L, snapshot.encodeBody()));
+        service.inbound.add(CoopMessages.guestSnapshot("session-a", 8L, 1000L, snapshot.encodeBody()).withSenderId("guest-player"));
         pump.advance(0f);
 
         assertEquals(4242L, pump.sessionStatsForTest().player("guest-player").netWorthCredits());
@@ -8641,10 +8869,46 @@ class CoopNetPumpTest {
         assertEquals(List.of(), service.requeuedFor);
     }
 
+    @Test void endingWithoutResultAckWarnsButDoesNotInferRemoteApplication() {
+        ReliableNetService service = new ReliableNetService(CoopConnectionRole.HOST);
+        AtomicLong now=new AtomicLong(1000L);
+        CoopNetPump pump=livePump(service,activeHostSession(),now::get);
+        service.owed=java.util.Map.of(CoopMessages.Type.ALLY_BATTLE_RESULT,1);
+        var logger=coop.util.CoopLog.getLogger(CoopNetPump.class);
+        var messages=new java.util.ArrayList<String>();
+        var sink=new org.apache.log4j.AppenderSkeleton() {
+            public boolean requiresLayout(){return false;}
+            public void close(){}
+            protected void append(org.apache.log4j.spi.LoggingEvent event){
+                if(event.getLevel().equals(org.apache.log4j.Level.WARN)) messages.add(event.getRenderedMessage());
+            }
+        };
+        var level=logger.getLevel();
+        logger.addAppender(sink);
+        try{
+            logger.setLevel(org.apache.log4j.Level.WARN);
+            pump.advance(0f);
+            service.connected=false;
+            pump.advance(0f);
+            pump.reconnectCoordinatorForTest().end("the grace ran out");
+            pump.advance(0f);
+            assertEquals(List.of("session-end"),service.drainCauses);
+            assertTrue(intelEventContaining("有 1 项操作未能获得"));
+            var warnings=messages.stream().filter(s->s.contains("ALLY_BATTLE_RESULT")).toList();
+            assertEquals(1,warnings.size(),messages.toString());
+            String warning=warnings.get(0);
+            assertTrue(warning.contains("unconfirmed") && !warning.contains("have diverged")
+                    && !warning.contains("Coop lost"),warning);
+        }finally{
+            logger.removeAppender(sink);
+            logger.setLevel(level);
+        }
+    }
+
     /**
      * The end of the road: the session is over, so the messages that reached a socket and were never
      * acknowledged are never going to be. The money in them is refunded by the transport's discard
-     * listener; the rest is the divergence the two campaigns now carry, and the player is told.
+     * listener; tell the player which receipts are missing, not what ran on the far end.
      */
     @Test
     void aSessionEndWritesOffWhatWasNeverAcknowledgedAndSaysSo() {

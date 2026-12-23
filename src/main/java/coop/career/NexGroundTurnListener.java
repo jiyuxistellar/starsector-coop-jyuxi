@@ -20,7 +20,7 @@ import java.util.UUID;
 /** Optional Nex 0.12.2d listener, installed only after the native compatibility check. */
 final class NexGroundTurnListener implements GroundBattleCampaignListener {
     private final NexGroundDeployment deployment;
-    private ReadyLoot ready;
+    private final java.util.Map<GroundBattleIntel,ReadyLoot> ready=new java.util.IdentityHashMap<>();
 
     private record ReadyLoot(GroundBattleIntel battle, int turn, MarketAPI market, String id,
                              List<NexGroundLoot.Contribution> units, List<NexGroundLoot.Spoil> cargo) { }
@@ -36,25 +36,38 @@ final class NexGroundTurnListener implements GroundBattleCampaignListener {
 
     @Override public void reportBattleBeforeTurn(GroundBattleIntel battle, int turn) {
         deployment.observeTurn(battle, turn, true);
+        observeConquest(battle);
     }
 
     @Override public void reportBattleAfterTurn(GroundBattleIntel battle, int turn) {
         deployment.observeTurn(battle, turn, false);
-        ready = null;
+        observeConquest(battle);
+        ready.remove(battle);
         if (battle.getOutcome() != null || battle.hasAnyDeployedUnits(false)) return;
         try {
-            ready = prepare(battle, turn);
+            var candidate=prepare(battle,turn);
+            if (candidate!=null) ready.put(battle,candidate);
         } catch (ReflectiveOperationException | RuntimeException | LinkageError ex) {
             CoopLog.warn(getClass(), "Could not confirm guest contributors to the native ground battle", ex);
+        }
+    }
+
+    private void observeConquest(GroundBattleIntel battle) {
+        if (battle instanceof NexDirectConquest.Battle owned) {
+            try { owned.observe(deployment.deployedLootSources(battle)); }
+            catch (ReflectiveOperationException | RuntimeException ex) { CoopLog.warn(getClass(), "Cannot confirm the conquest initiator's deployed units", ex); }
         }
     }
 
     @Override public void reportBattleStarted(GroundBattleIntel battle) { }
     @Override public void reportPlayerJoinedBattle(GroundBattleIntel battle) { }
     @Override public void reportBattleEnded(GroundBattleIntel battle) {
-        var candidate = ready;
-        if (candidate == null || candidate.battle() != battle) return;
-        ready = null;
+        var candidate=ready.remove(battle);
+        if (battle.getOutcome()==GroundBattleIntel.BattleOutcome.ATTACKER_VICTORY) {
+            try { deployment.awardAttackingPlayers(battle); }
+            catch (ReflectiveOperationException | RuntimeException ex) { CoopLog.warn(getClass(),"Cannot confirm an attacking player",ex); }
+        }
+        if (candidate==null) return;
         if (candidate.turn() != battle.getTurnNum() || candidate.market() != battle.getMarket()
                 || battle.getOutcome() != GroundBattleIntel.BattleOutcome.ATTACKER_VICTORY) return;
         try {

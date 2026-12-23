@@ -23,13 +23,15 @@ import static coop.compat.CoopNexCommandLedger.str;
 final class NexAllianceBallots {
     static final String CARD_PREFIX = "nex-alliance-ballot.";
     private static final String OFFER = CARD_PREFIX + "offer.";
-    private static final int SAVE_LIMIT = 1024;
-    private static final int OPEN_LIMIT = 16;
 
     interface Native {
         Set<String> targets(String actor) throws ReflectiveOperationException;
         Topic topic(String actor, String faction, Set<String> room) throws ReflectiveOperationException;
         boolean submit(Topic topic, Map<String, String> ballots) throws ReflectiveOperationException;
+        default boolean submit(String id,Topic topic,Map<String,String> ballots) throws ReflectiveOperationException {
+            return submit(topic,ballots);
+        }
+        default boolean confirmed(String id,Topic topic,Map<String,String> ballots) {return false;}
     }
 
     enum Motion {
@@ -109,7 +111,7 @@ final class NexAllianceBallots {
 
     private enum State {
         OPEN("等待各势力表决"), APPLYING("原生结果核对中"), PASSED("提议通过"),
-        DEFEATED("提议未获多数"), PARTIAL("提议部分通过"), CANCELLED("提议已撤销"), STALE("势力身份或关系已变化"),
+        DEFEATED("提议未获多数"), PARTIAL("提议部分通过"), CANCELLED("提议已撤销"), STALE("势力身份或关系已变化"), ARCHIVED("原生结果暂缺，已保留原票"),
         REVIEW("原生结果待核对");
 
         final String text;
@@ -167,7 +169,6 @@ final class NexAllianceBallots {
             var proposal = visible.get(index);
             if (proposal.reserved() || history++ < 32) rows.add(card(actor, proposal, room));
         }
-        if (records.size() >= SAVE_LIMIT || saved.stream().filter(Proposal::reserved).count() >= OPEN_LIMIT) return rows;
         try {
             for (String target : diplomacy.targets(actor).stream().sorted().toList()) {
                 Topic topic = diplomacy.topic(actor, target, room);
@@ -189,8 +190,7 @@ final class NexAllianceBallots {
                 Topic topic = diplomacy.topic(actor, target, room);
                 var existing = proposals();
                 if (topic == null || !offered.revision().equals(offerCard(actor, topic).revision())
-                        || records.size() >= SAVE_LIMIT || blocked(existing, topic)
-                        || existing.stream().filter(Proposal::reserved).count() >= OPEN_LIMIT) {
+                        || blocked(existing, topic)) {
                     return "联盟提议条件已变化";
                 }
                 var proposal = new Proposal(UUID.randomUUID().toString(), actor, topic, State.OPEN, Map.of(topic.source, "YES"));
@@ -198,10 +198,19 @@ final class NexAllianceBallots {
                 return topic.motion.proposal + "提议已保存，发起势力投赞成";
             }
             var proposal = load(offered.id().substring(CARD_PREFIX.length()));
-            if (proposal == null || proposal.state != State.OPEN) return "表决已结束";
+            if (proposal == null || proposal.state != State.OPEN && proposal.state != State.REVIEW) return "表决已结束";
             var current = card(actor, proposal, room);
             if (!current.revision().equals(offered.revision())
                     || current.choices().stream().noneMatch(option -> choice.equals(option.id()))) return "表决权限或版本已变化";
+            if (proposal.state==State.REVIEW) {
+                if ("ARCHIVE".equals(choice)) {save(proposal.withState(State.ARCHIVED));return State.ARCHIVED.text;}
+                if ("RECHECK".equals(choice) && diplomacy.confirmed(proposal.id,proposal.topic,proposal.ballots)) {
+                    var result=result(proposal);
+                    save(proposal.withState(result));
+                    return result.label(proposal.topic.motion);
+                }
+                return "保留原选票，等待同一议案的原生结局";
+            }
             if ("CANCEL".equals(choice)) {
                 save(proposal.withState(State.CANCELLED));
                 return State.CANCELLED.text;
@@ -217,20 +226,26 @@ final class NexAllianceBallots {
 
     void advance() {
         for (Proposal proposal : proposals()) {
-            if (proposal.state == State.APPLYING) save(proposal.withState(State.REVIEW));
+            if (proposal.state==State.APPLYING || proposal.state==State.REVIEW) {
+                if (diplomacy.confirmed(proposal.id,proposal.topic,proposal.ballots)) save(proposal.withState(result(proposal)));
+                else if (proposal.state==State.APPLYING) save(proposal.withState(State.REVIEW));
+            }
         }
     }
 
     private String approve(Proposal proposal) throws ReflectiveOperationException {
         save(proposal.withState(State.APPLYING));
-        boolean applied = diplomacy.submit(proposal.topic, proposal.ballots);
-        Topic topic = proposal.topic;
-        boolean left = passed(proposal.ballots, topic.seats.keySet());
-        boolean right = topic.bilateral() ? passed(proposal.ballots, topic.oppositeSeats.keySet()) : left;
-        State state = State.REVIEW;
-        if (applied) state = left != right ? State.PARTIAL : (left ? State.PASSED : State.DEFEATED);
+        boolean applied = diplomacy.submit(proposal.id,proposal.topic,proposal.ballots);
+        State state = applied || diplomacy.confirmed(proposal.id,proposal.topic,proposal.ballots) ? result(proposal) : State.REVIEW;
         save(proposal.withState(state));
         return state.label(proposal.topic.motion);
+    }
+
+    private static State result(Proposal proposal) {
+        var topic=proposal.topic;
+        boolean left=passed(proposal.ballots,topic.seats.keySet());
+        boolean right=topic.bilateral()?passed(proposal.ballots,topic.oppositeSeats.keySet()):left;
+        return left!=right?State.PARTIAL:left?State.PASSED:State.DEFEATED;
     }
 
     private Card card(String actor, Proposal proposal, Set<String> room) {
@@ -250,6 +265,10 @@ final class NexAllianceBallots {
             } else {
                 display = State.STALE;
             }
+        }
+        if (proposal.state==State.REVIEW && host.equals(actor)) {
+            choices.add(new Choice("RECHECK","核对原生结算和原选票"));
+            choices.add(new Choice("ARCHIVE","保留原选票并释放议题"));
         }
         String detail = "原生势力票已记录 " + proposal.ballots.size() + " / " + topic.electorate().size();
         if (proposal.state == State.PASSED || proposal.state == State.DEFEATED || proposal.state == State.PARTIAL) {

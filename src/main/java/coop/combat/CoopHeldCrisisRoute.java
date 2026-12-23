@@ -24,6 +24,7 @@ import com.fs.starfarer.api.impl.campaign.intel.raid.RaidIntel.RaidStageStatus;
 import com.fs.starfarer.api.impl.campaign.procgen.themes.BaseAssignmentAI;
 import com.fs.starfarer.api.impl.campaign.procgen.themes.BaseAssignmentAI.FleetActionDelegate;
 import com.fs.starfarer.api.util.Misc;
+import coop.compat.CoopNexCrisisTarget;
 import coop.util.CoopLog;
 
 import java.lang.invoke.MethodHandles;
@@ -46,6 +47,7 @@ final class CoopHeldCrisisRoute {
             var nativeAction = ai.getDelegate();
             if (nativeAction != null && (nativeAction.getClass() == PEActionStage.class
                     || nativeAction.getClass() == HIActionStage.class || nativeAction.getClass() == FGRaidAction.class
+                    || CoopNexCrisisTarget.supports(nativeAction)
                     || nativeAction instanceof CoopHeldGroupRaid)) {
                 ai.setDelegate(new ArrivalGate(fleet, nativeAction));
             }
@@ -79,7 +81,7 @@ final class CoopHeldCrisisRoute {
                 install(sector, raid, new HeldAction(raid, action, routes.get(0), fleet, market));
                 return;
             }
-            if (routes.size() > 1 && LegacyClock.forAction(action) != null) {
+            if (routes.size() > 1 && (LegacyClock.forAction(action) != null || NexRaidExpiry.supports(action))) {
                 var held = new HeldLegacyAggregate(raid, action, market);
                 if (held.track(sector, fleet)) {
                     install(sector, raid, held);
@@ -136,7 +138,7 @@ final class CoopHeldCrisisRoute {
             var inspection = (HegemonyInspectionIntel) raid;
             return inspection.getOutcome() == null ? inspection.getTarget() : null;
         }
-        return null;
+        return CoopNexCrisisTarget.market(raid);
     }
 
     private static List<RouteData> participatingRoutes(SectorAPI sector, RaidIntel raid) {
@@ -225,13 +227,20 @@ final class CoopHeldCrisisRoute {
                     || !Boolean.TRUE.equals(entry.getValue().isDoNotAdvanceAI())
                     || !Boolean.TRUE.equals(entry.getValue().isNoAutoDespawn()));
             VarHandle clock = LegacyClock.forAction(action);
-            if (clock == null || heldRoutes.isEmpty()) {
+            boolean nexRaid = NexRaidExpiry.supports(action);
+            if ((clock == null && !nexRaid) || heldRoutes.isEmpty()) {
                 if (!sector.getScripts().contains(raid)) sector.addScript(raid);
                 sector.removeScript(this);
                 detached = true;
-            } else if (raid.getStageIndex(action) == raid.getCurrentStage() && dependsOnHeldFleet()
-                    && advanceWithExpiryHeld(clock, amount)) {
-                return;
+            } else if (raid.getStageIndex(action) == raid.getCurrentStage() && dependsOnHeldFleet()) {
+                int originalStage = raid.getCurrentStage();
+                boolean advanced = nexRaid ? NexRaidExpiry.advance(action, Misc.getDays(amount), () -> raid.advance(amount))
+                        : advanceWithExpiryHeld(clock, amount);
+                if (advanced) {
+                    if (nexRaid && raid.getCurrentStage() > originalStage && action.getStatus() == RaidStageStatus.SUCCESS)
+                        raid.setExtraDays(Math.max(0f, raid.getExtraDays() - action.getExtraDaysUsed()));
+                    return;
+                }
             }
             raid.advance(amount);
         }
@@ -271,6 +280,48 @@ final class CoopHeldCrisisRoute {
 
         @Override public boolean isDone() { return detached || raid.isDone(); }
         @Override public boolean runWhilePaused() { return raid.runWhilePaused(); }
+    }
+
+    /** D's raiders use the stock elapsed cutoff, which can resolve all routes in one call. */
+    static final class NexRaidExpiry {
+        private static final VarHandle DEADLINE = stageField("maxDays");
+        private static final VarHandle ELAPSED = stageField("elapsed");
+
+        static boolean supports(ActionStage action) {
+            if (action == null || DEADLINE == null || ELAPSED == null) return false;
+            return switch (action.getClass().getName()) {
+                case "exerelin.campaign.intel.raid.NexRaidActionStage",
+                     "exerelin.campaign.intel.raid.RemnantRaidActionStage" -> true;
+                default -> false;
+            };
+        }
+
+        static boolean advance(ActionStage action, float days, Runnable nativeAdvance) {
+            if (!supports(action) || !Float.isFinite(days) || days < 0f) return false;
+            float original = (float) DEADLINE.get(action);
+            float elapsed = (float) ELAPSED.get(action) + days;
+            float guard = Math.nextUp(elapsed);
+            if (!Float.isFinite(original) || !Float.isFinite(guard) || elapsed <= original) return false;
+            // Let stock route work and actual successes go through. Before a pending fleet resumes,
+            // temporarily defer only the elapsed cutoff and the associated aggregate autoresolve.
+            DEADLINE.set(action, guard);
+            try {
+                nativeAdvance.run();
+            } finally {
+                DEADLINE.set(action, original);
+            }
+            return true;
+        }
+
+        private static VarHandle stageField(String name) {
+            try {
+                return MethodHandles.privateLookupIn(BaseRaidStage.class, MethodHandles.lookup())
+                        .findVarHandle(BaseRaidStage.class, name, float.class);
+            } catch (ReflectiveOperationException | RuntimeException | LinkageError failure) {
+                CoopLog.warn(CoopHeldCrisisRoute.class, "Native Nex raid expiry is unavailable", failure);
+                return null;
+            }
+        }
     }
 
     private static final class LegacyClock {

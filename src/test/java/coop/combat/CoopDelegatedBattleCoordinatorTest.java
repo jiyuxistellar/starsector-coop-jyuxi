@@ -10,7 +10,7 @@ import java.util.*;
 import java.util.concurrent.atomic.AtomicLong;
 import static org.junit.jupiter.api.Assertions.*;
 import static coop.combat.CoopCombatEngineReplicaTest.api;
-class CoopDelegatedBattleCoordinatorTest {
+public class CoopDelegatedBattleCoordinatorTest {
  record Wire(String to,CoopMessages.Message m){}
  record Packet(String to,String data){}
  static class Net extends CoopNetService{
@@ -28,8 +28,11 @@ class CoopDelegatedBattleCoordinatorTest {
  }
  static class End implements CoopDelegatedBattleCoordinator.Hooks{
   CoopSessionState session=new CoopSessionState();Net net;CoopDelegatedBattleCoordinator co;CoopDelegatedBattleCoordinator.Binding binding;
+  final List<String> notices=new ArrayList<>();
+  public void notice(String text){notices.add(text);}
   List<CoopMessages.Message> controls=new ArrayList<>();Set<String> rewardPlayers;int solo,settled;String fault="";boolean busy;
   Set<String> casualtyMembers=Set.of();int casualtyReports;
+  Set<String> milestoneLosses=Set.of();
   int abandonedSurvivors;
   @Override public void abandonSavedSurvivor(String encounter) { abandonedSurvivors++; }
   List<String> neutralExits = new ArrayList<>(), acknowledgedExits = new ArrayList<>();
@@ -46,10 +49,31 @@ class CoopDelegatedBattleCoordinatorTest {
   public boolean nativeDerelictProof(DelegatedReceipt proof) { return proof.equals(derelictProof); }
   public void nativeDerelictSettled(DelegatedReceipt proof) { derelictReceived.add(proof); }
   String patrolBaseline = "", installedPatrol = "";
+  String originalPersonal="",missionActor="",missionRound="",missionPermit="";
+  int missionWrites;
+  public String missionVersion(String kind,String target,String encounter,String battle,String actor,boolean arm) {
+   if(!"ARCHIVE".equals(kind)||!target.equals(originalPersonal)||!actor.equals(missionActor))return "";
+   if(arm&&missionRound.isEmpty())missionRound=battle;
+   return battle.equals(missionRound)&&battle.equals(encounter)?"archive-"+battle:"";
+  }
+  public boolean permitMatches(CoopDelegatedBattleCoordinator.Binding b,boolean ready) {
+   return b.battleId().equals(missionRound)&&b.target().equals(originalPersonal)&&b.authority().equals(missionActor)
+      && b.players().equals(Set.of(missionActor))&&b.permit().equals(missionPermit);
+  }
+  public void roundCommitted(CoopDelegatedBattleCoordinator.Binding b,String parent,Set<String> actors) {
+   if(!b.battleId().equals(missionRound))return;
+   missionPermit=b.permit();
+   coop.career.CoopEncounterRounds.seal(CoopPursuitOrders.data(),b.battleId(),parent,b.authority(),b.authority(),actors,Set.of(b.target()));
+  }
+  public boolean applyWitnessed(CoopBattleResult result) {
+   if(!result.battleId().equals(missionRound)||!result.engagingPlayerId().equals(missionActor)
+       ||!Set.copyOf(result.involvedFleetIds()).equals(Set.of(originalPersonal)))return false;
+   return ++missionWrites==1;
+  }
   String protectedTarget = "";
   long requestedPatrolSeq = -1;
   public boolean requiresPatrolOrder(String target) { return target.equals(protectedTarget); }
-  public boolean requestedSoloPatrol(String target, long request) {
+  public boolean requestedSoloEncounter(String target, long request) {
       return target.equals(protectedTarget) && request >= 0 && request == requestedPatrolSeq;
   }
   public String preparePatrol(String encounter, String round, String authority, String target) { return patrolBaseline; }
@@ -69,18 +93,23 @@ class CoopDelegatedBattleCoordinatorTest {
   public void roundTargetCasualties(CoopDelegatedBattleCoordinator.Binding binding,Set<String> members){
    casualtyMembers=members;casualtyReports++;
   }
+  public void roundMilestoneLosses(String battle,String authority,String target,Set<String> members){
+   milestoneLosses=members;
+  }
   public boolean busy(){return busy;}public String authorize(String t,String p,Set<String> players,String b){rewardPlayers=players;return "permit";}
   public void solo(String t,String p,long r){solo++;}public void activate(CoopDelegatedBattleCoordinator.Binding b){binding=b;}
   public void control(CoopMessages.Message m){controls.add(m);}public void settled(String permit){settled++;}public void fault(String s){fault=s;}
   String id(){return session.localPlayerId();}
  }
  static class Rig implements AutoCloseable{
-  SectorAPI old=Global.getSector();Map<String,Object> saved=new LinkedHashMap<>();AtomicLong now=new AtomicLong(1);End h=new End(),a=new End(),b=new End(),c=new End();
+  SectorAPI old=Global.getSector();Map<String,Object> saved;AtomicLong now=new AtomicLong(1);End h=new End(),a=new End(),b=new End(),c=new End();
   final List<End> ends;
   Rig() { this(4); }
-  Rig(int seats) {
+  Rig(int seats) { this(seats, null); }
+  Rig(int seats, SectorAPI sector) {
    ends = List.of(h, a, b, c).subList(0, seats);
-   Global.setSector(api(SectorAPI.class,(m,x)->m.equals("getPersistentData")?saved:null));
+   saved = sector == null ? new LinkedHashMap<>() : sector.getPersistentData();
+   Global.setSector(sector == null ? api(SectorAPI.class,(m,x)->m.equals("getPersistentData")?saved:null) : sector);
    h.session.startHost("H");
    for (End guest : ends.subList(1, seats)) {
     guest.session.startGuest("G");
@@ -121,10 +150,49 @@ class CoopDelegatedBattleCoordinatorTest {
    assertTrue(h.co.relayControl(CoopMessages.battleTransition(h.session.sessionId(),1,now.get(),
            "st1."+battle,battle,action,reason,"enemy","Corvus","npc").withSenderId(e.id())));
   }
+  void originalResult(CoopDelegatedBattleCoordinator.Binding b,String outcome) {
+   int count=h.settled;
+   var res=new CoopBattleResult(b.battleId(),b.authority(),outcome,4,List.of(b.target()),List.of());
+   var message=CoopMessages.battleResult(h.session.sessionId(),4,now.get(),b.battleId(),b.authority(),outcome,4,res.encodeBody())
+     .withSenderId(b.authority());
+   assertTrue(h.co.admitWorldEvidence(message,false));assertEquals(count,h.settled);
+   assertTrue(h.co.admitWorldEvidence(message,true));assertTrue(h.co.admitWorldEvidence(message,true));
+   assertEquals(1,h.missionWrites);assertEquals(count+1,h.settled);
+  }
   void active(String id){action(id,b,CoopMessages.BattleTransitionAction.ACCEPT);action(id,a,CoopMessages.BattleTransitionAction.START);action(id,b,CoopMessages.BattleTransitionAction.SCENE_READY);action(id,a,CoopMessages.BattleTransitionAction.COMMIT);}
   void loss(String id){assertTrue(h.co.relayControl(CoopMessages.allyBattleResult(h.session.sessionId(),1,1,"shared:"+id+":"+b.id(),a.id(),new CoopAllyBattleOutcome(b.id(),List.of("lost"),List.of())).withSenderId(a.id())));}
   public void close(){Global.setSector(old);}
  }
+
+ public static void verifyCrossCommissionBattle(SectorAPI sector, String initiatorFaction, String allyFaction,
+                                                Runnable verifyWorld) {
+  try (var r = new Rig(3, sector)) {
+   @SuppressWarnings("unchecked")
+   var commissions = (Map<String, String>) r.saved.computeIfAbsent("coop.career.commissions.v1", ignored -> new LinkedHashMap<>());
+   commissions.put(r.a.id(), coop.compat.CoopNexCommandLedger.json(Map.of("faction", initiatorFaction)));
+   commissions.put(r.b.id(), coop.compat.CoopNexCommandLedger.json(Map.of("faction", allyFaction)));
+   var original = Map.copyOf(commissions);
+   assertEquals(initiatorFaction, coop.career.PersonalCommissions.forPlayer(sector, r.a.id()));
+   assertEquals(allyFaction, coop.career.PersonalCommissions.forPlayer(sector, r.b.id()));
+   String id = r.invite();
+   assertEquals(Set.of(r.a.id(), r.b.id()), r.b.binding.players());
+   assertEquals(r.a.id(), r.b.binding.authority());
+   r.active(id);
+   verifyWorld.run();
+   assertEquals(original, commissions);
+   r.action(id, r.a, CoopMessages.BattleTransitionAction.RETURN_BEGIN);
+   r.loss(id);
+   r.action(id, r.b, CoopMessages.BattleTransitionAction.RETURN_READY);
+   r.action(id, r.a, CoopMessages.BattleTransitionAction.RETURN_COMMIT);
+   r.deliver(r.h, r.a);
+   r.deliver(r.h, r.b);
+   assertEquals(1, r.h.settled);
+   assertEquals(Set.of(r.a.id(), r.b.id()), r.h.rewardPlayers);
+   assertEquals(original, commissions);
+   verifyWorld.run();
+  }
+ }
+
  @Test void originalPatrolKeepsItsOrderThroughAnActualSingletonRound() {
   try (var r = new Rig()) {
    r.h.net.connected.removeAll(Set.of(r.b.id(),r.c.id()));
@@ -168,6 +236,18 @@ class CoopDelegatedBattleCoordinatorTest {
   }
  }
 
+ @Test void delegatedBindingContainsOnlyGuestSeatsAndCapsAtThreeWhileHostStaysOnCampaign(){
+  var guests=Set.of("guest-a","guest-b","guest-c");
+  var leases=Map.of("guest-a","lease-a","guest-b","lease-b","guest-c","lease-c");
+  var binding=new CoopDelegatedBattleCoordinator.Binding("battle","guest-a",guests,leases,"target","enemy","Corvus","permit");
+  assertEquals(3,binding.players().size());
+  assertEquals(Set.of("guest-b","guest-c"),binding.replicas());
+  assertFalse(binding.players().contains("room-host"));
+  var fiveClientGuestRoster=Set.of("guest-a","guest-b","guest-c","guest-d");
+  var fiveLeases=Map.of("guest-a","lease-a","guest-b","lease-b","guest-c","lease-c","guest-d","lease-d");
+  assertThrows(IllegalArgumentException.class,()->new CoopDelegatedBattleCoordinator.Binding(
+          "battle-5","guest-a",fiveClientGuestRoster,fiveLeases,"target","enemy","Corvus","permit"));
+ }
  @Test void fourPlayersExplicitConsentKeepsHostAndCOutAndFixesAuthorityToInitiator(){try(var r=new Rig()){String id=r.invite();assertEquals(r.a.id(),r.a.binding.authority());assertEquals(Set.of(r.a.id(),r.b.id()),r.a.binding.players());assertEquals(r.a.binding,r.b.binding);assertNull(r.h.binding);assertNull(r.c.binding);assertEquals(r.a.binding.players(),r.h.rewardPlayers);assertTrue(CoopBattleIdentity.belongsTo(id,r.h.session.sessionId(),r.a.id()));}}
  @Test void transitionsAndReturnJournalMustCompleteBeforeRewards(){try(var r=new Rig()){String id=r.invite();r.active(id);assertEquals(0,r.h.settled);r.action(id,r.a,CoopMessages.BattleTransitionAction.RETURN_BEGIN);r.loss(id);r.action(id,r.b,CoopMessages.BattleTransitionAction.RETURN_READY);r.action(id,r.a,CoopMessages.BattleTransitionAction.RETURN_COMMIT);assertEquals(1,r.h.settled);assertTrue(r.saved.keySet().contains("coop.delegatedBattleJournal.v1"));}}
  @Test void stockDerelictTerminalOnlyEntersOriginalActorOnHostSettledWinAndTheirCurrentLease() {
@@ -198,7 +278,16 @@ class CoopDelegatedBattleCoordinatorTest {
    assertEquals(List.of(proof, proof), r.a.derelictReceived, "exact durable proof can be queried after reconnect");
   }
  }
- @Test void missingFinalLossBlocksSettlementInsteadOfMintingRewards(){try(var r=new Rig()){String id=r.invite();r.active(id);r.action(id,r.a,CoopMessages.BattleTransitionAction.RETURN_BEGIN);r.action(id,r.b,CoopMessages.BattleTransitionAction.RETURN_READY);r.action(id,r.a,CoopMessages.BattleTransitionAction.RETURN_COMMIT);assertEquals(0,r.h.settled);assertTrue(((Map<?,?>)r.saved.get("coop.delegatedBattleJournal.v1")).containsKey(id+":fault"));}}
+ @Test void missingFinalLossBlocksSettlementInsteadOfMintingRewards(){
+  try(var r=new Rig(3)){
+   String id=r.invite();r.active(id);r.action(id,r.a,CoopMessages.BattleTransitionAction.RETURN_BEGIN);
+   r.action(id,r.b,CoopMessages.BattleTransitionAction.RETURN_READY);r.action(id,r.a,CoopMessages.BattleTransitionAction.RETURN_COMMIT);
+   assertEquals(0,r.h.settled);var journal=(Map<?,?>)r.saved.get("coop.delegatedBattleJournal.v1");
+   assertEquals("LOSS_PENDING",journal.get(id+":returnWaiting"));
+   r.now.addAndGet(61000);r.h.co.tick(null);
+   assertTrue(journal.containsKey(id+":fault"));assertEquals(0,r.h.settled);
+  }
+ }
  @Test void bInputTravelsThroughRoomHostToAOnlyAndKeepsOwnerLease(){try(var r=new Rig()){String id=r.invite();r.active(id);var input=new CoopCombatInputCommand(r.h.session.sessionId(),id,r.b.id(),r.b.session.peerSessionId(),1,1,new CoopBattleEntityId(r.b.id(),"ship").wireKey(),0,0,0,1,-1,false,false,"");var d=CoopMessages.parseDatagram(CoopMessages.datagram("s","b",CoopMessages.Type.COMBAT_INPUT,1,1,input.encodeBody()));assertTrue(r.h.co.relayDatagram(r.b.id(),d));assertEquals(1,r.h.net.udp.size());assertEquals(r.a.id(),r.h.net.udp.get(0).to());assertEquals(input,CoopCombatInputCommand.decodeBody(CoopMessages.parseDatagram(r.h.net.udp.get(0).data()).sections().get(0).body()));}}
  @Test void aFramesReachOnlySupportingBWithAuthenticatedHostEnvelope(){try(var r=new Rig()){String id=r.invite();r.active(id);var frame=new CoopCombatAuthorityFrame(r.h.session.sessionId(),id,r.a.id(),1,1,List.of(),List.of(),List.of(),List.of(),List.of(),List.of());for(String packet:CoopCombatAuthorityFrameTransfer.encodeDatagrams(frame,"s","a",1))assertTrue(r.h.co.relayDatagram(r.a.id(),CoopMessages.parseDatagram(packet)));assertFalse(r.h.net.udp.isEmpty());var assembler=new CoopCombatAuthorityFrameAssembler(r.h.session.sessionId(),id,r.a.id());Optional<CoopCombatAuthorityFrame> got=Optional.empty();for(var p:r.h.net.udp){assertEquals(r.b.id(),p.to());var d=CoopMessages.parseDatagram(p.data());assertEquals(CoopMessages.wireToken(r.h.id()),d.senderId());var s=d.sections().get(0);got=assembler.accept(r.a.id(),s.body(),s.chunk(),2);}assertEquals(frame,got.orElseThrow());}}
  @Test void nonparticipantCannotInjectInputIntoBattle(){try(var r=new Rig()){String id=r.invite();r.active(id);var input=new CoopCombatInputCommand(r.h.session.sessionId(),id,r.b.id(),r.b.session.peerSessionId(),1,1,new CoopBattleEntityId(r.b.id(),"ship").wireKey(),0,0,0,1,-1,false,false,"");r.h.co.relayDatagram(r.c.id(),CoopMessages.parseDatagram(CoopMessages.datagram("s","c",CoopMessages.Type.COMBAT_INPUT,1,1,input.encodeBody())));assertTrue(r.h.net.udp.isEmpty());}}
@@ -233,8 +322,14 @@ class CoopDelegatedBattleCoordinatorTest {
    assertEquals(Set.of(r.a.id(),r.b.id()), r.b.co.binding().players());
    assertEquals(r.a.id(), r.b.co.binding().authority());
    assertEquals(0, r.h.settled); assertTrue(r.c.neutralExits.isEmpty());
+   assertEquals("",r.h.co.saveProof(r.b.id(),"cancel/b"));
+   assertTrue(r.b.co.needsOriginalScene());
    r.b.co.cancelledSceneReturned(battle); r.deliver(r.b,r.h);
    assertEquals(List.of(battle + "/" + r.b.id()), r.h.acknowledgedExits);
+   var proof=r.h.co.saveProof(r.b.id(),"cancel/b");
+   assertTrue(r.b.co.needsOriginalScene("another",proof));
+   assertFalse(r.b.co.needsOriginalScene("cancel/b",proof));
+   assertEquals("",r.h.co.saveProof(r.a.id(),"cancel/a"));
    r.now.addAndGet(2001); r.h.co.tick(null);
    assertTrue(cancellations(r).isEmpty()); assertEquals(0, r.h.settled);
   }
@@ -270,8 +365,9 @@ class CoopDelegatedBattleCoordinatorTest {
     r.h.co.tick(null);
    }
    r.deliver(r.h, r.a);
-   assertTrue(r.a.co.faulted(), "a full observed window with no frames still ends the battle");
-   assertEquals("", r.h.co.otherEncounterOwner("96ae", r.c.id()));
+   assertFalse(r.a.co.faulted(), "frame timeout keeps the committed authority through return or real disconnect");
+   assertTrue(r.h.co.holdsAuthorityEnd(round,r.a.id(),r.now.get()));
+   assertEquals(r.a.id(), r.h.co.otherEncounterOwner("96ae", r.c.id()));
    assertEquals(0, r.h.settled);
   }
  }
@@ -348,6 +444,14 @@ class CoopDelegatedBattleCoordinatorTest {
    var frame = new CoopCombatAuthorityFrame(r.h.session.sessionId(),round,r.a.id(),1,1,List.of(),List.of(),List.of(),List.of(),List.of(),List.of());
    for (String datagram:CoopCombatAuthorityFrameTransfer.encodeDatagrams(frame,"s","a",1))
     assertTrue(r.h.co.relayDatagram(r.a.id(),CoopMessages.parseDatagram(datagram)));
+   assertTrue(r.h.net.udp.isEmpty(),"a socket without a new authenticated lease cannot resume the original round");
+   String old=r.a.session.peerSessionId();
+   String renewed=CoopMultiplayerLifecycle285Test.renew(r,r.a);
+   assertNotEquals(old,renewed);
+   r.now.addAndGet(1001);r.h.net.lastTcp.put(r.a.id(),r.now.get());r.h.co.tick(null);
+   var nextFrame = new CoopCombatAuthorityFrame(r.h.session.sessionId(),round,r.a.id(),2,2,List.of(),List.of(),List.of(),List.of(),List.of(),List.of());
+   for (String datagram:CoopCombatAuthorityFrameTransfer.encodeDatagrams(nextFrame,"s","a",2))
+    assertTrue(r.h.co.relayDatagram(r.a.id(),CoopMessages.parseDatagram(datagram)));
    r.deliver(r.h,r.b);
    assertFalse(r.h.net.udp.isEmpty()); assertFalse(r.b.co.faulted());
    assertTrue(r.b.neutralExits.isEmpty()); assertEquals(0,r.h.settled);
@@ -357,14 +461,47 @@ class CoopDelegatedBattleCoordinatorTest {
  @Test void confirmedFrameFaultStillObservesALaterLossOfTheOriginalAuthority() {
   try (var r = new Rig()) {
    String round = r.invite(); r.active(round); r.now.set(16_002); r.h.co.tick(null);
-   r.deliver(r.h,r.b); assertTrue(r.b.co.faulted()); assertTrue(r.b.neutralExits.isEmpty());
+   r.deliver(r.h,r.b); assertFalse(r.b.co.faulted()); assertTrue(r.b.neutralExits.isEmpty());
+   assertTrue(r.h.co.holdsAuthorityEnd(round,r.a.id(),r.now.get()));
    r.h.net.connected.remove(r.a.id()); r.now.addAndGet(1000); r.h.co.tick(null);
    r.now.addAndGet(60_001); r.h.co.tick(null); r.deliver(r.h,r.b);
    assertEquals(List.of(round),r.b.neutralExits); assertTrue(r.c.neutralExits.isEmpty());
    assertEquals(0,r.h.settled);
   }
  }
- @Test void staleAuthorityStreamStopsBothPeersAndRetainsSettlement(){try(var r=new Rig()){String id=r.invite();r.active(id);r.now.set(16002);r.h.co.tick(null);r.deliver(r.h,r.a);r.deliver(r.h,r.b);assertTrue(r.a.co.faulted());assertTrue(r.b.co.faulted());assertEquals(0,r.h.settled);}}
+ @Test void authenticatedLossDisplayDoesNotPostAssets(){
+  try(var r=new Rig(3)){
+   String id=r.invite();r.active(id);
+   var destroyed=new CoopCasualtyNotices.Status(1,"original-1","Crom Cruach",CoopBattleStatus.ShipState.DESTROYED);
+   var disabled=new CoopCasualtyNotices.Status(0,"original-2","Itzli",CoopBattleStatus.ShipState.DISABLED);
+   r.b.co.reportCasualty(destroyed);r.deliver(r.b,r.h);r.deliver(r.h,r.b);assertTrue(r.b.notices.isEmpty());
+   r.a.co.reportCasualty(destroyed);r.a.co.reportCasualty(destroyed);r.a.co.reportCasualty(disabled);
+   r.deliver(r.a,r.h);r.deliver(r.h,r.b);
+   assertEquals(List.of("权威战损 "+destroyed.display(),"权威战损 "+disabled.display()),r.b.notices);
+   assertEquals(0,r.h.settled);
+  }
+ }
+ @Test void stalledStreamRetainsAuthorityAndOnlyACompleteReturnSettles(){
+  for(String verdict:List.of("WIN","LOSS"))try(var r=new Rig(3)){
+   String id=r.invite();r.active(id);
+   for(long time:List.of(16002L,98840L,1500000L)){
+    r.now.set(time);r.h.co.tick(null);r.deliver(r.h,r.a);r.deliver(r.h,r.b);
+    assertFalse(r.a.co.faulted());assertFalse(r.b.co.faulted());
+    assertTrue(r.h.co.holdsAuthorityEnd(id,r.a.id(),time));assertFalse(r.h.co.holdsAuthorityEnd(id,r.b.id(),time));
+    assertEquals(0,r.h.settled);
+   }
+   var begin=CoopMessages.BattleTransitionAction.RETURN_BEGIN;
+   var commit=CoopMessages.BattleTransitionAction.RETURN_COMMIT;
+   r.action(id,r.a,begin,verdict);
+   assertThrows(IllegalArgumentException.class,()->r.action(id,r.a,begin,verdict.equals("WIN")?"LOSS":"WIN"));
+   r.action(id,r.b,CoopMessages.BattleTransitionAction.RETURN_READY);
+   r.action(id,r.a,commit);r.action(id,r.a,commit);
+   assertEquals(0,r.h.settled);
+   r.loss(id);r.loss(id);r.action(id,r.a,commit);
+   assertEquals(1,r.h.settled);
+   System.out.println("D17-20 stalled authority kept, conflict refused, delayed loss replay and return commit "+verdict+" settled once");
+  }
+ }
  @Test void unsolicitedConfigurationCannotPullGuestIntoCombat()throws Exception{try(var r=new Rig()){String id=r.invite();var config=r.a.binding;var body=new org.json.JSONObject().put("action","CONFIG").put("battle",id);assertThrows(IllegalArgumentException.class,()->r.c.co.handle(new CoopMessages.Message(CoopMessages.Type.DELEGATED_BATTLE,r.h.session.sessionId(),1,1,body.toString(),r.h.id())));assertNull(r.c.co.binding());}}
  @Test void returnAnchorRestoresLocationCoordinatesAndFacingOnlyOnce(){LocationAPI[] location=new LocationAPI[1];Vector2f at=new Vector2f(40,50);float[] facing={70};int[] adds={0};var original=api(LocationAPI.class,(m,a)->{if(m.equals("addEntity")){adds[0]++;location[0]=(LocationAPI)null;}return m.equals("getId")?"origin":null;});location[0]=original;var fleet=api(CampaignFleetAPI.class,(m,a)->switch(m){case "getLocation"->at;case "getContainingLocation"->location[0];case "getFacing"->facing[0];case "setFacing"->{facing[0]=(float)a[0];yield null;}default->null;});var sector=api(SectorAPI.class,(m,a)->m.equals("getPlayerFleet")?fleet:null);var anchor=CoopBattleReturnAnchor.capture(sector);at.set(900,900);facing[0]=0;location[0]=api(LocationAPI.class,(m,a)->null);anchor.restore();assertEquals(new Vector2f(40,50),at);assertEquals(70,facing[0]);assertEquals(1,adds[0]);at.set(8,9);anchor.restore();assertEquals(new Vector2f(8,9),at);}
  static void set(Object object,String field,Object value)throws Exception{coop.testing.CoopBattleStreamTestFields.set(object,field,value);}
@@ -442,6 +579,57 @@ class CoopDelegatedBattleCoordinatorTest {
  @Test void unansweredInvitationCancelsAcceptedPlayersInsteadOfStartingWithoutC(){try(var r=new Rig()){assertTrue(r.h.co.offer("npc",r.a.id(),1,"enemy","Corvus"));r.deliver(r.h,r.a);r.deliver(r.h,r.b);r.deliver(r.h,r.c);r.b.co.decide(r.invited(r.b),true);r.deliver(r.b,r.h);r.now.set(45002);r.h.co.tick(null);r.deliver(r.h,r.a);r.deliver(r.h,r.b);r.deliver(r.h,r.c);assertNull(r.a.co.binding());assertNull(r.b.co.binding());assertNull(r.c.co.binding());assertEquals(0,r.h.solo);assertNull(r.h.rewardPlayers);assertTrue(((Map<?,?>)r.saved.get("coop.delegatedBattleJournal.v1")).keySet().stream().anyMatch(k->k.toString().endsWith(":fault")));}}
  @Test void threeGuestsNeedBothSceneConfirmationsBeforeAuthorityCommit(){try(var r=new Rig()){assertTrue(r.h.co.offer("npc",r.a.id(),1,"enemy","Corvus"));r.deliver(r.h,r.a);r.deliver(r.h,r.b);r.deliver(r.h,r.c);r.b.co.decide(r.invited(r.b),true);r.c.co.decide(r.invited(r.c),true);r.deliver(r.b,r.h);r.deliver(r.c,r.h);r.deliver(r.h,r.a);String id=r.a.binding.battleId();r.action(id,r.b,CoopMessages.BattleTransitionAction.ACCEPT);r.action(id,r.c,CoopMessages.BattleTransitionAction.ACCEPT);r.action(id,r.a,CoopMessages.BattleTransitionAction.START);r.action(id,r.b,CoopMessages.BattleTransitionAction.SCENE_READY);assertThrows(IllegalStateException.class,()->r.action(id,r.a,CoopMessages.BattleTransitionAction.COMMIT));r.action(id,r.c,CoopMessages.BattleTransitionAction.SCENE_READY);r.action(id,r.a,CoopMessages.BattleTransitionAction.COMMIT);assertEquals(3,r.a.binding.players().size());}}
  @Test void staleLeaseDoesNotControlAuthorityShip(){try(var r=new Rig()){String id=r.invite();r.active(id);var input=new CoopCombatInputCommand(r.h.session.sessionId(),id,r.b.id(),"expired-lease",1,1,new CoopBattleEntityId(r.b.id(),"ship").wireKey(),0,0,0,1,-1,false,false,"");r.h.co.relayDatagram(r.b.id(),CoopMessages.parseDatagram(CoopMessages.datagram("s","b",CoopMessages.Type.COMBAT_INPUT,1,1,input.encodeBody())));assertTrue(r.h.net.udp.isEmpty());}}
+ @Test void d12IndependentTacticalIdSurvivesTheSilenceBeforeGrace(){
+  for(String outcome:List.of("WIN","LOSS"))try(var r=new Rig(3)){
+   String id=r.invite();r.active(id);
+   String session=r.h.session.sessionId(),b=r.b.id();
+   var tactical=CoopBattleIdentity.createId(session,b,559);
+   var begin=CoopMessages.battleBegin(session,559,1,tactical,b,"Corvus","Fast Picket","npc",CoopMessages.BattleKind.PLAYER);
+   assertFalse(r.h.co.replicaBattleNotice(begin.withSenderId(r.a.id())));
+   assertTrue(r.h.co.replicaBattleNotice(begin.withSenderId(b)));
+   r.now.set(291434);
+   assertTrue(r.h.co.holdsAuthorityEnd(tactical,b,r.now.get()));
+   assertFalse(r.h.co.holdsAuthorityEnd(tactical,r.a.id(),r.now.get()));
+   assertFalse(r.h.co.holdsAuthorityEnd(CoopBattleIdentity.createId(session,b,560),b,r.now.get()));
+   r.h.net.connected.remove(b);r.now.addAndGet(245);r.h.co.tick(null);
+   assertTrue(r.h.co.holdsAuthorityEnd(tactical,b,r.now.get()));
+   r.now.set(299332);var old=r.b.session.peerSessionId();
+   assertNotEquals(old,CoopMultiplayerLifecycle285Test.renew(r,r.b));r.h.co.tick(null);
+   r.now.set(721116);assertTrue(r.h.co.holdsAuthorityEnd(tactical,b,r.now.get()));
+   r.loss(id);r.loss(id);assertEquals(0,r.h.settled);
+   var journal=(Map<?,?>)r.saved.get("coop.delegatedBattleJournal.v1");
+   var key=id+":loss:"+b;assertFalse(journal.containsKey(key));
+   r.action(id,r.a,CoopMessages.BattleTransitionAction.RETURN_BEGIN,outcome);
+   var receipt=journal.get(key);assertNotNull(receipt);
+   r.loss(id);assertEquals(receipt,journal.get(key));
+   assertThrows(IllegalArgumentException.class,()->r.h.co.relayControl(CoopMessages.allyBattleResult(
+      session,3,2,"shared:"+id+":"+b,r.a.id(),new CoopAllyBattleOutcome(b,List.of("conflict"),List.of())).withSenderId(r.a.id())));
+   assertEquals(receipt,journal.get(key));
+   r.action(id,r.b,CoopMessages.BattleTransitionAction.RETURN_READY);
+   r.action(id,r.a,CoopMessages.BattleTransitionAction.RETURN_COMMIT);
+   r.loss(id);assertEquals(1,r.h.settled);assertEquals(receipt,journal.get(key));
+   System.out.println("D12/D19 phase="+outcome+" replica=559 graceGap=245ms newLease=true earlyWrites=0 committedWrites=1 replay=0 conflict=held");
+  }
+ }
+ @Test void conflictingPreReturnLossCannotBecomeCleanOnThirdSend(){
+  try(var r=new Rig(3)){
+   String id=r.invite();r.active(id);
+   String session=r.h.session.sessionId(),b=r.b.id();
+   var tactical=CoopBattleIdentity.createId(session,b,559);
+   assertTrue(r.h.co.replicaBattleNotice(CoopMessages.battleBegin(session,559,1,tactical,b,"Corvus","Fast Picket",
+       "npc",CoopMessages.BattleKind.PLAYER).withSenderId(b)));
+   r.loss(id);
+   assertThrows(IllegalArgumentException.class,()->r.h.co.relayControl(CoopMessages.allyBattleResult(
+       session,3,2,"shared:"+id+":"+b,r.a.id(),new CoopAllyBattleOutcome(b,List.of("conflict"),List.of())).withSenderId(r.a.id())));
+   r.action(id,r.a,CoopMessages.BattleTransitionAction.RETURN_BEGIN,"LOSS");
+   assertThrows(IllegalArgumentException.class,()->r.loss(id));
+   var journal=(Map<?,?>)r.saved.get("coop.delegatedBattleJournal.v1");
+   assertNotNull(journal.get(id+":earlyLossOriginal:"+b));
+   assertNotNull(journal.get(id+":earlyLossConflict:"+b));
+   assertFalse(journal.containsKey(id+":loss:"+b));
+   assertEquals(0,r.h.settled);
+  }
+ }
  @Test void prematureFinalJournalIsRejected(){try(var r=new Rig()){String id=r.invite();r.active(id);assertThrows(IllegalArgumentException.class,()->r.loss(id));assertEquals(0,r.h.settled);}}
  @Test void replayCannotChangeSealedFinalLossJournal(){try(var r=new Rig()){String id=r.invite();r.active(id);r.action(id,r.a,CoopMessages.BattleTransitionAction.RETURN_BEGIN);r.loss(id);r.loss(id);assertThrows(IllegalArgumentException.class,()->r.h.co.relayControl(CoopMessages.allyBattleResult(r.h.session.sessionId(),1,1,"shared:"+id+":"+r.b.id(),r.a.id(),new CoopAllyBattleOutcome(r.b.id(),List.of("different"),List.of())).withSenderId(r.a.id())));}}
 
@@ -491,6 +679,43 @@ class CoopDelegatedBattleCoordinatorTest {
     r.action(id,r.b,CoopMessages.BattleTransitionAction.RETURN_READY);
     r.action(id,r.a,CoopMessages.BattleTransitionAction.RETURN_COMMIT);
     assertEquals(0,r.h.killReports);
+   }
+  }
+ }
+
+ @Test void aGuestDefeatCanLateSettleEligibleMilestonesWithoutCreatingABountyOrKillReport() throws Exception {
+  for (String outcome : List.of("LOSS", "WIN")) {
+   try (var r = new Rig()) {
+    String round=r.invite();
+    r.active(round);
+    r.a.co.reportMilestoneLosses(round,"npc",Set.of("original-ship"));
+    var packet=r.a.net.wire.stream().map(Wire::m).filter(m->m.type()==CoopMessages.Type.DELEGATED_BATTLE
+            && "NEX_MILESTONE_LOSSES".equals(CoopMessages.payload(m).requiredString("action"))).findFirst().orElseThrow();
+    r.deliver(r.a,r.h);
+    assertTrue(r.h.milestoneLosses.isEmpty());
+    r.action(round,r.a,CoopMessages.BattleTransitionAction.RETURN_BEGIN,outcome);
+    r.loss(round);
+    r.action(round,r.b,CoopMessages.BattleTransitionAction.RETURN_READY);
+    r.action(round,r.a,CoopMessages.BattleTransitionAction.RETURN_COMMIT);
+    r.h.co=new CoopDelegatedBattleCoordinator(r.h.net,r.h.session,r.now::get,r.h);
+    for (var wrong:List.of(r.b,r.c)) {
+     var body=new org.json.JSONObject(packet.payloadJson()).put("lease",wrong.session.peerSessionId());
+     r.h.co.handle(new CoopMessages.Message(packet.type(),packet.sessionId(),packet.seq(),packet.sentAtMillis(),body.toString(),wrong.id()));
+     assertTrue(r.h.milestoneLosses.isEmpty());
+    }
+    r.now.addAndGet(2000);
+    r.a.co.tick(null);
+    r.deliver(r.a,r.h);
+    assertEquals("LOSS".equals(outcome)?Set.of("original-ship"):Set.of(),r.h.milestoneLosses);
+    assertEquals(0,r.h.casualtyReports);
+    assertEquals(0,r.h.killReports);
+    var ack=r.h.net.wire.stream().map(Wire::m).filter(m->m.type()==CoopMessages.Type.DELEGATED_BATTLE
+            && "NEX_MILESTONE_LOSSES_ACK".equals(CoopMessages.payload(m).requiredString("action"))).findFirst().orElseThrow();
+    r.a.co.handle(ack);
+    r.now.addAndGet(2000);
+    r.a.co.tick(null);
+    assertTrue(r.a.net.wire.stream().map(Wire::m).filter(m->m.type()==CoopMessages.Type.DELEGATED_BATTLE)
+            .noneMatch(m->"NEX_MILESTONE_LOSSES".equals(CoopMessages.payload(m).requiredString("action"))));
    }
   }
  }

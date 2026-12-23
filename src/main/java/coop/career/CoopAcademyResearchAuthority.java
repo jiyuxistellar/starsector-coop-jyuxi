@@ -15,6 +15,21 @@ public final class CoopAcademyResearchAuthority {
         return blocksLocalOperation(sector, sector.getMemoryWithoutUpdate().get(CoopAcademyRuinsMission.REFERENCE));
     }
 
+    public static boolean blocksCoureuseLocalOperation(SectorAPI sector) {
+        if (sector == null || sector.getMemoryWithoutUpdate() == null) return false;
+        return blocksLocalOperation(sector, sector.getMemoryWithoutUpdate().get("$gaFC_ref"));
+    }
+
+    public static boolean blocksPurchaseLocalOperation(SectorAPI sector) {
+        if (sector == null || sector.getMemoryWithoutUpdate() == null) return false;
+        return blocksLocalOperation(sector, sector.getMemoryWithoutUpdate().get("$gaBA_ref"));
+    }
+
+    public static boolean blocksRansomLocalOperation(SectorAPI sector) {
+        if (sector == null || sector.getMemoryWithoutUpdate() == null) return false;
+        return blocksLocalOperation(sector, sector.getMemoryWithoutUpdate().get("$gaRR_ref"));
+    }
+
     static boolean blocksLocalOperation(SectorAPI sector, Object mission) {
         if (sector.getMemoryWithoutUpdate().getBoolean(CoopStoryChainGate.GUEST_MEMORY_FLAG)) return true;
         var data = sector.getPersistentData();

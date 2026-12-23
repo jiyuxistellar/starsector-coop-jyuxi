@@ -51,7 +51,8 @@ class CoopOrderedPairFlow297Test {
                     shown.init(current);yield true;
                 }default->null;
             });
-            sector=api(SectorAPI.class,(m,a)->switch(m){case "getPersistentData"->saved;case "getPlayerFleet"->player;case "getCampaignUI"->ui;default->null;});
+            var site=CoopFreshPursuitInvitation297Test.Host.independentTarget();
+            sector=api(SectorAPI.class,(m,a)->switch(m){case "getAllLocations"->List.of(site);case "getPersistentData"->saved;case "getPlayerFleet"->player;case "getCampaignUI"->ui;default->null;});
             rewards=new CoopSharedRewardService(end.net,end.session);
         }
         void use(){Global.setSector(sector);}
@@ -87,7 +88,7 @@ class CoopOrderedPairFlow297Test {
             var requests=source.net.wire.stream().filter(w->w.m().type()==CoopMessages.Type.BATTLE_INVITE_REQUEST).toList();
             assertEquals(1,requests.size());var actual=requests.get(0).m();assertEquals(source.id(),actual.senderId());
             assertEquals("npc",CoopMessages.payload(actual).requiredString("fleetId"));
-            host.use();host.bridge.handle(actual);assertEquals(source.id(),get(host.bridge,"requestedHostInvitePlayerId"));
+            if(delegatedOrigin)assets.get(room.h).use();else host.use();host.bridge.handle(actual);assertEquals(source.id(),get(host.bridge,"requestedHostInvitePlayerId"));
             return screen;
         }
         void routeHostCoordinatorTraffic() throws Exception {
@@ -189,12 +190,13 @@ class CoopOrderedPairFlow297Test {
             claimAndAssert(players,receiver);
         }
 
+        boolean delegatedOrigin;
         void delegated(End source,End receiver) throws Exception {
-            assertTrue(source!=room.h&&receiver!=room.h);sourceRequest(source);
+            assertTrue(source!=room.h&&receiver!=room.h);delegatedOrigin=true;sourceRequest(source);
             for(End end:all.subList(1,all.size()))assets.get(end).installCoordinator(room);
             // Real host Stay decision produces the actual delegated INVITE messages and real
             // reward permit through production Bridge hooks, never a fabricated OFFER.
-            host.use();call(host.bridge,"declineHostInvitation",new Class<?>[]{boolean.class},true);
+            assets.get(room.h).use();call(host.bridge,"declineHostInvitation",new Class<?>[]{boolean.class},true);
             room.h.co=(CoopDelegatedBattleCoordinator)call(host.bridge,"delegation",new Class<?>[0]);
             routeHostCoordinatorTraffic();
             for(End end:all.subList(1,all.size()))if(end!=source){
@@ -215,11 +217,11 @@ class CoopOrderedPairFlow297Test {
             hostAction(battle,source,CoopMessages.BattleTransitionAction.COMMIT);
             assets.get(room.h).use();
             assertTrue(assets.get(room.h).rewards.battleParticipantsSealed(binding.permit()));
-            hostAction(battle,source,CoopMessages.BattleTransitionAction.RETURN_BEGIN);
+            assertTrue(hostRelay(CoopWorldEvidenceTest.witnessed(room,battle,source,CoopMessages.BattleTransitionAction.RETURN_BEGIN,"origin-01")));
             assertTrue(hostRelay(CoopMessages.allyBattleResult(room.h.session.sessionId(),1,room.now.get(),"shared:"+battle+":"+receiver.id(),
-                    source.id(),new CoopAllyBattleOutcome(receiver.id(),List.of(),List.of())).withSenderId(source.id())));
+                    source.id(),new CoopAllyBattleOutcome(receiver.id(),List.of(),List.of(new CoopAllyBattleOutcome.Survivor("receiver-01",1f,.5f)))).withSenderId(source.id())));
             hostAction(battle,receiver,CoopMessages.BattleTransitionAction.RETURN_READY);
-            hostAction(battle,source,CoopMessages.BattleTransitionAction.RETURN_COMMIT);
+            assertTrue(hostRelay(CoopWorldEvidenceTest.witnessed(room,battle,source,CoopMessages.BattleTransitionAction.RETURN_COMMIT,"origin-01")));
             routeHostCoordinatorTraffic();
             var producer=assets.get(source);producer.use();assertTrue(producer.rewards.ownsRewardPermit(binding.permit()));
             assertEquals(players,producer.rewards.permitPlayers(binding.permit()));
