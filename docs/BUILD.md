@@ -1,5 +1,7 @@
 # 从源码构建 v0.3.3
 
+**历史适用范围：** 本页论坛成品校验工具核对旧论坛版本，不能用作第71批的身份认证；后者见 [开发状态](DEVELOPMENT_STATUS.md) 与交接包的实际制品摘要。
+
 本版本使用 JDK 21 编译，输出 Java 17 字节码。准备 Python 3.10 或更新版本、Gradle 8.10.2（仓库带 Wrapper）和自己的 Starsector 0.98a-RC8。使用包含 `starfarer.api.jar` 的游戏核心目录。要生成论坛包里的两个势力争霸监听器，还需要包含 Nexerelin 0.12.2 系列及配套 LazyLib、MagicLib 的模组目录，其中能找到 `ExerelinCore.jar`。下面的构建命令均在源码根目录执行。
 
 ## Windows PowerShell

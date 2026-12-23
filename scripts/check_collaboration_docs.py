@@ -50,7 +50,7 @@ def check(root: Path, base: Path, delivery: bool) -> None:
              re.fullmatch('[0-9a-f]{64}', a['sha256']) and
              urlsplit(s['公开发布定位']).scheme=='https','来源或摘要不符：'+s['名称'])
     disp = rows('docs/status/DISPOSITION_198.tsv')
-    need(len(disp)==198 and len({r['原键'] for r in disp})==198, '198 条原键')
+    need(len(disp)==198 and len({r['核对键'] for r in disp})==198 and list(disp[0]) == ['核对键', '本轮场景', '789记录', '差异与核查边界', '代码处置', '提交或保护依据', '实际离线验证', '按类反查行', '实机', '最短复验条件与结果', '随后独立报告范围'], '198 条原键')
     need(len({x['核对键'] for x in rows('docs/status/PROTECTED_REGRESSIONS.tsv')})==18,'保护编号')
     for k in range(1,10):
         need(f'G{k:02}' in file('docs/baseline/MOD_COMPATIBILITY_SUPPLEMENT.md').read_text(encoding='utf-8'),
@@ -80,7 +80,7 @@ if __name__=='__main__':
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--repo-root', type=Path, default=Path(__file__).resolve().parents[1])
     ap.add_argument('--base', type=Path, help='Existing clone for inherited link targets; when omitted uses repo root.')
-    ap.add_argument('--delivery', action='store_true', help='Verify the original delivery hashes, before editing.')
+    ap.add_argument('--delivery', action='store_true', help='Verify this revision of the collaboration manifest; original 38-file ZIP has a separate checksum.')
     args=ap.parse_args()
     try:
         check(args.repo_root.resolve(),(args.base or args.repo_root).resolve(),args.delivery)
