@@ -45,6 +45,12 @@ final class NativeHesperusPayment {
         visits.bribes.advance(id, player -> canPay(id, mission, player), player -> canApprove(id, mission, player));
     }
 
+    boolean reviewable(String id, String player) { return visits.bribes.reviewable(id, player); }
+
+    void recheck(String id, LuddicPilgrimsPath mission) {
+        visits.bribes.recheck(id, player -> canPay(id, mission, player), player -> canApprove(id, mission, player));
+    }
+
     String note(String id, String player) {
         return visits.bribes.note(id, player);
     }
@@ -56,7 +62,7 @@ final class NativeHesperusPayment {
     boolean atHesperus(String player) {
         var shrine = NativePilgrimVisits.Shrine.HESPERUS;
         var actor = fleet.apply(player);
-        return actor != null && actor.isAlive()
+        return actor != null && actor.isAlive() && !actor.isDespawning() && actor.getBattle() == null
                 && NativeCareerMissions.near(actor, visits.site(shrine)) && docked.test(player, shrine.site);
     }
 

@@ -23,8 +23,6 @@ import static coop.compat.CoopNexPublicAccess.invoke;
 final class NexGuestTravelRecall {
     static final String CHOICE = "RECALL";
     private static final int TRAVEL = 2;
-    private static final int MAX_ROUTES = 64;
-    private static final int MAX_SEGMENTS = 32;
     private final SectorAPI sector;
     private final Map<String, Offer> offers = new LinkedHashMap<>();
 
@@ -127,7 +125,7 @@ final class NexGuestTravelRecall {
         if (homeEntity == null || targetEntity == null || sector.getHyperspace() == null || memory == null
                 || !(memory.get(RouteManager.KEY) instanceof RouteManager manager)) return null;
         var routes = manager.getRoutesForSource(source);
-        if (routes == null || routes.isEmpty() || routes.size() > MAX_ROUTES) return null;
+        if (routes == null || routes.isEmpty()) return null;
         List<Route> approved = new ArrayList<>();
         for (var route : routes) {
             if (route == null) return null;
@@ -138,7 +136,7 @@ final class NexGuestTravelRecall {
                     || current == null || route.isExpired() || fleet != null && (!fleet.isAlive() || fleet.getBattle() != null
                     || invoke(intel, "getRouteFromFleet", fleet) != route)) return null;
             var segments = route.getSegments();
-            if (segments == null || segments.isEmpty() || segments.size() > MAX_SEGMENTS
+            if (segments == null || segments.isEmpty()
                     || segments.stream().noneMatch(segment -> segment == current)) return null;
             List<Segment> path = new ArrayList<>();
             for (var segment : segments) {

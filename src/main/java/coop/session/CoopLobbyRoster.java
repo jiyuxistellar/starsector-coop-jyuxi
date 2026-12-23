@@ -15,10 +15,9 @@ import static coop.util.CoopText.requireText;
  * stats page make the same call for the same reason.
  *
  * <p><b>One admission at a time.</b> {@link #admit(String, String, long)} refuses a second player
- * while another is still mid-handshake (before {@link CoopJoinPhase#SNAPSHOT_APPLIED}). v1 has a
- * single guest so this can never fire today; the rule is written now because two independent coop
- * codebases (Nitrox, RimWorld MP) hit state corruption from concurrent joins, and Phase 27 inherits
- * this class.
+ * while another is still mid-handshake (before {@link CoopJoinPhase#SNAPSHOT_APPLIED}). V1 may hold
+ * three guest seats, but serializing the admission transition prevents concurrent joins from
+ * corrupting the ordered lobby roster.
  */
 public final class CoopLobbyRoster {
 

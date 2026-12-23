@@ -4,15 +4,18 @@ import com.fs.starfarer.api.FactoryAPI;
 import com.fs.starfarer.api.Global;
 import com.fs.starfarer.api.SettingsAPI;
 import com.fs.starfarer.api.campaign.CampaignClockAPI;
+import com.fs.starfarer.api.campaign.CampaignFleetAPI;
 import com.fs.starfarer.api.campaign.CampaignUIAPI;
 import com.fs.starfarer.api.campaign.CargoAPI;
 import com.fs.starfarer.api.campaign.CharacterDataAPI;
 import com.fs.starfarer.api.campaign.CustomVisualDialogDelegate;
 import com.fs.starfarer.api.campaign.InteractionDialogAPI;
+import com.fs.starfarer.api.campaign.LocationAPI;
 import com.fs.starfarer.api.campaign.OptionPanelAPI;
 import com.fs.starfarer.api.campaign.SectorAPI;
 import com.fs.starfarer.api.campaign.SectorEntityToken;
 import com.fs.starfarer.api.campaign.TextPanelAPI;
+import com.fs.starfarer.api.campaign.VisualPanelAPI;
 import com.fs.starfarer.api.campaign.comm.IntelInfoPlugin;
 import com.fs.starfarer.api.campaign.comm.IntelManagerAPI;
 import com.fs.starfarer.api.campaign.econ.EconomyAPI;
@@ -28,6 +31,8 @@ import com.fs.starfarer.api.graphics.SpriteAPI;
 import com.fs.starfarer.api.impl.campaign.RuleBasedInteractionDialogPluginImpl;
 import com.fs.starfarer.api.impl.campaign.eventide.DuelDialogDelegate;
 import com.fs.starfarer.api.impl.campaign.eventide.DuelPanel;
+import com.fs.starfarer.api.impl.campaign.ids.Factions;
+import com.fs.starfarer.api.impl.campaign.ids.People;
 import com.fs.starfarer.api.impl.campaign.intel.bar.events.BarEventManager;
 import com.fs.starfarer.api.impl.campaign.missions.SwordOfEventide;
 import com.fs.starfarer.api.impl.campaign.rulecmd.AddStoryPoints;
@@ -39,6 +44,7 @@ import com.fs.starfarer.api.util.Misc;
 import com.fs.starfarer.campaign.rules.Memory;
 import coop.campaign.CoopStoryChainGate;
 import coop.compat.CoopNexCommandLedger;
+import coop.fleet.CoopGuestMirrorHandle;
 import coop.net.CoopConnectionRole;
 import coop.net.CoopJson;
 import coop.net.CoopMessageTransport;
@@ -50,13 +56,18 @@ import org.json.JSONObject;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.lwjgl.util.vector.Vector2f;
 
 import java.awt.Color;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.BiFunction;
 
@@ -83,6 +94,7 @@ class NativeGuestEventideTest {
     }
 
     @AfterEach void restore() {
+        CoopGuestMirrorHandle.clear();
         Global.setSector(previousSector);
         Global.setSettings(previousSettings);
         Global.setFactory(previousFactory);
@@ -195,12 +207,144 @@ class NativeGuestEventideTest {
         assertEquals(8, host.points);
     }
 
+    @ParameterizedTest @ValueSource(strings = {"WIN", "LOSS", "DANCE_ESCAPE", "DUEL_DECLINED", "INVITATION_DECLINED"})
+    void guestTakesCaspianInvitationWithHostAwayAndTheSecondGuestReadsTheOnlyEnding(String endingCode) throws Exception {
+        var ending = NativeEventideRelay.Ending.valueOf(endingCode);
+        var host = new Fixture(false);
+        host.showDialog = false;
+        var guest = new Fixture(true);
+        guest.attach("A");
+        guest.activePerson = guest.caspian;
+        guest.plugin.notifyActivePersonChanged();
+        guest.player.set("$metCaspianSang", true);
+        guest.player.set("$metDaud", true);
+        guest.player.set("$fcm_faction", Factions.HEGEMONY);
+        guest.local.set("$tradeMode", "OPEN");
+        guest.visibleOption = NativeEventideBarInvitation.OPTION;
+        guest.scopes.get(MemKeys.LOCAL).set("$option", guest.visibleOption);
+        assertFalse(CoopCareerIntel.blocksNativeStoryChoice(guest.sector, guest.dialog, guest.scopes, guest.visibleOption));
+        guest.activePerson = guest.neriene;
+        assertNull(NativeEventideBarInvitation.fromDialog(guest.sector, guest.dialog, guest.scopes));
+        guest.activePerson = guest.caspian;
+        assertTrue(guest.ruleCommand.execute("coopGuestEventideAcceptance", guest.dialog, Misc.tokenize("acceptBar"), guest.scopes));
+        assertNull(guest.activePerson);
+        assertNull(guest.global.get(NativeEventideInvitation.REF));
+        var request = guest.sent(NativeEventideBarInvitation.REQUEST);
+        assertNotNull(request);
+        var invitation = NativeEventideBarInvitation.read(request);
+        assertEquals("eventide", request.get("dockMarket"));
+        guest.attach("A");
+        guest.sent.clear();
+        guest.pump();
+        assertEquals(invitation, NativeEventideBarInvitation.read(guest.sent(NativeEventideBarInvitation.REQUEST)));
+
+        host.enter();
+        var hosts = new HashSet<>(Set.of("A", "B"));
+        CoopGuestMirrorHandle.publish("A", host.mirror("A"));
+        CoopGuestMirrorHandle.publish("B", host.mirror("B"));
+        var control = host.careerHost(hosts);
+        assertNull(control.acceptEventideBar("H", invitation));
+        assertTrue(control.acceptEventideBar("A", invitation).contains("委任"));
+        CareerBoard.table(host.saved, "commissions").put("A", CoopNexCommandLedger.json(Map.of("player", "A", "faction", Factions.HEGEMONY, "id", "original-commission")));
+        assertNotSame(host.sector.getPlayerFleet().getContainingLocation(), host.target.getContainingLocation());
+        String acknowledgement = control.acceptEventideBar("A", invitation);
+        assertTrue(acknowledgement.contains("已接取"));
+        host.mission = (SwordOfEventide) host.global.get(NativeEventideInvitation.REF);
+        assertNotNull(host.mission);
+        assertTrue(host.global.getBoolean("$didEventideRaoBall"));
+        String id = NativeCareerMissions.savedIdentity(host.sector, host.mission);
+        assertNotNull(id);
+        control = host.careerHost(hosts);
+        assertEquals(acknowledgement, control.acceptEventideBar("A", invitation));
+        assertTrue(control.acceptEventideBar("B", new NativeEventideBarInvitation(UUID.randomUUID().toString(), "eventide")).contains("已有"));
+        assertEquals(1, host.intel.stream().filter(SwordOfEventide.class::isInstance).count());
+        control.scan();
+        var card = eventideCard(control, "A", id);
+        assertEquals("A", card.owner());
+        assertTrue(card.choices().stream().anyMatch(choice -> NativeEventideRelay.START.equals(choice.id())));
+        assertFalse(control.execute("B", card, NativeEventideRelay.START).contains("已确认"));
+        assertTrue(control.execute("A", card, NativeEventideRelay.START).contains("已确认"));
+        var grant = control.guestEventideGrant("A");
+        assertNotNull(grant);
+        assertNull(control.guestEventideGrant("B"));
+
+        guest.enter();
+        guest.message("host", "room|lease", NativeEventideBarInvitation.REPLY, Map.of("request", invitation.id(), "result", acknowledgement));
+        guest.message("host", "room|lease", "EVENTIDE_GUEST_GRANT", grant.wire());
+        guest.mission = (SwordOfEventide) guest.global.get(NativeEventideInvitation.REF);
+        assertNotNull(guest.mission);
+        guest.networkReady = false;
+        switch (ending) {
+            case WIN, LOSS -> {
+                guest.global.set(SwordOfEventide.SOE_MUSIC_STATE, SwordOfEventide.SOE_STATE_PRE_DUEL);
+                assertTrue(guest.select("soe_duelStart"));
+                var panel = (DuelPanel) guest.nativeVisual.getCustomPanelPlugin();
+                if (ending == NativeEventideRelay.Ending.WIN) panel.getEnemy().health = 0;
+                else panel.getPlayer().health = 0;
+                guest.nativeVisual.reportDismissed(0);
+                assertTrue(guest.select(ending == NativeEventideRelay.Ending.WIN ? "soe_fightWinPrevail" : "soe_fightLoseLeave"));
+            }
+            case DANCE_ESCAPE -> {
+                guest.global.set(SwordOfEventide.SOE_MUSIC_STATE, SwordOfEventide.SOE_STATE_PARTY);
+                assertTrue(guest.select("soe_danceEscapeEnd"));
+            }
+            case DUEL_DECLINED -> {
+                guest.global.set(SwordOfEventide.SOE_MUSIC_STATE, SwordOfEventide.SOE_STATE_PRE_DUEL);
+                assertTrue(guest.select("soe_duelPrepLeaveEnd"));
+            }
+            case INVITATION_DECLINED -> assertTrue(guest.select("soe_deleteInvite"));
+        }
+        assertEquals(8 + ending.points, guest.points);
+        assertEquals(1, guest.nativeFinals);
+        guest.networkReady = true;
+        guest.attach("A");
+        guest.sent.clear();
+        guest.pump();
+        assertNull(guest.sent(NativeEventideBarInvitation.REQUEST));
+        var proof = NativeEventideRelay.Proof.read(guest.sent("EVENTIDE_GUEST_RESULT"));
+        assertEquals(ending, proof.ending());
+
+        host.enter();
+        hosts.remove("B");
+        control = host.careerHost(hosts);
+        assertFalse(control.completeGuestEventide("B", proof));
+        if (ending == NativeEventideRelay.Ending.LOSS) {
+            // A save after the exact ending was accepted can precede the original stage transition.
+            CareerBoard.table(host.saved, "guestEventideAuthority").put(id,
+                    CoopNexCommandLedger.json(Map.of("grant", grant.wire(), "state", "APPLYING", "ending", ending.name())));
+            control = host.careerHost(hosts);
+            control.scan();
+            assertTrue(NativeEventideInvitation.completed(host.mission));
+        }
+        assertTrue(control.completeGuestEventide("A", proof));
+        assertTrue(control.completeGuestEventide("A", proof));
+        assertEquals(8, host.points);
+        hosts.add("B");
+        control = host.careerHost(hosts);
+        control.scan();
+        var terminal = eventideCard(control, "B", id);
+        assertEquals(terminal, CareerBoard.Card.parse(terminal.wire()));
+        assertEquals("完成", terminal.state());
+        assertTrue(terminal.detail().contains(ending.label));
+        assertTrue(terminal.choices().stream().noneMatch(choice -> NativeEventideRelay.START.equals(choice.id())));
+        assertNull(control.guestEventideGrant("B"));
+        assertTrue(NativeEventideInvitation.completed(host.mission));
+        assertEquals(1, host.intel.stream().filter(SwordOfEventide.class::isInstance).count());
+    }
+
+    private static CareerBoard.Card eventideCard(NativeCareerMissions control, String observer, String id) {
+        var matching = control.cards(observer).stream().filter(card -> id.equals(card.id())).toList();
+        assertEquals(1, matching.size());
+        return matching.get(0);
+    }
+
     private static final class Fixture {
         final Memory global = new Memory(), local = new Memory(), player = new Memory(), marketMemory = new Memory();
         final Memory nerieneMemory = new Memory();
         final Map<String, Object> saved = new LinkedHashMap<>();
         final Map<String, MemoryAPI> scopes = new LinkedHashMap<>();
         final List<IntelInfoPlugin> intel = new ArrayList<>();
+        final List<Object> scripts = new ArrayList<>();
         final List<CoopMessages.Message> sent = new ArrayList<>();
         final CoopGuestEventide ruleCommand = new CoopGuestEventide();
         final RuleBasedInteractionDialogPluginImpl plugin;
@@ -209,7 +353,10 @@ class NativeGuestEventideTest {
         final FactoryAPI factory;
         final SectorEntityToken target;
         final InteractionDialogAPI dialog;
-        final PersonAPI neriene;
+        final PersonAPI neriene, caspian;
+        final LocationAPI venue = api(LocationAPI.class, (name, args) -> name.equals("getId") ? "a-system" : null);
+        final LocationAPI away = api(LocationAPI.class, (name, args) -> name.equals("getId") ? "another-system" : null);
+        final Vector2f point = new Vector2f(0, 0);
         PersonAPI activePerson;
         CustomVisualDialogDelegate nativeVisual;
         SwordOfEventide mission;
@@ -218,6 +365,7 @@ class NativeGuestEventideTest {
         int points = 8, nativeVisuals, nativeDuelResults, nativeFinals;
         long now = 1000L;
         boolean networkReady = true;
+        boolean showDialog = true;
 
         Fixture(boolean guest) throws Exception {
             saved.put(CoopSeedSync.PERSISTENT_CAMPAIGN_ID, "test-campaign");
@@ -225,6 +373,8 @@ class NativeGuestEventideTest {
             var holder = new SectorEntityToken[1];
             var market = api(MarketAPI.class, (name, args) -> switch (name) {
                 case "getId" -> "eventide";
+                case "getName" -> "Eventide";
+                case "getFactionId" -> Factions.HEGEMONY;
                 case "getMemoryWithoutUpdate", "getMemory" -> marketMemory;
                 case "isInEconomy" -> true;
                 case "getPrimaryEntity" -> holder[0];
@@ -236,10 +386,22 @@ class NativeGuestEventideTest {
                 case "getMemory", "getMemoryWithoutUpdate" -> nerieneMemory;
                 default -> null;
             });
-            var people = api(ImportantPeopleAPI.class, (name, args) -> "getData".equals(name)
-                    ? api(ImportantPeopleAPI.PersonDataAPI.class, (method, values) -> "getPerson".equals(method) ? neriene : null) : null);
-            target = api(SectorEntityToken.class, (name, args) -> switch (name) {
+            var caspianMemory = new Memory();
+            caspian = api(PersonAPI.class, (name, args) -> switch (name) {
+                case "getId" -> People.CASPIAN;
                 case "getMarket" -> market;
+                case "getMemory", "getMemoryWithoutUpdate" -> caspianMemory;
+                default -> null;
+            });
+            var people = api(ImportantPeopleAPI.class, (name, args) -> "getData".equals(name)
+                    ? api(ImportantPeopleAPI.PersonDataAPI.class, (method, values) -> "getPerson".equals(method)
+                            ? People.CASPIAN.equals(args[0]) ? caspian : neriene : null) : null);
+            target = api(SectorEntityToken.class, (name, args) -> switch (name) {
+                case "getName", "getId" -> "eventide";
+                case "getMarket" -> market;
+                case "getLocation" -> point;
+                case "getContainingLocation" -> venue;
+                case "isAlive" -> true;
                 case "getMemory", "getMemoryWithoutUpdate" -> local;
                 case "getActivePerson" -> activePerson;
                 case "setActivePerson" -> { activePerson = (PersonAPI) args[0]; yield null; }
@@ -258,11 +420,13 @@ class NativeGuestEventideTest {
             };
             var options = api(OptionPanelAPI.class, (name, args) -> "hasOption".equals(name) && args[0].equals(visibleOption));
             var text = api(TextPanelAPI.class, (name, args) -> null);
+            var visual = api(VisualPanelAPI.class, (name, args) -> null);
             dialog = api(InteractionDialogAPI.class, (name, args) -> switch (name) {
                 case "getInteractionTarget" -> target;
                 case "getPlugin" -> plugin;
                 case "getOptionPanel" -> options;
                 case "getTextPanel" -> text;
+                case "getVisualPanel" -> visual;
                 case "showCustomVisualDialog" -> {
                     nativeVisuals++;
                     nativeVisual = (CustomVisualDialogDelegate) args[2];
@@ -272,10 +436,10 @@ class NativeGuestEventideTest {
             });
             var rules = api(RulesAPI.class, (name, args) -> "getBestMatching".equals(name)
                     ? resolve((String) args[0], (String) args[1]) : null);
-            var ui = api(CampaignUIAPI.class, (name, args) -> "getCurrentInteractionDialog".equals(name) ? dialog : null);
+            var ui = api(CampaignUIAPI.class, (name, args) -> "getCurrentInteractionDialog".equals(name) && showDialog ? dialog : null);
             var economy = api(EconomyAPI.class, (name, args) -> "getMarket".equals(name) && "eventide".equals(args[0]) ? market : null);
             var clock = api(CampaignClockAPI.class, (name, args) -> "getTimestamp".equals(name) ? 10_000L : null);
-            var charData = api(CharacterDataAPI.class, (name, args) -> "getMemory".equals(name) ? player : null);
+            var charData = api(CharacterDataAPI.class, (name, args) -> name.startsWith("getMemory") ? player : null);
             var stats = api(MutableCharacterStatsAPI.class, (name, args) -> switch (name) {
                 case "getStoryPoints" -> points;
                 case "addStoryPoints" -> { points += (Integer) args[0]; yield null; }
@@ -283,7 +447,13 @@ class NativeGuestEventideTest {
             });
             var manager = api(IntelManagerAPI.class, (name, args) -> switch (name) {
                 case "addIntel" -> { intel.add((IntelInfoPlugin) args[0]); yield null; }
-                case "getIntel" -> intel.stream().filter(((Class<?>) args[0])::isInstance).toList();
+                case "getIntel" -> args == null ? List.copyOf(intel) : intel.stream().filter(((Class<?>) args[0])::isInstance).toList();
+                default -> null;
+            });
+            var localFleet = api(CampaignFleetAPI.class, (name, args) -> switch (name) {
+                case "getContainingLocation" -> guest ? venue : away;
+                case "getLocation" -> point;
+                case "isAlive" -> true;
                 default -> null;
             });
             sector = api(SectorAPI.class, (name, args) -> switch (name) {
@@ -291,6 +461,9 @@ class NativeGuestEventideTest {
                 case "getMemoryWithoutUpdate", "getMemory" -> global;
                 case "getPlayerMemoryWithoutUpdate", "getPlayerMemory" -> player;
                 case "getCharacterData" -> charData;
+                case "getPlayerFleet" -> localFleet;
+                case "getScripts" -> List.copyOf(scripts);
+                case "addScript" -> { scripts.add(args[0]); yield null; }
                 case "getCampaignUI" -> ui;
                 case "getPlayerStats" -> stats;
                 case "getRules" -> rules;
@@ -336,6 +509,23 @@ class NativeGuestEventideTest {
         }
 
         NativeEventideRelay.Host authority() { return new NativeEventideRelay.Host(sector); }
+
+        NativeCareerMissions careerHost(Set<String> guests) {
+            var transfers = new CareerTransfers(saved, "H");
+            return new NativeCareerMissions(sector, "H", guests::contains, () -> now, () -> 5L,
+                    transfers, new CareerEntitlements(saved, transfers, null),
+                    (actor, market) -> guests.contains(actor) && NativeEventideInvitation.MARKET.equals(market));
+        }
+
+        CampaignFleetAPI mirror(String id) {
+            return api(CampaignFleetAPI.class, (name, args) -> switch (name) {
+                case "getId" -> id;
+                case "getContainingLocation" -> venue;
+                case "getLocation" -> point;
+                case "isAlive" -> true;
+                default -> null;
+            });
+        }
 
         void attach(String id) {
             var session = new CoopSessionState();
@@ -393,6 +583,8 @@ class NativeGuestEventideTest {
                 case "soe_fightWinPrevail" -> rule("soeFightWinPrevail", () -> terminal(true));
                 case "soe_fightLoseLeave" -> rule("soeFightLoseLeave", () -> terminal(true));
                 case "soe_deleteInvite" -> rule("soeDeleteInvite", () -> terminal(false));
+                case "soe_danceEscapeEnd" -> rule("soeDanceEscapeEnd", () -> terminal(false));
+                case "soe_duelPrepLeaveEnd" -> rule("soeDuelPrepLeaveEnd", () -> terminal(false));
                 default -> null;
             };
         }

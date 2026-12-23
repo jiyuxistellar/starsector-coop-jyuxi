@@ -5,7 +5,9 @@ import com.fs.starfarer.api.GameState;
 import com.fs.starfarer.api.campaign.comm.IntelInfoPlugin;
 import com.fs.starfarer.api.impl.campaign.intel.BaseMissionIntel;
 import com.fs.starfarer.api.impl.campaign.intel.bar.events.DeliveryMissionIntel;
+import com.fs.starfarer.api.impl.campaign.missions.academy.GAOutpost;
 import com.fs.starfarer.api.impl.campaign.missions.hub.BaseHubMission;
+import coop.career.AcademyOutpostReward;
 import coop.presence.CoopMissionResultAccess;
 import coop.rewards.CoopMissionPolicy.Kind;
 import coop.rewards.CoopRewardJson.*;
@@ -14,6 +16,7 @@ import coop.session.CoopSessionState;
 import coop.util.CoopLog;
 import java.util.*;
 import java.util.function.BiConsumer;
+import java.util.function.Supplier;
 
 /** Campaign-thread native-completion observer and reliable, per-task reward journal.
  * Only the actor executes the native mission. Other players receive scalar awards/information.
@@ -24,6 +27,7 @@ final class CoopSharedMissionRewards {
     static final int CAPACITY=2048,MAX_CREDITS=1_000_000_000,MAX_XP=1_000_000_000;
     private static final String DELIVERY_CLASS=DeliveryMissionIntel.class.getName();
     private static final String MILITARY_BOUNTY="com.fs.starfarer.api.impl.campaign.missions.cb.MilitaryCustomBounty";
+    private static final String HAMATSU="com.fs.starfarer.api.impl.campaign.missions.academy.GAReturnHamatsu";
     private static final Set<String> CLOSED_WITHOUT_PAYMENT=Set.of("FAILED","CANCELLED","ABANDONED","EXPIRED");
     record Observation(String className,String title,boolean active,boolean finished,boolean success,boolean bar,
                        int maxCredits,int maxXp,int credits,int xp,String targetId,String targetName,String locationId,
@@ -41,9 +45,17 @@ final class CoopSharedMissionRewards {
         Observation read(Object mission);
         boolean campaign();
         boolean mapVisible();
-        void award(int credits,int xp);
+        Float balance();
+        void addCredits(int credits);
+        Experience experience();
+        long bonusUsed(int xp);
+        void addExperience(int xp);
+        void finishExperience();
         void information(String key,ObjectValue grant);
         void message(String message);
+    }
+    record Experience(long total, long bonus) {
+        String checkpoint() { return total + "/" + bonus; }
     }
     private final CoopMessageTransport service;private final CoopSessionState session;
     private final BiConsumer<String,ObjectValue> send;private final Engine engine;private final Runnable assetsChanged;
@@ -109,7 +121,7 @@ final class CoopSharedMissionRewards {
                 || round.isBlank() || participants.isEmpty() || participants.stream().anyMatch(String::isBlank)) return false;
         var recipients = new TreeSet<>(participants);
         recipients.add(session.localPlayerId());
-        if (recipients.size() > 4) return false;
+        if (recipients.size() > CoopNetStartupConfig.MAX_ROOM_PLAYERS_V1) return false;
         for (var entry : engine.tracked().entrySet()) {
             if (entry.getValue() != mission || !entry.getKey().startsWith(authority()+":")) continue;
             String id = entry.getKey().substring(authority().length()+1);
@@ -130,6 +142,39 @@ final class CoopSharedMissionRewards {
         }
         return false;
     }
+    String bindHamatsu(com.fs.starfarer.api.impl.campaign.missions.academy.GAReturnHamatsu mission,String owner,String tx) {
+        if (!host() || !engine.campaign() || owner==null || owner.equals(session.localPlayerId())
+                || mission==null || mission.getClass()!=com.fs.starfarer.api.impl.campaign.missions.academy.GAReturnHamatsu.class
+                || mission.getResult()!=null || mission.getCreditsReward()<=0 || mission.getXPReward()!=0) return null;
+        enroll(mission,true);
+        for (var entry:engine.tracked().entrySet()) {
+            if (entry.getValue()!=mission || !entry.getKey().startsWith(authority()+":")) continue;
+            String id=entry.getKey().substring(authority().length()+1);
+            var task=row(LOCAL,id);
+            if (!localProducer(task) || !"WATCHING".equals(task.getString("phase")) || !HAMATSU.equals(task.getString("class"))
+                    || task.getInt("maxCredits")!=mission.getCreditsReward()) return null;
+            retryLocal(task);
+            var permit=row(HOST,id);
+            if (permit==null || !"REGISTERED".equals(permit.getString("phase"))) return null;
+            if (permit.has("hamatsuReceipt")) return tx.equals(permit.getString("hamatsuReceipt"))
+                    && owner.equals(permit.getString("hamatsuOwner")) ? id : null;
+            var participants=roster(session.localPlayerId());
+            if (!participants.contains(owner)) return null;
+            permit.put("hamatsuReceipt",tx).put("hamatsuOwner",owner).put("hamatsuPlayers",new ArrayValue(participants));
+            save(HOST,permit);
+            return id;
+        }
+        return null;
+    }
+
+    boolean hamatsuPaid(String id,String owner,String tx,int credits) {
+        if (!host() || id==null) return false;
+        var grant=row(HOST,id);
+        return grant!=null && HAMATSU.equals(grant.getString("class")) && grant.has("hamatsuReceipt")
+                && tx.equals(grant.getString("hamatsuReceipt")) && owner.equals(grant.getString("hamatsuOwner"))
+                && credits==grant.getInt("credits") && grant.has("acks") && grant.getJSONObject("acks").has(owner);
+    }
+
     private void enroll(Object mission,boolean accepted){
         if(engine.tracked().containsValue(mission))return;
         Observation o=engine.read(mission);if(o==null)return;Kind k=CoopMissionPolicy.forClass(o.className());
@@ -202,6 +247,7 @@ final class CoopSharedMissionRewards {
             task.put("phase", terminal);
         } else {
             if (!informationReady && (kind == Kind.INFORMATION || !observation.success())) return;
+            reconcileNativeOutpostReward(id, mission, task, observation);
             if (!DELIVERY_CLASS.equals(observation.className())) deliveryRoute(task, observation.targetId(), observation.targetName(), observation.locationId());
             task.put("credits", kind == Kind.INFORMATION ? 0 : observation.credits())
                     .put("xp", kind == Kind.INFORMATION ? 0 : observation.xp())
@@ -212,6 +258,24 @@ final class CoopSharedMissionRewards {
         save(LOCAL, task);
         engine.tracked().remove(key);
         nextRetry = 0;
+    }
+
+    /** The original Rogue AI report pays twice its initial Academy offer on the host. */
+    private void reconcileNativeOutpostReward(String id, Object mission, ObjectValue task, Observation observation) {
+        int quote = task.getInt("maxCredits");
+        int paid = observation.credits();
+        if (!host() || quote <= 0 || paid != 2L * quote || paid != observation.maxCredits() || paid > MAX_CREDITS
+                || !(mission instanceof GAOutpost outpost) || outpost.getCurrentStage() != GAOutpost.Stage.COMPLETED
+                || !AcademyOutpostReward.doublesOnReturn(outpost)) return;
+        var permit = row(HOST, id);
+        if (permit != null) {
+            if (!"REGISTERED".equals(permit.getString("phase"))) return;
+            if (sameScope(permit, task)) {
+                permit.put("maxCredits", paid);
+                save(HOST, permit);
+            } else if (!sameScope(permit, new ObjectValue(task.toString()).put("maxCredits", paid))) return;
+        }
+        task.put("maxCredits", paid);
     }
 
     private boolean reconcileDeposit(String id, ObjectValue task, Observation observation) {
@@ -316,8 +380,9 @@ final class CoopSharedMissionRewards {
     }
     private LinkedHashSet<String> roster(String producer){
         var players=new LinkedHashSet<String>();players.add(session.localPlayerId());players.add(producer);
-        for(var peer:session.peerRegistry().snapshot())if(peer.handshakeValidated()&&peer.seedLocked()&&session.sessionId().equals(peer.sessionId()))players.add(peer.playerId());
-        if(players.size()>4)throw new IllegalStateException("task player cap");return players;
+        for(var peer:session.peerRegistry().snapshot())if(peer.status()!=coop.session.CoopPeerSessionRegistry.Status.DISCONNECTED
+                &&peer.handshakeValidated()&&peer.seedLocked()&&session.sessionId().equals(peer.sessionId()))players.add(peer.playerId());
+        if(players.size()>CoopNetStartupConfig.MAX_ROOM_PLAYERS_V1)throw new IllegalStateException("task player cap");return players;
     }
     private void complete(ObjectValue report,String sender){
         validate(report);var p=row(HOST,report.getString("id"));if(p==null||!sameScope(p,report)||!sender.equals(p.getString("producer"))||!authority().equals(report.getString("authority")))throw new IllegalArgumentException("unregistered native task result");
@@ -327,8 +392,11 @@ final class CoopSharedMissionRewards {
         }
         var recipients = sender.equals(session.localPlayerId()) && MILITARY_BOUNTY.equals(p.getString("class"))
                 && p.has("nativeBountyRound") ? p.getJSONArray("nativeBountyPlayers") : new ArrayValue(roster(sender));
+        if (sender.equals(session.localPlayerId()) && HAMATSU.equals(p.getString("class")) && p.has("hamatsuReceipt"))
+            recipients=p.getJSONArray("hamatsuPlayers");
         p.put("credits",report.getInt("credits")).put("xp",report.getInt("xp")).put("target",report.getString("target")).put("targetName",report.getString("targetName")).put("location",report.getString("location")).put("description",report.getString("description"))
-            .put("phase","PAYING").put("players",recipients).put("acks",new ObjectValue());
+            .put("phase","PAYING").put("players",recipients).put("acks",new ObjectValue())
+            .put("membershipVersion",session.peerRegistry().membershipVersion());
         setNativeStatus(p,"COMPLETED");
         save(HOST,p);nextRetry=0;
         CoopLog.info(getClass(),"Coop mission completion id="+p.getString("id")+" class="+p.getString("class")+" producer="+sender+" creditsEach="+p.getInt("credits")+" xpEach="+p.getInt("xp")+" players="+p.getJSONArray("players").length());
@@ -358,26 +426,129 @@ final class CoopSharedMissionRewards {
         row.put("target", text(target, 256)).put("targetName", text(name, 512)).put("location", text(location, 256));
     }
 
-    private boolean apply(ObjectValue grant){
-        validate(grant);String id=grant.getString("id");var old=row(RECEIPTS,id);
-        if(old!=null){
-            var before=old.getJSONObject("grant");if(!sameScope(before,grant)||before.getInt("credits")!=grant.getInt("credits")||before.getInt("xp")!=grant.getInt("xp")||!before.getString("target").equals(grant.getString("target")))throw new IllegalArgumentException("changed task grant");
-            if(old.getString("phase").equals("APPLIED"))return true;if(old.getString("phase").equals("APPLYING"))return false;
+    private boolean apply(ObjectValue grant) {
+        validate(grant);
+        String id = grant.getString("id");
+        var saved = row(RECEIPTS, id);
+        if (saved != null) {
+            var original = saved.getJSONObject("grant");
+            if (!sameScope(original, grant) || original.getInt("credits") != grant.getInt("credits")
+                    || original.getInt("xp") != grant.getInt("xp") || !original.getString("target").equals(grant.getString("target")))
+                throw new IllegalArgumentException("changed task grant");
+            if ("APPLIED".equals(saved.getString("phase"))) return true;
+            if ("REVIEW".equals(saved.getString("phase"))) return false;
         }
-        if(!engine.campaign())return false;
-        var receipt=new ObjectValue().put("id",id).put("authority",authority()).put("grant",grant).put("phase","WAITING").put("noticePending",false);
-        if(old!=null)receipt=old;
-        save(RECEIPTS,receipt);
-        boolean nativeActor=session.localPlayerId().equals(grant.getString("producer"));
-        if(nativeActor){var local=row(LOCAL,id);if(local==null||!local.getString("phase").equals("COMPLETE")||local.getInt("credits")!=grant.getInt("credits")||local.getInt("xp")!=grant.getInt("xp"))throw new IllegalArgumentException("native reward offset missing");}
-        receipt.put("phase","APPLYING");save(RECEIPTS,receipt);
-        try{
-            if(kind(grant)==Kind.INFORMATION){if(!nativeActor)engine.information(key(id),grant);}
-            else if(!nativeActor)engine.award(grant.getInt("credits"),grant.getInt("xp"));
-            receipt.put("phase","APPLIED").put("noticePending",true);save(RECEIPTS,receipt);pendingNotices.add(id);
-            if(nativeActor){var local=row(LOCAL,id);local.put("phase","DONE");save(LOCAL,local);}
-            assetsChanged.run();return true;
-        }catch(RuntimeException|LinkageError ex){CoopLog.warn(getClass(),"Coop task grant uncertain; no blind replay id="+id,ex);return false;}
+        if (!engine.campaign()) return false;
+        var receipt = saved == null ? new ObjectValue().put("id", id).put("authority", authority())
+                .put("grant", grant).put("phase", "WAITING").put("noticePending", false) : saved;
+        boolean nativeActor = session.localPlayerId().equals(grant.getString("producer"));
+        var local = nativeActor ? row(LOCAL, id) : null;
+        if (nativeActor && (local == null || !"COMPLETE".equals(local.getString("phase"))
+                || local.getInt("credits") != grant.getInt("credits") || local.getInt("xp") != grant.getInt("xp")))
+            throw new IllegalArgumentException("native reward offset missing");
+
+        int credits = grant.getInt("credits"), xp = grant.getInt("xp");
+        if (!nativeActor && (credits > 0 || xp > 0) && !preparePayment(receipt)) return false;
+        try {
+            if (!nativeActor) {
+                if (kind(grant) == Kind.INFORMATION) engine.information(key(id), grant);
+                else if (!payCredits(receipt, credits) || !payExperience(receipt, xp)) return false;
+            }
+            setReceiptPhase(receipt, "APPLIED");
+            if (nativeActor) save(LOCAL, local.put("phase", "DONE"));
+            assetsChanged.run();
+            return true;
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(getClass(), "Coop task grant interrupted id=" + id, ex);
+            return false;
+        }
+    }
+
+    private boolean preparePayment(ObjectValue receipt) {
+        if (receipt.has("componentJournal")) return true;
+        if ("APPLYING".equals(receipt.getString("phase"))) {
+            // Old Hamatsu receipts recorded a balance checkpoint. Other old receipts lack evidence.
+            if (!receipt.has("hamatsuBefore") || !receipt.has("hamatsuAfter")) return reviewPayment(receipt);
+            receipt.put("creditsBefore", receipt.getString("hamatsuBefore"))
+                    .put("creditsAfter", receipt.getString("hamatsuAfter"));
+        }
+        receipt.put("componentJournal", true).put("phase", "APPLYING");
+        save(RECEIPTS, receipt);
+        return true;
+    }
+
+    private boolean payCredits(ObjectValue receipt, int credits) {
+        if (credits == 0 || receipt.has("creditsPaid")) return true;
+        var balance = engine.balance();
+        if (balance == null || !Float.isFinite(balance)) return false;
+        return payComponent(receipt, "credits", Float.toHexString(balance), () -> {
+            float after = balance + credits;
+            return Float.isFinite(after) && after > balance ? Float.toHexString(after) : null;
+        }, () -> {
+            var live = engine.balance();
+            return live == null ? null : Float.toHexString(live);
+        }, () -> engine.addCredits(credits));
+    }
+
+    private boolean payExperience(ObjectValue receipt, int xp) {
+        if (xp == 0) return true;
+        if (!receipt.has("xpPaid")) {
+            var experience = engine.experience();
+            if (experience == null || !payComponent(receipt, "xp", experience.checkpoint(), () -> {
+                long bonus = engine.bonusUsed(xp);
+                return new Experience(Math.addExact(experience.total(), Math.addExact(xp, bonus)),
+                        Math.subtractExact(experience.bonus(), bonus)).checkpoint();
+            }, () -> {
+                var live = engine.experience();
+                return live == null ? null : live.checkpoint();
+            }, () -> engine.addExperience(xp))) return false;
+        }
+        // RC8 derives level and story-point changes from the already credited XP.
+        engine.finishExperience();
+        return true;
+    }
+
+    private boolean payComponent(ObjectValue receipt, String component, String current, Supplier<String> expected,
+                                 Supplier<String> read, Runnable write) {
+        String beforeKey = component + "Before";
+        String afterKey = component + "After";
+        if (!receipt.has(beforeKey)) {
+            String after = expected.get();
+            if (after == null) return reviewPayment(receipt);
+            receipt.put(beforeKey, current).put(afterKey, after);
+            save(RECEIPTS, receipt);
+        }
+        String before = receipt.getString(beforeKey), after = receipt.getString(afterKey);
+        String paid = component + "Paid";
+        if (current.equals(after)) {
+            save(RECEIPTS, receipt.put(paid, true));
+            return true;
+        }
+        if (!current.equals(before)) return reviewPayment(receipt);
+        try {
+            write.run();
+        } finally {
+            // Read back while this write is still the only operation on the campaign thread.
+            String actual = read.get();
+            if (after.equals(actual)) save(RECEIPTS, receipt.put(paid, true));
+            else if (before.equals(actual)) {
+                receipt.remove(beforeKey);
+                receipt.remove(afterKey);
+                save(RECEIPTS, receipt);
+            } else if (actual != null) reviewPayment(receipt);
+        }
+        return receipt.has(paid);
+    }
+
+    private boolean reviewPayment(ObjectValue receipt) {
+        setReceiptPhase(receipt, "REVIEW");
+        CoopLog.warn(getClass(), "Coop task grant requires receipt review id=" + receipt.getString("id"));
+        return false;
+    }
+
+    private void setReceiptPhase(ObjectValue receipt, String phase) {
+        save(RECEIPTS, receipt.put("phase", phase).put("noticePending", true));
+        pendingNotices.add(receipt.getString("id"));
     }
     private void acknowledge(ObjectValue grant){
         send.accept("",new ObjectValue().put("action","TASK_ACK").put("id",grant.getString("id")));
@@ -392,7 +563,11 @@ final class CoopSharedMissionRewards {
         }noticesLoaded=true;}
         for(String id:new ArrayList<>(pendingNotices)){
             var r=row(RECEIPTS,id);if(r==null||!r.getBoolean("noticePending")){pendingNotices.remove(id);continue;}
-            var p=r.getJSONObject("grant");String message=kind(p).message;if(kind(p).sharedReward())message+="（"+p.getInt("credits")+" 星币，"+p.getInt("xp")+" 任务经验）";
+            var p=r.getJSONObject("grant");
+            String message = "REVIEW".equals(r.getString("phase"))
+                    ? "任务奖励待核对：" + p.getString("title") + "（奖单 " + id + "）"
+                    : kind(p).message;
+            if ("APPLIED".equals(r.getString("phase")) && kind(p).sharedReward()) message += "（"+p.getInt("credits")+" 星币，"+p.getInt("xp")+" 任务经验）";
             engine.message(message);r.put("noticePending",false);save(RECEIPTS,r);pendingNotices.remove(id);
         }
     }
@@ -462,12 +637,18 @@ final class CoopSharedMissionRewards {
 
 
     static final class NativeEngine implements Engine {
+        public Float balance() {
+            var sector=Global.getSector();
+            var fleet=sector==null ? null : sector.getPlayerFleet();
+            return fleet==null || fleet.getCargo()==null ? null : fleet.getCargo().getCredits().get();
+        }
         @SuppressWarnings("unchecked") public Map<String,String> store(String key){return (Map<String,String>)Global.getSector().getPersistentData().computeIfAbsent(key,k->new LinkedHashMap<String,String>());}
         @SuppressWarnings("unchecked") public Map<String,Object> tracked(){return (Map<String,Object>)Global.getSector().getPersistentData().computeIfAbsent(TRACKED,k->new LinkedHashMap<String,Object>());}
         public List<?> missions(){var manager=Global.getSector().getIntelManager();return manager==null?List.of():manager.getIntel();}
         public boolean campaign(){return Global.getSector()!=null&&Global.getSettings()!=null&&Global.getSettings().getCurrentState()==GameState.CAMPAIGN;}
         public boolean mapVisible(){var ui=Global.getSector()==null?null:Global.getSector().getCampaignUI();return campaign()&&ui!=null&&!ui.isShowingDialog()&&ui.getCurrentCoreTab()==null;}
         public Observation read(Object obj){
+            if (obj instanceof com.fs.starfarer.api.impl.campaign.missions.BlueprintIntel) return null;
             Kind policy=CoopMissionPolicy.forClass(obj.getClass().getName());if(policy==null||policy==Kind.PRIVATE)return null;
             if(coop.career.CoopGuestMilitaryBounty.owns(Global.getSector(), obj))return null;
             if (obj instanceof BaseHubMission mission) return readHub(mission, policy);
@@ -525,11 +706,14 @@ final class CoopSharedMissionRewards {
             }
             return "FAILED";
         }
-        public void award(int credits,int xp){var sector=Global.getSector();if(sector.getPlayerFleet()==null||sector.getPlayerStats()==null)throw new IllegalStateException("task recipient not ready");
-            if(credits>0)sector.getPlayerFleet().getCargo().getCredits().add(credits);
-            // Match the native task's base XP award. Each recipient keeps native character bonus rules.
-            if(xp>0){sector.getPlayerStats().addXP(xp,null);sector.getPlayerStats().levelUpIfNeeded();}
+        public void addCredits(int credits) { Global.getSector().getPlayerFleet().getCargo().getCredits().add(credits); }
+        public Experience experience() {
+            var stats = Global.getSector().getPlayerStats();
+            return stats == null ? null : new Experience(stats.getXP(), stats.getBonusXp());
         }
+        public long bonusUsed(int xp) { return Global.getSector().getPlayerStats().getBonusXPUsed(xp); }
+        public void addExperience(int xp) { Global.getSector().getPlayerStats().addXP(xp, null, true, true, false); }
+        public void finishExperience() { Global.getSector().getPlayerStats().levelUpIfNeeded(); }
         public void information(String key,ObjectValue p){var manager=Global.getSector().getIntelManager();for(Object old:manager.getIntel(CoopMissionInformationIntel.class))if(old instanceof CoopMissionInformationIntel i&&key.equals(i.key()))return;
             manager.addIntel(new CoopMissionInformationIntel(key,p.getString("title"),p.getString("target"),p.getString("targetName"),p.getString("sourceName"),p.getString("description"),p.getString("location")),true);
         }

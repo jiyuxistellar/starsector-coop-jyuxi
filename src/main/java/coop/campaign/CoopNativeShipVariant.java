@@ -151,10 +151,6 @@ public final class CoopNativeShipVariant {
         // The RC8 variant exposes these native sets live. Its combined addPermaMod API can add an
         // unwanted perma entry for an S-modded built-in, and cannot restore built-in S-mod markers.
         result.getPermaMods().retainAll(detail.permaMods());
-        result.getSMods().clear();
-        result.getSMods().addAll(detail.sMods());
-        result.getSModdedBuiltIns().clear();
-        result.getSModdedBuiltIns().addAll(detail.sModdedBuiltIns());
         var groups = result.getWeaponGroups();
         groups.clear();
         for (var stored : detail.weaponGroups()) {

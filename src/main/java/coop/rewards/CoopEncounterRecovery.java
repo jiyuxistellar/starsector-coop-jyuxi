@@ -6,6 +6,7 @@ import com.fs.starfarer.api.combat.ShipAPI;
 import com.fs.starfarer.api.fleet.FleetMemberAPI;
 import coop.combat.*;
 import coop.net.CoopConnectionRole;
+import coop.net.CoopNetStartupConfig;
 import coop.session.CoopSessionState;
 import java.util.*;
 
@@ -14,6 +15,18 @@ import java.util.*;
 final class CoopEncounterRecovery {
     static final class Round {
         final String id,permit;final Set<String> players;
+        // FleetEncounterContext accumulates casualties across rounds. A ship becomes salvage
+        // in its first loss round only. Retreats are deliberately never registered here.
+        final Map<String,Long> enemies=new LinkedHashMap<>();
+        boolean nativeReturned;
+        long weight() {return enemies.values().stream().mapToLong(Long::longValue).sum();}
+        final Set<String> unused=new LinkedHashSet<>();
+        Set<String> eligible() {
+            if (unused.isEmpty()) return players;
+            var current=new LinkedHashSet<>(players);
+            current.removeAll(unused);
+            return Set.copyOf(current);
+        }
         final Map<String,Participant> participants=new LinkedHashMap<>();
         List<CoopAllyBattleOutcome> outcomes;
         Round(String id,String permit,Set<String> players){this.id=id;this.permit=Objects.toString(permit,"");this.players=Set.copyOf(players);}
@@ -24,11 +37,35 @@ final class CoopEncounterRecovery {
         final Set<String> players; final Map<String,String> names;
         final Map<String,Round> rounds=new LinkedHashMap<>();
         Round current;
+        // Native friendly casualties can be repeated cumulatively on return.
+        // This index supplies provenance only. It grants no ownership or payment.
+        final Map<String,Round> friendlyOrigins = new LinkedHashMap<>();
+        void rememberFriendly(String member) {
+            if (member == null || member.isBlank() || friendlyOrigins.containsKey(member)) return;
+            friendlyOrigins.put(member, current);
+        }
+        Round localOrigin(String member) {
+            if (source(member) != null) throw new IllegalStateException("conflicting native recovery sides");
+            Round origin = friendlyOrigins.get(member);
+            if (origin != null) return origin;
+            if (rounds.size() == 1) return current;
+            throw new IllegalStateException("local recovery has no confirmed loss round");
+        }
+        Round source(String member) {
+            for (Round round:rounds.values()) if(round.enemies.containsKey(member)) return round;
+            return null;
+        }
+        void casualty(String member,long weight) {
+            if (member==null || member.isBlank() || weight<0) throw new IllegalArgumentException("invalid casualty");
+            Round prior=source(member);
+            if(prior==null) current.enemies.put(member,weight);
+            else if(prior.enemies.get(member)==0 && weight>0) prior.enemies.put(member,weight);
+        }
         Binding(CoopSessionState s,Set<String> players){
             sector=Objects.requireNonNull(Global.getSector());fleet=Objects.requireNonNull(sector.getPlayerFleet());
             epoch=s.lifecycleEpoch();local=s.localPlayerId();host=s.role()==CoopConnectionRole.HOST;
             authority=host?local:s.remotePlayerId();sessionId=s.sessionId();this.players=Set.copyOf(players);
-            if(local==null||authority==null||sessionId==null||!players.contains(local)||players.isEmpty()||players.size()>4)throw new IllegalArgumentException("unbound recovery identity");
+            if(local==null||authority==null||sessionId==null||!players.contains(local)||players.isEmpty()||players.size()>CoopNetStartupConfig.MAX_BATTLE_PARTICIPANTS)throw new IllegalArgumentException("unbound recovery identity");
             var n=new LinkedHashMap<String,String>();n.put(local,Objects.toString(s.localName(),local));
             for(var p:s.peerRegistry().snapshot())n.put(p.playerId(),p.name());names=Map.copyOf(n);
         }
@@ -94,6 +131,7 @@ final class CoopEncounterRecovery {
         round.outcomes=List.copyOf(outcomes);return round.outcomes;
     }
     List<Participant> losses(Binding b){if(b==null||!b.valid(session))return List.of();var out=new ArrayList<Participant>();for(var round:b.rounds.values())if(round.outcomes!=null)for(var p:round.participants.values())if(p.loss&&!p.ambiguous)out.add(p);return out;}
+    boolean released(BattleAPI battle){return !closed && retired.contains(original(battle));}
     void release(BattleAPI battle){battle=original(battle);if(bindings.remove(battle)!=null)retired.add(battle);}
     void close(){closed=true;bindings.clear();retired.clear();}
 }

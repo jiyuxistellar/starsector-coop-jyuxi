@@ -121,6 +121,49 @@ class CoopGuestMilitaryBountyTest {
     }
 
     @Test
+    void lastPursuitPaysAfterTheNativeFleetPromotesAnotherFlagshipAndTheRoomReloads() throws Throwable {
+        try (var stock = new Stock("CBDerelict")) {
+            stock.accept();
+            stock.round("opening", "B", Set.of("B", "C"), Set.of("escort"));
+            CoopGuestMilitaryBounty.recordWinningCasualty(stock.sector, "host", "opening", "B", "fleet");
+            assertEquals("ACTIVE", stock.contract().state());
+
+            CoopEncounterRounds.seal(stock.save, "last-pursuit", "opening", "B", "B", Set.of("B"), Set.of("fleet"));
+            stock.flagship = api(FleetMemberAPI.class, (name, args) -> name.equals("getId") ? "replacement" : null);
+            CoopEncounterRounds.confirmCasualties(stock.save, "last-pursuit", "B", "fleet", 12, Set.of("flag"));
+            CoopGuestMilitaryBounty.recordWinningCasualty(stock.sector, "host", "last-pursuit", "B", "fleet");
+            assertEquals("VICTORY", stock.contract().state());
+            assertTrue(stock.transfers().pending("A").isEmpty());
+
+            stock.reloadRecords();
+            CoopEncounterRounds.settleCasualtyReturn(stock.save, "last-pursuit", "B", "fleet");
+            CoopGuestMilitaryBounty.confirmWinningReturn(stock.sector, "host", "last-pursuit", "B", "fleet");
+            CoopGuestMilitaryBounty.reconcile(stock.sector, "host");
+            assertEquals(Stage.COMPLETED, stock.mission.getCurrentStage());
+            assertEquals("last-pursuit", stock.contract().round());
+            for (String owner : List.of("A", "B")) {
+                var credits = stock.transfers().pending(owner).stream().filter(effect -> effect.kind().equals("CREDITS"))
+                        .findFirst().orElseThrow();
+                var savedWallet = new HashMap<String, Object>();
+                var balance = new MutableValue(0);
+                var cargo = api(CargoAPI.class, (name, args) -> name.equals("getCredits") ? balance : null);
+                var receiver = api(CampaignFleetAPI.class, (name, args) -> name.equals("getCargo") ? cargo : null);
+                assertEquals("APPLIED", new CareerTransfers(savedWallet, owner).apply(owner, credits, receiver));
+                assertEquals("APPLIED", new CareerTransfers(savedWallet, owner).apply(owner, credits, receiver));
+                assertEquals(9000f, balance.get());
+                stock.transfers().acknowledge(owner, credits.id(), "APPLIED");
+            }
+            stock.reloadRecords();
+            CoopGuestMilitaryBounty.reconcile(stock.sector, "host");
+            for (String owner : List.of("A", "B"))
+                assertTrue(stock.transfers().pending(owner).stream().noneMatch(effect -> effect.kind().equals("CREDITS")));
+            assertTrue(stock.transfers().pending("C").isEmpty());
+            assertTrue(stock.transfers().pending("host").isEmpty());
+            assertEquals(0f, stock.wallet.get());
+        }
+    }
+
+    @Test
     void lateFlagshipLossCannotCompleteTheNativeContract() throws Throwable {
         try (var stock = new Stock("CBDerelict")) {
             stock.accept();
@@ -248,6 +291,63 @@ class CoopGuestMilitaryBountyTest {
         @Override public void setOutboundDiscardListener(CoopOutboundDiscardListener listener) {}
     }
 
+    @ParameterizedTest @ValueSource(ints={1,2,3,4,5})
+    void resumableMilitaryReturnAndOriginalRecipients(int cut) throws Throwable {
+        try(var stock=new Stock("CBRemnant")) {
+            stock.accept();
+            stock.round("owned","B",Set.of("B"),Set.of("flag"));
+            CoopGuestMilitaryBounty.recordWinningCasualty(stock.sector,"host","owned","B","fleet");
+            CoopEncounterRounds.settleCasualtyReturn(stock.save,"owned","B","fleet");
+            CoopGuestMilitaryBounty.confirmWinningReturn(stock.sector,"host","owned","B","fleet");
+            assertTrue(stock.transfers().pending("A").isEmpty());
+            var entries=new java.util.LinkedHashMap<String,String>() {
+                int index;
+                @Override public String putIfAbsent(String id,String amount) {
+                    String previous=super.putIfAbsent(id,amount);
+                    if(previous==null && ++index==cut)throw new IllegalStateException("lost owner index");
+                    return previous;
+                }
+            };
+            stock.save.put("coop.career.effects.v1",entries);
+            String id=stock.contract().id()+"."+CareerBoard.hash("B")+".xp";
+            if(cut==5)entries.put(id,"conflict");
+            CoopGuestMilitaryBounty.reconcile(stock.sector,"host");
+            if(cut==5) {
+                assertEquals(1,entries.size());
+                assertEquals("conflict",entries.get(id));assertEquals("VICTORY",stock.contract().state());
+                assertEquals(Stage.BOUNTY,stock.mission.getCurrentStage());return;
+            }
+            assertEquals(Stage.COMPLETED,stock.mission.getCurrentStage());assertEquals(cut,entries.size());
+            assertEquals("VICTORY",stock.contract().state());
+            for(int i=0;i<2;i++){stock.reloadRecords();CoopGuestMilitaryBounty.reconcile(stock.sector,"host");}
+            var tx=stock.transfers();assertEquals("PAID",stock.contract().state());
+            assertTrue(tx.pending("C").isEmpty());assertTrue(tx.pending("host").isEmpty());
+            for(String actor:List.of("A","B")){
+                var grants=tx.pending(actor);assertEquals(2,grants.size());
+                var local=new HashMap<String,Object>();var credits=new MutableValue(20);long[] xp={5L};
+                var cargo=api(CargoAPI.class,(m,a)->m.equals("getCredits")?credits:null);
+                var fleetData=api(com.fs.starfarer.api.campaign.FleetDataAPI.class,(m,a)->null);
+                var fleet=api(CampaignFleetAPI.class,(m,a)->switch(m){case "getCargo"->cargo;case "getFleetData"->fleetData;default->null;});
+                var stats=api(com.fs.starfarer.api.characters.MutableCharacterStatsAPI.class,(m,a)->{
+                    if(m.equals("getXP"))return xp[0];
+                    if(m.equals("addXP"))xp[0]+=((Number)a[0]).longValue();
+                    return null;
+                });
+                Global.setSector(api(SectorAPI.class,(m,a)->switch(m){
+                    case "getPlayerFleet"->fleet;case "getPersistentData"->local;case "getPlayerStats"->stats;default->null;}));
+                for(var effect:grants) {
+                    for(int n=0;n<2;n++)assertEquals("APPLIED",new CareerTransfers(local,"campaign").apply(actor,effect,fleet));
+                    tx.acknowledge(actor,effect.id(),"APPLIED");
+                }
+                assertEquals(9020f,credits.get());assertEquals(1505L,xp[0]);
+                assertTrue(tx.pending(actor).isEmpty());Global.setSector(stock.sector);
+            }
+            stock.reloadRecords();CoopGuestMilitaryBounty.reconcile(stock.sector,"host");
+            assertTrue(stock.transfers().pending("B").isEmpty());assertTrue(stock.transfers().pending("A").isEmpty());
+            System.out.println("SPECIAL PAY cut="+cut+" A=9000+1500xp B=9000+1500xp C=0 host=0 repeats=0");
+        }
+    }
+
     private static final class Stock implements AutoCloseable {
         final Map<String, Object> save = new HashMap<>();
         final MemoryAPI giverMemory = ApiProxies.memory(new HashMap<>());
@@ -265,6 +365,7 @@ class CoopGuestMilitaryBountyTest {
         final MarketAPI market;
         final PersonAPI captain;
         final CampaignFleetAPI fleet;
+        FleetMemberAPI flagship;
         final com.fs.starfarer.api.campaign.StarSystemAPI location;
 
         Stock(String type) throws Throwable {
@@ -289,7 +390,7 @@ class CoopGuestMilitaryBountyTest {
                 default -> null;
             });
             captain = api(PersonAPI.class, (name, args) -> null);
-            var member = api(FleetMemberAPI.class, (name, args) -> switch (name) {
+            flagship = api(FleetMemberAPI.class, (name, args) -> switch (name) {
                 case "getId" -> "flag";
                 case "getCaptain" -> captain;
                 default -> null;
@@ -298,7 +399,7 @@ class CoopGuestMilitaryBountyTest {
             fleet = api(CampaignFleetAPI.class, (name, args) -> switch (name) {
                 case "getId" -> "fleet";
                 case "getCommander" -> captain;
-                case "getFlagship" -> member;
+                case "getFlagship" -> flagship;
                 case "getFaction" -> faction;
                 case "getEventListeners" -> listeners;
                 case "addEventListener" -> { listeners.add(args[0]); yield null; }

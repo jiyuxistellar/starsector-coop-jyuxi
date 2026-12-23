@@ -11,7 +11,8 @@ public final class CoopJumpUiPolicy {
         try {
             return dialog != null && dialog.getInteractionTarget() instanceof JumpPointAPI
                     && dialog.getPlugin() != null
-                    && dialog.getPlugin().getClass() == JumpPointInteractionDialogPluginImpl.class;
+                    && (dialog.getPlugin().getClass() == JumpPointInteractionDialogPluginImpl.class
+                        || dialog.getPlugin() instanceof coop.interaction.CoopWormholeJumpDialog);
         } catch (RuntimeException | LinkageError unavailable) { return false; }
     }
 

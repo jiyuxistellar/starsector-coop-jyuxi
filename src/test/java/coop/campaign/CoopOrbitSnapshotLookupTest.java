@@ -72,4 +72,39 @@ class CoopOrbitSnapshotLookupTest {
     private static <T>T proxy(Class<T> type,java.lang.reflect.InvocationHandler handler) {
         return type.cast(Proxy.newProxyInstance(type.getClassLoader(),new Class[]{type},handler));
     }
+
+    @Test void d06AlignGeneratedGateNotASecondObjectAtSameRadius() throws Exception {
+        int[] writes={0};float[] angle={125.61902f};
+        OrbitAPI orbit=proxy(OrbitAPI.class,(p,m,a)->ProxyDefaults.defaultValue(m.getReturnType()));
+        SectorEntityToken star=proxy(SectorEntityToken.class,(p,m,a)->"getId".equals(m.getName())?"sun":ProxyDefaults.defaultValue(m.getReturnType()));
+        CustomCampaignEntityAPI gate=proxy(CustomCampaignEntityAPI.class,(p,m,a)->switch(m.getName()) {
+            case "getId" -> "19db";case "getCustomEntityType" -> "inactive_gate";case "hasTag" -> true;
+            case "getOrbit" -> orbit;case "getOrbitFocus" -> star;
+            case "getCircularOrbitRadius" -> 18479.844f;
+            case "getCircularOrbitPeriod" -> 889.12427f;
+            case "getCircularOrbitAngle" -> angle[0];
+            case "setCircularOrbitAngle" -> {angle[0]=(Float)a[0];writes[0]++;yield null;}
+            default -> ProxyDefaults.defaultValue(m.getReturnType());
+        });
+        var system=proxy(StarSystemAPI.class,(p,m,a)->switch(m.getName()) {
+            case "getId" -> "delta";
+            case "getAllEntities","getCustomEntities" -> List.of(gate);
+            case "getPlanets","getJumpPoints" -> List.of();
+            default -> ProxyDefaults.defaultValue(m.getReturnType());
+        });
+        Global.setSector(proxy(SectorAPI.class,(p,m,a)->m.getName().equals("getStarSystems")?List.of(system):ProxyDefaults.defaultValue(m.getReturnType())));
+        var repl=new CoopCampaignReplicator(new RecordingNetService(CoopConnectionRole.GUEST),TestSessions.activeGuestSession(),()->100L);
+        var encode=CoopCampaignReplicator.class.getDeclaredMethod("orbitEntries",List.class);encode.setAccessible(true);
+        String id=((CoopOrbitSync.OrbitEntry)((List<?>)encode.invoke(null,List.of(gate))).get(0)).entityId();
+        assertEquals("gate33/19db",id);
+        int seq=0;
+        for(var entry:List.of(new CoopOrbitSync.OrbitEntry("gate33/19dc","sun",18479.844f,889.12427f,121f),
+                new CoopOrbitSync.OrbitEntry(id,"wrong",18479.844f,889.12427f,121f),
+                new CoopOrbitSync.OrbitEntry(id,"sun",18479f,889.12427f,121f),
+                new CoopOrbitSync.OrbitEntry(id,"sun",18479.844f,889.12427f,121.174255f))){
+            assertTrue(repl.handle(CoopMessages.orbitSnapshot("session-a",++seq,100,"delta",CoopOrbitSync.encode(List.of(entry)))));
+        }
+        assertEquals(1,writes[0]);assertEquals(121.174255f,angle[0]);
+        System.out.println("D06 19dc focus=19db angle 125.61902 -> 121.174255 wrong identity/focus/radius held");
+    }
 }

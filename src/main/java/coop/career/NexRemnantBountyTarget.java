@@ -18,7 +18,6 @@ final class NexRemnantBountyTarget {
     static final String CLASS = "exerelin.campaign.intel.missions.remnant.RemnantCustomBounty";
     private static final String MISSION_SPEC = "nex_remcb";
     private static final String TARGET_FLAG = "$nex_remcb_target";
-    private static final int MAX_TARGETS = 4096;
 
     record Target(String fleet, String commander, String flagship, long observedAt) {
         Target(String fleet, String commander) {
@@ -58,7 +57,7 @@ final class NexRemnantBountyTarget {
         if (prior != null) {
             if (!prior.sameAssignment(observed)) return null;
             if (!prior.flagship().isEmpty() || observed.flagship().isEmpty()) return prior;
-        } else if (targets.size() >= MAX_TARGETS) return null;
+        }
         targets.put(instance, observed.encode());
         return observed;
     }
@@ -85,8 +84,8 @@ final class NexRemnantBountyTarget {
         var targetFleet = exactFleet(mission);
         if (targetFleet == null) return null;
         boolean station = targetFleet.isStationMode();
-        String fleet = station ? CoopStationFleetIdentity.id(targetFleet) : targetFleet.getId();
-        if (!validId(fleet)) return null;
+        String fleet = fleetIdentity(targetFleet);
+        if (fleet.isEmpty()) return null;
         var flagship = timestamp == Long.MAX_VALUE ? null : targetFleet.getFlagship();
         String member = flagship == null ? null : flagship.getId();
         if (station) {
@@ -100,6 +99,12 @@ final class NexRemnantBountyTarget {
             return new Target(fleet, commander, member, timestamp);
         }
         return new Target(fleet, commander);
+    }
+
+    static String fleetIdentity(CampaignFleetAPI fleet) {
+        if (fleet == null) return "";
+        String id = fleet.isStationMode() ? CoopStationFleetIdentity.id(fleet) : fleet.getId();
+        return validId(id) ? id : "";
     }
 
     private static boolean validId(String id) {

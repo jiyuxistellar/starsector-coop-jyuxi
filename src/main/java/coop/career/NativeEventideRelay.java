@@ -122,26 +122,30 @@ final class NativeEventideRelay {
             var row = find(grant.quest());
             if (row == null || !row.grant().equals(grant) || !grant.actor().equals(sender)) return false;
             if (row.state() == State.COMPLETE) return row.ending().equals(proof.ending().name());
-            if (Global.getSector() != sector || row.state() != State.ISSUED || !sender.equals(owner) || mission == null
-                    || grant(grant.quest(), mission, owner) == null || mission.getCreditsReward() != 0
-                    || mission.getXPReward() != 0) return false;
-            var writing = new Row(grant, State.APPLYING, proof.ending().name());
-            save(writing);
+            if (Global.getSector() != sector || !sender.equals(owner) || mission == null) return false;
+            if (row.state() == State.ISSUED) {
+                if (grant(grant.quest(), mission, owner) == null || mission.getCreditsReward() != 0 || mission.getXPReward() != 0) return false;
+                save(new Row(grant, State.APPLYING, proof.ending().name()));
+            } else if (row.state() != State.APPLYING || !row.ending().equals(proof.ending().name())) return false;
             try {
-                sector.getMemoryWithoutUpdate().set(NativeEventideInvitation.COMPLETE, true);
-                mission.checkStageChangesAndTriggers(null, null);
+                reconcile(grant.quest(), mission);
             } catch (RuntimeException | LinkageError ex) {
-                CoopLog.warn(getClass(), "Could not verify the canonical Eventide completion", ex);
+                CoopLog.warn(getClass(), "Original Eventide completion is awaiting a native readback", ex);
             }
-            reconcile(grant.quest(), mission);
             return find(grant.quest()).state() == State.COMPLETE;
         }
 
         void reconcile(String id, SwordOfEventide mission) {
             var row = find(id);
             if (row == null || row.state() != State.APPLYING) return;
-            boolean completed = id.equals(NativeCareerMissions.savedIdentity(sector, mission))
-                    && NativeEventideInvitation.completed(mission)
+            if (Global.getSector() != sector || !id.equals(NativeCareerMissions.savedIdentity(sector, mission))) return;
+            var global = sector.getMemoryWithoutUpdate();
+            if (global.get(NativeEventideInvitation.REF) == mission && !global.contains(SwordOfEventide.SOE_MUSIC_STATE)
+                    && mission.getCurrentStage() == SwordOfEventide.Stage.GO_TO_EVENTIDE && !mission.isEnding() && !mission.isEnded()) {
+                global.set(NativeEventideInvitation.COMPLETE, true);
+                mission.checkStageChangesAndTriggers(null, null);
+            }
+            boolean completed = NativeEventideInvitation.completed(mission)
                     && mission.getResult().reward == 0 && mission.getResult().xp == 0;
             save(new Row(row.grant(), completed ? State.COMPLETE : State.REVIEW, row.ending()));
         }

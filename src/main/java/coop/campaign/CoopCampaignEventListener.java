@@ -137,6 +137,7 @@ public final class CoopCampaignEventListener extends BaseCampaignEventListener
         if (battle == null) {
             return;
         }
+        coop.career.CoopCommissionBattleRewards.observeRegionalBattle(battle);
         final boolean playerInvolved;
         try {
             playerInvolved = battle.isPlayerInvolved();

@@ -1,11 +1,16 @@
 package coop.combat;
 import org.junit.jupiter.api.Test;
 import java.util.*;
+import coop.net.CoopNetStartupConfig;
 import static org.junit.jupiter.api.Assertions.*;
 class CoopFourPlayerBattleTest {
     static CoopBattleTransition offered(){var t=new CoopBattleTransition("s","t","b","host",List.of("a","b","c"),0);t.apply(CoopBattleTransition.Action.OFFER,"host","",0);return t;}
-    @Test void threeIndependentAcceptSceneAndReturnBarriersRejectDuplicateAndForeignReplies(){
-        var t=offered();assertThrows(IllegalArgumentException.class,()->t.apply(CoopBattleTransition.Action.ACCEPT,"outsider","",1));
+    @Test void hostPlusThreeGuestsIsFourPlayersAndCompletesAllAdmissionAndReturnBarriers(){
+        var t=offered();
+        assertEquals(3, t.participantPlayerIds().size());
+        assertEquals(CoopNetStartupConfig.MAX_BATTLE_PARTICIPANTS, 1 + t.participantPlayerIds().size());
+        assertThrows(IllegalArgumentException.class, () -> new CoopBattleTransition("s", "t5", "b5", "host", List.of("a", "b", "c", "d"), 0));
+        assertThrows(IllegalArgumentException.class,()->t.apply(CoopBattleTransition.Action.ACCEPT,"outsider","",1));
         assertTrue(t.apply(CoopBattleTransition.Action.ACCEPT,"b","",1));assertFalse(t.apply(CoopBattleTransition.Action.ACCEPT,"b","",2));
         assertTrue(t.apply(CoopBattleTransition.Action.ACCEPT,"a","",3));assertEquals(CoopBattleTransition.Phase.OFFERED,t.phase());
         t.apply(CoopBattleTransition.Action.ACCEPT,"c","",4);assertEquals(CoopBattleTransition.Phase.ACCEPTED,t.phase());
@@ -18,6 +23,19 @@ class CoopFourPlayerBattleTest {
         t.apply(CoopBattleTransition.Action.RETURN_READY,"b","",13);t.apply(CoopBattleTransition.Action.RETURN_COMMIT,"host","",14);
         assertEquals(CoopBattleTransition.Phase.CLOSED,t.phase());
     }
+    @Test void fourPlayerCampaignRoundAndRewardPoolAcceptFourAndRejectFive(){
+        var data = new java.util.LinkedHashMap<String,Object>();
+        var players = Set.of("host", "a", "b", "c");
+        var round = coop.career.CoopEncounterRounds.seal(data, "four-player-round", "", "host", "host", players, Set.of("target"));
+        assertEquals(CoopNetStartupConfig.MAX_BATTLE_PARTICIPANTS, round.players().size());
+        assertThrows(IllegalArgumentException.class, () -> coop.career.CoopEncounterRounds.seal(
+                new java.util.LinkedHashMap<>(), "five-player-round", "", "host", "host",
+                Set.of("host", "a", "b", "c", "d"), Set.of("target")));
+        assertDoesNotThrow(() -> new coop.rewards.CoopSharedRewardPool(players, Set.of("item")));
+        assertThrows(IllegalArgumentException.class, () -> new coop.rewards.CoopSharedRewardPool(
+                Set.of("host", "a", "b", "c", "d"), Set.of("item")));
+    }
+
     @Test void declineDoesNotCancelOtherGuestsAndDeclinerCannotControlOrAcknowledge(){
         var t=offered();t.apply(CoopBattleTransition.Action.ACCEPT,"a","",1);
         t.apply(CoopBattleTransition.Action.ABORT,"b","participant declined battle invitation",2);

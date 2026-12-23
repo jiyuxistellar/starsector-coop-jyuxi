@@ -118,7 +118,7 @@ class CoopFactionRelationsReplayTest {
         return CoopMessages.requiredPayloadFloat(message, "resultingValue");
     }
 
-    private static final class NativeFactions {
+    static final class NativeFactions {
         final Map<String, Object> save = new LinkedHashMap<>();
         final Map<String, String> commissions = new LinkedHashMap<>();
         final Map<String, FactionAPI> factions = new LinkedHashMap<>();

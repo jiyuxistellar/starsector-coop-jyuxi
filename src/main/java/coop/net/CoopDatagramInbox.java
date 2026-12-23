@@ -48,12 +48,27 @@ final class CoopDatagramInbox {
         overflowWarned = false;
     }
 
+    void resetSender(String senderToken) {
+        watermark.resetSender(senderToken);
+        deferred.removeIf(raw -> {
+            try {
+                return senderToken.equals(CoopMessages.parseDatagramHeader(raw).senderId());
+            } catch (IllegalArgumentException malformed) {
+                return true;
+            }
+        });
+    }
+
     CoopDatagramWatermark watermark() { return watermark; }
     long decodeFailures() { return failures; }
     long senderMismatches() { return mismatches; }
 
-    void drainCombat() {
-        for (int i = 0; i < POLL_LIMIT; i++) {
+    void drainCombat() { drainCombat(() -> false); }
+
+    // Leave complete datagrams in the bounded transport until a decoder poll frees room.
+    // The reliable recovery/control lane is pumped independently, including while held.
+    void drainCombat(java.util.function.BooleanSupplier defer) {
+        for (int i = 0; i < POLL_LIMIT && !defer.getAsBoolean(); i++) {
             String raw = transport.pollDatagram();
             if (raw == null) break;
             receiveCombat(raw);

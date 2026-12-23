@@ -45,6 +45,15 @@ final class CoopWorldChangeWatcher {
 
     void forget(String consumedRemotely) { tracked.remove(consumedRemotely); }
 
+    /** A host image just replaced an object in our current system. Only migrate
+     * that pair. Clearing the watcher would lose unrelated native changes. */
+    void replacedByBaseline(SectorEntityToken before,SectorEntityToken after) {
+        if(location==null || !location.equals(CoopWorldIdentityRegistry.locationKey(after.getContainingLocation())))return;
+        String old=port.consumeKey(before), next=port.consumeKey(after);
+        if(old!=null)tracked.remove(old);
+        if(next!=null)tracked.add(next);
+    }
+
     void clear() {
         tracked.clear();
         observed.clear();

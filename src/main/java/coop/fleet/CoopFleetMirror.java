@@ -27,6 +27,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -108,9 +109,11 @@ public class CoopFleetMirror implements CoopNpcMirror {
     private boolean allyAllowed;
     /** The owner's player id, for the ally battle records. Empty for an NPC mirror. */
     private String ownerPlayerId = "";
-    /** Phase 33: the owner's own character, seated on the mirror's commander at every roster build. */
-    private String commanderSkills = "";
-    private int commanderLevel;
+    private CoopOfficerSkills.Commander ownerCommander = CoopOfficerSkills.Commander.UNKNOWN;
+    private CoopOfficerSkills.Commander appliedCommander = CoopOfficerSkills.Commander.UNKNOWN;
+    private PersonAPI privateCommander;
+    private String playerRosterRevision;
+    private String playerShipHash;
     /** Watches this mirror's battle and owns the member-state freeze; inert on an NPC mirror. */
     private final CoopAllyBattleTracker battleTracker = new CoopAllyBattleTracker();
     private String lastFleetHash;
@@ -214,17 +217,15 @@ public class CoopFleetMirror implements CoopNpcMirror {
             return;
         }
         try {
-            if (shouldDeferPlayerFleetCreation(mirrorFleet != null && mirrorFleet.isAlive(),
+            if (shouldDeferPlayerFleetCreation(mirrorFleet != null && mirrorFleet.isAlive()
+                            && snapshot.playerId().equals(ownerPlayerId),
                     snapshot.members().size())) {
                 noteEmptyPlayerRosterSkipped(snapshot.fleetHash());
                 return;
             }
-            // Before ensurePlayerFleet, which stamps or re-asserts the posture from this field.
-            allyAllowed = snapshot.allyAllowed();
-            ownerPlayerId = snapshot.playerId();
-            commanderSkills = snapshot.commanderSkills();
-            commanderLevel = snapshot.commanderLevel();
             ensurePlayerFleet(snapshot, localPlayerFactionId);
+            var commander = snapshot.commander();
+            if (commander.known()) ownerCommander = commander;
             // Ahead of the state applies below rather than only from the pump's shield pass: within a
             // frame the shield pass runs first, but this is the path that would do the damage, and a
             // freeze that depended on two passes agreeing would be one ordering change from silent.
@@ -264,6 +265,22 @@ public class CoopFleetMirror implements CoopNpcMirror {
         memberStateFreezeLogged = true;
         CoopLog.info(CoopFleetMirror.class, "Coop ally mirror is fighting: the owner's hull, CR and"
                 + " roster writes are held until the battle result is read coopFleetId=" + coopFleetId);
+    }
+
+    /** Make the reliable character update visible to deployment even before the next movement tick. */
+    void acceptReliableCommander(CoopFleetRoster roster) {
+        if (!playerMirror || mirrorFleet == null || !ownerPlayerId.equals(roster.playerId())
+                || roster.members().isEmpty()) return;
+        var commander = new CoopOfficerSkills.Commander(roster.commanderSkills(), roster.commanderLevel());
+        if (!commander.known()) return;
+        ownerCommander = commander;
+        try {
+            if (!mirrorFleet.isAlive()) return;
+            battleTracker.poll(mirrorFleet, ownerPlayerId, senderIdsByEngineId);
+            if (!battleTracker.frozen() && applyCommanderCharacter()) syncRosterNow(mirrorFleet.getFleetData());
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopFleetMirror.class, "Could not refresh the remote commander for " + ownerPlayerId, ex);
+        }
     }
 
     // ---- NPC mirror (Phase 9) ----------------------------------------------------------------
@@ -399,7 +416,12 @@ public class CoopFleetMirror implements CoopNpcMirror {
     // ---- Fleet construction ------------------------------------------------------------------
 
     private void ensurePlayerFleet(CoopFleetSnapshot snapshot, String localPlayerFactionId) {
-        if (mirrorFleet != null && mirrorFleet.isAlive()) {
+        if (mirrorFleet != null && playerMirror && !ownerPlayerId.equals(snapshot.playerId())) dispose();
+        boolean existing = mirrorFleet != null && mirrorFleet.isAlive();
+        if (!existing) resetTracking();
+        ownerPlayerId = snapshot.playerId();
+        allyAllowed = snapshot.allyAllowed();
+        if (existing) {
             applyPlayerMirrorPosture(mirrorFleet, allyAllowed);
             return;
         }
@@ -426,7 +448,6 @@ public class CoopFleetMirror implements CoopNpcMirror {
         // what lets the host's per-frame consumers stop scanning the sector for it. See
         // CoopGuestMirrorHandle.
         CoopGuestMirrorHandle.publish(ownerPlayerId, mirrorFleet, senderIdsByEngineId);
-        resetTracking();
         coopFleetId = "player:" + snapshot.playerId();
         appliedName = label;
         appliedFactionId = factionId;
@@ -550,6 +571,18 @@ public class CoopFleetMirror implements CoopNpcMirror {
         }
     }
 
+    public static void setPostBattleOverlap(CampaignFleetAPI fleet, boolean blocked) {
+        try {
+            var memory=fleet.getMemoryWithoutUpdate();
+            if (memory==null) return;
+            if (blocked) memory.set(CoopMirrorTags.POST_BATTLE_OVERLAP,true);
+            else memory.unset(CoopMirrorTags.POST_BATTLE_OVERLAP);
+            writePlayerMirrorPosture(memory,memory.getBoolean(CoopMirrorTags.ALLY_ALLOWED_FLAG));
+        } catch (RuntimeException | LinkageError ignored) {
+            // A replaced mirror may already have been disposed.
+        }
+    }
+
     /**
      * The two memory writes the posture is, gated on an actual change so a 10 Hz apply on a mirror
      * whose owner has not touched the toggle writes nothing.
@@ -558,7 +591,7 @@ public class CoopFleetMirror implements CoopNpcMirror {
         if (memory == null) {
             return;
         }
-        boolean ignoresOthers = !allyAllowed;
+        boolean ignoresOthers = !allyAllowed || memory.getBoolean(CoopMirrorTags.POST_BATTLE_OVERLAP);
         if (memory.getBoolean(MemFlags.FLEET_IGNORES_OTHER_FLEETS) != ignoresOthers) {
             if (ignoresOthers) {
                 memory.set(MemFlags.FLEET_IGNORES_OTHER_FLEETS, true);
@@ -1050,11 +1083,21 @@ public class CoopFleetMirror implements CoopNpcMirror {
 
     private void refreshRosterIfChanged(String fleetHash, List<CoopFleetSnapshot.Member> members) {
         expectedCombatMembers = List.copyOf(members);
+        if (playerMirror) {
+            // A new wire revision may only change the admiral. Hash the ships once per revision,
+            // so a skill change neither destroys existing ship identities nor adds work to each tick.
+            if (!Objects.equals(fleetHash, playerRosterRevision)) {
+                playerShipHash = CoopFleetSnapshot.computeFleetHash(members);
+                playerRosterRevision = fleetHash;
+            }
+            fleetHash = playerShipHash;
+        }
         if (Objects.equals(fleetHash, lastFleetHash)) {
             // One read of the live roster, shared with the update below: this runs at snapshot rate
             // for every mirrored fleet in the sector.
             List<FleetMemberAPI> current = mirrorFleet.getFleetData().getMembersListCopy();
             if (rosterStillIntact(current.size(), builtMemberCount)) {
+                if (applyCommanderCharacter()) syncRosterNow(mirrorFleet.getFleetData());
                 // Save-time deflation can change variants without changing the sender's roster hash.
                 restoreDeflatedPlayerEquipment(current);
                 // Same ship set: keep the roster and track the slow-moving repair state in place. The
@@ -1602,27 +1645,30 @@ public class CoopFleetMirror implements CoopNpcMirror {
     }
 
     /**
-     * Gives the mirror's placeholder commander the owner's own character (Phase 33). Fleet-wide
-     * skills — Coordinated Maneuvers, Fighter Uplink, Officer Management and the rest — apply to
-     * every ship in the fleet they command, so without this the ally deployed at the strength of a
-     * fleet with no admiral.
-     *
-     * <p>Player mirrors only: an NPC mirror's commander is the host's, already described by the fleet
-     * it was replicated from, and nothing on that path carries a character.
+     * RC8 FleetData.getCommander() can return a shared default person. Only a person created for
+     * this particular player's mirror may receive their skills. Called after the battle freeze.
      */
-    private void applyCommanderCharacter() {
-        if (!playerMirror || (commanderSkills.isEmpty() && commanderLevel <= 0)) {
-            return;
-        }
+    private boolean applyCommanderCharacter() {
+        if (!playerMirror || !ownerCommander.known()) return false;
         try {
-            PersonAPI commander = mirrorFleet.getCommander();
-            if (commander == null) {
-                return;
+            if (privateCommander == null) {
+                privateCommander = Global.getFactory().createPerson();
+                if (privateCommander == null) return false;
+                if (!appliedFactionId.isEmpty()) privateCommander.setFaction(appliedFactionId);
             }
-            applySkills(commander, commanderLevel, commanderSkills);
+            if (mirrorFleet.getCommander() != privateCommander) {
+                appliedCommander = CoopOfficerSkills.Commander.UNKNOWN;
+                mirrorFleet.setCommander(privateCommander);
+            } else if (ownerCommander.equals(appliedCommander)) {
+                return false;
+            }
+            if (!applySkills(privateCommander, ownerCommander.level(), ownerCommander.skills())) return false;
+            appliedCommander = ownerCommander;
+            return true;
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopFleetMirror.class, "Coop mirror could not give its commander the owner's"
                     + " skills coopFleetId=" + coopFleetId, ex);
+            return false;
         }
     }
 
@@ -1636,28 +1682,37 @@ public class CoopFleetMirror implements CoopNpcMirror {
      * kind of engine call that throws out of a roster rebuild, and one missing skill is worth less
      * than the ship it is on.
      */
-    private static void applySkills(PersonAPI person, int level, String encodedSkills) {
+    private static boolean applySkills(PersonAPI person, int level, String encodedSkills) {
         MutableCharacterStatsAPI stats = person.getStats();
-        if (stats == null) {
-            return;
+        if (stats == null || stats.isSkipRefresh()) return false;
+        Map<String, Integer> desired = new LinkedHashMap<>();
+        for (CoopOfficerSkills.Entry entry : CoopOfficerSkills.decode(encodedSkills)) {
+            if (skillExists(entry.skillId())) desired.put(entry.skillId(), entry.level());
+            else CoopLog.warn(CoopFleetMirror.class, "Unknown replicated skill: " + entry.skillId());
         }
+        replaceSkills(stats, level, desired);
+        return true;
+    }
+
+    /** Both callers own this private mirror person. A complete header replaces previously learned skills. */
+    static void replaceSkills(MutableCharacterStatsAPI stats, int level, Map<String, Integer> desired) {
         stats.setSkipRefresh(true);
         try {
-            if (level > 0) {
-                stats.setLevel(level);
+            if (level > 0 && level != stats.getLevel()) stats.setLevel(level);
+            for (var skill : stats.getSkillsCopy()) {
+                if (skill == null || skill.getSkill() == null || skill.getLevel() <= 0f) continue;
+                String id = skill.getSkill().getId();
+                if (!desired.containsKey(id)) stats.setSkillLevel(id, 0);
             }
-            for (CoopOfficerSkills.Entry entry : CoopOfficerSkills.decode(encodedSkills)) {
-                if (!skillExists(entry.skillId())) {
-                    CoopLog.warn(CoopFleetMirror.class, "Coop mirror skipped an unknown skill id on a"
-                            + " replicated character: " + entry.skillId());
-                    continue;
+            for (var entry : desired.entrySet()) {
+                if (stats.getSkillLevel(entry.getKey()) != entry.getValue()) {
+                    stats.setSkillLevel(entry.getKey(), entry.getValue());
                 }
-                stats.setSkillLevel(entry.skillId(), entry.level());
             }
         } finally {
             stats.setSkipRefresh(false);
         }
-        stats.refreshCharacterStatsEffects();
+        stats.refreshCharacterStatsEffects(false);
     }
 
     /**
@@ -2000,6 +2055,7 @@ public class CoopFleetMirror implements CoopNpcMirror {
     }
 
     private void resetTracking() {
+        playerMirror = false;
         expectedCombatMembers = List.of();
         motionInterpolator.clear();
         resetSpeedProbeTracking();
@@ -2015,8 +2071,11 @@ public class CoopFleetMirror implements CoopNpcMirror {
         battleTracker.reset();
         allyAllowed = false;
         ownerPlayerId = "";
-        commanderSkills = "";
-        commanderLevel = 0;
+        ownerCommander = CoopOfficerSkills.Commander.UNKNOWN;
+        appliedCommander = CoopOfficerSkills.Commander.UNKNOWN;
+        privateCommander = null;
+        playerRosterRevision = null;
+        playerShipHash = null;
         memberStateFreezeLogged = false;
         lastLocationId = null;
         coopFleetId = "";

@@ -62,7 +62,7 @@ final class CoopFleetCommandScope {
         if (ship == player || ship.getOwner() != player.getOwner() || !ship.isAlive()
                 || ship.isHulk() || ship.isFighter() || ship.isStation() || ship.isStationModule()
                 || !engine.isEntityInPlay(ship)) return null;
-        if (ship.getShipAI() instanceof CoopCombatPilotShipAI pilot && !pilot.canAcceptFleetCommand()) return null;
+        if (ship.getShipAI() instanceof CoopCombatPilotShipAI pilot && !pilot.canAcceptFleetCommand() && !pilot.nativePilotEngaged()) return null;
         CombatFleetManagerAPI manager = engine.getFleetManager(ship.getOwner());
         DeployedFleetMemberAPI deployed = manager == null ? null : manager.getDeployedFleetMember(ship);
         if (deployed == null || deployed.getShip() != ship || deployed.isFighterWing()
@@ -82,7 +82,7 @@ final class CoopFleetCommandScope {
     }
 
     List<Binding> select(CoopFleetCommand.Request request) {
-        if (request.action() != CoopFleetCommand.Action.ENGAGE_TARGET) return forPlayer(request.playerId());
+        if (request.controlledEntityId().isEmpty()) return forPlayer(request.playerId());
         Binding binding = members.get(request.controlledEntityId());
         return binding != null && binding.playerId().equals(request.playerId()) ? List.of(binding) : List.of();
     }

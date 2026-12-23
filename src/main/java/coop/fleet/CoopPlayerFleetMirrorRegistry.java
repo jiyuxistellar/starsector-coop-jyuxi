@@ -13,17 +13,15 @@ import java.util.function.Function;
 /**
  * PlayerId-keyed state for remote player fleet mirrors (Phase 27 M3).
  *
- * <p>V1 had one {@link CoopFleetMirror}, one {@link CoopRosterCache}, and one motion timeline on the
- * pump. That is safe for a host and one guest, but a second guest's roster or sample-time watermark
- * must never overwrite the first guest's state. This registry moves those three pieces into a
- * bounded per-player row. A row can borrow the existing V1 mirror/cache/timeline for the current
- * remote player, which keeps the shipped single-guest path semantically identical while additional
- * peers get isolated instances.
+ * <p>The compatibility pump previously held one {@link CoopFleetMirror}, one
+ * {@link CoopRosterCache}, and one motion timeline. This registry moves those three pieces into a
+ * bounded per-player row so one guest's roster or sample-time watermark cannot overwrite another's.
+ * A row may borrow the compatibility mirror/cache/timeline for the first remote player; additional
+ * guests receive isolated instances.
  *
  * <p>This is intentionally not a session-admission mechanism: callers must authenticate a sender
  * and establish its membership before asking the registry to create a row. Its four-row hard bound
- * is defense in depth, not permission to turn on multi-guest networking before the lobby, saves,
- * combat arbitration, and reconnect paths are migrated.
+ * is the future five-player target, not permission to exceed the V1 lobby cap of three guests.
  */
 public final class CoopPlayerFleetMirrorRegistry {
     public static final int MAX_REMOTE_PLAYERS = 4;
@@ -93,6 +91,13 @@ public final class CoopPlayerFleetMirrorRegistry {
         if (players.size() >= capacity) {
             return false;
         }
+        // A primary peer may change while the former primary still has a row in its grace period.
+        // Each remote character, reliable roster and movement timeline belong to exactly one owner.
+        for (PlayerState other : players.values()) {
+            if (other.mirror == preferredMirror) preferredMirror = null;
+            if (other.rosterCache == preferredRosterCache) preferredRosterCache = null;
+            if (other.motionTimeline == preferredTimeline) preferredTimeline = null;
+        }
         CoopFleetMirror mirror = preferredMirror != null
                 ? preferredMirror : Objects.requireNonNull(mirrorFactory.apply(id), "mirrorFactory result");
         CoopRosterCache cache = preferredRosterCache != null ? preferredRosterCache : new CoopRosterCache();
@@ -118,6 +123,7 @@ public final class CoopPlayerFleetMirrorRegistry {
         PlayerState state = players.get(authenticatedPlayerId);
         state.playerName = normalizeName(roster.username(), authenticatedPlayerId);
         state.rosterCache.accept(roster);
+        state.mirror.acceptReliableCommander(state.rosterCache.current());
         return true;
     }
 
@@ -212,6 +218,15 @@ public final class CoopPlayerFleetMirrorRegistry {
         for (PlayerState state : players.values()) {
             state.rosterCache.reset();
         }
+    }
+
+    /** A rotated connection starts a new stream for exactly one seat in a live room. */
+    public synchronized void resetForResume(String playerId) {
+        PlayerState state = players.get(playerId);
+        if (state == null) return;
+        state.rosterCache.reset();
+        state.latestAcceptedSampleMillis = Long.MIN_VALUE;
+        state.motionTimeline.reset();
     }
 
     /** Clears per-player stream watermarks and motion buffers after a transport edge. */

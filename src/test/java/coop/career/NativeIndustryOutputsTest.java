@@ -140,6 +140,61 @@ class NativeIndustryOutputsTest {
         assertTrue(f.transfers.pending("B").isEmpty());
     }
 
+    @Test void twoInvestorsRecoverOnlyTheirOwnNativeBatchAfterTheSameMonth() {
+        var f = new Fixture();
+        var first = f.quote("B", "mine");
+        var second = f.quote("A", "other-mine");
+        assertEquals("个人投资已登记，等待故事点支付", f.investments.execute("B", first, "IMPROVE"));
+        assertEquals("个人投资已登记，等待故事点支付", f.investments.execute("A", second, "IMPROVE"));
+        f.investments.advance();
+        f.pay("B");
+        f.reload();
+        f.investments.advance();
+        assertTrue(f.mine.miner().isImproved());
+        assertFalse(f.other.miner().isImproved());
+        f.pay("A");
+        f.reload();
+        f.investments.advance();
+        assertEquals(8, f.points);
+        assertEquals(8, f.otherPoints);
+        var firstMiner = f.mine.restore(assertInstanceOf(CoopTechMining.class, f.mine.miner()));
+        var secondMiner = f.other.restore(assertInstanceOf(CoopTechMining.class, f.other.miner()));
+        assertNotEquals(firstMiner.investmentId(), secondMiner.investmentId());
+        f.reload();
+
+        f.produce();
+        assertEquals(3, f.nativeCargos.size());
+        var firstBatch = Map.copyOf(f.nativeCargos.get(1).items);
+        var secondBatch = Map.copyOf(f.nativeCargos.get(2).items);
+        assertFalse(firstBatch.isEmpty());
+        assertFalse(secondBatch.isEmpty());
+        assertTrue(f.warehouse.items.isEmpty());
+        f.reload();
+        var firstOutput = f.output("B");
+        var secondOutput = f.output("A");
+        assertEquals("mine", firstOutput.target());
+        assertEquals("other-mine", secondOutput.target());
+        assertEquals("这份产业行动属于其他玩家", f.investments.execute("A", firstOutput, "CLAIM_OUTPUT"));
+        assertEquals("已登记本批原生实物领取", f.investments.execute("B", firstOutput, "CLAIM_OUTPUT"));
+        assertEquals("已登记本批原生实物领取", f.investments.execute("A", secondOutput, "CLAIM_OUTPUT"));
+        f.investments.advance();
+        f.receive("A", f.otherFleet);
+        assertTrue(f.playerCargo.items.isEmpty());
+        f.reload();
+        f.receive("B", f.fleet);
+        f.investments.advance();
+        assertEquals(firstBatch, f.playerCargo.items);
+        assertEquals(secondBatch, f.otherCargo.items);
+        assertEquals("实物已领取", f.output("A").state());
+        assertEquals("实物已领取", f.output("B").state());
+        f.produce();
+        assertFalse(f.warehouse.items.isEmpty());
+        assertEquals(firstBatch, f.playerCargo.items);
+        assertEquals(secondBatch, f.otherCargo.items);
+        assertTrue(f.transfers.pending("A").isEmpty());
+        assertTrue(f.transfers.pending("B").isEmpty());
+    }
+
     @Test void installationPreservesAnOptionalModPluginAndStockDisruptionKey() {
         var f = new Fixture();
         assertEquals(CoopTechMining.class.getName(), f.plugin);
@@ -275,18 +330,19 @@ class NativeIndustryOutputsTest {
         final Map<String, Object> save = new HashMap<>();
         final List<Bag> nativeCargos = new ArrayList<>();
         final Bag playerCargo = new Bag(true);
+        final Bag otherCargo = new Bag(true);
         final Bag warehouse = new Bag(false);
-        final CampaignFleetAPI fleet = api(CampaignFleetAPI.class, (m,a) -> switch (m) {
-            case "getCargo" -> playerCargo.cargo;
-            case "getFleetData" -> playerCargo.fleetData;
-            default -> null;
-        });
+        final CampaignFleetAPI fleet = fleet(playerCargo);
+        final CampaignFleetAPI otherFleet = fleet(otherCargo);
         final Mine mine;
+        final Mine other;
         final SectorAPI sector;
         CareerTransfers transfers;
         NativeIndustryInvestments investments;
         String plugin = TechMining.class.getName();
+        String localPlayer = "B";
         int points = 10;
+        int otherPoints = 10;
         int pluginCreations;
 
         Fixture() {
@@ -332,14 +388,17 @@ class NativeIndustryOutputsTest {
                 default -> null;
             }));
             var stats = api(MutableCharacterStatsAPI.class, (m,a) -> switch (m) {
-                case "getStoryPoints" -> points;
-                case "spendStoryPoints" -> { points -= (int) a[0]; yield null; }
+                case "getStoryPoints" -> localPlayer.equals("A") ? otherPoints : points;
+                case "spendStoryPoints" -> {
+                    if (localPlayer.equals("A")) otherPoints -= (int) a[0]; else points -= (int) a[0];
+                    yield null;
+                }
                 case "getDynamic" -> api(DynamicStatsAPI.class, (n,b) -> null);
                 default -> null;
             });
             var admin = api(PersonAPI.class, (m,a) -> "getStats".equals(m) ? stats : null);
             mine = new Mine("mine", new TechMining(), admin, null);
-            var other = new Mine("other-mine", new TechMining(), admin, null);
+            other = new Mine("other-mine", new TechMining(), admin, null);
             var gathering = new Mine("gathering", null, admin, warehouse);
             var markets = List.of(mine.market, other.market, gathering.market);
             var economy = api(EconomyAPI.class, (m,a) -> switch (m) {
@@ -371,6 +430,34 @@ class NativeIndustryOutputsTest {
             });
             Global.setSector(sector);
             reload();
+        }
+
+        private static CampaignFleetAPI fleet(Bag bag) {
+            return api(CampaignFleetAPI.class, (m,a) -> switch (m) {
+                case "getCargo" -> bag.cargo;
+                case "getFleetData" -> bag.fleetData;
+                default -> null;
+            });
+        }
+
+        void pay(String owner) {
+            localPlayer = owner;
+            var fee = transfers.pending(owner).get(0);
+            assertEquals(-2, fee.quantity());
+            assertEquals("APPLIED", transfers.apply(owner, fee, owner.equals("A") ? otherFleet : fleet));
+            assertEquals("APPLIED", new CareerTransfers(save, "industry-test").apply(owner, fee,
+                    owner.equals("A") ? otherFleet : fleet));
+            transfers.acknowledge(owner, fee.id(), "APPLIED");
+        }
+
+        void receive(String owner, CampaignFleetAPI destination) {
+            var delivery = transfers.pending(owner);
+            assertFalse(delivery.isEmpty());
+            for (var effect : delivery) {
+                assertEquals("APPLIED", transfers.apply(owner, effect, destination));
+                assertEquals("APPLIED", new CareerTransfers(save, "industry-test").apply(owner, effect, destination));
+                transfers.acknowledge(owner, effect.id(), "APPLIED");
+            }
         }
 
         void reload() {

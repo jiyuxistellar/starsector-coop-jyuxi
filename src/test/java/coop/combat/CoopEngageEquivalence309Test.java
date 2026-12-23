@@ -141,7 +141,9 @@ class CoopEngageEquivalence309Test {
                     :named("context",FleetEncounterContextPlugin.class,(method,args)->method.equals("getBattle")?battle:null);
             menu=new CoopD11BFContinuationTest.Menu(context);names.put(menu,"menu");
             SectorEntityToken nonFleet=named("non-fleet",SectorEntityToken.class,(method,args)->null);
+            var nativeOptions=api(OptionPanelAPI.class,(method,args)->method.equals("hasOption")?args[0]==OptionId.PURSUE:null);
             dialog=named("dialog",InteractionDialogAPI.class,(method,args)->switch(method) {
+                case "getOptionPanel"->nativeOptions;
                 case "getPlugin"->menu;case "getInteractionTarget"->kind.equals("non-fleet")?nonFleet:target.fleet;
                 default->null;
             });
@@ -164,6 +166,8 @@ class CoopEngageEquivalence309Test {
             }
             if(proven) {
                 var prior=transition(true);
+                var getter=CoopBattleBridge.class.getDeclaredMethod("continuation");getter.setAccessible(true);
+                set(getter.invoke(bridge),"dispatchVersion","handoff|token|"+session.peerRegistry().peerSessionId(peers.get(0)));
                 set(bridge,"sharedEncounterInitiator",peers.get(0));
                 ((Map<BattleAPI,String>)get(bridge,"encounterInitiators")).put(battle,peers.get(0));
                 ((Map<BattleAPI,Set<String>>)get(bridge,"rewardParticipants")).put(battle,
@@ -315,6 +319,12 @@ class CoopEngageEquivalence309Test {
         var settings=new CoopD11CSStationInitialTest();settings.setup();
         try(var rig=new Rig(role,guests,kind)) {
             rig.invoke(kind);
+            if(kind.equals("reconnect")){
+                assertEquals(CoopBattleTransition.Phase.CLOSED,((CoopBattleTransition)get(rig.bridge,"sharedBattleTransition")).phase());
+                assertNotNull(get(rig.bridge,"hostedTransfer"));
+                rig.net.poll.run();
+                rig.bridge.hostNativeEngageGateState(rig.dialog);
+            }
             if(Set.of("ordinary","fresh-pursuit","known","survivors","reconnect","support","market","held").contains(kind))assertEquals("true",rig.result);
             else if(kind.equals("data-failure"))assertTrue(rig.result.startsWith(IllegalStateException.class.getName()+":"));
             else assertEquals("false",rig.result);

@@ -482,8 +482,42 @@ final class NativeDiktatSurrender {
                 && NativeDiktatBattleProof.retainDamage(save, entry.offer(), damage);
     }
 
+    String delegatedVersion(String target,String encounter,String battle,String actor) {
+        var entry=attachedPatrol(target);
+        if (entry==null) return "";
+        var fleet=original(entry.offer());
+        if (fleet==null || fleet.getBattle()!=null
+                || !entry.offer().token().equals(fleet.getMemoryWithoutUpdate().get(OWNER_FENCE))) return "";
+        return encounterOrders(entry).delegatedVersion(encounter,battle,actor);
+    }
+    boolean settleWitnessedPatrol(coop.combat.CoopBattleResult result,String target,String encounter,String host,
+                                   NativeDiktatBattleProof.Damage damage) {
+        if(!verifyEncounter(result,target,encounter,host,damage,false))return false;
+        if(result.destroyedFleetIds().contains(target))return damage==null;
+        var entry=attachedPatrol(target);
+        if(entry==null||damage==null||!battleHoldsTarget.test(target))return false;
+        var patrol=original(entry.offer());
+        var orders=encounterOrders(entry);
+        var order=orders.current();
+        String version=delegatedVersion(target,encounter,result.battleId(),result.engagingPlayerId());
+        if(version.isBlank()||patrol==null||order==null)return false;
+        var save=sector.getPersistentData();
+        String key="coop.diktatPatrolDamage.v1.cursor."+entry.offer().token()+"."+CareerBoard.hash(order.round());
+        boolean complete=PatrolDamageProgress.apply(save,key,version,orders.baseline(order),damage,
+                ()->sector==Global.getSector() && order.equals(orders.current()) && original(entry.offer())==patrol
+                    && battleHoldsTarget.test(target) && patrol.getBattle()==null
+                    && entry.offer().token().equals(patrol.getMemoryWithoutUpdate().get(OWNER_FENCE)),
+                ()->membersBeforeFleetSync(patrol.getFleetData()),ship->patrol.getFleetData().removeFleetMember(ship));
+        return complete && version.equals(delegatedVersion(target,encounter,result.battleId(),result.engagingPlayerId()))
+                && NativeDiktatBattleProof.retainDamage(save,entry.offer(),damage);
+    }
+
     boolean canSettleEncounter(coop.combat.CoopBattleResult result, String target, String encounter, String host,
                                NativeDiktatBattleProof.Damage reported) {
+        return verifyEncounter(result,target,encounter,host,reported,true);
+    }
+    boolean verifyEncounter(coop.combat.CoopBattleResult result,String target,String encounter,String host,
+                            NativeDiktatBattleProof.Damage reported,boolean write) {
         var entry = attachedPatrol(target);
         if (entry == null) return false;
         var orders = encounterOrders(entry);
@@ -495,6 +529,7 @@ final class NativeDiktatSurrender {
         if (result.destroyedFleetIds().contains(target)) {
             var defeat = NativeDiktatBattleProof.defeat(sector.getPersistentData(), host, entry.offer());
             return reported == null && defeat != null && defeat.round().equals(order.round())
+                    && defeat.authority().equals(order.authority())
                     && defeat.lost().equals(baseline.roster())
                     && result.survivingFleets().stream().noneMatch(f -> target.equals(f.coopFleetId()));
         }
@@ -504,12 +539,19 @@ final class NativeDiktatSurrender {
         if (reported != null && observed != null && !observed.equals(reported)) return false;
         var damage = reported == null ? observed : reported;
         return NativeDiktatBattleProof.matchesRoundRoster(result, target, baseline, damage)
-                && acceptRoundDamage(target, encounter, damage);
+                && (!write || acceptRoundDamage(target, encounter, damage));
     }
 
     void closeEncounter(String encounter) {
         for (var entry : ledger.activeOwnerGrants()) {
-            if (entry.stage() == OWNER_ATTACHED) encounterOrders(entry).close(encounter);
+            if (entry.stage() == OWNER_ATTACHED) {
+                var journal=encounterOrders(entry);
+                var order=journal.current();
+                if (order!=null && order.encounter().equals(encounter)
+                        && sector.getPersistentData().get("coop.world.disputes.v1") instanceof java.util.Map<?,?> held
+                        && order.round().equals(held.get(entry.offer().patrol()))) continue;
+                journal.close(encounter);
+            }
         }
     }
 

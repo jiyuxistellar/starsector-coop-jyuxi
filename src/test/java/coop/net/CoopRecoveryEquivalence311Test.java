@@ -29,7 +29,9 @@ class CoopRecoveryEquivalence311Test {
     @AfterEach void cleanup(){Global.setSector(null);coop.ui.CoopSessionIntelFeed.uninstall();coop.fleet.CoopGuestMirrorHandle.clear();}
     interface Run { void apply(Rig r)throws Throwable; }
     record Scenario(String id,CoopConnectionRole role,int players,Run run) { }
-    @TestFactory Stream<DynamicTest> recoveryScenarios(){
+    @TestFactory Stream<DynamicTest> recoveryScenarios(){ return recoveryScenarios(4); }
+    @TestFactory Stream<DynamicTest> smallRecovery() { return recoveryScenarios(3); }
+    private Stream<DynamicTest> recoveryScenarios(int max) {
         var cases=new ArrayList<Scenario>();
         for(var role:List.of(CoopConnectionRole.HOST,CoopConnectionRole.GUEST)){
             for(String mode:List.of("begin","not-live","deliberate","repeat","extend","expire","give-up","role-none")){
@@ -67,9 +69,22 @@ class CoopRecoveryEquivalence311Test {
                 }));
             }
         }
+        for(int players:List.of(2,3,4))for(String id:List.of(PRIMARY,"new-id")){
+            cases.add(new Scenario("reserved-hello-"+players+"-"+id,CoopConnectionRole.HOST,players,r->{
+                r.beginRequest();
+                var original=r.session.peerRegistry().snapshot();
+                r.net.remoteSenderId=id;
+                var hello=CoopMessages.lobbyHello(7,1100,new CoopPlayerInfo(id,"Unproven")).withSenderId(id);
+                invoke(r.pump,"handleLobbyHello",hello);
+                assertEquals(CoopMessages.Type.LOBBY_REJECT,r.net.sent.get(0).type());
+                assertTrue(r.waitingForRequest());
+                assertEquals(original,r.session.peerRegistry().snapshot());
+                assertEquals(SID,r.session.sessionId());
+            }));
+        }
         for(int players:List.of(2,3,4))for(String mode:List.of("accept","no-window","sender-mismatch","wrong-session","wrong-lease","empty-lease","unready","unknown","proof-failed","no-session")){
             cases.add(new Scenario("request-"+players+"-"+mode,CoopConnectionRole.HOST,players,r->{
-                if(!mode.equals("no-window"))r.begin();
+                if(!mode.equals("no-window"))r.beginRequest();
                 String target=mode.equals("unknown")?"foreign":PRIMARY;
                 if(mode.equals("no-session"))OwnedState.set(r.session,"sessionId",null);
                 if(mode.equals("unready"))OwnedState.set(r.peer(target),"handshakeValidated",false);
@@ -78,21 +93,31 @@ class CoopRecoveryEquivalence311Test {
                 var request=CoopMessages.sessionResumeRequest(sid,90,1200,target).withSenderId(mode.equals("sender-mismatch")?"foreign":target);
                 String lease=mode.equals("empty-lease")?"":mode.equals("wrong-lease")?"wrong":"lease-"+target;
                 if(!lease.isEmpty())request=CoopMessages.withResumePeerLease(request,lease);
-                if(mode.equals("accept")){
+                if(mode.equals("accept") && players==2){
                     invoke(r.pump,"bufferDuringGrace",delta(40),1L);invoke(r.pump,"bufferDuringGrace",delta(41),7L);
                     r.net.replayMessage=delta(12);r.net.replayHook=()->assertEquals(0,r.pump.graceBufferedPendingForTest());
                 }
                 invoke(r.pump,"handleSessionResumeRequest",request);
                 long accepts=r.net.sent.stream().filter(m->m.type()==CoopMessages.Type.SESSION_RESUME_ACCEPT).count();
                 assertEquals(mode.equals("accept")?1:0,accepts);
-                if(mode.equals("accept")){
+                if(mode.equals("accept") && players>2){
+                    assertFalse(r.waitingForRequest());
+                    assertFalse(r.reconnect().active());
+                    assertEquals(players-1,r.session.peerRegistry().size());
+                    assertTrue(r.session.peerRegistry().find(PRIMARY).orElseThrow().seedLocked());
+                    assertNotEquals("lease-"+PRIMARY,r.lease(PRIMARY));
+                    assertEquals(r.lease(PRIMARY),CoopMessages.payload(r.net.sent.get(0)).optionalString("peerSessionId",""));
+                    for(String id:r.guests)if(!id.equals(PRIMARY))assertEquals("lease-"+id,r.lease(id));
+                }else if(mode.equals("accept")){
                     assertFalse(r.reconnect().active());assertEquals(1,r.pump.graceBufferedReleasedForTest());assertEquals(1,r.pump.graceBufferedDiscardedForTest());
                     assertEquals(CoopMessages.Type.SESSION_RESUME_ACCEPT,r.net.sent.get(0).type());assertEquals(12,r.net.sent.get(1).seq());
-                    var next=invoke(r.pump,"nextInbound");assertEquals(40,((CoopMessages.Message)member(next,"message")).seq());
+                    var next=r.pollDeferred();assertEquals(40,((CoopMessages.Message)member(next,"message")).seq());
                     r.trace.add("released:"+wire((CoopMessages.Message)member(next,"message"))+":"+member(next,"connectionGeneration"));
                     assertEquals(players-1,r.session.peerRegistry().size());
-                    for(String id:r.guests)assertEquals("lease-"+id,r.lease(id));
-                }else if(!mode.equals("no-window"))assertTrue(r.reconnect().active());
+                    assertTrue(r.session.peerRegistry().find(PRIMARY).orElseThrow().seedLocked());
+                    assertNotEquals("lease-"+PRIMARY,r.lease(PRIMARY));
+                    assertEquals(r.lease(PRIMARY),CoopMessages.payload(r.net.sent.get(0)).requiredString("peerSessionId"));
+                }else if(!mode.equals("no-window"))assertTrue(r.waitingForRequest());
             }));
         }
         for(String mode:List.of("accept-send-fails","replay-throws")){
@@ -107,13 +132,13 @@ class CoopRecoveryEquivalence311Test {
         }
         for(int players:List.of(2,4))for(boolean correct:List.of(false,true)){
             cases.add(new Scenario("resume-password-"+players+"-"+correct,CoopConnectionRole.HOST,players,r->{
-                r.begin();OwnedState.set(r.pump,"lobbyPassword","secret");
+                r.beginRequest();OwnedState.set(r.pump,"lobbyPassword","secret");
                 if(players==2)OwnedState.set(r.pump,"pendingLobbyNonce","fixed-proof-nonce");else ((Map<Long,String>)OwnedState.get(r.pump,"peerLobbyNonces")).put(1L,"fixed-proof-nonce");
                 String proof=CoopMessages.passwordProof(correct?"secret":"wrong","fixed-proof-nonce");
                 var request=CoopMessages.withResumePeerLease(CoopMessages.sessionResumeRequest(SID,90,1200,PRIMARY,proof).withSenderId(PRIMARY),r.lease(PRIMARY));
                 invoke(r.pump,"handleSessionResumeRequest",request);
                 assertEquals(correct?CoopMessages.Type.SESSION_RESUME_ACCEPT:CoopMessages.Type.SESSION_RESUME_REJECT,r.net.sent.get(0).type());
-                assertEquals(!correct,r.reconnect().active());
+                assertEquals(!correct,r.waitingForRequest());
             }));
         }
         for(int players:List.of(3,4))for(int seat=2;seat<players;seat++)for(String mode:List.of("success","stale","expired","wrong-session","proof-failed")){
@@ -136,6 +161,14 @@ class CoopRecoveryEquivalence311Test {
                     assertTrue(r.session.peerRegistry().find(target).orElseThrow().seedLocked());
                     assertEquals(next,CoopMessages.payload(r.net.sent.get(0)).optionalString("peerSessionId",""));
                     invoke(r.pump,"handleSessionResumeRequest",CoopMessages.withResumePeerLease(CoopMessages.sessionResumeRequest(SID,91,1201,target).withSenderId(target),old));
+                    var reply=r.net.sent.get(r.net.sent.size()-1);
+                    assertEquals(CoopMessages.Type.SESSION_RESUME_ACCEPT,reply.type());
+                    assertEquals(next,CoopMessages.payload(reply).optionalString("peerSessionId",""));
+                    assertEquals(next,r.lease(target));
+                    // A lost reply on the proved socket is idempotent. A different socket must re-prove.
+                    OwnedState.set(r.pump,"dispatchingConnectionGeneration",2L);
+                    r.net.connectionGeneration=2;
+                    invoke(r.pump,"handleSessionResumeRequest",request);
                     assertEquals(CoopMessages.Type.SESSION_RESUME_REJECT,r.net.sent.get(r.net.sent.size()-1).type());
                     assertEquals(next,r.lease(target));
                 }else assertEquals(old,r.lease(target));
@@ -190,7 +223,7 @@ class CoopRecoveryEquivalence311Test {
                 assertEquals(0,r.pump.graceBufferedPendingForTest());
                 if(mode.equals("release")){
                     assertEquals(Math.min(count,256),r.pump.graceBufferedReleasedForTest());
-                    for(int i=0;i<Math.min(count,256);i++){var next=invoke(r.pump,"nextInbound");var m=(CoopMessages.Message)member(next,"message");assertEquals(100+i,m.seq());r.trace.add("drain:"+wire(m)+":"+member(next,"connectionGeneration"));}
+                    for(int i=0;i<Math.min(count,256);i++){var next=r.pollDeferred();var m=(CoopMessages.Message)member(next,"message");assertEquals(100+i,m.seq());r.trace.add("drain:"+wire(m)+":"+member(next,"connectionGeneration"));}
                 }else assertEquals(count,r.pump.graceBufferedDiscardedForTest());
             }));
         }
@@ -201,7 +234,7 @@ class CoopRecoveryEquivalence311Test {
                 assertEquals(CoopMessages.isReliableOneShot(type)?1:0,r.pump.graceBufferedPendingForTest());
             }));
         }
-        var tests=new ArrayList<DynamicTest>();for(var c:cases)tests.add(DynamicTest.dynamicTest(c.id,()->{
+        var tests=new ArrayList<DynamicTest>();for(var c:cases)if(c.players<=max)tests.add(DynamicTest.dynamicTest(c.id,()->{
             try(var r=new Rig(c.role,c.players)){r.trace.clear();c.run.apply(r);emit(c.id,r.output());}
             catch(Throwable e){if(e instanceof Exception x)throw x;if(e instanceof Error x)throw x;throw new AssertionError(e);}
         }));
@@ -235,6 +268,21 @@ class CoopRecoveryEquivalence311Test {
         Object peer(String id){return ((Map<?,?>)OwnedState.get(session.peerRegistry(),"peers")).get(id);}
         String lease(String id){return session.peerRegistry().peerSessionId(id);}
         CoopReconnectCoordinator reconnect(){return pump.reconnectCoordinatorForTest();}
+        Object pollDeferred()throws Throwable{
+            return ((CoopReconnectInbox<?>)OwnedState.get(pump,"deferredInbound")).poll();
+        }
+        void beginRequest()throws Throwable{
+            if(guests.size()==1){begin();return;}
+            assertTrue(session.independentGuestRecovery());
+            var recovery=(CoopPeerRecoveryRuntime)OwnedState.get(pump,"peerRecovery");
+            recovery.registry().begin(PRIMARY,SID,lease(PRIMARY),now.get(),0L).orElseThrow();
+            assertTrue(session.peerRegistry().markReconnecting(PRIMARY));
+            trace.clear();net.sent.clear();net.expectedTokens.clear();net.provenPeers.clear();
+        }
+        boolean waitingForRequest()throws Throwable{
+            if(guests.size()==1)return reconnect().active();
+            return ((CoopPeerRecoveryRuntime)OwnedState.get(pump,"peerRecovery")).registry().active(PRIMARY,now.get());
+        }
         void begin()throws Throwable{OwnedState.set(pump,"peerDroppedAfterLiveSession",true);assertEquals(true,invoke(pump,"beginReconnectGrace"));trace.clear();net.sent.clear();net.expectedTokens.clear();net.provenPeers.clear();}
         Object output()throws Throwable{
             var state=new JSONArray(Arrays.asList(nullable(session.sessionId()),nullable(session.peerSessionId()),nullable(session.localPlayerId()),nullable(session.remotePlayerId()),session.role().name(),session.connectionState().name(),session.handshakeValidated(),nullable(session.seedLong()),nullable(session.seedString()),session.lobbyReleased()));

@@ -209,6 +209,83 @@ class CoopStationAuthorityReturnTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"original","replacement","layoutChanged","conflict"})
+    void closedStationProofRecoversOnlyOnOriginalNativeGeneration(String condition) throws Exception {
+        try (var room=new CoopDelegatedBattleCoordinatorTest.Rig(3)) {
+            var nativeWorld=new NativeStation(room.saved);
+            Global.setSector(nativeWorld.sector);
+            var old=nativeWorld.anchor();
+            class StationAuthority extends CoopWorldEvidenceTest.Authority {
+                int mutations;
+                public boolean stationJournal(){return true;}
+                public String worldVersion(String id,String e){
+                    return CoopStationProof.version(CoopStationAuthorityState.read(Global.getSector(),id));
+                }
+                public boolean applyWitnessed(CoopBattleResult result) {
+                    var data=Global.getSector().getPersistentData();
+                    var step=CoopStationProof.prepare(CoopWorldEvidence.read(data,result.battleId()),result,
+                            new CoopEncounterTargetHolds(),t->mutations++);
+                    return new CoopBattleResultReconciler(this).apply(result,step);
+                }
+            }
+            var h=new StationAuthority();
+            h.stationBaseline=old;
+            h.ledger=new coop.rewards.CoopSharedRewardService(room.h.net,room.h.session);
+            room.h.co=new CoopDelegatedBattleCoordinator(room.h.net,room.h.session,room.now::get,h);
+            String round=room.invite(TARGET);
+            room.active(round);
+            var actor=room.a.id();var battle=battle(round,actor);
+            var guestWorld=new NativeStation(Map.of());
+            assertTrue(guestWorld.anchor().write(old.state()));
+            guestWorld.status.setHullFraction(0,.35f);
+            var after=guestWorld.anchor().state();
+            var receipt=new CoopStationAuthorityState.Receipt(round,room.a.session.peerSessionId(),old.state().fingerprint(),after);
+            var report=CoopMessages.battleResult(room.h.session.sessionId(),10,1,round,actor,"WIN",3,battle.encodeBody(),receipt.wire()).withSenderId(actor);
+            room.action(round,room.a,CoopMessages.BattleTransitionAction.RETURN_BEGIN);
+            room.loss(round);
+            room.action(round,room.b,CoopMessages.BattleTransitionAction.RETURN_READY);
+            room.action(round,room.a,CoopMessages.BattleTransitionAction.RETURN_COMMIT);
+            var invalid=new CoopStationAuthorityState.Receipt(round,"expired",old.state().fingerprint(),after);
+            room.h.co.admitWorldEvidence(CoopMessages.battleResult(room.h.session.sessionId(),11,1,round,actor,
+                    "WIN",3,battle.encodeBody(),invalid.wire()).withSenderId(actor),true);
+            assertEquals("RETURNED",CoopWorldEvidence.read(room.saved,round).get("state"));
+            var remote=new java.util.LinkedHashMap<String,Object>();
+            Global.setSector(api(SectorAPI.class,(m,a)->"getPersistentData".equals(m)?remote:null));
+            room.a.co.rememberReport(report);
+            Global.setSector(nativeWorld.sector);room.deliver(room.a,room.h);
+            assertEquals("WITNESSED",CoopWorldEvidence.read(room.saved,round).get("state"));
+            if ("conflict".equals(condition)) {
+                guestWorld.status.setHullFraction(0,.18f);
+                var rival=new CoopStationAuthorityState.Receipt(round,room.a.session.peerSessionId(),old.state().fingerprint(),guestWorld.anchor().state());
+                room.h.co.admitWorldEvidence(CoopMessages.battleResult(room.h.session.sessionId(),12,1,round,actor,
+                        "WIN",3,battle.encodeBody(),rival.wire()).withSenderId(actor),true);
+                assertEquals("DISPUTED",CoopWorldEvidence.read(room.saved,round).get("state"));
+            }
+            var destination="replacement".equals(condition)?new NativeStation(room.saved):nativeWorld;
+            if ("layoutChanged".equals(condition)) destination.status.setHullFraction(1,.78f);
+            var before=destination.anchor().state();
+            for (int i=0;i<2;i++) {
+                var xs=new com.thoughtworks.xstream.XStream(new com.thoughtworks.xstream.io.xml.DomDriver());
+                var loaded=(Map<?,?>)xs.fromXML(xs.toXML(room.saved));
+                room.saved.clear();loaded.forEach((k,v)->room.saved.put((String)k,v));
+                Global.setSector(destination.sector);
+                h.ledger=new coop.rewards.CoopSharedRewardService(room.h.net,room.h.session);
+                room.h.co=new CoopDelegatedBattleCoordinator(room.h.net,room.h.session,room.now::get,h);
+                CoopMultiplayerLifecycle285Test.renew(room,room.a);
+                room.a.net.wire.clear();room.h.net.wire.clear();
+                Global.setSector(api(SectorAPI.class,(m,a)->"getPersistentData".equals(m)?remote:null));
+                room.a.co.queryWorldReceipts(4000L*(i+1));
+                Global.setSector(destination.sector);room.deliver(room.a,room.h);
+            }
+            boolean accepted="original".equals(condition);
+            assertEquals(accepted?after:before,destination.anchor().state());
+            assertEquals(accepted?1:0,h.mutations);assertEquals(accepted?1:0,h.settled);
+            assertEquals(accepted,CoopDelegatedReceipt.has(room.saved,round));
+            System.out.println("R03 STATION controlled="+condition+" writes="+h.mutations+" cold=2");
+        }
+    }
+
     private static CoopBattleResult battle(String round, String actor) {
         var member = new CoopFleetSnapshot.Member("guest-local-root", "station", "stock_root", "", "", 0, .02f);
         return new CoopBattleResult(round, actor, "WIN", 3, List.of(), List.of(
@@ -261,7 +338,15 @@ class CoopStationAuthorityReturnTest {
             });
             var fleetData = api(FleetDataAPI.class, (name, args) -> "getMembersListCopy".equals(name)
                     ? List.of(member) : null);
-            var fleetMemory = api(MemoryAPI.class, (name, args) -> "get".equals(name) ? market() : null);
+            var marker=new java.util.HashMap<String,Object>();
+            var fleetMemory = api(MemoryAPI.class, (name, args) -> {
+                if (args!=null && args.length>0 && CoopStationProof.KEY.equals(args[0])) {
+                    if ("set".equals(name)) marker.put(CoopStationProof.KEY,args[1]);
+                    if ("get".equals(name)) return marker.get(CoopStationProof.KEY);
+                    return null;
+                }
+                return "get".equals(name)?market():null;
+            });
             fleet = api(CampaignFleetAPI.class, (name, args) -> switch (name) {
                 case "getId" -> "original-station-fleet";
                 case "getFleetData" -> fleetData;

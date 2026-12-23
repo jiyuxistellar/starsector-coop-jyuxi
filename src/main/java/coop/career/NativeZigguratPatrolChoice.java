@@ -52,7 +52,6 @@ public final class NativeZigguratPatrolChoice {
     private static final String RESOLVED = "$coopZigguratPatrolResolved";
     private static final String TABLE = "zigguratPatrolPaidChoices";
     private static final String REASON = "gaPZ";
-    private static final int CAPACITY = 128;
 
     private enum Phase { FEE, PERSON, FACTION, RETREAT, BONUS, REFUND, RESIGN, PENALTY, DONE, REVIEW }
 
@@ -220,7 +219,7 @@ public final class NativeZigguratPatrolChoice {
                                                 CampaignFleetAPI patrol, NativeDiktatSurrender surrender,
                                                 Map<String, String> attempts) {
         Contact contact = liveContact(patrol, owner, actor);
-        if (contact == null || attempts.containsKey(contact.fleet()) || attempts.size() >= CAPACITY
+        if (contact == null || attempts.containsKey(contact.fleet())
                 || surrender != null && surrender.ownsDialogue(owner, patrol.getId())) return null;
         var bridge = CoopBattleBridge.active();
         if (bridge != null && bridge.holdsEncounterTarget(patrol)) return null;

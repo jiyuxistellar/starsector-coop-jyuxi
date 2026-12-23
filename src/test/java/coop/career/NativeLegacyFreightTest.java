@@ -17,12 +17,15 @@ import com.fs.starfarer.api.campaign.comm.IntelInfoPlugin;
 import com.fs.starfarer.api.campaign.comm.IntelManagerAPI;
 import com.fs.starfarer.api.campaign.econ.CommodityOnMarketAPI;
 import com.fs.starfarer.api.campaign.econ.CommoditySpecAPI;
+import com.fs.starfarer.api.campaign.econ.EconomyAPI;
 import com.fs.starfarer.api.campaign.econ.MarketAPI;
 import com.fs.starfarer.api.campaign.rules.MemKeys;
 import com.fs.starfarer.api.campaign.rules.MemoryAPI;
 import com.fs.starfarer.api.characters.PersonAPI;
+import com.fs.starfarer.api.characters.RelationshipAPI;
 import com.fs.starfarer.api.impl.campaign.intel.bar.events.DeliveryBarEvent;
 import com.fs.starfarer.api.impl.campaign.intel.bar.events.DeliveryMissionIntel;
+import com.fs.starfarer.api.impl.campaign.ids.Factions;
 import com.fs.starfarer.api.impl.campaign.rulecmd.CoopLegacyFreightDeliveryGuard;
 import com.fs.starfarer.api.ui.LabelAPI;
 import com.fs.starfarer.api.util.Misc;
@@ -30,6 +33,8 @@ import com.fs.starfarer.api.util.MutableValue;
 import coop.testing.ApiProxies;
 import coop.testing.ProxyDefaults;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.lwjgl.util.vector.Vector2f;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -66,7 +71,12 @@ class NativeLegacyFreightTest {
             case "getCommoditySpec" -> commoditySpec;
             default -> null;
         }));
+        startContract(Factions.INDEPENDENT);
+    }
+
+    private void startContract(String faction) throws Exception {
         host = new World();
+        host.factionId = faction;
         Global.setSector(host.sector);
         mission = host.accept(4000);
         host.save.put(NativeCareerMissions.REFERENCES, new LinkedHashMap<>(Map.of(ID, mission)));
@@ -159,6 +169,28 @@ class NativeLegacyFreightTest {
         assertTrue(transfers.pending("B").isEmpty());
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void pirateFreightCanBeClaimedByAnAlternateCarrierAndPaidOnce(boolean contactLookupFails) throws Exception {
+        startContract(Factions.PIRATES);
+        assertEquals(Factions.PIRATES, mission.getEvent().getPerson().getFaction().getId());
+        offerAndTake();
+        carrierOnline = false;
+        adapter.advance(mission, ID);
+        now += 50;
+        reload();
+        assertEquals(ACCEPTED, act("C", "destination", RECLAIM));
+        assertNotEquals(ACCEPTED, act("B", "destination", DELIVER));
+        host.contactLookupFails = contactLookupFails;
+        assertEquals(ACCEPTED, act("C", "destination", DELIVER));
+        reload();
+        assertNotEquals(ACCEPTED, act("C", "destination", DELIVER));
+        assertEquals(List.of(13000), transfers.pending("C").stream().map(CareerTransfers.Effect::quantity).toList());
+        assertEquals(List.of(4000), transfers.pending(HOST).stream().map(CareerTransfers.Effect::quantity).toList());
+        assertTrue(transfers.pending("B").isEmpty());
+        assertEquals(1, host.reputationChanges);
+    }
+
     @Test
     void ordinaryFreightAtTheSameDestinationStillCompletesViaTheStockRule() throws Exception {
         offerAndTake();
@@ -184,6 +216,70 @@ class NativeLegacyFreightTest {
         adapter.advance(mission, ID);
         assertFalse(NativeLegacyFreight.blocksStock(host.sector, mission));
         assertEquals(35f, host.units.get());
+    }
+
+    @Test
+    void replacingTheDestinationWithTheSameIdReturnsTheOriginalManifestWithoutPayingTheCarrier() {
+        offerAndTake();
+        host.registeredDestination = host.market("destination");
+        host.dock = host.registeredDestination;
+        reload();
+        assertFalse(choices("B", "destination").contains(DELIVER));
+        assertNotEquals(ACCEPTED, act("B", "destination", DELIVER));
+        adapter.advance(mission, ID);
+        adapter.advance(mission, ID);
+        var refund = transfers.pending(HOST).get(0);
+        assertEquals(35, refund.quantity());
+        assertEquals("APPLIED", transfers.apply(HOST, refund, host.fleet));
+        assertEquals("APPLIED", new CareerTransfers(host.save, HOST).apply(HOST, refund, host.fleet));
+        assertEquals(35f, host.units.get());
+        assertTrue(transfers.pending("B").isEmpty());
+        assertFalse(mission.isCompleted());
+    }
+
+    @Test
+    void interruptedSuppliesStayWithTheOriginalPayerUntilTheRemainingCargoIsSealed() {
+        assertEquals(ACCEPTED, act(HOST, "origin", OFFER));
+        var funding = transfers.pending(HOST).get(0);
+        host.supplyLimit = 12.5f;
+        assertEquals("WAIT", transfers.apply(HOST, funding, host.fleet));
+        assertEquals(22.5f, host.units.get());
+        reload();
+        adapter.advance(mission, ID);
+        assertFalse(choices("B", "origin").contains(TAKE));
+        assertFalse(choices("C", "origin").contains(TAKE));
+        host.dock = host.destination;
+        transfers = new CareerTransfers(host.save, HOST);
+        assertEquals("WAIT", transfers.apply(HOST, funding, host.fleet));
+        assertEquals(22.5f, host.units.get());
+        host.dock = host.origin;
+        host.supplyLimit = Float.MAX_VALUE;
+        assertEquals("APPLIED", transfers.apply(HOST, funding, host.fleet));
+        assertEquals("APPLIED", new CareerTransfers(host.save, HOST).apply(HOST, funding, host.fleet));
+        assertEquals(0f, host.units.get());
+        transfers.acknowledge(HOST, funding.id(), "APPLIED");
+        reload();
+        adapter.advance(mission, ID);
+        assertEquals(ACCEPTED, act("B", "origin", TAKE));
+        carrierOnline = false;
+        adapter.advance(mission, ID);
+        now += 50;
+        assertEquals(ACCEPTED, act("C", "destination", RECLAIM));
+        assertEquals(ACCEPTED, act("C", "destination", DELIVER));
+        assertEquals(13000, transfers.pending("C").get(0).quantity());
+        assertTrue(transfers.pending("B").isEmpty());
+    }
+
+    @Test
+    void anUnrelatedCargoChangeCannotStandInForTheRemainingSupplies() {
+        assertEquals(ACCEPTED, act(HOST, "origin", OFFER));
+        var funding = transfers.pending(HOST).get(0);
+        host.supplyLimit = 12.5f;
+        assertEquals("WAIT", transfers.apply(HOST, funding, host.fleet));
+        host.units.set(0f);
+        assertEquals("REVIEW", new CareerTransfers(host.save, HOST).apply(HOST, funding, host.fleet));
+        assertFalse(choices("B", "origin").contains(TAKE));
+        assertFalse(mission.isCompleted());
     }
 
     private void reload() {
@@ -219,21 +315,25 @@ class NativeLegacyFreightTest {
         final List<IntelInfoPlugin> intel = new ArrayList<>();
         final MemoryAPI memory = ApiProxies.memory(new HashMap<>());
         final MutableValue units = new MutableValue(0f), credits = new MutableValue(20000f);
+        String factionId = Factions.INDEPENDENT;
         final FactionAPI faction = api(FactionAPI.class, (m,a) -> switch (m) {
-            case "getId" -> "independent";
-            case "isPlayerFaction" -> true;
+            case "getId" -> factionId;
+            case "isPlayerFaction" -> !Factions.PIRATES.equals(factionId);
             default -> null;
         });
         final LocationAPI location = api(LocationAPI.class, (m,a) -> null);
         final MarketAPI origin = market("origin");
         final MarketAPI destination = market("destination");
+        MarketAPI registeredDestination = destination;
         MarketAPI dock = origin;
+        float supplyLimit = Float.MAX_VALUE;
+        boolean contactLookupFails;
         int reputationChanges;
         final CargoAPI cargo = api(CargoAPI.class, (m,a) -> switch (m) {
             case "getCredits" -> credits;
             case "getCommodityQuantity" -> units.get();
             case "addCommodity" -> { units.add(((Number) a[1]).floatValue()); yield null; }
-            case "removeCommodity" -> { units.subtract(((Number) a[1]).floatValue()); yield null; }
+            case "removeCommodity" -> { units.subtract(Math.min(supplyLimit, ((Number) a[1]).floatValue())); yield null; }
             case "removeItems" -> { units.subtract(((Number) a[2]).floatValue()); yield null; }
             default -> null;
         });
@@ -257,6 +357,11 @@ class NativeLegacyFreightTest {
             case "getMemory", "getMemoryWithoutUpdate" -> memory;
             case "getIntelManager" -> manager;
             case "getPersistentData" -> save;
+            case "getEconomy" -> api(EconomyAPI.class, (n,b) -> "getMarket".equals(n) ? switch ((String)b[0]) {
+                case "origin" -> origin;
+                case "destination" -> registeredDestination;
+                default -> null;
+            } : null);
             case "getCampaignUI" -> api(CampaignUIAPI.class, (n,b) -> "getCurrentInteractionDialog".equals(n) ? dialog(dock) : null);
             case "adjustPlayerReputation" -> { reputationChanges++; yield new ReputationActionResponsePlugin.ReputationAdjustmentResult(0.01f); }
             default -> null;
@@ -269,6 +374,10 @@ class NativeLegacyFreightTest {
             set(event, "person", api(PersonAPI.class, (m,a) -> switch (m) {
                 case "getId" -> "issuer";
                 case "getFaction" -> faction;
+                case "getRelToPlayer" -> {
+                    if (contactLookupFails) throw new IllegalStateException("issuer contact metadata unavailable");
+                    yield api(RelationshipAPI.class, (method, args) -> "getRel".equals(method) ? -1f : null);
+                }
                 default -> null;
             }));
             set(event, "faction", faction);

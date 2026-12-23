@@ -30,6 +30,42 @@ final class CoopEncounterContinuation {
     private final java.util.function.Consumer<String> pursuing;
     private final java.util.function.Predicate<InteractionDialogAPI> returnedEncounter;
     private HeldOffer held;
+    boolean needsOriginalMenu() { return held!=null || pendingSelection!=null; }
+    private CoopHostPursuitWindow hostWindow=new CoopHostPursuitWindow(()->System.nanoTime()/1000000L,
+            CoopHostPursuitWindow.configured());
+    void hostClock(java.util.function.LongSupplier clock,long grace) {
+        if (held!=null) throw new IllegalStateException("active native offer");
+        hostWindow=new CoopHostPursuitWindow(clock,grace);
+    }
+    // A new connection is not a new right to pursue a round that the
+    // authority has already retired. Do not touch the player's reward set.
+    private String retiredRound="";
+    private final Set<String> retiredOwners=new LinkedHashSet<>();
+    void retireDecision(String round,String player) {
+        if (round==null || round.isBlank() || player==null || player.isBlank()) return;
+        if (!round.equals(retiredRound)) {retiredOwners.clear();retiredRound=round;}
+        retiredOwners.add(player);
+        if (held!=null && held.pursuit() && round.equals(held.round()) && player.equals(held.owner()))
+            hostWindow.drop(held.handoff(),Long.MIN_VALUE);
+    }
+    private record Lost(String lease,long until) {}
+    private final Map<String,Lost> beforeMenu=new LinkedHashMap<>();
+    void observeDrop(String sourceSession,String owner,String lease,long until) {
+        if (!session.sessionId().equals(sourceSession)) return;
+        var offer=held;
+        if (offer!=null && offer.pursuit() && offer.owner().equals(owner) && Objects.equals(lease,offer.lease())) {
+            hostWindow.drop(offer.handoff(),until);
+            return;
+        }
+        var peer=session.peerRegistry().find(owner).orElse(null);
+        if (peer==null || !Objects.equals(lease,peer.peerSessionId())) return;
+        beforeMenu.merge(owner,new Lost(lease,until),(a,b)->a.lease().equals(b.lease()) && a.until()<b.until()?a:b);
+        while(beforeMenu.size()>16) beforeMenu.remove(beforeMenu.keySet().iterator().next());
+    }
+    private HeldOffer expiredMenu;
+    private boolean expiredHere(InteractionDialogAPI dialog) {
+        return expiredMenu!=null && expiredMenu.dialog()==dialog && expiredMenu.matchesNativeStage();
+    }
     private record RetiredOffer(String owner, boolean dispatched) { }
     private final Map<String,RetiredOffer> closedHostTokens=new LinkedHashMap<>();
     private java.util.function.Function<InteractionDialogAPI,String> settlementRound = dialog -> "";
@@ -44,7 +80,10 @@ final class CoopEncounterContinuation {
     private record HeldOffer(InteractionDialogAPI dialog, InteractionDialogPlugin plugin,
                              SectorEntityToken target, NativeStage stage, List<?> savedOptions,
                              Map<OptionId, Object> choices, String owner, String token, String lease,
-                             String handoff, java.util.function.Consumer<OptionId> initialDecision) {
+                             String handoff, String round, java.util.function.Consumer<OptionId> initialDecision) {
+        boolean pursuit() {
+            return !initial() && choices.keySet().stream().anyMatch(CoopEncounterContinuation::isPursuitDecision);
+        }
         boolean initial() { return handoff.isEmpty(); }
 
         boolean matchesNativeStage() {
@@ -53,9 +92,13 @@ final class CoopEncounterContinuation {
                     && stage.same(nativeStage(wrapper));
         }
 
+        HeldOffer committed(String id) {
+            return new HeldOffer(dialog,plugin,target,stage,savedOptions,choices,owner,token,lease,handoff,id,initialDecision);
+        }
+
         HeldOffer reconnect(String newLease) {
             return new HeldOffer(dialog, plugin, target, stage, savedOptions, choices, owner,
-                    UUID.randomUUID().toString(), newLease, handoff, initialDecision);
+                    UUID.randomUUID().toString(), newLease, handoff, round, initialDecision);
         }
     }
     private static NativeStage nativeStage(coop.compat.CoopFleetInteractionDialogWrapper wrapper){
@@ -157,10 +200,10 @@ final class CoopEncounterContinuation {
         }
         void capture(){var panel=dialog.getOptionPanel();if(owns()&&panel!=null&&!panel.hasOption("coop.awaitInitiator"))options=CoopNativeOptionConfirmation.saveOptions(panel);}
         void restore(){if(owns()&&options!=null){var panel=dialog.getOptionPanel();panel.clearOptions();CoopNativeOptionConfirmation.restoreSavedOptions(panel,options);}}
-        void hide(){if(!owns()||dialog.getOptionPanel()==null)return;var panel=dialog.getOptionPanel();panel.clearOptions();panel.addOption("等待战斗发起者 "+CoopBattlePlayerLabels.confirmed(session,initiator)+" 继续交战或结算……","coop.awaitInitiator");panel.setEnabled("coop.awaitInitiator",false);}
+        void hide(){if(!owns()||dialog.getOptionPanel()==null)return;var panel=dialog.getOptionPanel();panel.clearOptions();panel.addOption(expiredHere(dialog)?"追击已到期，原遭遇待房主核对。":"等待战斗发起者 "+CoopBattlePlayerLabels.confirmed(session,initiator)+" 继续交战或结算……","coop.awaitInitiator");panel.setEnabled("coop.awaitInitiator",false);}
     }
     void presentRemoteOwner(InteractionDialogAPI dialog,String initiator,boolean returned){
-        if(service.role()!=CoopConnectionRole.HOST||dialog==null||initiator==null||initiator.isBlank()
+        if(service.role()!=CoopConnectionRole.HOST||dialog==null||gate(dialog)!=null&&gate(dialog).settlementOnly()||initiator==null||initiator.isBlank()
                 ||initiator.equals(session.localPlayerId())||gate(dialog)==null||!gate(dialog).ownsNativeDialog()||completedMarkets.contains(dialog))return;
         if(cover==null||cover.dialog!=dialog||!cover.initiator.equals(initiator)||!cover.owns()){
             if(held!=null&&(!holds(dialog)||!held.matchesNativeStage()))releaseHeld(false);
@@ -206,11 +249,19 @@ final class CoopEncounterContinuation {
     private boolean holds(InteractionDialogAPI dialog) { return held != null && held.dialog() == dialog; }
     private GuestContinuationDialog guestPrompt;
     private boolean executing;
+    private String dispatchVersion="";
+    String dispatchVersion() { return dispatchVersion; }
+    private HeldOffer selectingPursuit;
+    boolean authenticatedPursuit(InteractionDialogAPI dialog,String round,String owner) {
+        var offer=selectingPursuit;
+        return offer!=null && offer.dialog()==dialog && offer.owner().equals(owner)
+                && !round.isBlank() && offer.round().equals(round) && !dispatchVersion.isBlank();
+    }
     CoopEncounterContinuation(CoopMessageTransport service,CoopSessionState session){this(service,session,id->{});}
     CoopEncounterContinuation(CoopMessageTransport service,CoopSessionState session,java.util.function.Consumer<String> pursuing){this(service,session,pursuing,d->false);}
     CoopEncounterContinuation(CoopMessageTransport service,CoopSessionState session,java.util.function.Consumer<String> pursuing,java.util.function.Predicate<InteractionDialogAPI> returnedEncounter){this.service=service;this.session=session;this.pursuing=pursuing;this.returnedEncounter=returnedEncounter;}
     boolean executingRemoteChoice(){return executing;}
-    boolean blocks(InteractionDialogAPI dialog){return !executing&&(holds(dialog)||waitingStartDialog==dialog||covered(dialog));}
+    boolean blocks(InteractionDialogAPI dialog){return !executing && (gate(dialog)==null||!gate(dialog).settlementOnly()) &&(holds(dialog)||waitingStartDialog==dialog||covered(dialog)||expiredHere(dialog));}
     boolean resumeAfterRewards(InteractionDialogAPI dialog,Runnable refresh){
         if(!covered(dialog))return false;
         if(holds(dialog)||waitingStartDialog==dialog){cover.hide();return true;}
@@ -224,7 +275,7 @@ final class CoopEncounterContinuation {
     boolean offerCopy(InteractionDialogAPI dialog,String initiator){
         if(nativeCallDepth==0&&covered(dialog))return nativeBoolean(dialog,()->offerCopy(dialog,initiator));
         if(service.role()!=CoopConnectionRole.HOST||dialog==null)return false;
-        var wrapper=gate(dialog);if(wrapper==null)return false;
+        var wrapper=gate(dialog);if(wrapper==null||wrapper.settlementOnly())return false;
         var panel=dialog.getOptionPanel();
         if(hasAcceptedInitial(dialog)&&wrapper.hasDeferredEngage()&&wrapper.acceptedFleetEntryOption()==OptionId.PURSUE)return false;
         if(holds(dialog)&&!held.initial()&&!panel.hasOption("coop.awaitInitiator")
@@ -237,6 +288,19 @@ final class CoopEncounterContinuation {
         if(holds(dialog)&&held.initial()||waitingStartDialog==dialog||localStartDialog==dialog)onBattleReturned(dialog);
         if(!holds(dialog))offer(dialog,initiator);
         return holds(dialog);
+    }
+
+    /** After the original defeat is sealed there is no pursuit to delegate.
+     * Leave the native, personal exit to the host. Never invent a LEAVE action. */
+    boolean releaseDefeat(InteractionDialogAPI dialog) {
+        if (!covered(dialog) || !cover.returned || executing || held!=null && !holds(dialog)) return false;
+        var gate=gate(dialog);
+        if (!gate.supportsRestoredPursuit()) return false;
+        if (holds(dialog)) releaseHeld(false);
+        cover.restore();
+        cover=null;
+        gate.restrictToSettlement();
+        return true;
     }
 
     /** A wiped authority must reach its own native respawn after the shared return commits. */
@@ -351,19 +415,36 @@ final class CoopEncounterContinuation {
             Object nativeOption=nativeChoice(panel,id,initialOption,market,terminal);
             if(!panel.hasOption(nativeOption)||!(initial&&id==OptionId.ENGAGE)
                     &&!wrapper.canRelayContinuationOption(nativeOption,terminal))continue;
+            if (!initial && isPursuitDecision(id) && !CoopNativeOptionConfirmation.canRelay(panel,nativeOption)) continue;
             mapping.put(id,nativeOption);
         }
         // LEAVE is relayed as CONTINUE_LEAVE and may expose a second, actual CONTINUE_LEAVE.
         if(mapping.isEmpty()||initial&&!mapping.containsKey(OptionId.ENGAGE)||alreadyDispatched(dialog,wrapper,mapping))return;
-        var peer=session.peerRegistry().find(initiator).orElse(null);if(peer==null||!peer.handshakeValidated()||!peer.seedLocked()||!service.isPeerConnected(initiator))return;
+        String round=initial?"":settlementRound.apply(dialog);
+        boolean pursuit=!initial && mapping.keySet().stream().anyMatch(CoopEncounterContinuation::isPursuitDecision);
+        if (pursuit && (expiredHere(dialog)||hostWindow.closed(campaignData(),round)||CoopPursuitOrders.chosen(campaignData(),round))) return;
+        var peer=session.peerRegistry().find(initiator).orElse(null);
+        if (peer==null) return;
+        boolean online=peer.status()==coop.session.CoopPeerSessionRegistry.Status.CONNECTED
+                && peer.handshakeValidated() && peer.seedLocked() && service.isPeerConnected(initiator);
+        if (!online && (!pursuit || round.isEmpty())) return;
         var current = new HeldOffer(dialog, dialog.getPlugin(), dialog.getInteractionTarget(), nativeStage(wrapper),
                 CoopNativeOptionConfirmation.saveOptions(panel), Collections.unmodifiableMap(mapping), initiator,
-                UUID.randomUUID().toString(), peer.peerSessionId(), initial ? "" : UUID.randomUUID().toString(), decision);
+                UUID.randomUUID().toString(), peer.peerSessionId(), initial ? "" : UUID.randomUUID().toString(), round, decision);
         held = current;
+        if (pursuit) {
+            hostWindow.bind(current.handoff());
+            var lost=beforeMenu.remove(initiator);
+            if (round.equals(retiredRound) && retiredOwners.contains(initiator))
+                hostWindow.drop(current.handoff(),Long.MIN_VALUE);
+            else if (lost!=null && Objects.equals(lost.lease(),current.lease()))
+                hostWindow.drop(current.handoff(),lost.until());
+            if (!online) hostWindow.drop(current.handoff(),Long.MAX_VALUE);
+        }
         panel.clearOptions();
         panel.addOption(initial?"等待战斗发起者继续交战……":"等待战斗发起者选择追击或战利品结算……","coop.awaitInitiator");
         panel.setEnabled("coop.awaitInitiator",false);
-        resendOffer(current);
+        if (online && (!pursuit || !hostWindow.disconnected())) resendOffer(current);
         coop.util.CoopLog.info(getClass(),"Coop pursuit decision offered to encounter initiator copy=false player="+initiator+" token="+current.token());
     }
     private void resendOffer(HeldOffer offer) {
@@ -371,7 +452,7 @@ final class CoopEncounterContinuation {
         fields.put("target", targetId(offer.dialog()));
         if (!offer.initial()) {
             fields.put("handoff", offer.handoff());
-            var round = settlementRound.apply(offer.dialog());
+            var round = offer.round();
             if (!round.isEmpty()) fields.put("round", round);
         }
         send(offer.owner(), fields);
@@ -401,6 +482,80 @@ final class CoopEncounterContinuation {
         held = null;
         retireOffer(offer, false);
     }
+    private void expirePursuit(HeldOffer offer) {
+        var dialog=offer.dialog();
+        var data=campaignData();
+        String target="";
+        boolean recorded=false,called=false;
+        expiredMenu=offer;
+        try {
+            target=targetId(dialog);
+            recorded=hostWindow.retire(data,offer.round(),offer.owner(),offer.handoff(),target,"EXPIRED");
+            if (!recorded || target.isEmpty() || offer.round().isEmpty() || !offer.matchesNativeStage()
+                    || !offer.round().equals(settlementRound.apply(dialog))
+                    || !gate(dialog).supportsOrdinaryRestoredPursuit()) return;
+            var panel=dialog.getOptionPanel();
+            if (panel==null || !panel.hasOption("coop.awaitInitiator") || panel.getOptionDataBeingConfirmed()!=null) return;
+            var choice=new OptionId[1];
+            nativeCall(dialog,()->{
+                if (!covered(dialog)) restoreHeldOptions(offer);
+                choice[0]=CoopHostPursuitWindow.freeExit(panel,offer.choices());
+            });
+            if (choice[0]==null || !offer.matchesNativeStage()) return;
+            dispatch(offer,choice[0],offer.choices().get(choice[0]));
+            called=true;
+            hostWindow.retire(data,offer.round(),offer.owner(),offer.handoff(),target,"EXIT_CALLBACK_"+choice[0].name());
+        } catch (RuntimeException|LinkageError uncertain) {
+            coop.util.CoopLog.warn(getClass(),"Coop pursuit expired. Native exit needs verification",uncertain);
+        } finally {
+            if (held==offer) {
+                releaseHeld(false);
+                if (recorded) hostWindow.retire(data,offer.round(),offer.owner(),offer.handoff(),target,"REVIEW");
+            }
+            if (!called && recorded && !target.isBlank() && !offer.round().isBlank())
+                CoopPursuitOrders.isolate(data,session.sessionId(),offer.round(),target,"NO_VERIFIED_EXIT");
+            if (offer.matchesNativeStage() && gate(dialog).supportsRestoredPursuit()) {
+                // Keep the authentic free exit (including a second native continue)
+                // operable even if automatic dispatch was not safe in this config.
+                if (covered(dialog)) {cover.restore();cover=null;}
+                else if (!called) restoreHeldOptions(offer);
+                gate(dialog).restrictToSettlement();
+            } else if (!called && expiredHere(dialog) && !covered(dialog) && dialog.getOptionPanel()!=null) {
+                var panel=dialog.getOptionPanel();
+                for (var id:offer.choices().values()) if(panel.hasOption(id)) panel.removeOption(id);
+                if(panel.hasOption("coop.awaitInitiator")) panel.removeOption("coop.awaitInitiator");
+                if(dialog.getTextPanel()!=null) dialog.getTextPanel().addPara("追击已到期。请保留原遭遇，核对战后状态。");
+            }
+        }
+    }
+
+    private boolean pursuitReady(HeldOffer offer) {
+        if (!offer.round().isBlank() && offer.round().equals(retiredRound) && retiredOwners.contains(offer.owner()))
+            hostWindow.drop(offer.handoff(),Long.MIN_VALUE);
+        var peer=session.peerRegistry().find(offer.owner()).orElse(null);
+        boolean connected=peer!=null && peer.status()==coop.session.CoopPeerSessionRegistry.Status.CONNECTED
+                && peer.handshakeValidated() && peer.seedLocked() && service.isPeerConnected(offer.owner());
+        if (!connected) hostWindow.drop(offer.handoff(),Long.MAX_VALUE);
+        if (hostWindow.expired()) {
+            expirePursuit(offer);
+            return false;
+        }
+        if (!connected) return false;
+        boolean rotated=!Objects.equals(offer.lease(),peer.peerSessionId());
+        if (hostWindow.disconnected() && (!rotated || offer.round().isEmpty())) return false;
+        if (!offer.matchesNativeStage()) return false;
+        if (!offer.round().isBlank() && !Objects.equals(offer.round(),settlementRound.apply(offer.dialog()))) {
+            hostWindow.drop(offer.handoff(),Long.MAX_VALUE);
+            return false;
+        }
+        if (rotated) {
+            hostWindow.renewed();
+            held=offer.reconnect(peer.peerSessionId());
+            resendOffer(held);
+            return false;
+        }
+        return true;
+    }
     private void tickHostHandoff(SectorAPI sector) {
         if(held==null || service.role()!=CoopConnectionRole.HOST)return;
         var offer = held;
@@ -411,6 +566,16 @@ final class CoopEncounterContinuation {
         if(dialog.getPlugin() instanceof coop.compat.CoopRewardUiGuard.ProtectedRewardDialog)return;
         if(!offer.matchesNativeStage()){releaseHeld(true);return;}
         var peer=session.peerRegistry().find(offer.owner()).orElse(null);
+        // The engine can show the menu before the final RETURN_COMMIT. Capture
+        // the closed round once, without refreshing the original grace deadline.
+        if (offer.pursuit() && offer.round().isEmpty() && offer.matchesNativeStage()) {
+            String closed=settlementRound.apply(dialog);
+            if (!closed.isBlank()) held=offer=offer.committed(closed);
+        }
+        if (offer.pursuit()) {
+            if (pursuitReady(offer) && System.nanoTime()>=nextOfferAt) resendOffer(offer);
+            return;
+        }
         if(peer==null || peer.status()==coop.session.CoopPeerSessionRegistry.Status.DISCONNECTED){
             if(!offer.initial())rememberDispatch(dialog,gate(dialog),offer.choices());
             releaseHeld(true);
@@ -507,7 +672,10 @@ final class CoopEncounterContinuation {
         var offer = held;
         if(offer==null||!offer.owner().equals(sender)||!offer.token().equals(id))return;
         var peer=session.peerRegistry().find(offer.owner()).orElse(null);
-        if(peer==null||!peer.handshakeValidated()||!peer.seedLocked()||!Objects.equals(offer.lease(),peer.peerSessionId())
+        if (offer.pursuit() && (offer.dialog().getPlugin() instanceof coop.compat.CoopRewardUiGuard.ProtectedRewardDialog
+                || !pursuitReady(offer))) return;
+        if(peer==null || peer.status()!=coop.session.CoopPeerSessionRegistry.Status.CONNECTED
+                || !peer.handshakeValidated()||!peer.seedLocked()||!Objects.equals(offer.lease(),peer.peerSessionId())
                 ||!service.isPeerConnected(offer.owner()))return;
         OptionId choice=OptionId.valueOf(p.requiredString("choices"));
         Object nativeOption = offer.choices().get(choice);
@@ -523,6 +691,13 @@ final class CoopEncounterContinuation {
         }
         panel.clearOptions();
         CoopNativeOptionConfirmation.restoreSavedOptions(panel,offer.savedOptions());
+        if (offer.pursuit() && (!panel.hasOption(nativeOption)
+                || !CoopNativeOptionConfirmation.canRelay(panel,nativeOption)
+                || !gate(dialog).canRelayContinuationOption(nativeOption))) {
+            releaseHeld(false);
+            if (covered(dialog)) cover.hide();
+            return;
+        }
         dispatch(offer,choice,nativeOption);
     }
 
@@ -535,18 +710,39 @@ final class CoopEncounterContinuation {
         try{
             dispatched = nativeBoolean(dialog,()->{
                 if(held!=offer || !offer.matchesNativeStage())return false;
+                var wrapper=gate(dialog);
+                if(choice==OptionId.PURSUE && wrapper==null)return false;
+                long accepted=choice==OptionId.PURSUE?wrapper.pursuitSelections():0;
+                var previous=dispatchedMenu;
                 held = null;
-                if(choice==OptionId.PURSUE)pursuing.accept(offer.owner());
+                if(choice==OptionId.PURSUE) {
+                    dispatchVersion=offer.handoff()+"|"+offer.token()+"|"+offer.lease();
+                    if(offer!=expiredMenu && offer.pursuit()) selectingPursuit=offer;
+                    pursuing.accept(offer.owner());
+                }
                 if(!initialChoice(choice))rememberDispatch(dialog,gate(dialog),offer.choices());
+                var current=dispatchedMenu;
                 if(decision!=null)decision.accept(choice);
                 if(decision==null||choice==OptionId.LEAVE)offer.plugin().optionSelected(CHOICES.get(choice),nativeOption);
+                if(choice==OptionId.PURSUE && accepted==wrapper.pursuitSelections()) {
+                    // Reject this token (including replays). A still-current menu can be
+                    // offered afresh. Never erase a staged order, native fee or newer stage.
+                    if(dispatchedMenu==current && gate(dialog)==wrapper && offer.matchesNativeStage())
+                        dispatchedMenu=previous;
+                    pursuing.accept("");
+                    coop.util.CoopLog.warn(getClass(),"Coop pursuit not staged, no DISPATCHED receipt. round="+offer.round());
+                    return false;
+                }
                 if(source!=null&&(choice==OptionId.CONTINUE_LEAVE||choice==OptionId.LOOT_THEN_LEAVE))source.terminalAccepted=true;
                 return true;
             });
         }finally{
             if(held==offer)held=null;
             executing=false;
-            retireOffer(offer,dispatched);
+            selectingPursuit=null;
+            dispatchVersion="";
+            // A free expiry exit cannot acknowledge a late player selection.
+            retireOffer(offer,dispatched && offer!=expiredMenu);
             if(covered(dialog))cover.hide();
         }
         if(dispatched)coop.util.CoopLog.info(getClass(),"Coop pursuit decision executed for initiator option="+choice+" token="+offer.token());
@@ -688,7 +884,13 @@ final class CoopEncounterContinuation {
         if(waitingStartDialog!=null&&(cover==null||cover.dialog!=waitingStartDialog||cover.owns()))try{waitingStartDialog.getOptionPanel().clearOptions();CoopNativeOptionConfirmation.restoreSavedOptions(waitingStartDialog.getOptionPanel(),waitingStartOptions);}catch(RuntimeException|LinkageError ignored){}
         waitingStartDialog=null;waitingStartOptions=null;restoreLocalStart();acceptedInitialDialog=null;restoreInitial();releaseGuestPrompt();completedGuestTokens.clear();closedHostTokens.clear();returnedSceneGenerations.clear();completedMarkets.clear();pendingSelection=null;nextSelectionAt=0;
         var offer=held;
+        var terminal=offer!=null&&offer.pursuit()?offer:expiredMenu;
         if(offer!=null)restoreHeldOptions(offer);
         held=null;
-        if(cover!=null)cover.restore();cover=null;dispatchedMenu=null;incoming=null;}
+        if(cover!=null)cover.restore();
+        if(terminal!=null && terminal.matchesNativeStage()) {
+            restoreHeldOptions(terminal);
+            gate(terminal.dialog()).restrictToSettlement();
+        }
+        cover=null;dispatchedMenu=null;incoming=null;expiredMenu=null;beforeMenu.clear();retiredRound="";retiredOwners.clear();}
 }

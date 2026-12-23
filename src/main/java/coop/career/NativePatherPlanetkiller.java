@@ -20,6 +20,7 @@ import coop.seed.CoopWorldIdentityRegistry;
 import coop.util.CoopLog;
 
 import java.util.List;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 import static coop.compat.CoopNexCommandLedger.json;
@@ -60,11 +61,16 @@ final class NativePatherPlanetkiller {
     private final SectorAPI sector;
     private final CareerTransfers transfers;
     private final Map<String, String> receipts;
+    private final Map<String, Map<String, Object>> progressPlans;
 
+    @SuppressWarnings("unchecked")
     NativePatherPlanetkiller(SectorAPI sector, CareerTransfers transfers, String scope) {
         this.sector = sector;
         this.transfers = transfers;
-        receipts = CareerBoard.table(sector.getPersistentData(), "patherPlanetkiller." + CareerBoard.hash(scope));
+        String key=CareerBoard.hash(scope);
+        receipts = CareerBoard.table(sector.getPersistentData(), "patherPlanetkiller." + key);
+        progressPlans = (Map<String, Map<String, Object>>) sector.getPersistentData()
+                .computeIfAbsent("coop.career.patherPlanetkillerPlans." + key, ignored -> new LinkedHashMap<>());
     }
 
     static Handoff contact(SectorAPI sector, String effect, SectorEntityToken target, PersonAPI person) {
@@ -72,6 +78,10 @@ final class NativePatherPlanetkiller {
         String role = contactRole(sector, market, person);
         String id = CoopWorldIdentityRegistry.entityKey(target);
         return role == null || id == null ? null : new Handoff(effect, id, role);
+    }
+
+    static boolean leadCommander(SectorAPI sector, SectorEntityToken target, PersonAPI person) {
+        return HIDDEN_COMMANDER.equals(contactRole(sector, market(sector, target), person));
     }
 
     boolean authorize(String owner, CampaignFleetAPI actor, Handoff handoff) {
@@ -85,17 +95,38 @@ final class NativePatherPlanetkiller {
                 && handoff.role().equals(contactRole(sector, market, person))).count() != 1L) return false;
         var existing = find(handoff.effect());
         if (existing != null && (!owner.equals(existing.owner()) || existing.state() != State.ALLOWED)) return false;
-        if (existing == null && receipts.size() >= 4096) return false;
         write(new Receipt(owner, handoff, State.ALLOWED));
         return true;
     }
+
+    boolean recognizes(String owner,Handoff handoff) {
+        var receipt=find(handoff.effect());
+        return receipt!=null && owner.equals(receipt.owner()) && handoff.equals(receipt.handoff());
+    }
+
+    boolean canCancel(String owner,String award) {
+        var receipt=find(award);
+        return receipt==null || owner.equals(receipt.owner()) && receipt.state()==State.ALLOWED;
+    }
+
+    void cancelUnexecuted(String award) {receipts.remove(award);}
 
     boolean prove(String owner, Handoff handoff) {
         var receipt = find(handoff.effect());
         if (receipt == null || !receipt.owner().equals(owner) || !receipt.handoff().equals(handoff)
                 || !transfers.deliveredRecoveredPlanetkiller(owner, handoff.effect())) return false;
         if (receipt.state() == State.ALLOWED) write(receipt.withState(State.READY));
-        return receipt.state() == State.APPLIED;
+        else if (receipt.state() == State.REVIEW && Global.getSector()==sector) {
+            var plan=progressPlans.get(handoff.effect());
+            if (plan!=null) resume(receipt,plan);
+            else if (HA_CMD.playerHasPatherAgreement() && HA_CMD.playerPatherAgreementIsPermanent()
+                    && GenericRaidFGI.get(LuddicPathHostileActivityFactor.ATTACK_KEY)==null) {
+                var event=HostileActivityEventIntel.get();
+                if (event!=null && event.getFactorOfClass(HALuddicPathDealFactor.class)!=null)
+                    write(receipt.withState(State.APPLIED));
+            }
+        }
+        return find(handoff.effect()).state() == State.APPLIED;
     }
 
     void advance() {
@@ -111,27 +142,70 @@ final class NativePatherPlanetkiller {
     private void apply(Receipt receipt) {
         if (!transfers.deliveredRecoveredPlanetkiller(receipt.owner(), receipt.handoff().effect())) return;
         var raid = GenericRaidFGI.get(LuddicPathHostileActivityFactor.ATTACK_KEY);
-        var bridge = CoopBattleBridge.active();
-        if (raid != null && (raid.getFleets() == null || raid.getFleets().stream().anyMatch(fleet -> fleet == null
-                || fleet.getBattle() != null || (bridge != null && bridge.holdsEncounterTarget(fleet))))) return;
+        if (raidBusy(raid)) return;
         var activity = HostileActivityEventIntel.get();
         int progress = activity == null ? 0 : Global.getSettings().getInt("HA_givePK");
         if (activity != null && progress < 0) return;
-        var player = sector.getPlayerMemoryWithoutUpdate();
-        boolean prior = HA_CMD.playerHasPatherAgreement() && HA_CMD.playerPatherAgreementIsPermanent();
+        if (HA_CMD.playerHasPatherAgreement() && HA_CMD.playerPatherAgreementIsPermanent()) {
+            write(receipt.withState(State.APPLIED));
+            return;
+        }
+        var plan = new LinkedHashMap<String,Object>();
+        if (activity!=null) {
+            plan.put("event",activity);
+            plan.put("factor",new HALuddicPathDealFactor(-progress));
+            plan.put("before",activity.getProgress());
+            plan.put("after",Math.max(0,activity.getProgress()-progress));
+        }
+        if (raid!=null) plan.put("raid",raid);
+        progressPlans.put(receipt.handoff().effect(),plan);
+        resume(receipt,plan);
+    }
+
+    private void resume(Receipt receipt, Map<String,Object> plan) {
+        var currentRaid = GenericRaidFGI.get(LuddicPathHostileActivityFactor.ATTACK_KEY);
+        if (currentRaid == plan.get("raid") && raidBusy(currentRaid)) {
+            write(receipt.withState(State.REVIEW));
+            return;
+        }
         write(receipt.withState(State.APPLYING));
         try {
-            if (!prior) {
-                player.set(HA_CMD.PATHER_AGREEMENT, true);
-                player.set(HA_CMD.PATHER_AGREEMENT_PERMANENT, true);
-                if (activity != null) activity.addFactor(new HALuddicPathDealFactor(-progress), null);
-                LuddicPathHostileActivityFactor.avertOrAbortAttack();
+            if (plan.get("event") instanceof HostileActivityEventIntel event && !Boolean.TRUE.equals(plan.get("factorDone"))) {
+                if (HostileActivityEventIntel.get()!=event) { write(receipt.withState(State.REVIEW));return; }
+                var factor=(HALuddicPathDealFactor)plan.get("factor");
+                int before=((Number)plan.get("before")).intValue(), after=((Number)plan.get("after")).intValue();
+                if (!event.getFactors().contains(factor)) {
+                    if (event.getProgress()!=before) { write(receipt.withState(State.REVIEW));return; }
+                    event.addFactor(factor, null);
+                } else if (event.getProgress()==before && before!=after) {
+                    event.setProgress(after);
+                }
+                if (event.getProgress()!=after) { write(receipt.withState(State.REVIEW));return; }
+                plan.put("factorDone",true);
             }
+            if (!Boolean.TRUE.equals(plan.get("standDownDone"))) {
+                if (currentRaid == null || currentRaid == plan.get("raid")) {
+                    LuddicPathHostileActivityFactor.avertOrAbortAttack();
+                }
+                plan.put("standDownDone", true);
+            }
+            var player = sector.getPlayerMemoryWithoutUpdate();
+            player.set(HA_CMD.PATHER_AGREEMENT_PERMANENT, true);
+            player.set(HA_CMD.PATHER_AGREEMENT, true);
             write(receipt.withState(State.APPLIED));
+            progressPlans.remove(receipt.handoff().effect());
         } catch (RuntimeException | LinkageError ex) {
             write(receipt.withState(State.REVIEW));
             CoopLog.warn(getClass(), "Could not verify the canonical Pather planetkiller outcome", ex);
         }
+    }
+
+    private static boolean raidBusy(GenericRaidFGI raid) {
+        if (raid == null) return false;
+        var fleets = raid.getFleets();
+        var bridge = CoopBattleBridge.active();
+        return fleets == null || fleets.stream().anyMatch(fleet -> fleet == null || fleet.getBattle() != null
+                || bridge != null && bridge.holdsEncounterTarget(fleet));
     }
 
     private Receipt find(String effect) {

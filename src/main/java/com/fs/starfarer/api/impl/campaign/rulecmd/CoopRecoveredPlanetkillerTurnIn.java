@@ -95,7 +95,7 @@ public final class CoopRecoveredPlanetkillerTurnIn extends BaseCommandPlugin {
         }
         dialog.getTextPanel().addPara(offer == Offer.PATHER
                 ? "永久协议需要房主核对原件和会谈地点。收到确认后再次选择交付。"
-                : "只有持有本次联机回收原件的玩家可以确认这笔交易。已开始的交付请等待核对。");
+                : "等待房主核对原件和本次交易。收到确认后再次选择交付。");
         return false;
     }
 
@@ -191,7 +191,9 @@ public final class CoopRecoveredPlanetkillerTurnIn extends BaseCommandPlugin {
                 return CoopCareerIntel.turnInRecoveredPlanetkillerPather(sector, target, target.getActivePerson(),
                         execute, completed);
             }
-            return CoopCareerIntel.turnInRecoveredPlanetkiller(sector, offer.payment, execute, completed);
+            var target=dialog.getInteractionTarget();
+            return CoopCareerIntel.turnInRecoveredPlanetkiller(sector,target,target.getActivePerson(),
+                    offer.name(),offer.payment,execute,completed);
         } finally {
             active.remove();
         }

@@ -60,6 +60,11 @@ public final class AcademyBairdFlow {
         return meetings.getOrDefault(id, "");
     }
 
+    boolean awaitingOutcome(String id) {
+        String raw = meetings.get(id);
+        return raw != null && APPLYING.equals(Meeting.parse(raw).phase());
+    }
+
     List<CareerBoard.Choice> choices(String id, Object intel, String player, CampaignFleetAPI fleet) {
         if (!(intel instanceof GATalkToBaird intro)
                 || !NativeCareerMissions.near(fleet, sector.getEntityById(ACADEMY))
@@ -68,8 +73,11 @@ public final class AcademyBairdFlow {
         if (row == null) {
             var memory = sector.getMemoryWithoutUpdate();
             var ui = sector.getCampaignUI();
+            var talk = ui == null ? null : ui.getCurrentInteractionDialog();
+            var target = talk == null ? null : talk.getInteractionTarget();
+            var station = sector.getEntityById(ACADEMY);
             if (!memory.contains(ARCHIVE) && !memory.contains(COUREUSE)
-                    && (ui == null || ui.getCurrentInteractionDialog() == null)) {
+                    && (target == null || target != station && target.getMarket() != station.getMarket())) {
                 return List.of(new CareerBoard.Choice(MEET, "会见加拉提亚学院的拜尔德"));
             }
             return List.of();
@@ -184,6 +192,8 @@ public final class AcademyBairdFlow {
         var memory = sector.getMemoryWithoutUpdate();
         if (memory.getBoolean(CoopStoryChainGate.GUEST_MEMORY_FLAG)) return true;
         Object chapter = memory.get(INTRO);
+        if (chapter instanceof GATalkToBaird intro && intro.getCurrentStage() == GATalkToBaird.Stage.TALK_TO_BAIRD
+                && CoopAcademyResearchAuthority.blocksLocalOperation(sector, intro)) return true;
         var data = sector.getPersistentData();
         if (chapter == null || data == null || !(data.get(NativeCareerMissions.REFERENCES) instanceof Map<?, ?> refs)
                 || !(data.get(TABLE) instanceof Map<?, ?> state)) return false;

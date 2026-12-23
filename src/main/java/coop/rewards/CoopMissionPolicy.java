@@ -3,7 +3,7 @@ package coop.rewards;
 import java.util.Map;
 import java.util.Set;
 
-/** Explicit vanilla reward-component policy. Narrative context alone does not prohibit scalar rewards. */
+/** Explicit native reward-component policy. Narrative context alone does not prohibit scalar rewards. */
 public final class CoopMissionPolicy {
     public enum Kind {
         BOUNTY("联合赏金已完成，获得奖励"),EXPLORATION("联合探查已完成，获得奖励"),
@@ -14,6 +14,7 @@ public final class CoopMissionPolicy {
     }
     public enum Component { CREDITS, EXPERIENCE, PROGRESSION_ITEM, ABILITY_UNLOCK, STORY_PROGRESS }
     private static final String M="com.fs.starfarer.api.impl.campaign.missions.",I="com.fs.starfarer.api.impl.campaign.intel.";
+    private static final String REMNANT_DEAD_DROP = "exerelin.campaign.intel.missions.remnant.RemnantDeadDropMission";
     private static final Map<String,Kind> POLICIES=Map.ofEntries(
         e(M+"academy.GATransverseJump",Kind.STORY_REWARD),e(M+"academy.GAReturnHamatsu",Kind.STORY_REWARD),
         e(M+"cb.MilitaryCustomBounty",Kind.BOUNTY),e(M+"cb.UnderworldCustomBounty",Kind.BOUNTY),
@@ -22,6 +23,7 @@ public final class CoopMissionPolicy {
         e("coop.career.CoopAcademyRuinsMission",Kind.EXPLORATION),
         e(M+"academy.GACelestialObject",Kind.EXPLORATION),e(M+"academy.GAProbePackage",Kind.EXPLORATION),e(M+"academy.GAOutpost",Kind.PASSENGERS),
         e(I+"bar.events.DeliveryMissionIntel",Kind.CARGO),e(I+"ProcurementMissionIntel",Kind.CARGO),e(M+"ProcurementMission",Kind.CARGO),e(M+"SmugglingMission",Kind.CARGO),e(M+"DeadDropMission",Kind.CARGO),
+        e(REMNANT_DEAD_DROP, Kind.CARGO),
         e(M+"LuddicPilgrimTransport",Kind.PASSENGERS),e(M+"AngryVIPTransport",Kind.PASSENGERS),e(M+"MercsOnTheRun",Kind.PASSENGERS),
         e(M+"academy.GADeliverVIP",Kind.PASSENGERS),e(M+"academy.GARansomResearcher",Kind.PASSENGERS),e(M+"ExtractionMission",Kind.PASSENGERS),
         e(M+"SpySatDeployment",Kind.MILITARY),e(M+"JailbreakMission",Kind.PASSENGERS),
@@ -49,6 +51,7 @@ public final class CoopMissionPolicy {
         spec("SpySatDeployment","ssat"),spec("JailbreakMission","jabr"),spec("ExtractionMission","extr"),spec("DisruptCompetitorMission","dcom"),
         spec("DisruptHeavyIndustry","dhi"),spec("DisruptSpaceport","dsp"),spec("TacticallyBombardColony","tabo"),spec("SmugglingMission","smug"),
         spec("DeadDropMission","ddro"),spec("BlueprintIntel","sitm"),spec("RuinsDataSwapMission","rdsm"),spec("RaidSecretOutpostMission","rsom"),
+        Map.entry(REMNANT_DEAD_DROP, "nex_ddroRem"),
         spec("luddic.LostOutpostCrewReturnLuddicFind","locrlf"));
     private static Map.Entry<String,String> spec(String name,String id){return Map.entry(M+name,id);}
     public static boolean isStoryTask(String name){return STORY.contains(name);}

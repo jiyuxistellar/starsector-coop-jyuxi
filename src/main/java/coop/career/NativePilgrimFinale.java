@@ -39,6 +39,20 @@ final class NativePilgrimFinale {
     private static final String VISITED_ALL = "$lpp_visitedAllShrines";
     private static final String NATIVE_COMPLETE = "$lpp_missionCompleted";
 
+    static String guestFinished(SectorAPI sector) {
+        var global = sector.getMemoryWithoutUpdate();
+        var data = sector.getPersistentData();
+        if (global == null || data == null || !global.getBoolean(NATIVE_COMPLETE) || !global.getBoolean(GILEAD_VISITED)
+                || !(data.get("coop.career." + TABLE + ".v1") instanceof Map<?, ?> completions)) return null;
+        for (Object raw : completions.values()) {
+            if (raw instanceof String value) {
+                var receipt = Completion.decode(value);
+                if (receipt.phase() != Phase.NATIVE) return receipt.actor();
+            }
+        }
+        return null;
+    }
+
     private enum Phase { NATIVE, REPUTATION_APPLYING, COMPLETE }
     private enum Route { UNDECIDED, DEFERRING, DEFERRED }
 
@@ -61,12 +75,16 @@ final class NativePilgrimFinale {
     }
 
     private final SectorAPI sector;
+    private final String host;
+    private final CareerTransfers transfers;
     private final CareerEntitlements entitlements;
     private final Map<String, String> selections;
     private final Map<String, String> completions;
 
-    NativePilgrimFinale(SectorAPI sector, CareerEntitlements entitlements) {
+    NativePilgrimFinale(SectorAPI sector, String host, CareerTransfers transfers, CareerEntitlements entitlements) {
         this.sector = sector;
+        this.host = host;
+        this.transfers = transfers;
         this.entitlements = entitlements;
         selections = CareerBoard.table(sector.getPersistentData(), "pilgrimageFinaleSelection");
         completions = CareerBoard.table(sector.getPersistentData(), TABLE);
@@ -112,10 +130,15 @@ final class NativePilgrimFinale {
         var options = dialog.getOptionPanel();
         if (market != null && target != null && target.getMarket() == market && options != null
                 && market.getMemoryWithoutUpdate().getBoolean(FINISH_MARKET_FLAG) && options.hasOption(OPTION)
-                && CoopNativeOptionConfirmation.canRelay(options, OPTION)
-                && (selections.size() < 4096 || selections.containsKey(id))) {
+                && CoopNativeOptionConfirmation.canRelay(options, OPTION)) {
             selections.put(id, owner);
         }
+    }
+
+    void rememberGuest(String id, LuddicPilgrimsPath mission, String owner, MarketAPI market, String option) {
+        if (OPTION.equals(option) && !owner.isBlank() && !completions.containsKey(id) && market != null && market == market(mission)
+                && registered(id, mission) && ready(mission) && market.getMemoryWithoutUpdate().getBoolean(FINISH_MARKET_FLAG))
+            selections.put(id, owner);
     }
 
     boolean permits(String id, LuddicPilgrimsPath mission, String owner, String actor) {
@@ -126,7 +149,7 @@ final class NativePilgrimFinale {
     }
 
     boolean begin(String id, LuddicPilgrimsPath mission, String owner, String actor) {
-        if (!permits(id, mission, owner, actor) || completions.size() >= 4096) return false;
+        if (!permits(id, mission, owner, actor)) return false;
         var fields = NativePilgrimVisits.rewards();
         int previous = fields.visits(mission);
         int shrines = mission.getNumberOfShrinesVisited();
@@ -169,12 +192,19 @@ final class NativePilgrimFinale {
         entitlements.reserveAsset(id, "gilead-finale-xp", "卢德朝圣 · 基列终章",
                 "领取朝圣终章经验", completion.actor(), "XP", "", "", completion.xp(), false);
 
+        if (!host.equals(completion.actor())) {
+            PersonalStoryStanding.queue(transfers, CareerBoard.hash("gilead-finale." + id), completion.actor(),
+                    null, Factions.LUDDIC_CHURCH, .1f, RepLevel.FRIENDLY, 0);
+            completions.put(id, completion.withPhase(Phase.COMPLETE).encode());
+            return;
+        }
+
         // The native reputation plugin can throw after changing the relationship. Preserve the
         // pre-call receipt and never replay an adjustment with an uncertain outcome.
         completions.put(id, completion.withPhase(Phase.REPUTATION_APPLYING).encode());
         var impact = new CustomRepImpact();
         impact.limit = RepLevel.FRIENDLY;
-        impact.delta = 10f * 0.01f;
+        impact.delta = .1f;
         sector.adjustPlayerReputation(new RepActionEnvelope(RepActions.CUSTOM, impact, null, null, true, false), Factions.LUDDIC_CHURCH);
         completions.put(id, completion.withPhase(Phase.COMPLETE).encode());
     }

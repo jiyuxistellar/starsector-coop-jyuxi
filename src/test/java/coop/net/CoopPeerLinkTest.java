@@ -91,6 +91,23 @@ class CoopPeerLinkTest {
     }
 
     @Test
+    void anExpiredBountyListAndNewBarPoolEachKeepTheirLatestSnapshot() {
+        var link = link();
+        var bar = CoopMessages.missionPoolSnapshot(SESSION, 1L, 1000L, "original-port", "[]", 7L);
+        var posted = new CoopMessages.Message(CoopMessages.Type.MISSION_POOL_SNAPSHOT, SESSION, 2L, 1000L,
+                "{\"hostBounties\":\"[{\\\"id\\\":\\\"wanted\\\"}]\"}");
+        var clear = new CoopMessages.Message(CoopMessages.Type.MISSION_POOL_SNAPSHOT, SESSION, 3L, 1000L,
+                "{\"hostBounties\":\"[]\"}");
+        var nextBar = CoopMessages.missionPoolSnapshot(SESSION, 4L, 1000L, "original-port", "[]", 9L);
+        link.enqueue(bar);
+        assertFalse(link.replaceQueued(posted, CoopNetService.coalesceKey(posted)));
+        link.enqueue(posted);
+        assertTrue(link.replaceQueued(clear, CoopNetService.coalesceKey(clear)));
+        assertTrue(link.replaceQueued(nextBar, CoopNetService.coalesceKey(nextBar)));
+        assertEquals(List.of(nextBar, clear), link.outbound());
+    }
+
+    @Test
     void repeatedOverflowChecksDoNotRescanAQueueKnownToContainOnlySemanticEvents() {
         CoopPeerLink link = link();
         for (int i = 0; i < 2_000; i++) {

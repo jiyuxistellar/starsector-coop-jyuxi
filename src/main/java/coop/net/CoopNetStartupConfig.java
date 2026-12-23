@@ -59,10 +59,9 @@ public final class CoopNetStartupConfig {
      */
     public static final String PASSWORD_PROPERTY = CoopOptionsRegistry.PASSWORD;
     /**
-     * Phase 20.5 peer-table capacity. Any value other than {@link #MAX_GUESTS_V1} is clamped with a
-     * warning: the transport is N-ready, the <em>gameplay</em> arbitration is not (Phase 27), and
-     * silently honouring {@code coop.maxGuests=3} would produce a session that connects and then
-     * misbehaves in ways no test covers.
+     * Phase 20.5 peer-table capacity. Values from 1 through {@link #MAX_GUESTS_V1} are supported;
+     * values outside that range are clamped with a warning. This is the number of remote guest
+     * seats, not the total room size. V1 therefore supports one host plus at most three guests.
      */
     public static final String MAX_GUESTS_PROPERTY = CoopOptionsRegistry.MAX_GUESTS;
     /**
@@ -72,9 +71,13 @@ public final class CoopNetStartupConfig {
      */
     public static final String HUD_CORNER_PROPERTY = CoopOptionsRegistry.HUD_CORNER;
 
-    /** The only supported guest count in v1. */
-    /** Four-player development candidate: one host and at most three guests. */
+    /** Maximum remote guest seats supported by the V1 runtime. */
     public static final int MAX_GUESTS_V1 = 3;
+    /** Total V1 room size, including the local host. */
+    public static final int MAX_ROOM_PLAYERS_V1 = MAX_GUESTS_V1 + 1;
+
+    /** Committed battle roster, including its authority. Replacements cannot join a sealed round. */
+    public static final int MAX_BATTLE_PARTICIPANTS = 4;
 
     /** Long enough for a NAT rebind or a Wi-Fi roam, short enough not to strand a player. */
     public static final int DEFAULT_RECONNECT_GRACE_SECONDS = 60;
@@ -365,10 +368,9 @@ public final class CoopNetStartupConfig {
     }
 
     /**
-     * Clamps rather than throws. A launch script that asks for three guests should still start a
-     * playable one-guest session — refusing to load the game over a forward-looking setting would be
-     * the worse failure — but it must say so, once, loudly enough to explain why the second guest is
-     * being turned away.
+     * Clamps rather than throws. A launch script that asks for more than the V1 three-guest limit
+     * should still start a playable room at the supported capacity; refusing to load the game over a
+     * forward-looking setting would be the worse failure. The warning explains the effective limit.
      */
     private static int parseMaxGuests(String value) {
         String trimmed = trimToNull(value);
@@ -384,7 +386,7 @@ public final class CoopNetStartupConfig {
             return MAX_GUESTS_V1;
         }
         if(requested>=1 && requested<=MAX_GUESTS_V1)return requested;
-        warnAboutMaxGuestsOnce(MAX_GUESTS_PROPERTY+"="+requested+" is outside 1..3; using "+MAX_GUESTS_V1);
+        warnAboutMaxGuestsOnce(MAX_GUESTS_PROPERTY+"="+requested+" is outside 1.."+MAX_GUESTS_V1+"; using "+MAX_GUESTS_V1);
         return MAX_GUESTS_V1;
     }
 

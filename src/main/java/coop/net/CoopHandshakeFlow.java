@@ -1,9 +1,11 @@
 package coop.net;
 
+import com.fs.starfarer.api.Global;
 import coop.config.CoopOptionsRegistry;
 import coop.handshake.CoopChecksum;
 import coop.handshake.CoopHandshakeDiff;
 import coop.handshake.CoopHandshakeManifest;
+import coop.save.CoopOfflineFleetArchive;
 import coop.seed.CoopSectorFingerprint;
 import coop.seed.CoopSeedSync;
 import coop.session.CoopJoinPhase;
@@ -80,6 +82,9 @@ final class CoopHandshakeFlow {
     private final Inputs inputs;
     private final Class<?> logOwner;
     private final Port port;
+    private final BooleanSupplier openingFlightPending;
+    private record DeferredSeedOffer(CoopMessages.Message message, long connectionGeneration) { }
+    private DeferredSeedOffer deferredSeedOffer;
     private boolean handshakeManifestSent;
     private boolean seedLockRequestSent;
     private boolean guestSeedLockAcked;
@@ -87,11 +92,16 @@ final class CoopHandshakeFlow {
     private String birthLobbyCampaignId, birthLobbySessionId;
 
     CoopHandshakeFlow(CoopNetService service, CoopSessionState sessionState, LongSupplier clockMillis,
-                      Inputs inputs, Class<?> logOwner, Port port) {
+                      Inputs inputs, Class<?> logOwner, Port port, BooleanSupplier openingFlightPending) {
         this.service = service; this.sessionState = sessionState; this.clockMillis = clockMillis;
         this.inputs = inputs; this.logOwner = logOwner; this.port = port;
+        this.openingFlightPending = openingFlightPending;
     }
-    void resetOutgoingRound() { handshakeManifestSent = false; seedLockRequestSent = false; }
+    void resetOutgoingRound() {
+        handshakeManifestSent = false;
+        seedLockRequestSent = false;
+        deferredSeedOffer = null;
+    }
     void clearGuestSeedAck() { guestSeedLockAcked = false; }
     boolean guestPassedSeedLock(CoopJoinPhase primaryPhase) {
         return guestSeedLockAcked || primaryPhase != null && primaryPhase.atLeast(CoopJoinPhase.SEED_LOCKED)
@@ -265,6 +275,8 @@ final class CoopHandshakeFlow {
     }
 
     void maybeSendSeedLockRequest() {
+        // A host can admit peers during flight, before its native Galatia mission is ready.
+        if (openingFlightPending.getAsBoolean()) return;
         // Several manifests can complete in one drain before the first canonical offer is created.
         // Their handshake handlers could not send an existing seed yet; finish those offers here.
         if (service.role() == CoopConnectionRole.HOST && sessionState.seedLong() != null) {
@@ -284,6 +296,18 @@ final class CoopHandshakeFlow {
             return;
         }
 
+        // HELLO order chooses the compatibility peer. Manifest completion can
+        // race that order. The first offer must belong to a proven live seat.
+        var peers = sessionState.peerRegistry().snapshot();
+        boolean multiple = peers.size() > 1;
+        String first = peers.stream()
+                .filter(peer -> peer.status() == coop.session.CoopPeerSessionRegistry.Status.CONNECTED
+                        && peer.handshakeValidated()
+                        && Objects.equals(sessionState.sessionId(), peer.sessionId())
+                        && (!multiple || service.isPeerConnected(peer.playerId())))
+                .map(peer -> peer.playerId()).findFirst().orElse(null);
+        if (first == null) return;
+
         try {
             CoopSeedSync.SeedData seed = inputs.hostSeedSupplier().get();
             String fingerprint = seed.sectorFingerprint().isEmpty()
@@ -291,7 +315,8 @@ final class CoopHandshakeFlow {
                     : seed.sectorFingerprint();
             CoopSeedSync.SeedData lockedSeed = seed.withFingerprint(fingerprint);
             CampaignIdResolution campaignId = resolveHostCampaignId();
-            sessionState.recordHostSeedLockOfferForPeer(sessionState.remotePlayerId(),
+            coop.compat.CoopNexOpeningGrants.publishHostGateAccess(Global.getSector());
+            sessionState.recordHostSeedLockOfferForPeer(first,
                     lockedSeed.seedLong(), lockedSeed.seedString(), lockedSeed.sectorFingerprint());
             CoopSeedSync.storeCurrentSectorPersistentData(lockedSeed);
 
@@ -304,7 +329,15 @@ final class CoopHandshakeFlow {
                     lockedSeed.sectorFingerprint(),
                     campaignId.id(),
                     campaignId.minted());
-            service.sendTo(sessionState.remotePlayerId(), request);
+            if (multiple) {
+                if (!service.sendToPeerIfConnected(first, request)) {
+                    sessionState.removePeer(first);
+                    CoopLog.warn(logOwner, "Coop first seed recipient disconnected player=" + first);
+                    return;
+                }
+            } else {
+                service.sendTo(first, request);
+            }
             seedLockRequestSent = true;
             port.log("outbound", request);
             CoopLog.info(logOwner,
@@ -312,7 +345,7 @@ final class CoopHandshakeFlow {
                             + " seedString=" + lockedSeed.seedString()
                             + " sectorFingerprint=" + lockedSeed.sectorFingerprint()
                             + " campaignId=" + campaignId.id()
-                            + " minted=" + campaignId.minted());
+                            + " minted=" + campaignId.minted() + " player=" + first);
         } catch (RuntimeException ex) {
             String reason = "seedLock: " + ex.getMessage();
             String correlationId = port.desyncCorrelationId();
@@ -432,10 +465,19 @@ final class CoopHandshakeFlow {
         }
     }
 
+    private static String protocolDiff(CoopMessages.Payload payload) {
+        String remote=payload.optionalString("protocolMajor","");
+        if (CoopMessages.ROOM_PROTOCOL_MAJOR.equals(remote)) return "";
+        if (!remote.matches("[0-9]{1,6}")) remote="缺失或无效";
+        return "房间主协议不兼容，本端 "+CoopMessages.ROOM_PROTOCOL_MAJOR+"，对端 "+remote+"。请使用同一构建。";
+    }
+
     private String handshakeDiffFor(CoopMessages.Message message) {
         try {
             boolean hostIronMode = inputs.ironModeSupplier().getAsBoolean();
             CoopMessages.Payload payload = CoopMessages.payload(message);
+            String protocol=protocolDiff(payload);
+            if (!protocol.isEmpty()) return protocol;
             boolean guestIronMode = Boolean.parseBoolean(payload.requiredString("ironMode"));
             if (hostIronMode) {
                 return "ironMode: host=true";
@@ -462,7 +504,8 @@ final class CoopHandshakeFlow {
 
         CoopMessages.Payload payload = CoopMessages.payload(message);
         boolean accepted = Boolean.parseBoolean(payload.requiredString("accepted"));
-        if (accepted) {
+        String protocol=accepted?protocolDiff(payload):"";
+        if (accepted && protocol.isEmpty()) {
             String sessionId = payload.requiredString("sessionId");
             String peerSessionId = payload.requiredString("peerSessionId");
             sessionState.guestAcceptHandshake(sessionId, peerSessionId);
@@ -471,7 +514,7 @@ final class CoopHandshakeFlow {
             return;
         }
 
-        String diff = payload.requiredString("diff");
+        String diff = accepted?protocol:payload.requiredString("diff");
         String correlationId = port.desyncCorrelationId();
         // Terminal on the guest: a mod list is fixed by relaunching, so retrying every 5 s can only
         // earn the identical reject and bury the dialog that explains it.
@@ -484,7 +527,45 @@ final class CoopHandshakeFlow {
         if (service.role() != CoopConnectionRole.GUEST || !sessionState.handshakeValidated()) {
             return;
         }
+        if (openingFlightPending.getAsBoolean()) {
+            long generation = port.dispatchGeneration();
+            if (isLiveSeedOffer(message, generation)) deferredSeedOffer = new DeferredSeedOffer(message, generation);
+            return;
+        }
+        deferredSeedOffer = null;
+        applySeedOffer(message);
+    }
 
+    void applyDeferredSeedOffer() {
+        if (deferredSeedOffer == null) return;
+        var offer = deferredSeedOffer;
+        if (!isLiveSeedOffer(offer.message(), offer.connectionGeneration())) {
+            deferredSeedOffer = null;
+        } else if (!openingFlightPending.getAsBoolean()) {
+            deferredSeedOffer = null;
+            applySeedOffer(offer.message());
+        }
+    }
+
+    private boolean isLiveSeedOffer(CoopMessages.Message message, long generation) {
+        return service.isConnected() && service.role() == CoopConnectionRole.GUEST
+                && generation == service.connectionGeneration()
+                && sessionState.handshakeValidated() && sessionState.seedLong() == null
+                && message.sessionId() != null && message.sessionId().equals(sessionState.sessionId())
+                && message.senderId() != null && message.senderId().equals(sessionState.remotePlayerId());
+    }
+
+    private void applySeedOffer(CoopMessages.Message message) {
+        var sector = Global.getSector();
+        if (sector != null) {
+            String restoredHost = CoopOfflineFleetArchive.recoveredHost(sector.getPersistentData(), sessionState.localPlayerId());
+            if (!restoredHost.isEmpty() && !restoredHost.equals(message.senderId())) {
+                String reason = "campaignId: restored fleet belongs to a different host";
+                String correlationId = rejectGuestSeedOffer(message, reason);
+                port.noteDesync(reason, coop.ui.CoopDesyncReason.Source.SEED_LOCK, correlationId);
+                return;
+            }
+        }
         CoopMessages.Payload payload = CoopMessages.payload(message);
         long seedLong = payload.requiredLong("seedLong");
         String seedString = payload.requiredString("seedString");

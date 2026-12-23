@@ -190,6 +190,45 @@ class CoopBattleWipeExit122Test {
         }));
     }
 
+    @Test void confirmedLossCannotBecomeDisengagementOnTheEscapePodCallback() throws Exception {
+        try (var party = new CoopCombatPause280Test.Party(3)) {
+            var bridge=party.host();
+            var scene=new Scene(party.players);
+            bind(bridge,party.room.h,scene);
+            PUBLISH.invoke(bridge,scene.api,20L);
+            scene.friendly.forEach(Hull::kill);
+            scene.over=true;scene.winner=1;
+            PUBLISH.invoke(bridge,scene.api,40L);
+            assertEquals("LOSS",transition(bridge).outcome());
+            assertEquals(List.of(FleetSide.ENEMY),scene.ends);
+            bridge.onPlayerEngagement("DISENGAGED");
+            bridge.onBattleOccurred(false);
+            var pending=CoopBattleBridge.class.getDeclaredField("pendingOutcome");
+            pending.setAccessible(true);
+            assertEquals("LOSS",pending.get(bridge));
+            END.invoke(bridge,pending.get(bridge));
+            assertEquals("LOSS",transition(bridge).outcome());
+        }
+    }
+
+    @Test void nativePlayerWinnerOnRetreatCannotPreemptCampaignDisengaged() throws Exception {
+        try (var party = new CoopCombatPause280Test.DelegatedParty(2)) {
+            var a = party.room.a;
+            var bridge = party.bridges.get(a);
+            var scene = new Scene(party.players);
+            bind(bridge, a, scene);
+            PUBLISH.invoke(bridge, scene.api, 20L);
+            scene.friendly.forEach(h -> { h.retreated = true; h.visible = false; });
+            scene.over = true;
+            scene.winner = 0; // RC8 R6. Real playerOutBeforeEnd only arrives in campaign.
+            PUBLISH.invoke(bridge, scene.api, 2000L);
+            PUBLISH.invoke(bridge, scene.api, 2100L);
+            assertTrue(returns(a).isEmpty(), "do not sign WIN for a withdrawal");
+            assertEquals(CoopBattleTransition.Phase.ACTIVE,transition(bridge).phase());
+            assertTrue(scene.ends.isEmpty(), "a real withdrawn fleet must not be killed again");
+        }
+    }
+
     @Test void nativeWinnerTakesPriorityOverTheWipeFallback() throws Exception {
         try (var party = new CoopCombatPause280Test.Party(2)) {
             var scene = new Scene(party.players);

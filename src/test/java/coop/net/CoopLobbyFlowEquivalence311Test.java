@@ -266,4 +266,29 @@ class CoopLobbyFlowEquivalence311Test {
     static void fixLeases(CoopSessionState s)throws Throwable{
         Object map=get(s.peerRegistry(),"peers");for(var e:((Map<?,?>)map).entrySet())set(e.getValue(),"peerSessionId","lease-"+e.getKey());
     }
+
+    @org.junit.jupiter.api.Test void newAdmissionAfterRejectedResumeMustReportProgressBeforeTheFirstClick()throws Throwable{
+        try(var r=Rig.guest(true)){
+            set(r.pump,"latestTimeSnapshot",new CoopTimeLock.TimeSnapshot(true,false,100,1,1000,""));
+            var t=new Class<?>[]{long.class};
+            call(r.pump,"tickGuestLobby",t,1001L);
+            r.pump.lobbyReadyToggleForTest(true);call(r.pump,"tickGuestLobby",t,1002L);
+            assertTrue(CoopMessages.parseReadyState(r.net.lastOfType(CoopMessages.Type.READY_STATE)).ready());
+            r.clear();
+            r.session.guestAcceptHandshake(r.session.sessionId(),"resumed-lease");
+            call(r.pump,"tickGuestLobby",t,1003L);
+            var renewed=r.net.lastOfType(CoopMessages.Type.READY_STATE);
+            assertNotNull(renewed);assertTrue(CoopMessages.parseReadyState(renewed).ready());
+            r.clear();
+            r.session.guestAcceptHandshake("new-campaign-room","new-lease");
+            call(r.pump,"tickGuestLobby",t,1004L);
+            var phase=r.net.lastOfType(CoopMessages.Type.READY_STATE);
+            assertNotNull(phase);assertEquals("new-campaign-room",phase.sessionId());
+            assertFalse(CoopMessages.parseReadyState(phase).ready());
+            r.clear();call(r.pump,"tickGuestLobby",t,1005L);
+            assertTrue(r.net.sent.stream().noneMatch(x->x.type()==CoopMessages.Type.READY_STATE));
+            r.pump.lobbyReadyToggleForTest(true);call(r.pump,"tickGuestLobby",t,1006L);
+            assertTrue(CoopMessages.parseReadyState(r.net.lastOfType(CoopMessages.Type.READY_STATE)).ready());
+        }
+    }
 }

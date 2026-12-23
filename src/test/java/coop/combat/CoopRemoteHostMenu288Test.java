@@ -86,12 +86,14 @@ class CoopRemoteHostMenu288Test {
         CoopEncounterContinuation continuation() throws Exception {return (CoopEncounterContinuation)get(bridge,"continuation");}
         CoopMessages.Message offer(){var offer=room.h.net.wire.stream().map(Wire::m).filter(m->m.type()==CoopMessages.Type.ENCOUNTER_CONTINUATION&&"OFFER".equals(CoopMessages.payload(m).requiredString("action"))).reduce((a,b)->b).orElse(null);assertNotNull(offer,"remote initiator receives a real OFFER before choosing");return offer;}
         long offers(){return room.h.net.wire.stream().map(Wire::m).filter(m->m.type()==CoopMessages.Type.ENCOUNTER_CONTINUATION&&"OFFER".equals(CoopMessages.payload(m).requiredString("action"))).count();}
-        CoopMessages.Message select(OptionId choice){
+        CoopMessages.Message select(OptionId choice){return select(choice,false);}
+        CoopMessages.Message select(OptionId choice,boolean replay){
             var guest=new CoopEncounterContinuation(room.a.net,room.a.session);guest.handle(offer());
             var guestCurrent=new AtomicReference<InteractionDialogAPI>();var guestPage=new Page(guestCurrent);
             var guestUi=api(CampaignUIAPI.class,(m,a)->switch(m){case "showInteractionDialog"->{guestPage.plugin.set((InteractionDialogPlugin)a[0]);guestCurrent.set(guestPage.dialog);guestPage.plugin.get().init(guestPage.dialog);yield true;}case "getCurrentInteractionDialog"->guestCurrent.get();default->null;});
             guest.tick(api(SectorAPI.class,(m,a)->m.equals("getCampaignUI")?guestUi:null));
-            assertNotNull(guestPage.plugin.get());guestPage.plugin.get().optionSelected("发起者决定",choice);
+            if (replay) assertNull(guestPage.plugin.get(),"saved choice must retry without a second prompt");
+            else {assertNotNull(guestPage.plugin.get());guestPage.plugin.get().optionSelected("发起者决定",choice);}
             return room.a.net.wire.stream().map(Wire::m).filter(m->m.type()==CoopMessages.Type.ENCOUNTER_CONTINUATION&&"SELECT".equals(CoopMessages.payload(m).requiredString("action"))).reduce((a,b)->b).orElseThrow();
         }
         void returned() throws Exception {
@@ -147,9 +149,11 @@ class CoopRemoteHostMenu288Test {
         s.nativeMenu.initial=List.of(OptionId.CONTINUE_LOOT);s.wrapper.init(s.page.dialog);var old=s.select(OptionId.CONTINUE_LOOT);
         s.room.h.session.peerRegistry().markReconnecting(s.room.a.id());s.continuation().tick(s.sector);s.page.waiting();
         s.room.h.session.hostAcceptGuest(new coop.session.CoopPlayerInfo(s.room.a.id(),"G"),3);
-        s.room.h.session.hostAcceptHandshakeForPeer(s.room.a.id());s.room.h.session.peerRegistry().recordSeedLock(s.room.a.id(),123,"seed","fp");s.continuation().tick(s.sector);
+        var sid=s.room.h.session.hostAcceptHandshakeForPeer(s.room.a.id());
+        s.room.a.session.guestAcceptHandshake(sid,s.room.h.session.peerRegistry().find(s.room.a.id()).orElseThrow().peerSessionId());
+        s.room.a.session.recordSeedLock(123,"seed","fp");s.room.h.session.peerRegistry().recordSeedLock(s.room.a.id(),123,"seed","fp");s.continuation().tick(s.sector);
         s.bridge.handle(old);assertEquals(0,s.nativeMenu.calls(OptionId.CONTINUE_LOOT));s.page.waiting();
-        s.bridge.handle(s.select(OptionId.CONTINUE_LOOT));assertEquals(1,s.nativeMenu.calls(OptionId.CONTINUE_LOOT));s.page.waiting();
+        s.bridge.handle(s.select(OptionId.CONTINUE_LOOT,true));assertEquals(1,s.nativeMenu.calls(OptionId.CONTINUE_LOOT));s.page.waiting();
         s.wrapper.advance(.1f);s.room.h.session.removePeer(s.room.a.id());s.continuation().tick(s.sector);s.page.waiting();
         s.wrapper.optionSelected("主机不能接管",OptionId.CONTINUE_LEAVE);assertEquals(0,s.nativeMenu.calls(OptionId.CONTINUE_LEAVE));
     }}

@@ -38,7 +38,12 @@ class CoopMissionRewardsCrossRoom312Test {
         public Observation read(Object task){return ((Task)task).read();}
         public boolean campaign(){return campaign;}
         public boolean mapVisible(){return campaign;}
-        public void award(int c,int x){awards++;credits+=c;xp+=x;}
+        public Float balance(){return (float) credits;}
+        public void addCredits(int c){awards++;credits+=c;}
+        public Experience experience(){return new Experience(xp,0);}
+        public long bonusUsed(int xp){return 0;}
+        public void addExperience(int x){xp+=x;}
+        public void finishExperience(){}
         public void information(String key,ObjectValue grant){fail("scalar mission must not create information intel");}
         public void message(String text){notices.add(text);}
     }

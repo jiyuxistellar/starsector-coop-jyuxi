@@ -36,6 +36,15 @@ public final class CoopOfficerSkills {
         }
     }
 
+    /** A levelled character can legitimately have no skills. Legacy rosters have neither field. */
+    public record Commander(String skills, int level) {
+        public static final Commander UNKNOWN = new Commander("", 0);
+
+        public boolean known() {
+            return level > 0 || !skills.isEmpty();
+        }
+    }
+
     private CoopOfficerSkills() {
     }
 

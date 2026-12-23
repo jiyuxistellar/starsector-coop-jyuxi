@@ -77,7 +77,7 @@ final class NexCollectiveDiplomacy implements NexAllianceBallots.Native, NexAuto
         if (alliance == null) return new AutomaticRoster("", Map.of());
         String id = (String) CoopNexPublicAccess.field(alliance, "uuId");
         if (!validId(id) || !(invoke(alliance, "getMembersSorted") instanceof Collection<?> members)
-                || members.isEmpty() || members.size() > 128) return null;
+                || members.isEmpty()) return null;
         var map = new TreeMap<String, String>();
         for (Object entry : members) {
             if (!(entry instanceof String member) || !validId(member) || alliance(member) != alliance) return null;
@@ -89,6 +89,50 @@ final class NexCollectiveDiplomacy implements NexAllianceBallots.Native, NexAuto
 
     @Override public void commit(String source, String target, boolean war, Map<String, String> ballots) {
         CoopNativeAllianceVoteHook.commit(source, target, war, ballots);
+    }
+
+    @Override public void commit(String id,String source,String target,boolean war,Map<String,String> ballots) {
+        var prior=NexBallotEvidence.before(sector);
+        try {
+            commit(source,target,war,ballots);
+        } finally {
+            try {
+                String a=allianceId(alliance(source)),b=allianceId(alliance(target));
+                var seen=NexBallotEvidence.emitted(sector,prior,war);
+                if ((!a.isEmpty() || !b.isEmpty()) && (a.isEmpty() || seen.containsKey(NexBallotEvidence.key(a,b.isEmpty()?target:b)))
+                        && (b.isEmpty() || seen.containsKey(NexBallotEvidence.key(b,a.isEmpty()?source:a))))
+                    proofs().put(id,"automatic");
+            } catch (ReflectiveOperationException | RuntimeException unavailable) {
+                coop.util.CoopLog.debug(getClass(),"Native automatic vote receipt unavailable");
+            }
+        }
+    }
+
+    private static String allianceId(Object alliance) throws ReflectiveOperationException {
+        return alliance==null?"":(String)CoopNexPublicAccess.field(alliance,"uuId");
+    }
+
+    private Map<String,String> proofs() {return CareerBoard.table(sector.getPersistentData(),"nexBallotNativeProofs");}
+
+    @Override public boolean confirmed(String id) {return "automatic".equals(proofs().get(id));}
+
+    @Override public boolean submit(String id,NexAllianceBallots.Topic topic,Map<String,String> votes) throws ReflectiveOperationException {
+        var prior=NexBallotEvidence.before(sector);
+        try {
+            return submit(topic,votes);
+        } finally {
+            var value=NexBallotEvidence.emitted(sector,prior,topic.motion()==Motion.WAR);
+            boolean left=NexAllianceBallots.passed(votes,topic.seats().keySet());
+            String first=NexBallotEvidence.key(topic.alliance(),topic.bilateral()?topic.oppositeAlliance():topic.target());
+            if (Boolean.valueOf(left).equals(value.get(first)) && (!topic.bilateral() || Boolean.valueOf(
+                    NexAllianceBallots.passed(votes,topic.oppositeSeats().keySet())).equals(value.get(
+                            NexBallotEvidence.key(topic.oppositeAlliance(),topic.alliance())))))
+                proofs().put(id,topic.revision());
+        }
+    }
+
+    @Override public boolean confirmed(String id,NexAllianceBallots.Topic topic,Map<String,String> votes) {
+        return topic.revision().equals(proofs().get(id));
     }
 
     @Override
@@ -105,7 +149,6 @@ final class NexCollectiveDiplomacy implements NexAllianceBallots.Native, NexAuto
                     || !Boolean.TRUE.equals(invoke(manager, "isFactionAlive", id))) continue;
             Object other = alliance(id);
             if (own != other) ids.add(id);
-            if (ids.size() >= 96) break;
         }
         return Set.copyOf(ids);
     }

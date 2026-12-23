@@ -26,9 +26,9 @@ public final class CoopGuestSnapshotRecoveryExecutor {
     public static final String LEDGER_KEY = "coop.guestSnapshotRecoveryLedger.v1";
     /** Per-player lifecycle journal, separate from the idempotency ledger. */
     public static final String PROGRESS_KEY = "coop.guestSnapshotRecoveryProgress.v1";
-    public static final int MAX_CARGO_STACKS = 4096;
-    public static final int MAX_SHIPS = 512;
-    public static final int MAX_OFFICERS = 256;
+    public static final int MAX_CARGO_STACKS = 262_144;
+    public static final int MAX_SHIPS = 8192;
+    public static final int MAX_OFFICERS = 4096;
     private static final long ALLOWED_FUTURE_SKEW_MILLIS = 30_000L;
 
     public enum Status {
@@ -44,6 +44,7 @@ public final class CoopGuestSnapshotRecoveryExecutor {
         INVALID_TIMESTAMP,
         INVALID_PAYLOAD,
         APPLY_FAILED,
+        REVIEW_REQUIRED,
         INVALID_PLAN
     }
 
@@ -55,6 +56,7 @@ public final class CoopGuestSnapshotRecoveryExecutor {
         NOT_RECEIVED,
         SNAPSHOT_RECEIVED,
         FLEET_STATE_RESTORED,
+        RESTORE_NEEDS_REVIEW,
         RESTORE_FAILED,
         REJECTED
     }
@@ -99,6 +101,11 @@ public final class CoopGuestSnapshotRecoveryExecutor {
     public interface RecoveryApplier {
         /** Replace the local player's state idempotently with this validated snapshot, or throw. */
         void applyReplacement(CoopGuestSnapshot snapshot) throws Exception;
+    }
+
+    @FunctionalInterface
+    public interface ReviewedApplier {
+        String applyReplacement(CoopGuestSnapshot snapshot) throws Exception;
     }
 
     private CoopGuestSnapshotRecoveryExecutor() { }
@@ -180,6 +187,12 @@ public final class CoopGuestSnapshotRecoveryExecutor {
      */
     public static Plan execute(Plan proposedPlan, Map<String, Object> persistentData, Context context,
                                RecoveryApplier applier) {
+        Objects.requireNonNull(applier, "applier");
+        return executeWithReview(proposedPlan,persistentData,context,snapshot->{applier.applyReplacement(snapshot);return "";});
+    }
+
+    public static Plan executeWithReview(Plan proposedPlan, Map<String,Object> persistentData, Context context,
+                                         ReviewedApplier applier) {
         Objects.requireNonNull(proposedPlan, "proposedPlan");
         Objects.requireNonNull(context, "context");
         Objects.requireNonNull(applier, "applier");
@@ -224,7 +237,12 @@ public final class CoopGuestSnapshotRecoveryExecutor {
                     "this recovery ID was committed by another execution");
         }
         try {
-            applier.applyReplacement(reviewed.snapshot());
+            String unresolved=applier.applyReplacement(reviewed.snapshot());
+            if (!unresolved.isBlank()) {
+                writeProgress(persistentData,context.localPlayerId(),reviewed.recoveryId(),Progress.RESTORE_NEEDS_REVIEW,
+                        context.nowMillis(),unresolved);
+                return new Plan(Status.REVIEW_REQUIRED,reviewed.recoveryId(),reviewed.snapshot(),unresolved);
+            }
             ledger.put(reviewed.recoveryId(), context.nowMillis());
             persistentData.put(LEDGER_KEY, ledger);
             writeProgress(persistentData, context.localPlayerId(), reviewed.recoveryId(),
@@ -272,8 +290,20 @@ public final class CoopGuestSnapshotRecoveryExecutor {
         if (status == Status.READY) return Progress.SNAPSHOT_RECEIVED;
         if (status == Status.APPLIED || status == Status.ALREADY_APPLIED) return Progress.FLEET_STATE_RESTORED;
         if (status == Status.APPLY_FAILED) return Progress.RESTORE_FAILED;
+        if (status == Status.REVIEW_REQUIRED) return Progress.RESTORE_NEEDS_REVIEW;
         if (status == Status.NO_SNAPSHOT) return Progress.NOT_RECEIVED;
         return Progress.REJECTED;
+    }
+
+    public static boolean reopenEmptyLegacyRestore(Map<String,Object> recovery,com.fs.starfarer.api.campaign.SectorAPI sector,
+                                                   CoopGuestSnapshot snapshot) {
+        var ledger=readLedger(recovery);
+        if (ledger.isEmpty()) return false;
+        String id=recoveryId(snapshot);
+        if (!ledger.containsKey(id) || !CoopGuestFleetImage.missedLegacyRestore(sector,snapshot)) return false;
+        ledger.remove(id);
+        recovery.put(LEDGER_KEY,ledger);
+        return true;
     }
 
     private static void writeProgress(Map<String, Object> persistentData, String playerId, String recoveryId,
@@ -310,15 +340,23 @@ public final class CoopGuestSnapshotRecoveryExecutor {
                 return "invalid cargo stack";
             }
         }
+        boolean needsRefit = false;
         for (CoopGuestSnapshot.Ship ship : ships) {
-            if (ship == null || normalize(ship.getHullId()).isEmpty() || normalize(ship.getVariantId()).isEmpty()) {
+            if (ship == null || normalize(ship.getHullId()).isEmpty() || ship.getVariantId() == null) {
                 return "ship is missing hullId or variantId";
+            }
+            if (normalize(ship.getVariantId()).isEmpty()) {
+                if (!ship.getVariantId().isEmpty()) return "invalid variantId";
+                needsRefit = true;
             }
             if (!Float.isFinite(ship.getCr()) || ship.getCr() < 0f || ship.getCr() > 1.5f
                     || !Float.isFinite(ship.getHullFraction()) || ship.getHullFraction() < 0f
                     || ship.getHullFraction() > 1f) {
                 return "ship condition is outside accepted bounds";
             }
+        }
+        if (needsRefit && !CoopGuestFleetImage.provesPrivateRefits(snapshot)) {
+            return "missing variantId without a matching complete private refit";
         }
         for (CoopGuestSnapshot.Officer officer : officers) {
             if (officer == null || normalize(officer.getName()).isEmpty() || officer.getLevel() < 0

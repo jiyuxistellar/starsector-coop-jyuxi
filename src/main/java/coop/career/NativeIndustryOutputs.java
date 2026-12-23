@@ -107,20 +107,27 @@ final class NativeIndustryOutputs {
     }
 
     private static List<CareerTransfers.Effect> manifest(Batch batch, CargoAPI cargo) {
+        return manifest("industry-output:" + batch.id + ":", batch.owner, cargo, false);
+    }
+
+    static List<CareerTransfers.Effect> manifest(String effectPrefix, String owner, CargoAPI cargo, boolean allowCredits) {
         var storedShips = cargo.getMothballedShips();
-        if (storedShips != null && !storedShips.getMembersListCopy().isEmpty() || cargo.getCredits().get() != 0f) return List.of();
+        float credits = cargo.getCredits().get();
+        if (storedShips != null && !storedShips.getMembersListCopy().isEmpty()
+                || credits != 0f && (!allowCredits || credits < 0f || credits > 100_000_000 || credits != (int) credits)) return List.of();
         var assets = new ArrayList<CareerTransfers.Effect>();
+        if (credits > 0) assets.add(new CareerTransfers.Effect(effectPrefix + "credits", owner, "CREDITS", "", "", (int) credits));
         for (var stack : cargo.getStacksCopy()) {
             if (stack.isNull()) continue;
             float exact = stack.getSize();
             int count = (int) exact;
-            if (count < 1 || exact != count || count > 100_000_000 || assets.size() >= 256) return List.of();
-            String effectId = "industry-output:" + batch.id + ":" + assets.size();
+            if (count < 1 || exact != count || count > 100_000_000) return List.of();
+            String effectId = effectPrefix + assets.size();
             if (stack.getType() == CargoAPI.CargoItemType.SPECIAL) {
                 var item = stack.getSpecialDataIfSpecial();
                 if (item == null) return List.of();
                 String payload = item.getData() == null ? "0" : "1" + item.getData();
-                assets.add(new CareerTransfers.Effect(effectId, batch.owner, SPECIAL, item.getId(), payload, count));
+                assets.add(new CareerTransfers.Effect(effectId, owner, SPECIAL, item.getId(), payload, count));
                 continue;
             }
             String kind = switch (stack.getType()) {
@@ -130,7 +137,7 @@ final class NativeIndustryOutputs {
                 default -> "";
             };
             if (kind.isEmpty() || !(stack.getData() instanceof String id) || id.isBlank()) return List.of();
-            assets.add(new CareerTransfers.Effect(effectId, batch.owner, kind, id, "", count));
+            assets.add(new CareerTransfers.Effect(effectId, owner, kind, id, "", count));
         }
         return List.copyOf(assets);
     }
@@ -163,7 +170,11 @@ final class NativeIndustryOutputs {
             if (batch.assets.size() > 5) detail += " · 共 " + batch.assets.size() + " 项";
         }
         return Card.of(RECEIPT + batch.id, 11, batch.title + " · 科技采掘原生产物", detail, batch.owner, batch.market,
-                state, batch.phase.name(), batch.phase == Phase.READY ? List.of(new Choice(CLAIM, "领取本批原生实物")) : List.of());
+                state, batch.phase.name(), switch (batch.phase) {
+                    case READY -> List.of(new Choice(CLAIM, "领取本批原生实物"));
+                    case REVIEW -> List.of(new Choice(CLAIM, "按原回执继续领取缺件"));
+                    default -> List.of();
+                });
     }
 
     String execute(String player, Card card, String choice) {
@@ -171,8 +182,10 @@ final class NativeIndustryOutputs {
         var raw = rows.get(card.id().substring(RECEIPT.length()));
         if (raw == null) return "产物领取已变化";
         var batch = Batch.read(raw);
-        if (!batch.owner.equals(player) || batch.phase != Phase.READY || !card(batch).revision().equals(card.revision()))
+        if (!batch.owner.equals(player) || batch.phase != Phase.READY && batch.phase != Phase.REVIEW
+                || !card(batch).revision().equals(card.revision()))
             return "产物领取已变化";
+        if (batch.phase == Phase.REVIEW) batch.assets.forEach(transfers::recheck);
         store(batch.with(Phase.DELIVERING));
         return "已登记本批原生实物领取";
     }

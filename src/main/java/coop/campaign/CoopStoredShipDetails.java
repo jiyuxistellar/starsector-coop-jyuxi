@@ -23,9 +23,9 @@ import java.util.Objects;
 import java.util.TreeMap;
 
 /** Ship-detail fidelity: native capture/rebuild plus the same immutable comparison rules. */
-final class CoopStoredShipDetails {
+public final class CoopStoredShipDetails {
     private final Class<?> logSource;
-    CoopStoredShipDetails(Class<?> logSource) { this.logSource = logSource; }
+    public CoopStoredShipDetails(Class<?> logSource) { this.logSource = logSource; }
 
     /** One field of {@link CoopShipDetail} that differs between a stored hull and its listing. */
     record ShipFieldDiff(String field, String localValue, String incomingValue) {
@@ -202,6 +202,25 @@ final class CoopStoredShipDetails {
      * every field that makes the listing itself — hull spec, perma/s/refit/suppressed mods, weapons,
      * wings, vents, caps, CR — is re-applied on top by the caller regardless of what it starts from.
      */
+    /** Builds and verifies a detached member before the player's fleet is touched. */
+    public FleetMemberAPI rebuildForRecovery(CoopShipDetail detail, boolean mothballed, boolean crash, float priorCR) {
+        FleetMemberAPI member = createBaseMember(detail);
+        if (member == null) throw new IllegalStateException("Cannot rebuild " + detail.hullSpecId());
+        applyShipDetail(member, detail, true);
+        member.getRepairTracker().setMothballed(mothballed);
+        member.getRepairTracker().setCrashMothballed(crash);
+        member.getRepairTracker().setCRPriorToMothballing(priorCR);
+        member.getRepairTracker().setCR(detail.baseCR());
+        CoopShipDetail actual = captureShipDetail(member);
+        if (!detail.memberId().equals(member.getId()) || actual == null || !detail.sameShip(actual)) {
+            var fields = actual == null ? "unreadable" :
+                    diffStoredHull(actual,detail).stream().map(ShipFieldDiff::field).toList().toString();
+            CoopLog.warn(logSource, "Coop archive ship comparison failed member=" + detail.memberId() + " fields=" + fields);
+            throw new IllegalStateException("Recovered refit differs: " + detail.memberId());
+        }
+        return member;
+    }
+
     FleetMemberAPI createBaseMember(CoopShipDetail detail) {
         if (Global.getSettings().doesVariantExist(detail.baseVariantId())) {
             return Global.getFactory().createFleetMember(FleetMemberType.SHIP, detail.baseVariantId());
@@ -279,13 +298,17 @@ final class CoopStoredShipDetails {
      * defect worth naming rather than a silent rename.
      */
     void applyShipDetail(FleetMemberAPI member, CoopShipDetail detail) {
+        applyShipDetail(member, detail, false);
+    }
+
+    private void applyShipDetail(FleetMemberAPI member, CoopShipDetail detail, boolean exactRecovery) {
         if (member == null || detail == null || member.getVariant() == null) {
             return;
         }
         ShipVariantAPI variant = member.getVariant().clone();
         variant.setSource(VariantSource.REFIT);
         variant.setOriginalVariant(null);
-        applyVariantDetail(variant, detail);
+        applyVariantDetail(variant, detail, exactRecovery);
 
         member.setVariant(variant, false, true);
         if (detail.memberId().isEmpty()) {
@@ -377,6 +400,10 @@ final class CoopStoredShipDetails {
      * they had sold.
      */
     void applyVariantDetail(ShipVariantAPI variant, CoopShipDetail detail) {
+        applyVariantDetail(variant, detail, false);
+    }
+
+    private void applyVariantDetail(ShipVariantAPI variant, CoopShipDetail detail, boolean exactRecovery) {
         if (!detail.hullSpecId().isEmpty() && variant.getHullSpec() != null
                 && !detail.hullSpecId().equals(variant.getHullSpec().getHullId())) {
             // The D-hull swap: DModManager.setDHull replaces the hull spec outright, so a listing
@@ -396,8 +423,40 @@ final class CoopStoredShipDetails {
             // A player-renamed variant ("Elite", or whatever the owner typed in the refit screen).
             variant.setVariantDisplayName(detail.displayName());
         }
-        applyWeaponGroups(variant, detail);
+        if (exactRecovery) restoreArchivedGroups(variant, detail);
+        else applyWeaponGroups(variant, detail);
         applyModules(variant, detail);
+    }
+
+    // RC8 keeps bindings for empty slots on salvaged ships. Preserve the recorded order,
+    // even for a completely empty group. This runs on an unattached copy before sameShip().
+    void restoreArchivedGroups(ShipVariantAPI variant, CoopShipDetail detail) {
+        var hull = variant.getHullSpec();
+        if (hull == null || !detail.hullSpecId().equals(hull.getHullId()))
+            throw new IllegalStateException("Recovery hull mismatch: " + detail.memberId());
+        var valid = new java.util.HashSet<String>();
+        var nativeSlots = hull.getAllWeaponSlotsCopy();
+        if (nativeSlots != null) for (var slot : nativeSlots)
+            if (slot != null && slot.getId() != null && !slot.getId().isBlank()) valid.add(slot.getId());
+        List<WeaponGroupSpec> exact = new ArrayList<>();
+        for (var saved : detail.weaponGroups()) {
+            var group = new WeaponGroupSpec(saved.alternating() ? WeaponGroupType.ALTERNATING : WeaponGroupType.LINKED);
+            group.setAutofireOnByDefault(saved.autofire());
+            for (String id : saved.slots()) {
+                if (!valid.contains(id) && !slotHoldsAWeapon(variant, id))
+                    throw new IllegalStateException("Unknown archived slot for " + detail.memberId());
+                group.addSlot(id);
+            }
+            exact.add(group);
+        }
+        var live = variant.getWeaponGroups();
+        if (live == null) {
+            // The capture contract represents an absent list as zero groups.
+            if (exact.isEmpty()) return;
+            throw new IllegalStateException("Unavailable archived groups for " + detail.memberId());
+        }
+        live.clear();
+        for (var group : exact) variant.addWeaponGroup(group);
     }
 
     void applyVariantRefit(ShipVariantAPI variant, CoopShipDetail detail) {
@@ -415,23 +474,11 @@ final class CoopStoredShipDetails {
         for (String modId : detail.refitMods()) {
             variant.addMod(modId);
         }
-        for (String modId : detail.sModdedBuiltIns()) {
-            // Built-ins are already installed; s-modding one is an addPermaMod with the s-mod flag
-            // (there is no dedicated setter, and the returned set is not documented as live). Best
-            // effort: a built-in that fails to read back as s-modded is a small stat difference on
-            // a shop hull, not a broken listing.
-            //
-            // Accepted limitation: addPermaMod also inserts the id into getPermaMods(), so the next
-            // capture of this member carries it in permaMods where the deposited one did not. Stable
-            // after one cycle, but the mod set on the wire is not byte-identical to the deposit; see
-            // the accepted-limitations list on CoopShipDetail.
-            try {
-                variant.addPermaMod(modId, true);
-            } catch (RuntimeException | LinkageError ex) {
-                CoopLog.debug(logSource,
-                        "Could not mark built-in hull mod as s-modded: " + modId);
-            }
-        }
+        // RC8 stores enhanced built-ins separately from permanent refit mods. Both getters return live sets.
+        variant.getSMods().clear();
+        variant.getSMods().addAll(detail.sMods());
+        variant.getSModdedBuiltIns().clear();
+        variant.getSModdedBuiltIns().addAll(detail.sModdedBuiltIns());
         for (Map.Entry<String, String> weapon : detail.weapons().entrySet()) {
             variant.addWeapon(weapon.getKey(), weapon.getValue());
         }
@@ -633,7 +680,7 @@ final class CoopStoredShipDetails {
      * variants of a modular hull (by recursion — the Phase 12c gap). Officers are not captured:
      * vanilla keeps the officer with the player when a ship is stored.
      */
-    CoopShipDetail captureShipDetail(FleetMemberAPI member) {
+    public CoopShipDetail captureShipDetail(FleetMemberAPI member) {
         if (member == null || member.getVariant() == null) {
             return null;
         }

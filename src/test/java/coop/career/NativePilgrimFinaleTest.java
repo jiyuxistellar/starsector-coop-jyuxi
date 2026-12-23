@@ -2,6 +2,7 @@ package coop.career;
 
 import com.fs.starfarer.api.FactoryAPI;
 import com.fs.starfarer.api.Global;
+import com.fs.starfarer.api.campaign.FactionAPI;
 import com.fs.starfarer.api.campaign.InteractionDialogAPI;
 import com.fs.starfarer.api.campaign.OptionPanelAPI;
 import com.fs.starfarer.api.campaign.RepLevel;
@@ -22,6 +23,7 @@ import com.fs.starfarer.api.impl.campaign.intel.misc.LuddicShrineIntel;
 import com.fs.starfarer.api.impl.campaign.missions.luddic.LuddicPilgrimsPath;
 import com.fs.starfarer.api.util.Misc.Token;
 import com.fs.starfarer.api.util.Misc.TokenType;
+import com.fs.starfarer.api.util.MutableValue;
 import coop.career.fixtures.CareerEngineFixture;
 import coop.seed.CoopSeedSync;
 import coop.testing.ApiProxies;
@@ -59,6 +61,25 @@ class NativePilgrimFinaleTest {
     void restoreEngine() {
         Global.setSector(oldSector);
         Global.setFactory(oldFactory);
+    }
+
+    @Test
+    void theGuestWitnessClosesTheGileadFinaleAndCanDeferJaspisWithoutAHostDialog() {
+        f.addShrine();
+        f.global.set("$lpp_visitedShrineGilead", true);
+        var finale = f.finale();
+        finale.rememberGuest("pilgrimage", f.mission, "B", null, NativePilgrimFinale.OPTION);
+        assertFalse(finale.permits("pilgrimage", f.mission, "B", "B"));
+        finale.rememberGuest("pilgrimage", f.mission, "B", f.market, "lpp_gileadPilgrimageEnd1");
+        assertFalse(finale.permits("pilgrimage", f.mission, "B", "B"));
+        finale.rememberGuest("pilgrimage", f.mission, "B", f.market, NativePilgrimFinale.OPTION);
+        var loaded = f.finale();
+        assertFalse(loaded.begin("pilgrimage", f.mission, "B", "C"));
+        assertTrue(loaded.begin("pilgrimage", f.mission, "B", "B"));
+        assertTrue(loaded.deferJaspis("pilgrimage", "B", "B"));
+        assertTrue(f.global.getBoolean("$lpp_playerRejectedJaspisRoute"));
+        assertFalse(loaded.deferJaspis("pilgrimage", "B", "B"));
+        assertEquals(1, f.entitlements.cards("B").size());
     }
 
     @Test
@@ -105,16 +126,18 @@ class NativePilgrimFinaleTest {
         assertTrue(f.entitlements.cards("C").isEmpty());
         var award = f.entitlements.cards("B").get(0);
         f.entitlements.execute("B", award, "CLAIM");
-        assertEquals(originalXP, f.transfers.pending("B").get(0).quantity());
-        assertEquals(RepActions.CUSTOM, f.reputation.get(0).action);
-        var effect = assertInstanceOf(CustomRepImpact.class, f.reputation.get(0).param);
-        assertEquals(RepLevel.FRIENDLY, effect.limit);
-        assertEquals(0.1f, effect.delta, 0.00001f);
-        assertEquals(List.of(Factions.LUDDIC_CHURCH), f.factions);
+        assertEquals(originalXP, f.transfers.pending("B").stream().filter(effect -> "XP".equals(effect.kind())).findFirst().orElseThrow().quantity());
+        assertTrue(f.reputation.isEmpty());
+        var standing = guestStanding();
+        assertEquals(PersonalStoryStanding.payload(null, Factions.LUDDIC_CHURCH, .1f, RepLevel.FRIENDLY), standing.payload());
+        assertTrue(PersonalStoryStanding.valid(standing.id(), standing.item(), standing.payload(), standing.quantity()));
         assertTrue(reloaded.note("pilgrimage").isEmpty());
         f.finale().advance("pilgrimage", f.mission);
-        assertEquals(1, f.reputation.size());
-        assertEquals(1, f.transfers.pending("B").size());
+        assertEquals(standing, guestStanding());
+        assertEquals(2, f.transfers.pending("B").size());
+        assertTrue(f.transfers.pending("host").isEmpty());
+        assertTrue(f.transfers.pending("C").isEmpty());
+        assertNativeGuestStandingOnce(standing);
     }
 
     @Test
@@ -135,24 +158,32 @@ class NativePilgrimFinaleTest {
         assertEquals(LuddicPilgrimsPath.Stage.COMPLETED, f.mission.getCurrentStage());
         assertEquals(3, f.mission.rewardCount());
         assertEquals(1, f.entitlements.cards("B").size());
-        assertEquals(1, f.reputation.size());
+        assertTrue(f.reputation.isEmpty());
+        guestStanding();
     }
 
     @Test
     void ambiguousNativeReputationCallbackKeepsTheAwardAndIsNeverReplayed() {
         f.addShrine();
         var finale = f.finale();
-        finale.remember("pilgrimage", f.mission, "B", f.dialog);
+        CareerBoard.table(f.save, "owners").put("pilgrimage", "host");
+        finale.remember("pilgrimage", f.mission, "host", f.dialog);
         f.interruptReputation = true;
-        assertThrows(IllegalStateException.class, () -> finale.begin("pilgrimage", f.mission, "B", "B"));
+        assertThrows(IllegalStateException.class, () -> finale.begin("pilgrimage", f.mission, "host", "host"));
         assertEquals(LuddicPilgrimsPath.Stage.COMPLETED, f.mission.getCurrentStage());
-        assertEquals(1, f.entitlements.cards("B").size());
+        assertEquals(1, f.entitlements.cards("host").size());
         assertEquals(1, f.reputation.size());
+        assertEquals(RepActions.CUSTOM, f.reputation.get(0).action);
+        var impact = assertInstanceOf(CustomRepImpact.class, f.reputation.get(0).param);
+        assertEquals(RepLevel.FRIENDLY, impact.limit);
+        assertEquals(.1f, impact.delta, .00001f);
+        assertEquals(List.of(Factions.LUDDIC_CHURCH), f.factions);
         var reloaded = f.finale();
         reloaded.advance("pilgrimage", f.mission);
-        assertFalse(reloaded.begin("pilgrimage", f.mission, "B", "B"));
+        assertFalse(reloaded.begin("pilgrimage", f.mission, "host", "host"));
         assertTrue(reloaded.note("pilgrimage").contains("声望待核对"));
         assertEquals(1, f.reputation.size());
+        assertTrue(f.transfers.pending("host").isEmpty());
     }
 
     @Test
@@ -176,7 +207,8 @@ class NativePilgrimFinaleTest {
         assertTrue(f.global.getBoolean(rejected));
         assertFalse(f.global.getBoolean("$lpp_playerRejectedFirstJaspisMeeting"));
         assertEquals(1, f.entitlements.cards("B").size());
-        assertEquals(1, f.reputation.size());
+        assertTrue(f.reputation.isEmpty());
+        guestStanding();
 
         f.global.unset(rejected); // The stock later meeting clears this flag.
         var restored = f.finale();
@@ -200,7 +232,45 @@ class NativePilgrimFinaleTest {
         restored.reconcileJaspis();
         assertTrue(restored.note(identity).isEmpty());
         assertFalse(restored.deferJaspis(identity, "B", "B"));
-        assertEquals(1, f.reputation.size());
+        assertTrue(f.reputation.isEmpty());
+        guestStanding();
+    }
+
+    private CareerTransfers.Effect guestStanding() {
+        var personal = f.transfers.pending("B").stream().filter(effect -> PersonalStoryStanding.KIND.equals(effect.kind())).toList();
+        assertEquals(1, personal.size());
+        return personal.get(0);
+    }
+
+    private void assertNativeGuestStandingOnce(CareerTransfers.Effect standing) {
+        var localSave = new HashMap<String, Object>();
+        var relationship = new MutableValue(0f);
+        var player = proxy(FactionAPI.class, (method, args) -> "getRelationship".equals(method) ? relationship.get() : null);
+        var church = proxy(FactionAPI.class, (method, args) -> null);
+        var local = proxy(SectorAPI.class, (method, args) -> switch (method) {
+            case "getPersistentData" -> localSave;
+            case "getPlayerFaction" -> player;
+            case "getFaction" -> Factions.LUDDIC_CHURCH.equals(args[0]) ? church : null;
+            case "adjustPlayerReputation" -> {
+                assertEquals(Factions.LUDDIC_CHURCH, args[1]);
+                var impact = (CustomRepImpact) ((RepActionEnvelope) args[0]).param;
+                assertEquals(RepLevel.FRIENDLY, impact.limit);
+                relationship.add(impact.delta);
+                yield new ReputationAdjustmentResult(impact.delta);
+            }
+            default -> null;
+        });
+        Global.setSector(local);
+        try {
+            assertEquals("REFUSED", new CareerTransfers(localSave, "local").apply("C", standing, null));
+            assertEquals(0f, relationship.get());
+            assertEquals("APPLIED", new CareerTransfers(localSave, "local").apply("B", standing, null));
+            assertEquals("APPLIED", new CareerTransfers(localSave, "local").apply("B", standing, null));
+            assertEquals(.1f, relationship.get(), .00001f);
+        } finally {
+            Global.setSector(f.sector);
+        }
+        assertTrue(f.reputation.isEmpty());
     }
 
     private static final class Fixture {
@@ -295,7 +365,7 @@ class NativePilgrimFinaleTest {
             shrines.add(new LuddicShrineIntel(shrine));
         }
 
-        NativePilgrimFinale finale() { return new NativePilgrimFinale(sector, entitlements); }
+        NativePilgrimFinale finale() { return new NativePilgrimFinale(sector, "host", transfers, entitlements); }
     }
 
     private static final class Mission extends LuddicPilgrimsPath {

@@ -40,6 +40,10 @@ public final class CoopAbilityArbiter {
             // is no host-side effect wired for it, and the ability's own once-per-system flag and
             // CR cost are charged on the activating fleet regardless.
             "remote_survey",
+            // RC8 charges and transitions the activating fleet. Its new position is already sent by the fleet channel.
+            "fracture_jump",
+            // Changes the activating fleet's slipstream multiplier, fuel use and readiness.
+            "reverse_polarity",
             // Phase 33's own toggle, and the one id here that affects nothing at all locally. It is
             // a per-player consent bit: replicating the activation would make the partner's engine
             // toggle ITS copy of coop_ally, so one player's "yes" would enrol the other player's

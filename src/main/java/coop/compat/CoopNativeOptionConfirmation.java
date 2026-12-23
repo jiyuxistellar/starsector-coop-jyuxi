@@ -91,6 +91,18 @@ public final class CoopNativeOptionConfirmation {
         return options == null ? null : new SavedOptions(options, enabledOptions(panel));
     }
 
+    static StoryPointActionDelegate currentStory(OptionPanelAPI panel,Object id) {
+        try {
+            var saved=panel.getSavedOptionList();
+            if (saved!=null) for (var item:saved) if (nativeRow(item)) {
+                var fields=FIELDS.get(item.getClass());
+                if (id==invoke(fields.id(),item) && invoke(fields.story(),item)!=null)
+                    return (StoryPointActionDelegate)invoke(fields.delegate(),item);
+            }
+        } catch (ReflectiveOperationException | RuntimeException unknown) { return null; }
+        return null;
+    }
+
     public static boolean canRelay(OptionPanelAPI panel, Object option) {
         if (panel == null || panel.getOptionDataBeingConfirmed() != null) return false;
         try {
@@ -120,6 +132,24 @@ public final class CoopNativeOptionConfirmation {
         }
         if (saved instanceof SavedOptions options)
             options.enabled.forEach(panel::setEnabled);
+    }
+
+    static ButtonAPI nativeButton(OptionPanelAPI panel,Object option) {
+        if (!nativePanel(panel)) return null;
+        try {
+            var getter = MethodHandles.publicLookup().findVirtual(panel.getClass(),
+                    "getButtonToItemMap", MethodType.methodType(Map.class));
+            ButtonAPI found=null;
+            for(var entry:((Map<?,?>)invoke(getter,panel)).entrySet()){
+                Object row=entry.getValue();
+                if(!nativeRow(row))return null;
+                if(option==invoke(FIELDS.get(row.getClass()).id(),row)){
+                    if(found!=null)return null;
+                    found=(ButtonAPI)entry.getKey();
+                }
+            }
+            return found;
+        } catch(ReflectiveOperationException|RuntimeException unknown){return null;}
     }
 
     private static Map<Object, Boolean> enabledOptions(OptionPanelAPI panel) {

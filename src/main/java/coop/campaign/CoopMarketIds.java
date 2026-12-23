@@ -1,9 +1,13 @@
 package coop.campaign;
 
+import com.fs.starfarer.api.campaign.SectorAPI;
+import com.fs.starfarer.api.campaign.econ.MarketAPI;
+
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.WeakHashMap;
 
 import coop.util.CoopLog;
 
@@ -46,6 +50,40 @@ import coop.util.CoopLog;
  * and learning the mapping is the moment that flag can be moved to the local market.
  */
 public final class CoopMarketIds {
+    private static final Map<MarketAPI, String> PAIRED_MARKETS = new WeakHashMap<>();
+    private final Map<MarketAPI, String> currentMarkets = new WeakHashMap<>();
+
+    /** Canonical address of an already paired base in the current campaign. */
+    public static String address(MarketAPI market) {
+        return market == null ? "" : PAIRED_MARKETS.getOrDefault(market, market.getId());
+    }
+
+    public static MarketAPI market(SectorAPI sector, String address) {
+        if (sector == null || sector.getEconomy() == null || address == null || address.isBlank()) return null;
+        var economy = sector.getEconomy();
+        var exact = economy.getMarket(address);
+        if (exact != null && address.equals(address(exact))) return exact;
+        MarketAPI found = null;
+        for (var item : economy.getMarketsCopy()) {
+            if (!address.equals(PAIRED_MARKETS.get(item))) continue;
+            if (found != null) return null;
+            found = item;
+        }
+        return found;
+    }
+
+    void bindCurrentWorld(SectorAPI sector, Map<String,String> pairs) {
+        currentMarkets.forEach((market, id) -> PAIRED_MARKETS.remove(market, id));
+        currentMarkets.clear();
+        if (sector == null || sector.getEconomy() == null) return;
+        pairs.forEach((host, local) -> {
+            var market = sector.getEconomy().getMarket(local);
+            if (market != null && market.isInEconomy()) {
+                currentMarkets.put(market, host);
+                PAIRED_MARKETS.put(market, host);
+            }
+        });
+    }
 
     /**
      * Notified once for every mapping this table newly learns.
@@ -150,6 +188,7 @@ public final class CoopMarketIds {
      * for a base that is gone costs nothing: {@code findMarket} returns null for it and says so.
      */
     public void clear() {
+        bindCurrentWorld(null, Map.of());
         hostToLocal.clear();
         localToHost.clear();
     }

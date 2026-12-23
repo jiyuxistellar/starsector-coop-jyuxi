@@ -1,11 +1,12 @@
 package coop.career;
 
-import java.util.List;
 import java.util.Set;
+import java.util.List;
 
 import com.fs.starfarer.api.Global;
 import com.fs.starfarer.api.campaign.CampaignFleetAPI;
 import com.fs.starfarer.api.campaign.FleetEncounterContextPlugin;
+import com.fs.starfarer.api.campaign.FleetAssignment;
 import com.fs.starfarer.api.campaign.LocationAPI;
 import com.fs.starfarer.api.campaign.SectorAPI;
 import com.fs.starfarer.api.campaign.SectorEntityToken;
@@ -14,8 +15,11 @@ import com.fs.starfarer.api.campaign.ai.ModularFleetAIAPI;
 import com.fs.starfarer.api.impl.campaign.ids.Factions;
 import com.fs.starfarer.api.impl.campaign.ids.FleetTypes;
 import com.fs.starfarer.api.impl.campaign.ids.MemFlags;
+import com.fs.starfarer.api.impl.campaign.ids.Tags;
 import com.fs.starfarer.api.impl.campaign.missions.academy.GADataFromRuins;
 import com.fs.starfarer.api.impl.campaign.missions.hub.MissionTrigger;
+import com.fs.starfarer.api.impl.campaign.missions.hub.HubMission;
+import com.fs.starfarer.api.impl.campaign.missions.hub.TriggerFleetAssignmentAI;
 import com.fs.starfarer.api.util.Misc;
 import coop.seed.CoopSeedSync;
 import org.lwjgl.util.vector.Vector2f;
@@ -25,6 +29,9 @@ public final class CoopAcademyRuinsMission extends GADataFromRuins {
     static final String REFERENCE = "$gaData_ref";
     private static final String RELAY_TAG = "comm_relay";
     private static final String PIRATE_FLEET = "$gaData_pirate";
+    private static final java.lang.invoke.VarHandle TRIGGER_PATROL=LegacyRuinsRelay.field(OrderFleetPatrolPointsAction.class,"patrolPoints",List.class);
+    private static final java.lang.invoke.VarHandle ASSIGNMENT_MISSION=LegacyRuinsRelay.field(TriggerFleetAssignmentAI.class,"mission",HubMission.class);
+    private static final java.lang.invoke.VarHandle ASSIGNMENT_PATROL=LegacyRuinsRelay.field(TriggerFleetAssignmentAI.class,"patrolPoints",List.class);
 
     @Override
     public void connectWithInRangeOfCommRelay(Object from, Object to) {
@@ -49,64 +56,87 @@ public final class CoopAcademyRuinsMission extends GADataFromRuins {
         }
     }
 
-    SectorEntityToken recoveryTarget() {
-        // Decivilized settlements require the existing ground-operation or supply-cost dialog.
-        // A generated pirate encounter remains in the native route until its required fleet exists.
-        if (getCurrentStage() != Stage.GO_TO_RUINS || variation == Variation.DECIV || planet == null) return null;
-        if (piratePayment > 0 && getData(Stage.GO_TO_RUINS).important.stream().noneMatch(row ->
-                row.entity instanceof CampaignFleetAPI && row.memory != null && row.memory.getBoolean(PIRATE_FLEET))) {
-            return null;
-        }
-        var targetMemory = planet.getMemoryWithoutUpdate();
-        return targetMemory != null && targetMemory.getBoolean("$gaData_targetPlanet") ? planet : null;
-    }
-
-    SectorEntityToken distractionTarget() {
-        if (getCurrentStage() != Stage.GO_TO_RUINS || variation != Variation.DECIV || planet == null
-                || piratePayment > 0 && !pirateHasAppeared()) return null;
-        var memory = planet.getMemoryWithoutUpdate();
-        if (memory == null || !memory.getBoolean("$gaData_targetPlanet")) return null;
-        return getData(Stage.GO_TO_RUINS).important.stream()
-                .anyMatch(row -> row.entity == planet && row.memory == memory && "$gaData_targetPlanet".equals(row.flag)) ? planet : null;
-    }
-
-    private boolean pirateHasAppeared() {
-        return originalPirate() != null;
-    }
-
-    CampaignFleetAPI originalPirate() {
-        var original = getData(Stage.GO_TO_RUINS).important.stream().filter(row ->
+    static CampaignFleetAPI originalPirate(GADataFromRuins mission) {
+        var stage = mission.getData(Stage.GO_TO_RUINS);
+        if (stage == null || stage.important == null) return null;
+        var original = stage.important.stream().filter(row ->
                 row.entity instanceof CampaignFleetAPI fleet && fleet.getFaction() != null
                         && Factions.PIRATES.equals(fleet.getFaction().getId()) && row.flag == null
                         && row.memory != null && row.memory == fleet.getMemoryWithoutUpdate()
                         && row.memory.getBoolean(PIRATE_FLEET)).toList();
         if (original.size() != 1) return null;
         var memory = original.get(0).memory;
-        return getChanges().stream().anyMatch(change -> change instanceof VariableSet set && set.memory == memory
+        return mission.getChanges().stream().anyMatch(change -> change instanceof VariableSet set && set.memory == memory
                 && PIRATE_FLEET.equals(set.key) && set.removeOnMissionOver)
                 ? (CampaignFleetAPI) original.get(0).entity : null;
     }
 
-    int originalPiratePayment() { return variation == Variation.DECIV ? piratePayment : 0; }
-
     /** The native trigger still creates and patrols with the original pirates. */
     void bindPirateRange(String guest) {
-        if (variation != Variation.DECIV || piratePayment <= 0 || planet == null
-                || getCurrentStage() != null && getCurrentStage() != Stage.GO_TO_RUINS) return;
-        var triggers = getTriggers().stream().filter(trigger -> trigger.getStages().equals(Set.of(Stage.GO_TO_RUINS))).toList();
-        if (triggers.size() != 1) return;
-        var trigger = triggers.get(0);
+        bindPirateRange(this, guest);
+    }
+
+    static void bindPirateRange(GADataFromRuins mission, String guest) {
+        var trigger = pirateTrigger(mission);
+        if (trigger == null) return;
         var condition = trigger.getCondition();
         if (condition instanceof GuestPirateRange bound) {
-            if (getCurrentStage() == null) {
-                trigger.setCondition(guest == null ? bound.stock : new GuestPirateRange(this, guest, bound.stock));
-            }
+            if (mission.getCurrentStage() == null)
+                trigger.setCondition(guest == null ? bound.stock : new GuestPirateRange(mission, guest, bound.stock));
             return;
         }
-        if (guest == null || !(condition instanceof InHyperRangeOfEntityChecker range)
-                || range.getClass() != InHyperRangeOfEntityChecker.class || range.entity != planet
-                || range.rangeLY != 1f || range.requirePlayerInHyperspace || !stockPirateActions(trigger)) return;
-        trigger.setCondition(new GuestPirateRange(this, guest, range));
+        if (guest != null) trigger.setCondition(new GuestPirateRange(mission, guest, (InHyperRangeOfEntityChecker) condition));
+    }
+
+    static MissionTrigger pirateTrigger(GADataFromRuins mission) {
+        var planet = LegacyRuinsRelay.originalPlanet(mission);
+        if (LegacyRuinsRelay.piratePayment(mission) <= 0 || planet == null
+                || mission.getCurrentStage() != null && mission.getCurrentStage() != Stage.GO_TO_RUINS) return null;
+        var triggers = mission.getTriggers().stream().filter(trigger -> {
+            if (!trigger.getStages().equals(Set.of(Stage.GO_TO_RUINS)) || !stockPirateActions(trigger)) return false;
+            var condition = trigger.getCondition();
+            if (condition instanceof GuestPirateRange bound) {
+                if (bound.mission != mission) return false;
+                condition = bound.stock;
+            }
+            return condition instanceof InHyperRangeOfEntityChecker range && range.getClass() == InHyperRangeOfEntityChecker.class
+                    && range.entity == planet && range.rangeLY == 1f && !range.requirePlayerInHyperspace;
+        }).toList();
+        return triggers.size() == 1 ? triggers.get(0) : null;
+    }
+
+    static boolean rebindOriginalPatrol(GADataFromRuins mission,SectorEntityToken previous,SectorEntityToken replacement) {
+        var trigger=pirateTrigger(mission);
+        var pirate=originalPirate(mission);
+        if (trigger!=null) {
+            if (pirate!=null || TRIGGER_PATROL==null) return false;
+            int index=CoopKallichorePatrol.uniqueAction(trigger,OrderFleetPatrolPointsAction.class);
+            var order=trigger.getActions().get(index);
+            if (!singleTarget(TRIGGER_PATROL.get(order),previous)) return false;
+            var condition=trigger.getCondition();
+            if (condition instanceof GuestPirateRange bound) condition=bound.stock;
+            if (!(condition instanceof InHyperRangeOfEntityChecker range) || range.entity!=previous) return false;
+            TRIGGER_PATROL.set(order,new java.util.ArrayList<>(List.of(replacement)));
+            range.entity=replacement;
+            return true;
+        }
+        if (pirate==null) return false;
+        if (!pirate.isAlive() || pirate.isDespawning()) return true;
+        var bridge=coop.combat.CoopBattleBridge.active();
+        if (pirate.getBattle()!=null || bridge!=null && bridge.holdsEncounterTarget(pirate) || pirate.getScripts()==null
+                || ASSIGNMENT_MISSION==null || ASSIGNMENT_PATROL==null) return false;
+        var assignments=pirate.getScripts().stream().filter(script->script.getClass()==TriggerFleetAssignmentAI.class
+                && ASSIGNMENT_MISSION.get(script)==mission && singleTarget(ASSIGNMENT_PATROL.get(script),previous)).toList();
+        if (assignments.size()!=1) return false;
+        ASSIGNMENT_PATROL.set(assignments.get(0),new java.util.ArrayList<>(List.of(replacement)));
+        var current=pirate.getCurrentAssignment();
+        if (current!=null && current.getAssignment()==FleetAssignment.PATROL_SYSTEM && current.getTarget()==previous
+                && current.getOnCompletion()==null) current.expire();
+        return true;
+    }
+
+    private static boolean singleTarget(Object raw,SectorEntityToken expected) {
+        return raw instanceof List<?> targets && targets.size()==1 && targets.get(0)==expected;
     }
 
     private static boolean stockPirateActions(MissionTrigger trigger) {
@@ -122,11 +152,11 @@ public final class CoopAcademyRuinsMission extends GADataFromRuins {
     }
 
     private static final class GuestPirateRange implements ConditionChecker {
-        private final CoopAcademyRuinsMission mission;
+        private final GADataFromRuins mission;
         private final String initialGuest;
         private final InHyperRangeOfEntityChecker stock;
 
-        GuestPirateRange(CoopAcademyRuinsMission mission, String initialGuest, InHyperRangeOfEntityChecker stock) {
+        GuestPirateRange(GADataFromRuins mission, String initialGuest, InHyperRangeOfEntityChecker stock) {
             this.mission = mission;
             this.initialGuest = initialGuest;
             this.stock = stock;
@@ -143,10 +173,6 @@ public final class CoopAcademyRuinsMission extends GADataFromRuins {
             var actor = CoopKallichorePatrol.mirror(owner);
             return actor != null && Misc.getDistanceLY(actor, stock.entity) < stock.rangeLY;
         }
-    }
-
-    SectorEntityToken originalPlanet() {
-        return planet;
     }
 
     static boolean adjacentThreat(CampaignFleetAPI actor) {
@@ -194,7 +220,8 @@ public final class CoopAcademyRuinsMission extends GADataFromRuins {
     }
 
     private static boolean workingRelay(SectorEntityToken relay) {
-        return relay != null && relay.getMemoryWithoutUpdate() != null
+        return relay != null && relay.isAlive() && !relay.isExpired() && !relay.hasTag(Tags.FADING_OUT_AND_EXPIRING)
+                && relay.getMemoryWithoutUpdate() != null
                 && !relay.getMemoryWithoutUpdate().getBoolean("$objectiveNonFunctional");
     }
 

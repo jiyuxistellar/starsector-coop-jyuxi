@@ -5,6 +5,7 @@ import com.fs.starfarer.api.GameState;
 import com.fs.starfarer.api.campaign.CargoAPI;
 import coop.net.CoopConnectionRole;
 import coop.net.CoopMessageTransport;
+import coop.net.CoopNetStartupConfig;
 import coop.session.CoopSessionState;
 import coop.util.CoopLog;
 import coop.rewards.CoopRewardJson.ObjectValue;
@@ -50,10 +51,14 @@ final class CoopRewardCampaignLedger {
 
     String authorize(String target,String producer,Set<String> players){return authorize(target,producer,players,"");}
     String authorize(String target,String producer,Set<String> players,String battle){
-        if(!host()||target==null||target.isBlank()||players.isEmpty()||players.size()>4||!players.contains(producer))throw new IllegalArgumentException("invalid reward encounter permit");
+        if(!host()||target==null||target.isBlank()||players.isEmpty()||players.size()>CoopNetStartupConfig.MAX_BATTLE_PARTICIPANTS||!players.contains(producer))throw new IllegalArgumentException("invalid reward encounter permit");
         for(String player:players)if(!player.equals(session.localPlayerId())&&session.peerRegistry().find(player).isEmpty())throw new IllegalArgumentException("unknown reward participant");
         if(store(PERMITS).size()>=256)throw new IllegalStateException("reward encounter permit journal full");
         var p=new ObjectValue().put("id",UUID.randomUUID().toString()).put("authority",session.localPlayerId()).put("target",target).put("producer",producer).put("players",new ArrayValue(players)).put("admittedPlayers",new ArrayValue(players)).put("participantsSealed",battle.isEmpty()).put("battle",battle).put("settlementReady",battle.isEmpty());
+        var labels=new ObjectValue();
+        for(var peer:session.peerRegistry().snapshot())
+            if(players.contains(peer.playerId()))labels.put(peer.playerId(),peer.name());
+        p.put("seatNames",labels);
         if(!battle.isEmpty()&&CoopSharedRewardService.isStockRemnantSalvageTarget(Global.getSector().getEntityById(target)))p.put("stockRemnantSalvage",true);
         if(!battle.isEmpty()&&!session.localPlayerId().equals(producer)){
             String stockDrops = CoopFixedNpcSalvage.arm(Global.getSector(),p.getString("id"),battle,producer,target,session.localPlayerId());
@@ -115,8 +120,10 @@ final class CoopRewardCampaignLedger {
                 || !players(id).equals(Set.of(actor)) || !coop.combat.CoopBattleIdentity.belongsTo(round, session.sessionId(), actor)
                 || targets.size() > coop.career.CoopEncounterRounds.MAX_SUPPORTING_FLEETS + 1) return;
         String primary = p.getString("target");
-        if (targets.equals(Set.of(primary)) && session.localPlayerId().equals(p.getString("authority")))
+        if (targets.equals(Set.of(primary)) && session.localPlayerId().equals(p.getString("authority"))) {
             coop.career.CoopZigguratVictory.beginGuestSolo(Global.getSector(), id, round, actor, primary);
+            coop.career.NativePlanetkillerStart.beginGuestSolo(Global.getSector(), round, actor, primary);
+        }
         var sources = p.has("stockWingInputs") ? p.getJSONObject("stockWingInputs") : new ObjectValue();
         for (String target : new TreeSet<>(targets)) {
             if (primary.equals(target) || sources.has(target) || !targets.contains(primary)
@@ -164,12 +171,66 @@ final class CoopRewardCampaignLedger {
         store(PERMITS).put(p.getString("id"), p.toString());
     }
     boolean participantsSealed(String id){var p=permit(id);return p!=null&&(!p.has("participantsSealed")||p.getBoolean("participantsSealed"));}
+    boolean verifiedPermit(String id,String battle,String target,String producer,Set<String> participants,boolean ready) {
+        if (!host()) return false;
+        var p=permit(id);
+        return p!=null && id.equals(p.getString("id")) && session.localPlayerId().equals(p.getString("authority"))
+                && battle.equals(p.getString("battle")) && target.equals(p.getString("target"))
+                && producer.equals(p.getString("producer")) && p.getBoolean("participantsSealed")
+                && participants.equals(strings(p.getJSONArray("players"))) && p.getBoolean("settlementReady")==ready;
+    }
+    private static final String SHIPS="deploymentShips";
+    void freezeParticipation(String id,String round,Map<String,String> ships) {
+        var p=permit(id);
+        if (!host() || p==null || !session.localPlayerId().equals(p.getString("authority"))
+                || !p.getString("battle").equals(round) || !p.getBoolean("participantsSealed")
+                || !strings(p.getJSONArray("players")).containsAll(ships.keySet())
+                || ships.values().stream().anyMatch(x->x.isBlank()||x.length()>512))
+            throw new IllegalArgumentException("invalid deployment evidence");
+        String seal=coop.compat.CoopNexCommandLedger.json(new TreeMap<>(ships));
+        if(p.has(SHIPS)) {
+            if(!p.getString(SHIPS).equals(seal))throw new IllegalArgumentException("changed deployment evidence");
+            return;
+        }
+        if(p.getBoolean("settlementReady"))throw new IllegalStateException("late deployment evidence");
+        store(PERMITS).put(id,p.put(SHIPS,seal).toString());
+    }
+    // Permit.players is historical admission. Every new distribution uses the separate final seal.
+    private static boolean requiresProof(ObjectValue p) {
+        return p.has(SHIPS) || p.has("battle") && coop.combat.CoopBattleIdentity.isNamespacedId(p.getString("battle"));
+    }
+    Set<String> payable(String id) {
+        var p=permit(id);
+        if(p==null)return Set.of();
+        var original=strings(p.getJSONArray("players"));
+        if(!requiresProof(p))return original;
+        if(!p.has(SHIPS)||!p.getBoolean("settlementReady"))return Set.of();
+        var ships=coop.net.CoopJson.parseObject(p.getString(SHIPS));
+        if(!original.containsAll(ships.keySet())||ships.values().stream().anyMatch(v->!(v instanceof String s)||s.isBlank()))
+            return Set.of();
+        return Set.copyOf(ships.keySet());
+    }
+    boolean currentAward(ObjectValue row) {
+        if (!row.has("permit") || row.getString("permit").isEmpty()) return true;
+        String id=row.getString("permit");
+        var p=permit(id);
+        return p!=null && p.getString("authority").equals(row.getString("authority"))
+                && (!requiresProof(p) || payable(id).equals(strings(row.getJSONArray("players"))));
+    }
     void settled(String id){if(!host())throw new IllegalStateException("room host required");var p=permit(id);if(p==null)throw new IllegalArgumentException("unknown settlement permit");p.put("settlementReady",true);store(PERMITS).put(id,p.toString());for(String player:strings(p.getJSONArray("players")))if(!player.equals(session.localPlayerId()))sendPermit(player,p);}
     void requireReady(String id){var p=permit(id);if(p!=null&&p.has("settlementReady")&&!p.getBoolean("settlementReady"))throw new IllegalStateException("battle return/loss barrier not committed");}
     void receivePermit(ObjectValue p){
         p.remove("stockWingInputs"); // Wing plans arrive individually so large battles cannot exceed the frame limit.
         Set<String> players=strings(p.getJSONArray("players"));
-        if(host()||!session.remotePlayerId().equals(p.getString("authority"))||!(p.has("admittedPlayers")?strings(p.getJSONArray("admittedPlayers")):players).contains(session.localPlayerId())||!players.contains(p.getString("producer"))||players.size()>4||p.getString("target").isBlank())throw new IllegalArgumentException("foreign reward permit");
+        var admittedRows = p.getJSONArray(p.has("admittedPlayers") ? "admittedPlayers" : "players");
+        var allowed = strings(admittedRows);
+        if (host() || !session.remotePlayerId().equals(p.getString("authority"))
+                || allowed.size() > CoopNetStartupConfig.MAX_BATTLE_PARTICIPANTS
+                || allowed.size() != admittedRows.length() || allowed.stream().anyMatch(String::isBlank)
+                || !allowed.contains(session.localPlayerId()) || !allowed.containsAll(players)
+                || players.size() != p.getJSONArray("players").length()
+                || !players.contains(p.getString("producer")) || p.getString("target").isBlank())
+            throw new IllegalArgumentException("foreign reward permit");
         String id=p.getString("id"),old=store(PERMITS).get(id);
         if(old!=null){var prior=new ObjectValue(old);
             for(String key:List.of("authority","producer","target","battle"))if(prior.has(key)&&!prior.getString(key).equals(p.getString(key)))throw new IllegalArgumentException("changed reward permit identity");
@@ -191,8 +252,15 @@ final class CoopRewardCampaignLedger {
             var admitted=strings(prior.getJSONArray(prior.has("admittedPlayers")?"admittedPlayers":"players"));
             if(!admitted.containsAll(players)||p.has("admittedPlayers")&&!admitted.equals(strings(p.getJSONArray("admittedPlayers"))))throw new IllegalArgumentException("expanded reward admission");
             boolean wasSealed=prior.has("participantsSealed")&&prior.getBoolean("participantsSealed"),sealed=p.has("participantsSealed")&&p.getBoolean("participantsSealed");
+            // A genuine older offer may omit the deployment proof. Even then, it may
+            // not contradict an immutable roster by claiming it too was already sealed.
+            if(wasSealed && sealed && !strings(prior.getJSONArray("players")).equals(players))
+                throw new IllegalArgumentException("changed sealed reward participants");
+            if(prior.has(SHIPS)){
+                if(!p.has(SHIPS))return;
+                if(!prior.getString(SHIPS).equals(p.getString(SHIPS)))throw new IllegalArgumentException("changed deployment proof");
+            }
             if(wasSealed&&!sealed)return;
-            if(wasSealed&&!strings(prior.getJSONArray("players")).equals(players))throw new IllegalArgumentException("changed sealed reward participants");
             if(prior.has("settlementReady")&&prior.getBoolean("settlementReady"))p.put("settlementReady",true);
             if (prior.has("stockWingInputs")) p.put("stockWingInputs", prior.getJSONObject("stockWingInputs"));
         }
@@ -224,7 +292,7 @@ final class CoopRewardCampaignLedger {
         }return targets;
     }
     String forTarget(String target){String found="";for(String raw:store(PERMITS).values()){var p=new ObjectValue(raw);if(p.getString("target").equals(target)&&p.getString("producer").equals(session.localPlayerId())&&p.getString("authority").equals(host()?session.localPlayerId():session.remotePlayerId()))found=p.getString("id");}return found;}
-    Set<String> knownPermits(){Set<String> ids=new LinkedHashSet<>();for(String raw:store(PERMITS).values()){var p=new ObjectValue(raw);if(p.getString("authority").equals(host()?session.localPlayerId():session.remotePlayerId())&&!(p.has("participantsSealed")&&!p.getBoolean("participantsSealed")&&p.has("battle")&&!p.getString("battle").isEmpty()))ids.add(p.getString("id"));}return ids;}
+    Set<String> knownPermits(){Set<String> ids=new LinkedHashSet<>();for(String raw:store(PERMITS).values()){var p=new ObjectValue(raw);if(p.getString("authority").equals(host()?session.localPlayerId():session.remotePlayerId())&&(!requiresProof(p)||p.has(SHIPS)&&p.getBoolean("settlementReady"))&&!(p.has("participantsSealed")&&!p.getBoolean("participantsSealed")&&p.has("battle")&&!p.getString("battle").isEmpty()))ids.add(p.getString("id"));}return ids;}
     void syncPermits(String player,Set<String> known){
         if(!host())return;
         for(String raw:store(PERMITS).values()){
@@ -304,8 +372,17 @@ final class CoopRewardCampaignLedger {
         String pending=store(OUTBOX).get(key);if(pending!=null)send.accept("",new ObjectValue(pending));
     }
     void acknowledgeAssets(ObjectValue ack){
-        for(String receipt:strings(ack.getJSONArray("receipts")))store(GRANTS).remove(ownerKey()+"|"+receipt);
-        String raw=store(OUTBOX).get(ownerKey());if(raw!=null&&new ObjectValue(raw).getString("revision").equals(ack.getString("revision"))){store(OUTBOX).remove(ownerKey());if(pendingReceipts().length()>0){var report=new ObjectValue(raw);dirty(report.getString("pool"),report.getString("permit"));}}
+        String key=ownerKey(),raw=store(OUTBOX).get(key);
+        if(raw==null)return;
+        var report=new ObjectValue(raw);
+        if(!report.getString("revision").equals(ack.getString("revision")))return;
+        // H echoes the exact report. Check all evidence before touching this owner's outbox.
+        var receipts=ack.getJSONArray("receipts");
+        var expected=report.getJSONArray("receipts");
+        if(receipts.length()!=expected.length()||!strings(expected).equals(strings(receipts)))return;
+        for(String receipt:strings(expected))store(GRANTS).remove(key+"|"+receipt);
+        store(OUTBOX).remove(key);
+        if(pendingReceipts().length()>0)dirty(report.getString("pool"),report.getString("permit"));
     }
 
     /** Scope has already been checked against an actual host permit or a known host reward pool. */
@@ -316,10 +393,55 @@ final class CoopRewardCampaignLedger {
         var inventory=report.getJSONObject("inventory");double credits=inventory.getDouble("credits");if(!Double.isFinite(credits)||credits<0)throw new IllegalArgumentException("asset credits");
         validateItems(inventory.getJSONArray("cargo"));validateItems(inventory.getJSONArray("ships"));
         for(String section:List.of("cargo","ships")){var rows=inventory.getJSONArray(section);for(int i=0;i<rows.length();i++)if("REPAIR".equals(rows.getJSONObject(i).getString("kind")))throw new IllegalArgumentException("repair instruction is not inventory");}
-        String old=store(ASSETS).get(sender);if(old==null||revision>Long.parseLong(new ObjectValue(old).getString("revision"))){store(ASSETS).put(sender,report.toString());CoopLog.info(CoopRewardCampaignLedger.class,"Coop reward assets confirmed owner="+sender+" revision="+revision+" pool="+report.getString("pool"));}
-        for(String receipt:strings(report.getJSONArray("receipts")))store(DELIVERIES).put(sender+":"+receipt,"APPLIED");
+        var receipts=report.getJSONArray("receipts");
+        var claims=strings(receipts);
+        if(claims.size()!=receipts.length())throw new IllegalArgumentException("duplicate asset receipt");
+        String old=store(ASSETS).get(sender);
+        long prior=0;
+        if(old!=null){
+            var previous=new ObjectValue(old);
+            prior=Long.parseLong(previous.getString("revision"));
+            if(revision<prior)return;
+            if(revision==prior && !sameEvidence(previous.value,report.value,0))
+                throw new IllegalArgumentException("conflicting reward asset revision");
+        }
+        // Validate every subreceipt before recording any inventory change or sending an ACK.
+        var deliveries=store(DELIVERIES);
+        for(String receipt:claims){
+            String key=sender+":"+receipt;
+            if(deliveries.containsKey(key)&&!"APPLIED".equals(deliveries.get(key)))
+                throw new IllegalStateException("asset receipt conflict");
+        }
+        if(revision>prior){
+            store(ASSETS).put(sender,report.toString());
+            CoopLog.info(CoopRewardCampaignLedger.class,"Coop reward assets confirmed owner="+sender+" revision="+revision+" pool="+report.getString("pool"));
+        }
+        for(String receipt:claims){
+            var previous=deliveries.putIfAbsent(sender+":"+receipt,"APPLIED");
+            CoopLog.info(getClass(),"Coop reward receipt confirmed owner="+sender+" revision="+revision
+                    +" receipt="+receipt+" writes="+(previous==null?1:0));
+        }
         send.accept(sender,new ObjectValue().put("action","ASSET_ACK").put("revision",Long.toString(revision)).put("receipts",report.getJSONArray("receipts")));
     }
+    // JSONObject order is not contractual. Arrays, scalar types and all fields are evidence.
+    private static boolean sameEvidence(Object left,Object right,int depth){
+        if(depth>32)return false;
+        if(left instanceof org.json.JSONObject a && right instanceof org.json.JSONObject b){
+            if(a.length()!=b.length())return false;
+            for(var it=a.keys();it.hasNext();){
+                String key=(String)it.next();
+                if(!b.has(key)||!sameEvidence(a.opt(key),b.opt(key),depth+1))return false;
+            }
+            return true;
+        }
+        if(left instanceof org.json.JSONArray a && right instanceof org.json.JSONArray b){
+            if(a.length()!=b.length())return false;
+            for(int i=0;i<a.length();i++)if(!sameEvidence(a.opt(i),b.opt(i),depth+1))return false;
+            return true;
+        }
+        return Objects.equals(left,right);
+    }
+
     private static ObjectValue captureAssets(){
         var fleet=Global.getSector().getPlayerFleet();var cargo=fleet.getCargo();var stacks=Objects.requireNonNull(cargo.getStacksCopy(),"asset cargo unavailable");var rows=new ArrayValue();int n=0;
         for(var stack:stacks){if(stack.getSize()<=0)continue;var row=new ObjectValue().put("id","stock-"+(n++)).put("name",stack.getDisplayName()).put("kind","CARGO").put("type",stack.getType().name()).put("quantity",stack.getSize());Object data=stack.getData();if(data instanceof String id)row.put("data",id);else if(data instanceof com.fs.starfarer.api.campaign.SpecialItemData special)row.put("data",special.getId()).put("specialData",Objects.toString(special.getData(),""));else throw new IllegalArgumentException("unsupported asset cargo data");rows.put(row);}

@@ -171,6 +171,8 @@ public final class CoopColonyIncome {
         boolean shouldSplitColonyIncome();
 
         void onColonyMonthEnd(MonthTotals totals);
+
+        default void onColonyMonthEnd(MonthlyReport report,MonthTotals totals) { onColonyMonthEnd(totals); }
     }
 
     /**
@@ -220,7 +222,7 @@ public final class CoopColonyIncome {
                 }
                 seenAny = true;
                 lastProcessedTimestamp = timestamp;
-                sink.onColonyMonthEnd(settledColonyTotals(report));
+                sink.onColonyMonthEnd(report,settledColonyTotals(report));
             } catch (RuntimeException | LinkageError ex) {
                 CoopLog.warn(CoopColonyIncome.class, "Failed to capture coop colony month end", ex);
             }

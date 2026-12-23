@@ -1,9 +1,11 @@
 package coop.career;
 
+import com.fs.starfarer.api.impl.campaign.missions.cb.BaseCustomBounty;
+
 import com.fs.starfarer.api.campaign.SectorAPI;
 import com.fs.starfarer.api.campaign.CampaignFleetAPI;
+import com.fs.starfarer.api.characters.PersonAPI;
 import com.fs.starfarer.api.impl.campaign.missions.cb.BaseCustomBounty.Stage;
-import com.fs.starfarer.api.impl.campaign.missions.cb.MilitaryCustomBounty;
 import com.fs.starfarer.api.impl.campaign.missions.hub.BaseHubMission.TimeLimitData;
 import coop.combat.CoopBattleBridge;
 import coop.combat.CoopDelegatedBattleCoordinator;
@@ -68,7 +70,7 @@ public final class CoopGuestMilitaryBounty {
     }
 
     static boolean hasCapacity(SectorAPI sector) {
-        return table(sector.getPersistentData()).size() < CAPACITY;
+        return objects(sector.getPersistentData(), false).size() < CAPACITY;
     }
 
     public static boolean authoredTarget(SectorAPI sector, String host, String target) {
@@ -119,7 +121,7 @@ public final class CoopGuestMilitaryBounty {
         return Contract.decode(table(data).get(target)).returned();
     }
 
-    static boolean register(SectorAPI sector, String id, String host, String owner, MilitaryCustomBounty mission,
+    static boolean register(SectorAPI sector, String id, String host, String owner, BaseCustomBounty mission,
                             CoopVanillaRemnantBounty.Quote quoted) {
         var target = CoopVanillaRemnantBounty.originalTarget(mission);
         if (target == null || target.fleet() != quoted.data().fleet || mission.getCurrentStage() != Stage.BOUNTY
@@ -128,19 +130,36 @@ public final class CoopGuestMilitaryBounty {
         var save = sector.getPersistentData();
         var rows = table(save);
         var objects = objects(save, true);
-        if (rows.size() >= CAPACITY || rows.containsKey(target.fleet().getId()) || objects.containsKey(id)) return false;
+        if (objects.size() >= CAPACITY || objects.containsKey(id)) return false;
+        String previous = rows.get(target.fleet().getId());
+        if (previous != null) {
+            Contract closed = Contract.decode(previous);
+            if (!closed.state().equals("PAID") && !closed.state().equals("FAILED")) return false;
+        }
         var contract = new Contract(id, host, owner, target.fleet().getId(), target.flagship(),
                 mission.getCreditsReward(), mission.getXPReward(), sector.getClock().getTimestamp(), "", "", false, "ACTIVE");
         var rep = CoopGuestMilitaryBountyStanding.terms(mission);
         if (rep == null) return false;
         var references = List.of(mission, target.fleet(), target.captain(), rep);
+        if (previous != null) {
+            // A surviving station may be offered again. Preserve its prior receipt under the old contract UUID.
+            var old = Contract.decode(previous);
+            rows.put("closed:" + old.id(), previous);
+        }
         rows.put(contract.target(), contract.encode());
         objects.put(id, references);
         disableHostAwards(mission);
+        bindUnderworldEscort(mission, owner);
         return true;
     }
 
-    static void disableHostAwards(MilitaryCustomBounty mission) {
+    private static void bindUnderworldEscort(BaseCustomBounty mission, String owner) {
+        // The stock trade fleet schedules its escort when the player nears the destination.
+        if ("ucb".equals(mission.getMissionId()) && mission.getCurrentStage() == Stage.BOUNTY)
+            NexMissionTravel.bind(mission, owner);
+    }
+
+    static void disableHostAwards(BaseCustomBounty mission) {
         mission.addTag(MANAGED);
         mission.setCreditReward(0);
         mission.setXPReward(0);
@@ -153,7 +172,7 @@ public final class CoopGuestMilitaryBounty {
 
     public static boolean owns(SectorAPI sector, Object mission) {
         return sector != null && CoopVanillaRemnantBounty.exact(mission)
-                && ((MilitaryCustomBounty) mission).getIntelTags(null).contains(MANAGED);
+                && ((BaseCustomBounty) mission).getIntelTags(null).contains(MANAGED);
     }
 
     /** Called at a confirmed native winning engagement, before the original target can disappear. */
@@ -168,14 +187,14 @@ public final class CoopGuestMilitaryBounty {
         var fact = exactCasualty(save, contract, round, authority);
         if (fact == null) return;
         var original = objects(save, false).get(contract.id());
-        if (original == null || !(original.get(0) instanceof MilitaryCustomBounty mission)) return;
-        var nativeTarget = CoopVanillaRemnantBounty.originalTarget(mission);
-        if (nativeTarget == null || nativeTarget.fleet() != original.get(1) || nativeTarget.captain() != original.get(2)
-                || !nativeTarget.flagship().equals(contract.flagship()) || sector.getEntityById(target) != nativeTarget.fleet()
-                || !sector.getIntelManager().hasIntel(mission) || !nativeTarget.fleet().getEventListeners().contains(mission)
-                || !CoopVanillaRemnantBounty.beforeDeadline(mission, nativeTarget.fleet().getContainingLocation())
+        if (original == null || !(original.get(0) instanceof BaseCustomBounty mission)
+                || !(original.get(1) instanceof CampaignFleetAPI fleet) || !(original.get(2) instanceof PersonAPI captain)) return;
+        // Native combat can replace the flagship before this callback. The sealed losses identify the registered ship.
+        if (!CoopVanillaRemnantBounty.hasBoundTarget(mission, fleet, captain) || sector.getEntityById(target) != fleet
+                || !sector.getIntelManager().hasIntel(mission) || !fleet.getEventListeners().contains(mission)
+                || !CoopVanillaRemnantBounty.beforeDeadline(mission, fleet.getContainingLocation())
                 || mission.getCurrentStage() != Stage.BOUNTY || mission.getResult() != null
-                || mission.getPerson().getMemoryWithoutUpdate().get("$mcb_ref") != mission) return;
+                || mission.getPerson().getMemoryWithoutUpdate().get("$" + mission.getMissionId() + "_ref") != mission) return;
         var limit = CoopVanillaRemnantBounty.timeLimit(mission);
         var witness = new java.util.ArrayList<>(original);
         witness.add(System.currentTimeMillis());
@@ -204,6 +223,12 @@ public final class CoopGuestMilitaryBounty {
         rows.put(target, contract.encode());
     }
 
+    static boolean creditLine(CareerTransfers.Effect effect) {
+        return "CREDITS".equals(effect.kind()) && effect.quantity()>0 && effect.id().length()==81
+                && effect.id().endsWith("."+CareerBoard.hash(effect.player())+".credits")
+                && effect.id().substring(0,36).matches("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}");
+    }
+
     static void reconcile(SectorAPI sector, String host) {
         var save = sector.getPersistentData();
         var rows = table(save);
@@ -221,7 +246,8 @@ public final class CoopGuestMilitaryBounty {
 
     private static void reconcile(SectorAPI sector, Map<String, Object> save, Contract contract) {
         var original = objects(save, false).get(contract.id());
-        if (original == null || !(original.get(0) instanceof MilitaryCustomBounty mission)) return;
+        if (original == null || !(original.get(0) instanceof BaseCustomBounty mission)) return;
+        bindUnderworldEscort(mission, contract.owner());
         if ("VICTORY".equals(contract.state()) && !contract.returned()) {
             var proof = exactCasualty(save, contract, contract.round(), contract.authority());
             if (proof != null && CoopDelegatedBattleCoordinator.settledTargetWin(save, contract.round(), contract.authority(), contract.target())) {
@@ -248,24 +274,35 @@ public final class CoopGuestMilitaryBounty {
         var roster = CoopEncounterRounds.get(save, contract.round()).players();
         var eligible = new LinkedHashSet<>(new TreeSet<>(roster));
         eligible.add(contract.owner());
-        if (eligible.size() > 4) return;
+        if (eligible.size() > coop.net.CoopNetStartupConfig.MAX_ROOM_PLAYERS_V1) return;
+        var grants=new java.util.ArrayList<CareerTransfers.Effect>();
+        for (String player : eligible) {
+            String key = contract.id() + "." + CareerBoard.hash(player);
+            grants.add(new CareerTransfers.Effect(key + ".credits", player, "CREDITS", "", "", contract.credits()));
+            if (contract.xp() > 0)
+                grants.add(new CareerTransfers.Effect(key + ".xp", player, "XP", "", "", contract.xp()));
+        }
+        CoopGuestMilitaryBountyStanding.effects(contract.id(), contract.owner(), (String) original.get(3), true, grants::add);
+        // Compare every existing line before any native transition or missing-line repair.
+        if (!CareerTransfers.acceptsAll(save,grants)) return;
+        var fingerprints=CareerBoard.table(save,"militaryBountyReturnTerms");
+        String terms=CareerBoard.hash(json(List.of(contract.id(),contract.host(),contract.owner(),contract.target(),
+                contract.flagship(),contract.round(),contract.authority(),Long.toString(fact.campaignTimestamp()),
+                grants.stream().map(g->List.of(g.id(),g.player(),g.kind(),g.item(),g.payload(),Integer.toString(g.quantity()))).toList())));
+        String prior=fingerprints.putIfAbsent(contract.id(),terms);
+        if (prior!=null && !prior.equals(terms)) return;
         restoreDeadline(mission, original);
         if (mission.getCurrentStage() == Stage.BOUNTY && mission.getResult() == null) {
             var memory = mission.getPerson().getMemoryWithoutUpdate();
-            if (memory.get("$mcb_ref") != mission) return;
-            memory.set("$mcb_completed", true);
+            if (memory.get("$" + mission.getMissionId() + "_ref") != mission) return;
+            memory.set("$" + mission.getMissionId() + "_completed", true);
             mission.checkStageChangesAndTriggers(null, null);
         }
         var result = mission.getResult();
         if (mission.getCurrentStage() != Stage.COMPLETED || result == null || !result.success || result.reward != 0 || result.xp != 0)
             return;
-        for (String player : eligible) {
-            String key = contract.id() + "." + CareerBoard.hash(player);
-            CareerTransfers.queue(save, new CareerTransfers.Effect(key + ".credits", player, "CREDITS", "", "", contract.credits()));
-            if (contract.xp() > 0)
-                CareerTransfers.queue(save, new CareerTransfers.Effect(key + ".xp", player, "XP", "", "", contract.xp()));
-        }
-        CoopGuestMilitaryBountyStanding.queue(save, contract.id(), contract.owner(), (String) original.get(3), true);
+        if (!CareerTransfers.acceptsAll(save,grants)) return;
+        for (var grant:grants) CareerTransfers.queue(save,grant);
         close(save, contract, "PAID");
     }
 
@@ -276,7 +313,7 @@ public final class CoopGuestMilitaryBounty {
                 && (active == null || !active.holdsCampaignTargetId(target));
     }
 
-    private static void restoreDeadline(MilitaryCustomBounty mission, List<Object> original) {
+    private static void restoreDeadline(BaseCustomBounty mission, List<Object> original) {
         if (original.size() == 7 && original.get(5) instanceof TimeLimitData limit
                 && limit == CoopVanillaRemnantBounty.timeLimit(mission) && limit.days == Float.MAX_VALUE)
             limit.days = Float.parseFloat((String) original.get(6));

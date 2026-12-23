@@ -88,7 +88,8 @@ public final class CoopSessionStatsCodec {
                     Long.toString(player.netWorthCredits()),
                     Long.toString(player.bestSingleTradeCredits()),
                     Long.toString(player.missionsClaimed()),
-                    Long.toString(player.coloniesFounded()));
+                    Long.toString(player.coloniesFounded()),
+                    Float.toString(player.togetherSeconds()));
             for (String marketId : player.marketsTradedWith()) {
                 append(body, MARKET_TOKEN, playerId, marketId);
             }
@@ -165,6 +166,7 @@ public final class CoopSessionStatsCodec {
                                 parseLong(fields.get(7)),
                                 parseLong(fields.get(8)),
                                 parseLong(fields.get(9)));
+                        if (fields.size() > 10) stats.player(fields.get(1)).restoreTogether(parseFloat(fields.get(10)));
                     }
                 }
                 case MARKET_TOKEN -> {

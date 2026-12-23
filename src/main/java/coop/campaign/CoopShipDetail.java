@@ -60,13 +60,6 @@ import static coop.util.CoopText.requireText;
  * <h2>Accepted limitations</h2>
  *
  * <ul>
- *   <li><b>An s-modded built-in hull mod gains a {@code permaMods} entry after one round trip.</b>
- *       {@code addPermaMod(modId, true)} is the only public way to set the s-mod flag and it also
- *       inserts the id into {@code getPermaMods()}, so the rebuilt member re-captures with that id
- *       in {@code permaMods} where the deposited one did not have it. The value is stable after that
- *       one cycle (the id lands in {@code permaMods} + {@code sMods} + {@code sModdedBuiltIns} and
- *       stays), so this is drift-by-one rather than unbounded — but an s-mod counter that reads
- *       {@code getPermaMods()} sees one extra entry on a withdrawn ship.</li>
  *   <li><b>Only a module hanging directly off the member carries its hull damage.</b> Per-module
  *       hull fractions live on {@code FleetMemberStatusAPI} by index and a module of a module has no
  *       index of its own, so a nested-nested module always rebuilds undamaged. Vanilla's deepest
@@ -194,11 +187,6 @@ public record CoopShipDetail(String memberId,
      * <p>{@link #encode()} itself is untouched — the wire format and every test that pins it are
      * byte-identical. This is a comparison-only view.
      *
-     * <p>The one-cycle s-mod instability in the class javadoc above is deliberately <em>not</em>
-     * papered over here: an s-modded built-in that gains a {@code permaMods} entry after a round
-     * trip is a genuine difference in the set's contents, not in its order, so it still compares
-     * unequal for exactly one rebuild and equal from then on — the same behaviour the old string
-     * comparison had.
      */
     public boolean sameShip(CoopShipDetail other) {
         return other != null && canonicalKey().equals(other.canonicalKey());

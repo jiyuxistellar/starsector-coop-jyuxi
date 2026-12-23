@@ -221,7 +221,10 @@ class CoopNetReceiveEquivalence310Test {
                         r.trace.clear();
                         var packet=new CoopMessages.Message(type,"session-a",3,1000,"{}","guest-player");
                         String error="";
-                        try{invoke(r.pump,"handleBattleMessage",packet);}catch(Exception e){error=e.getClass().getName();}
+                        var dispatch=CoopNetPump.class.getDeclaredMethod("handleBattleMessage",CoopMessages.Message.class);
+                        dispatch.setAccessible(true);
+                        set(r.pump,"dispatchingConnectionGeneration",77L);
+                        try{dispatch.invoke(r.pump,packet);}catch(Exception e){error=e.getClass().getName();}
                         var output=new JSONArray().put(new JSONArray(r.trace)).put(messages(r.net.sent)).put(error);
                         if(stage==0)assertEquals(0,r.proofCalls);
                         else assertEquals(type==CoopMessages.Type.BATTLE_STATUS?0:1,r.proofCalls);

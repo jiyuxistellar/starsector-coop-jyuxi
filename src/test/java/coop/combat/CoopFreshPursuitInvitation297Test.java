@@ -45,6 +45,19 @@ class CoopFreshPursuitInvitation297Test {
         final Rig room;final List<End> all;final CoopBattleBridge bridge;
         final AtomicReference<InteractionDialogAPI> current=new AtomicReference<>();
         final AtomicReference<BattleAPI> currentBattle=new AtomicReference<>();
+        static LocationAPI independentTarget(){
+            var data=api(FleetDataAPI.class,(m,a)->switch(m){
+                case "getNumMembers"->1;
+                case "getMembersListCopy"->List.of(CoopD11CEDeploymentTest.member("escort-01"));
+                default->null;});
+            var group=new ArrayList<CampaignFleetAPI>();
+            var location=api(LocationAPI.class,(m,a)->switch(m){
+                case "getFleets"->group; case "getName","getNameWithLowercaseType"->"Corvus"; default->null;});
+            group.add(api(CampaignFleetAPI.class,(m,a)->switch(m){
+                case "getId","getName"->"npc";case "isAlive"->true;
+                case "getFleetData"->data;case "getContainingLocation"->location;default->null;}));
+            return location;
+        }
         final SectorAPI sector;final CampaignFleetAPI player;final FleetDataAPI fleetData;
         Host(Rig room,int count){
             this.room=room;all=trim(room,count);
@@ -59,7 +72,8 @@ class CoopFreshPursuitInvitation297Test {
                 case "getFleetData"->fleetData;case "getCargo"->cargo;case "isHostileTo","isPlayerFleet"->true;default->null;
             });
             var ui=api(CampaignUIAPI.class,(m,a)->switch(m){case "getCurrentInteractionDialog"->current.get();case "isShowingDialog"->current.get()!=null;default->null;});
-            sector=api(SectorAPI.class,(m,a)->switch(m){case "getPlayerFleet"->player;case "getCurrentLocation"->location;case "getCampaignUI"->ui;case "getPersistentData"->room.saved;default->null;});
+            var elsewhere=independentTarget();
+            sector=api(SectorAPI.class,(m,a)->switch(m){case "getAllLocations"->List.of(elsewhere);case "getPlayerFleet"->player;case "getCurrentLocation"->location;case "getCampaignUI"->ui;case "getPersistentData"->room.saved;default->null;});
             bridge=new CoopBattleBridge(room.h.net,room.h.session,room.now::get,new CoopSharedPauseCoordinator());use();
         }
         void use(){Global.setSector(sector);}
@@ -68,8 +82,9 @@ class CoopFreshPursuitInvitation297Test {
                 &&CoopMessages.parseBattleTransition(w.m()).action()==CoopMessages.BattleTransitionAction.OFFER).toList();}
         String recipient(Wire wire){
             if(!wire.to().isBlank())return wire.to();
-            assertEquals(2,all.size(),"an implicit single connection belongs to the sole registered guest");
-            return all.get(1).id();
+            var peers=room.h.session.peerRegistry().snapshot();
+            assertEquals(1,peers.size(),"an implicit single connection belongs to the sole registered guest");
+            return peers.get(0).playerId();
         }
         Stage stage(String target){use();return new Stage(this,target);}
         void freshPursue(Stage stage) throws Exception {
@@ -225,6 +240,91 @@ class CoopFreshPursuitInvitation297Test {
             }
         }));}
         return tests;
+    }
+
+    @TestFactory Collection<DynamicTest> hostPursuitWaitsForTheOriginalGuestsReconnectWindow() {
+        return List.of(true, false).stream().map(rejoins -> DynamicTest.dynamicTest(
+                rejoins ? "original guest reconnects" : "original guest's grace expires", () -> {
+                    try (var room = new Rig(3); var host = new Host(room, 3)) {
+                        var stage = host.stage("npc");
+                        host.sealPrior(stage, room.h.id(), Set.of(room.h.id(), room.a.id(), room.b.id()));
+                        String parent = host.model().battleId();
+                        room.h.net.connected.remove(room.b.id());
+                        room.h.session.peerRegistry().markReconnecting(room.b.id());
+
+                        stage.wrapper.optionSelected("追击", OptionId.PURSUE);
+                        assertTrue(host.offers().isEmpty(), "don't offer a reduced child encounter while the lease is reserved");
+                        assertEquals(parent, host.model().battleId());
+                        stage.wrapper.advance(.016f);
+                        assertEquals(0, stage.menu.pursuits());
+                        assertTrue(stage.wrapper.hasDeferredEngage());
+
+                        if (rejoins) CoopMultiplayerLifecycle285Test.renew(room, room.b);
+                        else {
+                            assertTrue(room.h.session.removePeer(room.b.id()));
+                            // Removing a transport record cannot advance a reserved seat's deadline.
+                            long until=room.now.get()+100;
+                            host.bridge.observeDelegatedDrop(room.h.session.sessionId(),room.b.id(),room.b.session.peerSessionId(),until);
+                            room.now.set(until-1);
+                            stage.wrapper.advance(.016f);
+                            assertTrue(stage.wrapper.hasDeferredEngage());
+                            assertTrue(host.offers().isEmpty());
+                            room.now.set(until);
+                        }
+                        stage.wrapper.advance(.016f);
+
+                        assertNotEquals(parent, host.model().battleId());
+                        assertEquals(rejoins ? Set.of(room.a.id(), room.b.id()) : Set.of(room.a.id()),
+                                host.model().participantPlayerIds());
+                        assertEquals(0, stage.menu.pursuits(), "still wait for the actual new scene agreement");
+                        assertEquals("pursuit:" + parent,
+                                CoopMessages.parseBattleTransition(host.offered(room.a)).reason());
+                        if (rejoins) {
+                            var forReturningGuest = room.h.net.wire.stream().filter(wire -> wire.to().equals(room.b.id()))
+                                    .map(Wire::m).filter(message -> message.type() == CoopMessages.Type.BATTLE_TRANSITION)
+                                    .map(CoopMessages::parseBattleTransition).toList();
+                            assertEquals(List.of(CoopMessages.BattleTransitionAction.RETURN_COMMIT,
+                                            CoopMessages.BattleTransitionAction.OFFER),
+                                    forReturningGuest.stream().map(CoopMessages.BattleTransitionData::action).toList());
+                            assertEquals(parent, forReturningGuest.get(0).battleId());
+                        } else {
+                            assertEquals(List.of(room.a.id()), host.offers().stream().map(host::recipient).toList());
+                        }
+                    }
+                })).toList();
+    }
+
+    @Test void reusingTheDialogForADifferentNativeBattleCancelsItsHeldPursuit() throws Exception {
+        try (var room = new Rig(3); var host = new Host(room, 3)) {
+            var stage = host.stage("npc");
+            host.sealPrior(stage, room.h.id(), Set.of(room.h.id(), room.a.id(), room.b.id()));
+            String parent = host.model().battleId();
+            room.h.net.connected.remove(room.b.id());
+            room.h.session.peerRegistry().markReconnecting(room.b.id());
+            stage.wrapper.optionSelected("追击", OptionId.PURSUE);
+            assertTrue(stage.wrapper.hasDeferredEngage());
+            var pending = (CoopHostedTransfer) get(host.bridge, "hostedTransfer");
+            assertNotNull(pending);
+            var before = CoopPursuitOrders.read(room.saved, pending.target, parent);
+            assertEquals(CoopPursuitOrders.PENDING, before.get("phase"));
+
+            stage.context.set(new ReturnedContext(api(BattleAPI.class, (name, args) -> null)));
+            stage.wrapper.advance(.016f);
+            assertFalse(stage.wrapper.hasDeferredEngage());
+            assertEquals(parent, host.model().battleId());
+            assertEquals(0, stage.menu.pursuits());
+            assertTrue(host.offers().isEmpty());
+            assertNull(get(host.bridge, "hostedTransfer"));
+            var review = CoopPursuitOrders.read(room.saved, pending.target, parent);
+            assertEquals("NATIVE_SCENE_CHANGED", review.get("reason"));
+            assertEquals(CoopPursuitOrders.REVIEW, review.get("phase"));
+            assertEquals(pending.child, review.get("next"));
+            CoopMultiplayerLifecycle285Test.renew(room, room.b);
+            stage.wrapper.advance(.016f);
+            assertEquals(parent, host.model().battleId());
+            assertTrue(host.offers().isEmpty());
+            assertEquals(review, CoopPursuitOrders.read(room.saved, pending.target, parent));
+        }
     }
 
     @TestFactory Collection<DynamicTest> anExplicitlyDeclinedSoloEncounterDoesNotInviteAgainOnItsActualReturn(){

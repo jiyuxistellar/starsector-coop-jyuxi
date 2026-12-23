@@ -10,6 +10,17 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class CoopStreamCadenceTest {
 
     @Test
+    void forcedReplacementRestartsTheIntervalAfterPublishingOnce() {
+        var cadence = new CoopStreamCadence(100);
+        assertFalse(cadence.shouldSend(400, 900, false));
+        cadence.forceNext();
+        assertTrue(cadence.shouldSend(410, 910, false));
+        assertFalse(cadence.shouldSend(410, 910, false));
+        assertFalse(cadence.shouldSend(509, 1009, false));
+        assertTrue(cadence.shouldSend(510, 1010, false));
+    }
+
+    @Test
     void firstPollPrimesWithoutSending() {
         CoopStreamCadence cadence = new CoopStreamCadence(100L);
 

@@ -21,8 +21,6 @@ import static coop.compat.CoopNexPublicAccess.invoke;
 /** Associates a paid invasion with an existing committed battle against its actual target station. */
 public final class CoopInvasionOrbitalLink {
     private static final String JOURNAL = "coop.nex.paidInvasions.orbitalRounds.v1";
-    private static final int MAX_OPERATIONS = 1024;
-    private static final int MAX_ROUNDS = 64;
 
     private CoopInvasionOrbitalLink() {}
 
@@ -53,7 +51,7 @@ public final class CoopInvasionOrbitalLink {
             if (!battle.isInvolved(fleet) || hostFleet != null && battle.isInvolved(hostFleet)) return;
             var allies = battle.getSnapshotSideFor(fleet);
             var enemies = battle.getOtherSideSnapshotFor(fleet);
-            if (allies == null || enemies == null || allies.size() > 128 || enemies.size() > 128
+            if (allies == null || enemies == null
                     || allies.stream().noneMatch(ally -> ally == fleet)) return;
 
             String matched = null;
@@ -85,7 +83,7 @@ public final class CoopInvasionOrbitalLink {
         if (round == null || !host.equals(round.authority())) return;
         var allies = battle.getPlayerSideSnapshot();
         var enemies = battle.getNonPlayerSideSnapshot();
-        if (allies == null || enemies == null || allies.size() > 128 || enemies.size() > 128
+        if (allies == null || enemies == null
                 || allies.stream().noneMatch(fleet -> fleet == sector.getPlayerFleet())) return;
         String operation = null;
         String stationId = null;
@@ -116,9 +114,8 @@ public final class CoopInvasionOrbitalLink {
     private static void saveBinding(Map<String, Object> data, String operation, String roundId, String stationId) {
         var journal = index(data, true);
         if (journal.values().stream().anyMatch(rounds -> rounds.containsKey(roundId))) return;
-        if (!journal.containsKey(operation) && journal.size() >= MAX_OPERATIONS) return;
         var rounds = journal.computeIfAbsent(operation, ignored -> new LinkedHashMap<>());
-        if (rounds.size() < MAX_ROUNDS) rounds.putIfAbsent(roundId, stationId);
+        rounds.putIfAbsent(roundId, stationId);
     }
 
     private static RaidIntel invasionRoute(CampaignFleetAPI fleet) throws ReflectiveOperationException {

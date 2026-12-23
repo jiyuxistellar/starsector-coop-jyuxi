@@ -27,7 +27,6 @@ public final class NativeKallichorePatrolChoice {
     private static final String PATROL = "$gaKA_patrol";
     private static final String DEPARTED = "$coopKallichoreStockBluffDeparted";
     private static final String TABLE = "kallichorePatrolChoices";
-    private static final int MAX_ATTEMPTS = 64;
 
     private enum Phase { FEE, RETREAT, FLAG, REFUND, REVIEW }
 
@@ -88,7 +87,7 @@ public final class NativeKallichorePatrolChoice {
     }
 
     static String choice(SectorAPI sector, GAKallichore mission, CampaignFleetAPI actorFleet, String actor) {
-        if (!active(sector, mission) || !usable(actorFleet) || journal(sector).size() >= MAX_ATTEMPTS) return null;
+        if (!active(sector, mission) || !usable(actorFleet)) return null;
         for (var important : mission.getData(Stage.RETURN_TO_ACADEMY).important) {
             if (!(important.entity instanceof CampaignFleetAPI patrol) || !usable(patrol) || !bound(patrol, actor)
                     || patrol.getId() == null || patrol.getId().isBlank() || patrol.getId().length() > 130

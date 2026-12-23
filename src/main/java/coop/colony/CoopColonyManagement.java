@@ -20,6 +20,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Function;
 
 import static coop.util.CoopText.requireText;
 
@@ -27,12 +28,10 @@ import static coop.util.CoopText.requireText;
  * Phase 24 milestone 3: replication of colony <em>management</em> — the industries, construction
  * queue and colony toggles either player edits from their own client.
  *
- * <p><b>Model: poll for changes, ship absolute state.</b> Every {@link Poll} tick each player-owned
- * market is snapshotted and compared, by {@link State#contentHash()}, against the last state known to
- * be shared with the peer. A difference ships the whole current state as one {@code COLONY_MGMT} —
- * not the diff. The comparison only decides <em>whether</em> to send; the payload is absolute, which
- * makes a duplicate delivery, the host's rebroadcast and a late arrival all idempotent, and means a
- * mirror that had drifted converges on the next send instead of compounding.
+ * <p>Every {@link Poll} tick compares the player-owned market with its previous observation. A guest
+ * sends both observations so the host can merge the edit with the current market. The host publishes
+ * the resulting absolute state to all members, and the editing guest keeps a pending edit until its
+ * receipt arrives.
  *
  * <p><b>Why a poll and not just the market-open/close callbacks.</b> The milestone shipped with only
  * {@link Diff} — a snapshot on {@code reportPlayerOpenedMarket}, a second one on
@@ -61,15 +60,9 @@ import static coop.util.CoopText.requireText;
  * ({@link Poll#markPendingApply}), which suppresses that market until the apply succeeds on a retry, a
  * later report for the market lands, or the engine reaches the reported content on its own.
  *
- * <p><b>Concurrency is not solved here, and it is not fully solved by the interaction gate either.</b>
- * The Phase 10 gate is a global first-come lockout on interaction <em>dialogs</em>, so it does keep the
- * two players out of the same <em>docked</em> colony screen. It does not cover the colony screen
- * reached from the command/intel UI, which docks nothing and claims no entity (see the paragraph
- * above on why the poll exists) — both players can be in that screen on the same colony at once.
- * There is still no merge, no conflict resolution and no locking here: two edits to one colony inside
- * one {@link Poll} interval resolve as last-writer-wins on each engine, and the losing edit is dropped
- * without a refund. Closing that hole needs either a gate on the OUTPOSTS core tab or a base-state
- * hash on the wire, neither of which lives in this class.
+ * <p>The command and intel screens allow simultaneous edits. {@link Edit#mergeOnto(State)} preserves
+ * non-overlapping changes and keeps the committed version of an industry or queue entry when both
+ * operators replace the same entry.
  *
  * <p><b>Why the construction queue is the load-bearing field.</b> Vanilla's build button does not add
  * an industry — it appends to {@code market.getConstructionQueue()} and charges the player
@@ -387,6 +380,59 @@ public final class CoopColonyManagement {
 
     // ---- Capture -------------------------------------------------------------------------------
 
+    /** The two local observations that distinguish the operator's edits from unchanged state. */
+    public record Edit(State before, State after) {
+        public Edit {
+            Objects.requireNonNull(after, "after");
+            if (before != null && !before.marketId().equals(after.marketId())) {
+                throw new IllegalArgumentException("colony edit names different markets");
+            }
+        }
+
+        /** Apply only this edit. A conflicting change already present in the colony takes precedence. */
+        public State mergeOnto(State current) {
+            if (before == null || !after.marketId().equals(current.marketId())) {
+                throw new IllegalArgumentException("colony edit baseline does not match the market");
+            }
+            return new State(current.reportId(), current.marketId(), current.actingPlayerId(),
+                    mergeFlag(before.freePort(), after.freePort(), current.freePort()),
+                    mergeFlag(before.immigrationClosed(), after.immigrationClosed(), current.immigrationClosed()),
+                    mergeFlag(before.immigrationIncentives(), after.immigrationIncentives(), current.immigrationIncentives()),
+                    mergeFlag(before.useStockpilesForShortages(), after.useStockpilesForShortages(), current.useStockpilesForShortages()),
+                    mergeRows(before.industries(), after.industries(), current.industries(), IndustryState::industryId),
+                    mergeRows(before.queue(), after.queue(), current.queue(), QueueItem::industryId));
+        }
+
+        private static boolean mergeFlag(boolean before, boolean after, boolean current) {
+            return before == after ? current : after;
+        }
+
+        private static <T> List<T> mergeRows(List<T> before, List<T> after, List<T> current, Function<T, String> id) {
+            if (before.equals(after)) return current;
+            if (before.equals(current)) return after;
+            var old = index(before, id);
+            var proposed = index(after, id);
+            var merged = index(current, id);
+            // Unusual duplicate identifiers cannot be matched safely across concurrent writes.
+            if (old.size() != before.size() || proposed.size() != after.size() || merged.size() != current.size()) return current;
+            for (var entry : old.entrySet()) {
+                String key = entry.getKey();
+                if (!proposed.containsKey(key) && entry.getValue().equals(merged.get(key))) merged.remove(key);
+            }
+            for (var entry : proposed.entrySet()) {
+                String key = entry.getKey();
+                if (Objects.equals(old.get(key), merged.get(key))) merged.put(key, entry.getValue());
+            }
+            return List.copyOf(merged.values());
+        }
+
+        private static <T> Map<String, T> index(List<T> rows, Function<T, String> id) {
+            var index = new LinkedHashMap<String, T>();
+            for (T row : rows) index.put(id.apply(row), row);
+            return index;
+        }
+    }
+
     /**
      * Snapshots a market's management state. The {@code reportId} is a caller-supplied label: an
      * open-time baseline uses {@link #BASELINE_REPORT_ID} and never leaves this client.
@@ -514,6 +560,11 @@ public final class CoopColonyManagement {
          * changed, the market is not a player colony, or there was no baseline.
          */
         public State onClosed(String actingPlayerId, MarketAPI market) {
+            Edit edit = closeEdit(actingPlayerId, market);
+            return edit == null ? null : edit.after();
+        }
+
+        public Edit closeEdit(String actingPlayerId, MarketAPI market) {
             if (market == null || market.getId() == null) {
                 return null;
             }
@@ -525,7 +576,7 @@ public final class CoopColonyManagement {
             if (current.sameStateAs(baseline)) {
                 return null;
             }
-            return current.withReportId(nextReportId(actingPlayerId));
+            return new Edit(baseline, current.withReportId(nextReportId(actingPlayerId)));
         }
 
         private String nextReportId(String actingPlayerId) {
@@ -548,33 +599,27 @@ public final class CoopColonyManagement {
     /**
      * The change poll: the primary capture since 2026-08-25.
      *
-     * <p>One {@link State#contentHash()} per market id, holding the last content this engine knows the
-     * peer has — written both when this engine sends a state and when it applies one. A market whose
-     * live content still hashes to that value has nothing to say, which is the overwhelmingly common
-     * case, so a tick over a handful of colonies costs a few list walks and a string compare.
+     * <p>One previous observation per market. It advances after a local report or a successful replay.
      *
-     * <p><b>The session edge is a baseline, not a resume.</b> {@link #armBaseline()} drops every hash,
-     * because a hash from the previous session says nothing about what the peer on the other end of a
-     * new connection holds. The first tick after that is asymmetric on purpose: the <em>host</em> sends
-     * every colony unconditionally, which heals whatever diverged while the channel was down, and the
-     * <em>guest</em> records the hashes without sending, because the host is canonical on reconnect and
-     * a guest baseline-send would race the host's with the older of the two states. The guest's normal
-     * change-driven sends resume as soon as the host's baseline has landed and marked the markets
-     * synced.
+     * <p>{@link #armBaseline()} clears those observations. After reconnecting the host publishes each
+     * colony. The guest captures a fresh observation and resends any pending edits from its save.
      *
      * <p><b>Pending applies.</b> A market whose inbound report failed to reach the engine is parked
      * here by {@link #markPendingApply} and reports nothing until it is resolved — see that method for
      * why the alternative is a silent rollback of the other player's edit.
      */
     public static final class Poll {
-        private final Map<String, String> syncedContent = new LinkedHashMap<>();
+        private final Map<String, State> observed = new LinkedHashMap<>();
         private final Map<String, PendingApply> pendingApplies = new LinkedHashMap<>();
         private long counter;
         private boolean baselineArmed = true;
 
         /** Session (re)start: nothing is known-synced any more, and the next tick is the baseline. */
+        /** Re-send to a newly admitted peer without losing pending edits or retries. */
+        public void resendSnapshot() { baselineArmed = true; }
+
         public void armBaseline() {
-            syncedContent.clear();
+            observed.clear();
             pendingApplies.clear();
             baselineArmed = true;
         }
@@ -588,56 +633,52 @@ public final class CoopColonyManagement {
          */
         public List<State> poll(String actingPlayerId, Collection<MarketAPI> markets,
                                 boolean baselineSend) {
+            return pollEdits(actingPlayerId, markets, baselineSend).stream().map(Edit::after).toList();
+        }
+
+        public List<Edit> pollEdits(String actingPlayerId, Collection<MarketAPI> markets, boolean baselineSend) {
             boolean baseline = baselineArmed;
             baselineArmed = false;
-            List<State> reports = new ArrayList<>();
+            List<Edit> reports = new ArrayList<>();
             if (markets == null) {
                 return reports;
             }
             for (MarketAPI market : markets) {
-                if (!isManaged(market)) {
-                    continue;
-                }
-                State current = capture(BASELINE_REPORT_ID, actingPlayerId, market);
-                String content = current.contentHash();
-                PendingApply pending = pendingApplies.get(market.getId());
-                if (pending != null) {
-                    // This engine is behind on purpose: an inbound report for this market never made
-                    // it in, so whatever we hold is what the peer has already moved off. Reporting it
-                    // would push their edit back out of their own engine. The one way out that does
-                    // not need another message is the engine arriving at the reported content by
-                    // itself -- the transient this guards is a market mid-teardown or a build that
-                    // finishes a beat later on both sides -- and then there is nothing to report
-                    // either, because that content is by definition what the peer already has.
-                    if (content.equals(pending.contentHash())) {
-                        pendingApplies.remove(market.getId());
-                        syncedContent.put(market.getId(), content);
-                    }
-                    continue;
-                }
-                boolean send = baseline ? baselineSend : !content.equals(syncedContent.get(market.getId()));
-                syncedContent.put(market.getId(), content);
-                if (send) {
-                    reports.add(current.withReportId(nextReportId(actingPlayerId)));
-                }
+                Edit edit = observe(actingPlayerId, market, baseline ? baselineSend : null);
+                if (edit != null) reports.add(edit);
             }
             return reports;
         }
 
+        public Edit localEdit(String actingPlayerId, MarketAPI market) {
+            if (!isManaged(market) || !observed.containsKey(market.getId())) return null;
+            return observe(actingPlayerId, market, null);
+        }
+
+        private Edit observe(String actingPlayerId, MarketAPI market, Boolean forceReport) {
+            if (!isManaged(market)) return null;
+            State current = capture(BASELINE_REPORT_ID, actingPlayerId, market);
+            PendingApply pending = pendingApplies.get(market.getId());
+            if (pending != null) {
+                // A failed replay cannot become a new edit. The native timer may converge on its own.
+                if (current.sameStateAs(pending.state())) markSynced(current);
+                return null;
+            }
+            State before = observed.put(market.getId(), current);
+            boolean send = forceReport == null ? !current.sameStateAs(before) : forceReport;
+            return send ? new Edit(before, current.withReportId(nextReportId(actingPlayerId))) : null;
+        }
+
         /**
-         * This state is now what both engines hold: sent by us, or successfully applied from the peer.
-         *
-         * <p>Either way the market is no longer behind, so any parked report for it is dropped. A send
-         * counts because the peer is about to take our state whatever it was holding, and a later
-         * inbound report counts because an absolute state that applied cleanly supersedes the one that
-         * did not.
+         * The state has been captured as a local report or successfully applied. It becomes the
+         * next poll baseline, and any superseded retry for that market is dropped.
          */
         public void markSynced(State state) {
             if (state == null) {
                 return;
             }
             pendingApplies.remove(state.marketId());
-            syncedContent.put(state.marketId(), state.contentHash());
+            observed.put(state.marketId(), state);
         }
 
         /**
@@ -697,14 +738,14 @@ public final class CoopColonyManagement {
         /** Session teardown: ids restart and no hash may survive into the next session. */
         public void reset() {
             counter = 0;
-            syncedContent.clear();
+            observed.clear();
             pendingApplies.clear();
             baselineArmed = true;
         }
 
         /** Test/diagnostic seam: how many markets have a known-synced hash. */
         public int syncedCount() {
-            return syncedContent.size();
+            return observed.size();
         }
     }
 

@@ -149,7 +149,7 @@ final class NativeKantaParley {
                     continue;
                 }
                 var memory = fleet.getMemoryWithoutUpdate();
-                if (memory.getBoolean(IGNORED) || fleet.getAI() == null || rows.size() >= 4096) continue;
+                if (memory.getBoolean(IGNORED) || fleet.getAI() == null) continue;
                 var decision = fleet.getAI().pickEncounterOption(null, actor, true);
                 var contact = Contact.capture(fleet.getCommander());
                 if (decision == null || contact == null) continue;

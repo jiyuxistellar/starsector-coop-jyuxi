@@ -1,6 +1,7 @@
 package coop.campaign;
 
 import com.fs.starfarer.api.Global;
+import com.fs.starfarer.api.campaign.CargoAPI;
 import com.fs.starfarer.api.campaign.SectorAPI;
 import com.fs.starfarer.api.campaign.SectorEntityToken;
 import com.fs.starfarer.api.campaign.econ.EconomyAPI;
@@ -10,11 +11,18 @@ import com.fs.starfarer.api.campaign.listeners.ColonyPlayerHostileActListener;
 import com.fs.starfarer.api.campaign.listeners.ListenerManagerAPI;
 import com.fs.starfarer.api.campaign.rules.MemoryAPI;
 import com.fs.starfarer.api.impl.campaign.graid.GroundRaidObjectivePlugin;
+import com.fs.starfarer.api.impl.campaign.ids.Commodities;
+import com.fs.starfarer.api.impl.campaign.ids.Conditions;
+import com.fs.starfarer.api.impl.campaign.ids.MemFlags;
+import com.fs.starfarer.api.impl.campaign.intel.deciv.DecivTracker;
 import com.fs.starfarer.api.impl.campaign.rulecmd.salvage.MarketCMD;
+import com.thoughtworks.xstream.XStream;
+import com.thoughtworks.xstream.io.xml.DomDriver;
 import coop.colony.CoopRaidOutcomeSync;
 import coop.net.CoopConnectionRole;
 import coop.net.CoopMessages;
 import coop.net.CoopNetService;
+import coop.seed.CoopSeedSync;
 import coop.session.CoopPlayerInfo;
 import coop.session.CoopSessionState;
 import coop.testing.ApiProxies;
@@ -134,8 +142,214 @@ class CoopRaidReplicatorTest {
         second.objectives.add(disruptObjective(heavy, 1));
         capture.reportRaidToDisruptFinished(null, market.proxy(), second, heavy.proxy());
         assertEquals(2, service.sent.size());
-        assertEquals("guest-player:2", CoopRaidOutcomeSync.decode(
-                CoopMessages.requiredPayloadString(service.sent.get(1), "outcome")).outcomeId());
+        var next = CoopRaidOutcomeSync.decode(CoopMessages.requiredPayloadString(service.sent.get(1), "outcome"));
+        assertTrue(next.outcomeId().startsWith("guest-player:"));
+        assertFalse(outcome.outcomeId().equals(next.outcomeId()));
+    }
+
+    @Test
+    void twoIndependentRaidsPreserveNativeCargoAndCasualtiesAcrossAnUnacknowledgedSave() {
+        try (var room = new ColonyRecoveryFixtures298.Room(3)) {
+            String lootPort = "loot-planet", disruptionPort = "disruption-planet";
+            for (var end : room.ends) {
+                for (String planet : List.of(lootPort, disruptionPort)) {
+                    var port = end.world.add(planet);
+                    port.nativeFounded(planet);
+                    port.owned = false;
+                    port.faction = "pirates";
+                    port.addIndustry("mining");
+                }
+                end.use();
+                CoopSeedSync.storeCampaignId("campaign298");
+                end.register();
+            }
+            var a = room.ends.get(1);
+            var b = room.ends.get(2);
+            var aMarket = a.world.planets.get(lootPort);
+            var bMarket = b.world.planets.get(disruptionPort);
+            a.world.stock.put(Commodities.MARINES, 73f);
+            a.world.stock.put(Commodities.RARE_ORE, 19f);
+            b.world.stock.put(Commodities.MARINES, 76f);
+            bMarket.industryData.get("mining").disruptedDays = 35f;
+            a.use();
+            var displayedLoot = ApiProxies.proxy(CargoAPI.class, (method, args) -> method.equals("isEmpty") ? false : null);
+            raidCapture(a).reportRaidForValuablesFinishedBeforeCargoShown(null, aMarket.api, new MarketCMD.TempData(), displayedLoot);
+            var lost = a.net.take().stream().map(ColonyRecoveryFixtures298.Wire::message)
+                    .filter(m -> m.type() == CoopMessages.Type.RAID_RESULT).findFirst().orElseThrow();
+            b.use();
+            raidCapture(b).reportRaidToDisruptFinished(null, bMarket.api, new MarketCMD.TempData(), bMarket.industries.get("mining"));
+            room.settle();
+            assertEquals(35f, room.host.world.planets.get(disruptionPort).industryData.get("mining").disruptedDays);
+            assertFalse(room.host.world.planets.get(lootPort).memory.getBoolean(MemFlags.RECENTLY_RAIDED));
+
+            roundTripRaidSave(a);
+            a.use();
+            a.replicator.dispose(a.world.sector);
+            var returned = new ColonyRecoveryFixtures298.End(a.session, a.net, a.world, room.now);
+            room.ends.set(1, returned);
+            returned.register();
+            returned.tick();
+            var retried = a.net.wire.stream().map(ColonyRecoveryFixtures298.Wire::message)
+                    .filter(m -> m.type() == CoopMessages.Type.RAID_RESULT).toList();
+            assertEquals(2, retried.size());
+            assertEquals(CoopMessages.requiredPayloadString(lost, "outcome"), CoopMessages.requiredPayloadString(retried.get(1), "outcome"));
+            room.settle();
+            assertTrue(room.host.world.planets.get(lootPort).memory.getBoolean(MemFlags.RECENTLY_RAIDED));
+            room.now.addAndGet(2_001);
+            returned.tick();
+            assertTrue(a.net.take().stream().noneMatch(w -> w.message().type() == CoopMessages.Type.RAID_RESULT));
+            assertEquals(73f, returned.world.stock.get(Commodities.MARINES));
+            assertEquals(19f, returned.world.stock.get(Commodities.RARE_ORE));
+            assertEquals(76f, b.world.stock.get(Commodities.MARINES));
+            assertEquals(0f, b.world.stock.getOrDefault(Commodities.RARE_ORE, 0f));
+
+            var originalB = b.net.wire.stream().map(ColonyRecoveryFixtures298.Wire::message)
+                    .filter(m -> m.type() == CoopMessages.Type.RAID_RESULT).findFirst().orElseThrow();
+            roundTripRaidSave(room.host);
+            room.host.use();
+            var reopened = new CoopCampaignReplicator(room.host.net, room.host.session, room.now::get);
+            room.host.world.planets.get(disruptionPort).industryData.get("mining").disruptedDays = 9f;
+            assertTrue(reopened.handle(originalB));
+            assertEquals(9f, room.host.world.planets.get(disruptionPort).industryData.get("mining").disruptedDays);
+            assertEquals(0f, room.host.world.planets.get(lootPort).industryData.get("mining").disruptedDays);
+            assertEquals(List.of(b.id()), room.host.net.take().stream()
+                    .filter(w -> w.message().type() == CoopMessages.Type.RAID_RESULT).map(ColonyRecoveryFixtures298.Wire::to).toList());
+        }
+    }
+
+    private static ColonyPlayerHostileActListener raidCapture(ColonyRecoveryFixtures298.End end) {
+        return end.world.listeners.stream().filter(ColonyPlayerHostileActListener.class::isInstance)
+                .map(ColonyPlayerHostileActListener.class::cast).findFirst().orElseThrow();
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void roundTripRaidSave(ColonyRecoveryFixtures298.End end) {
+        var codec = new XStream(new DomDriver());
+        var saved = (Map<String, Object>) codec.fromXML(codec.toXML(end.world.saved));
+        end.world.saved.clear();
+        end.world.saved.putAll(saved);
+    }
+
+    @Test
+    void disconnectedBomberResendsAndCanStrikeAgainAfterReload() {
+        try (var room = new ColonyRecoveryFixtures298.Room(3)) {
+            String target = "bombardment-target";
+            for (var end : room.ends) {
+                var market = end.world.add(target);
+                market.nativeFounded(target);
+                market.addIndustry("militarybase");
+                end.use();
+                CoopSeedSync.storeCampaignId("campaign-c08");
+                end.register();
+            }
+            var a = room.ends.get(1);
+            var targetMarket = a.world.planets.get(target);
+            a.net.connected = false;
+            targetMarket.industryData.get("militarybase").disruptedDays = 64f;
+            captureTactical(a, targetMarket);
+            var first = a.net.take().stream().map(ColonyRecoveryFixtures298.Wire::message)
+                    .filter(message -> message.type() == CoopMessages.Type.RAID_RESULT).findFirst().orElseThrow();
+
+            roundTripRaidSave(a);
+            a.use();
+            a.replicator.dispose(a.world.sector);
+            var returned = new ColonyRecoveryFixtures298.End(a.session, a.net, a.world, room.now);
+            room.ends.set(1, returned);
+            a.net.connected = true;
+            returned.register();
+            returned.tick();
+            room.settle();
+            for (var end : room.ends)
+                assertEquals(64f, end.world.planets.get(target).industryData.get("militarybase").disruptedDays);
+
+            targetMarket.industryData.get("militarybase").disruptedDays = 71f;
+            captureTactical(returned, targetMarket);
+            var second = a.net.wire.stream().map(ColonyRecoveryFixtures298.Wire::message)
+                    .filter(message -> message.type() == CoopMessages.Type.RAID_RESULT).reduce((x, y) -> y).orElseThrow();
+            assertFalse(CoopRaidOutcomeSync.decode(CoopMessages.requiredPayloadString(first, "outcome")).outcomeId()
+                    .equals(CoopRaidOutcomeSync.decode(CoopMessages.requiredPayloadString(second, "outcome")).outcomeId()));
+            room.settle();
+            assertEquals(71f, room.host.world.planets.get(target).industryData.get("militarybase").disruptedDays);
+
+            roundTripRaidSave(room.host);
+            room.host.use();
+            var reopened = new CoopCampaignReplicator(room.host.net, room.host.session, room.now::get);
+            var hostIndustry = room.host.world.planets.get(target).industryData.get("militarybase");
+            hostIndustry.disruptedDays = 38f;
+            assertTrue(reopened.handle(first));
+            assertEquals(38f, hostIndustry.disruptedDays);
+            assertEquals(List.of(a.id()), room.host.net.take().stream()
+                    .filter(wire -> wire.message().type() == CoopMessages.Type.RAID_RESULT)
+                    .map(ColonyRecoveryFixtures298.Wire::to).toList());
+        }
+    }
+
+    private static void captureTactical(ColonyRecoveryFixtures298.End end, ColonyRecoveryFixtures298.Market target) {
+        end.use();
+        var temp = new MarketCMD.TempData();
+        temp.bombardmentTargets.add(target.industries.get("militarybase"));
+        raidCapture(end).reportTacticalBombardmentFinished(null, target.api, temp);
+    }
+
+    @Test
+    void saturationReceiptWaitsForNativeDestructionAndRecognizesTheHostsEarlierWorldDelta() {
+        try (var room = new ColonyRecoveryFixtures298.Room(3)) {
+            String target = "saturation-colony";
+            for (var end : room.ends) {
+                var market = end.world.add(target);
+                market.nativeFounded(target);
+                market.addIndustry("militarybase");
+                end.use();
+                CoopSeedSync.storeCampaignId("campaign-c08");
+                end.register();
+            }
+            var guest = room.ends.get(1);
+            var witness = guest.world.planets.get(target);
+            guest.use();
+            DecivTracker.decivilize(witness.api, true);
+            raidCapture(guest).reportSaturationBombardmentFinished(null, witness.api, new MarketCMD.TempData());
+            var result = guest.net.take().stream().map(ColonyRecoveryFixtures298.Wire::message)
+                    .filter(message -> message.type() == CoopMessages.Type.RAID_RESULT).findFirst().orElseThrow();
+            var hostMarket = room.host.world.planets.remove(target);
+            room.host.use();
+            assertTrue(room.host.replicator.handle(result));
+            assertTrue(room.host.net.take().stream().noneMatch(wire -> wire.message().type() == CoopMessages.Type.RAID_RESULT),
+                    "a temporarily unavailable colony must leave the write pending");
+            room.host.world.planets.put(target, hostMarket);
+            hostMarket.discoverable = true;
+            assertTrue(room.host.replicator.handle(result));
+            assertTrue(hostMarket.inEconomy);
+            assertTrue(room.host.net.take().stream().noneMatch(wire -> wire.message().type() == CoopMessages.Type.RAID_RESULT),
+                    "a native refusal is not a successful strike receipt");
+            hostMarket.discoverable = false;
+            assertTrue(room.host.replicator.handle(result));
+            var outgoing = room.host.net.wire.stream().map(ColonyRecoveryFixtures298.Wire::message).toList();
+            int deciv = java.util.stream.IntStream.range(0, outgoing.size()).filter(i ->
+                    outgoing.get(i).type() == CoopMessages.Type.WORLD_DELTA
+                            && "DECIV".equals(CoopMessages.requiredPayloadString(outgoing.get(i), "kind")))
+                    .findFirst().orElseThrow();
+            int ack = java.util.stream.IntStream.range(0, outgoing.size())
+                    .filter(i -> outgoing.get(i).type() == CoopMessages.Type.RAID_RESULT).findFirst().orElseThrow();
+            assertTrue(deciv < ack);
+            room.settle();
+            for (var end : room.ends) {
+                var market = end.world.planets.get(target);
+                assertFalse(market.inEconomy);
+                assertTrue(market.conditionOnly);
+                assertTrue(market.conditions.contains(Conditions.RUINS_SCATTERED));
+                assertTrue(market.industries.isEmpty());
+            }
+            var observingGuest = room.ends.get(2);
+            roundTripRaidSave(observingGuest);
+            var onceDestroyed = observingGuest.world.planets.get(target);
+            onceDestroyed.nativeFounded(target);
+            onceDestroyed.addIndustry("mining");
+            var fresh = new CoopCampaignReplicator(observingGuest.net, observingGuest.session, room.now::get);
+            observingGuest.use();
+            assertTrue(fresh.handle(outgoing.get(ack)));
+            assertTrue(onceDestroyed.inEconomy, "the old strike cannot destroy a rebuilt colony");
+            assertTrue(onceDestroyed.industries.containsKey("mining"));
+        }
     }
 
     @Test
@@ -263,23 +477,23 @@ class CoopRaidReplicatorTest {
      */
     @Test
     void decivilizingAMarketDropsItsStorageUnlockFlagAndNobodyElses() {
-        FakeSector sector = new FakeSector();
-        FakeMarket market = sector.addMarket("market_agreus", 3);
-        market.hasPrimaryEntity = true;
-        Global.setSector(sector.proxy());
-        CoopStorageUnlock.setFlag(sector.proxy(), "market_agreus");
-        CoopStorageUnlock.setFlag(sector.proxy(), "market_jangala");
+        var world = new ColonyRecoveryFixtures298.World();
+        var market = world.add("agreus");
+        market.nativeFounded("Agreus");
+        world.use();
+        CoopStorageUnlock.setFlag(world.sector, "market_agreus");
+        CoopStorageUnlock.setFlag(world.sector, "market_jangala");
 
         RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
         CoopCampaignReplicator replicator = new CoopCampaignReplicator(
                 service, activeHostSession(), () -> 1_000_000L);
-        replicator.registerOn(sector.proxy());
+        replicator.registerOn(world.sector);
 
         replicator.handle(decivMessage("guest-player:1"));
 
-        assertEquals(1, market.decivilizeEntries);
-        assertFalse(CoopStorageUnlock.flagSet(sector.proxy(), "market_agreus"));
-        assertTrue(CoopStorageUnlock.flagSet(sector.proxy(), "market_jangala"),
+        assertFalse(market.inEconomy);
+        assertFalse(CoopStorageUnlock.flagSet(world.sector, "market_agreus"));
+        assertTrue(CoopStorageUnlock.flagSet(world.sector, "market_jangala"),
                 "another market's locker is not this teardown's business");
     }
 
@@ -374,17 +588,18 @@ class CoopRaidReplicatorTest {
         CoopRaidOutcomeSync.Outcome outcome = new CoopRaidOutcomeSync.Outcome(outcomeId,
                 CoopRaidOutcomeSync.Kind.BOMBARD_SATURATION, "market_agreus", "guest-player",
                 3, 0, "", false, false, true, List.of(), List.of());
-        return CoopMessages.raidResult("session-a", 1L, 0L, outcome.encode());
+        return CoopMessages.raidResult("session-a", 1L, 0L, outcome.encode()).withSenderId("guest-player");
     }
 
     private static CoopMessages.Message raidMessage(String outcomeId, float disruptedDays) {
+        String actor = outcomeId.substring(0, outcomeId.indexOf(':'));
         CoopRaidOutcomeSync.Outcome outcome = new CoopRaidOutcomeSync.Outcome(outcomeId,
-                CoopRaidOutcomeSync.Kind.RAID_DISRUPT, "market_agreus", "guest-player", 6, 0, "",
+                CoopRaidOutcomeSync.Kind.RAID_DISRUPT, "market_agreus", actor, 6, 0, "",
                 false, false, false,
                 List.of(new CoopRaidOutcomeSync.IndustryState("heavyindustry", disruptedDays,
                         "", "", "")),
                 List.of());
-        return CoopMessages.raidResult("session-a", 1L, 0L, outcome.encode());
+        return CoopMessages.raidResult("session-a", 1L, 0L, outcome.encode()).withSenderId(actor);
     }
 
     private static GroundRaidObjectivePlugin disruptObjective(FakeIndustry source, int marines) {

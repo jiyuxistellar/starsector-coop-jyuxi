@@ -225,6 +225,9 @@ final class CoopMarketPeople {
                 } else {
                     manager.addAvailable(entry);
                 }
+                if (detail.role() == CoopPersonDetail.Role.OFFICER) {
+                    CoopMarketOfficerCheckout.recordQuote(person, market.getId(), detail.hiringBonus());
+                }
                 applied.put(detail.personId(), item.kind());
             }
         } catch (RuntimeException | LinkageError ex) {
@@ -303,10 +306,9 @@ final class CoopMarketPeople {
      * Guest: confirm missing candidates against the player's roster before claiming a hire.
      * Vanilla also removes expired candidates and the host can relay hires made by someone else.
      *
-     * <p>No credit deduction rides with it: credits are per-player and the acting client's own engine
-     * already charged the hiring bonus. All the host needs is the availability removal.
+     * <p>The native dialog charges the client before this roster diff runs.
      */
-    void reportHiresOnClose(MarketAPI market, BiConsumer<CoopMarketSync.ItemKind, String> report) {
+    void reportHiresOnClose(MarketAPI market, BiConsumer<CoopMarketSync.ItemKind, PersonAPI> report) {
         String marketId = market.getId();
         Map<String, CoopMarketSync.ItemKind> applied = baselines.hireBaseline(marketId);
         if (applied == null || applied.isEmpty()) {
@@ -323,29 +325,49 @@ final class CoopMarketPeople {
         var fleet = sector.getPlayerFleet();
         var fleetData = fleet == null ? null : fleet.getFleetData();
         var character = sector.getCharacterData();
-        Set<String> officers = fleetData == null ? Set.of() : personIds(fleetData.getOfficersCopy(), OfficerDataAPI::getPerson);
-        Set<String> admins = character == null ? Set.of() : personIds(character.getAdmins(), AdminData::getPerson);
+        var officers = fleetData == null ? Map.<String, PersonAPI>of() : peopleById(fleetData.getOfficersCopy(), OfficerDataAPI::getPerson);
+        var admins = character == null ? Map.<String, PersonAPI>of() : peopleById(character.getAdmins(), AdminData::getPerson);
         for (Map.Entry<String, CoopMarketSync.ItemKind> entry : diff.hired().entrySet()) {
-            Set<String> roster = entry.getValue() == CoopMarketSync.ItemKind.ADMIN ? admins : officers;
-            if (!roster.contains(entry.getKey())) continue;
+            var roster = entry.getValue() == CoopMarketSync.ItemKind.ADMIN ? admins : officers;
+            var person = roster.get(entry.getKey());
+            if (person == null) continue;
             // Stamped open_market because that is the snapshot the hireable pool rides; the host
             // routes hire kinds to the officer manager before the submarket ever matters
             // (hostApplyMarketTxn -> applyHireToEngine), so the id is provenance, not a target.
-            report.accept(entry.getValue(), entry.getKey());
+            report.accept(entry.getValue(), person);
             CoopLog.info(logSource, "Coop hire claim " + entry.getValue()
                     + ":" + entry.getKey() + " market=" + marketId);
         }
         baselines.putHireBaseline(marketId, diff.remaining());
     }
 
-    private static <T> Set<String> personIds(List<T> roster, Function<T, PersonAPI> getPerson) {
-        if (roster == null) return Set.of();
-        Set<String> ids = new HashSet<>();
+    private static <T> Map<String, PersonAPI> peopleById(List<T> roster, Function<T, PersonAPI> getPerson) {
+        if (roster == null) return Map.of();
+        var ids = new LinkedHashMap<String, PersonAPI>();
         for (T entry : roster) {
             PersonAPI person = entry == null ? null : getPerson.apply(entry);
-            if (person != null) ids.add(person.getId());
+            if (person != null) ids.put(person.getId(), person);
         }
         return ids;
+    }
+
+    CoopMarketOfficerCheckout.State claimOfficer(String market, String id, int hiringBonus) {
+        var manager = officerManager();
+        if (manager == null) return CoopMarketOfficerCheckout.State.REFUND;
+        var entry = manager.getOfficer(id);
+        if (entry == null || !market.equals(entry.marketId) || hiringBonus != entry.hiringBonus
+                || Misc.isMercenary(entry.person)) return CoopMarketOfficerCheckout.State.REFUND;
+        replay.begin();
+        try {
+            manager.removeAvailable(entry);
+            return manager.getOfficer(id) == null
+                    ? CoopMarketOfficerCheckout.State.ACCEPT : CoopMarketOfficerCheckout.State.REVIEW;
+        } catch (RuntimeException | LinkageError unavailable) {
+            CoopLog.warn(logSource, "Could not settle the market's original officer " + id, unavailable);
+            return CoopMarketOfficerCheckout.State.REVIEW;
+        } finally {
+            replay.end();
+        }
     }
 
     /** Host: a guest hired someone; take them out of the canonical pool. */

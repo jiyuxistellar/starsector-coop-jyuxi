@@ -270,13 +270,16 @@ final class CoopSessionStatsView {
                 Long.toString(stats.fleetsDestroyedTeam())));
         sections.add(new Section("战斗", combat));
 
-        List<Row> travel = new ArrayList<>(3);
+        List<Row> travel = new ArrayList<>(4);
         travel.add(row(players, "航行距离",
                 id -> formatDistance(stats.player(id).distanceTraveledSu()),
                 formatDistance(sumFloat(players, id -> stats.player(id).distanceTraveledSu()))));
         travel.add(row(players, "访问星系",
                 id -> Integer.toString(stats.player(id).systemsVisited().size()),
                 Integer.toString(stats.systemsVisitedUnionCount())));
+        travel.add(row(players, "同行时间",
+                id -> formatDuration(stats.player(id).togetherSeconds()),
+                formatDuration(stats.timeFlownTogetherSeconds())));
         travel.add(teamOnlyRow(players, "回收战利品",
                 Long.toString(stats.salvageEventsTeam())));
         sections.add(new Section("探索", travel));

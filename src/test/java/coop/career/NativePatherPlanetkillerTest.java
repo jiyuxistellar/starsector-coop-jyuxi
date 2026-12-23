@@ -103,6 +103,31 @@ class NativePatherPlanetkillerTest {
         assertTrue(f.host.authorize("A", f.fleet, handoff));
     }
 
+    @Test void interruptedNativeStandDownDoesNotGrantAgreementBeforeTheOriginalRaidCanFinish() {
+        var f = new Fixture();
+        var handoff = f.handoff();
+        f.transfers.acknowledge("A", f.award.id(), "APPLIED");
+        assertTrue(f.host.authorize("A", f.fleet, handoff));
+        assertFalse(f.host.prove("A", handoff));
+        f.failNextStandDown = true;
+        f.host.advance();
+        assertFalse(HA_CMD.playerHasPatherAgreement());
+        assertFalse(HA_CMD.playerPatherAgreementIsPermanent());
+        assertTrue(f.raidAborts.isEmpty());
+
+        var reopened = new NativePatherPlanetkiller(f.sector, new CareerTransfers(f.data, "S"), "S");
+        f.raidInBattle = true;
+        assertFalse(reopened.prove("A", handoff));
+        assertFalse(HA_CMD.playerHasPatherAgreement());
+        assertTrue(f.raidAborts.isEmpty());
+        f.raidInBattle = false;
+        assertFalse(reopened.prove("B", handoff));
+        assertTrue(reopened.prove("A", handoff));
+        assertTrue(reopened.prove("A", handoff));
+        assertTrue(HA_CMD.playerPatherAgreementIsPermanent());
+        assertEquals(List.of(false), f.raidAborts);
+    }
+
     private static final class Fixture {
         final Map<String, Object> data = new LinkedHashMap<>();
         final CareerTransfers transfers = new CareerTransfers(data, "S");
@@ -116,7 +141,7 @@ class NativePatherPlanetkillerTest {
         final CampaignFleetAPI fleet;
         final SectorEntityToken target;
         final PersonAPI commander;
-        boolean hidden, ambiguous, raidInBattle;
+        boolean hidden, ambiguous, raidInBattle, failNextStandDown;
 
         Fixture() {
             var location = proxy(LocationAPI.class, (m, a) -> null);
@@ -180,7 +205,13 @@ class NativePatherPlanetkillerTest {
             var raidingFleet = proxy(CampaignFleetAPI.class, (m, a) -> "getBattle".equals(m) && raidInBattle ? battle : null);
             global.set(LuddicPathHostileActivityFactor.ATTACK_KEY, new GenericRaidFGI(null) {
                 @Override public List<CampaignFleetAPI> getFleets() { return List.of(raidingFleet); }
-                @Override public void finish(boolean abort) { raidAborts.add(abort); }
+                @Override public void finish(boolean abort) {
+                    if (failNextStandDown) {
+                        failNextStandDown = false;
+                        throw new IllegalStateException("native raid stand-down interrupted");
+                    }
+                    raidAborts.add(abort);
+                }
             });
             transfers.queue(award);
             host = new NativePatherPlanetkiller(sector, transfers, "S");

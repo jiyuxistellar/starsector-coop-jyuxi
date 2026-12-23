@@ -120,6 +120,24 @@ class CareerOrderTcpRoomTest {
                 drain.invoke(entry.getKey().pump);
             }
             room.io();
+            // A control ACK is insufficient for a managed wallet. Send each changed wallet image
+            // through the real codec and H's checkpoint gate, then replay the exact same image.
+            var host = worlds.get(room.host);
+            for (var entry : worlds.entrySet()) {
+                var guest = entry.getKey();
+                var seat = entry.getValue();
+                if (guest==room.host || seat.credits.get()==seat.lastPublished) continue;
+                Global.setSector(seat.sector);
+                var snapshot=coop.save.CoopGuestSnapshotFactory.capture(seat.sector,guest.session.sessionId(),
+                        guest.id(),guest.id(),"order-world",guest.session.seedString(),room.now.get());
+                assertNotNull(coop.save.CoopGuestWalletImage.read(snapshot));
+                var wire = coop.save.CoopGuestSnapshot.decodeBody(snapshot.encodeBody());
+                Global.setSector(host.sector);
+                host.channel.acceptGuestAssetCheckpoint(wire,"old-lease",false);
+                assertFalse(done.getAsBoolean(),"stale wallet must not commit");
+                for (int replay=0;replay<2;replay++) host.channel.acceptGuestAssetCheckpoint(wire,guest.session.peerSessionId(),true);
+                seat.lastPublished=seat.credits.get();
+            }
             if (done.getAsBoolean()) return;
             Thread.sleep(2);
         }
@@ -128,6 +146,7 @@ class CareerOrderTcpRoomTest {
 
     private static final class Seat {
         final Map<String, Object> save = new HashMap<>();
+        float lastPublished=1_000_000;
         final MutableValue credits = new MutableValue(1_000_000);
         final CampaignClockAPI clock = api(CampaignClockAPI.class, Map.of("getTimestamp", 1L));
         final CareerChannel channel;
@@ -136,11 +155,15 @@ class CareerOrderTcpRoomTest {
 
         Seat(MissionTcpRoom312.End end) throws Exception {
             var cargo = api(CargoAPI.class, Map.of("getCredits", credits));
-            var data = api(FleetDataAPI.class, Map.of());
+            var data = api(FleetDataAPI.class, Map.of("getMembersListCopy", java.util.List.of()));
             var fleet = api(CampaignFleetAPI.class, Map.of("getCargo", cargo, "getFleetData", data));
             sector = (SectorAPI) Proxy.newProxyInstance(SectorAPI.class.getClassLoader(), new Class<?>[]{SectorAPI.class},
                     (proxy, method, args) -> switch (method.getName()) {
                         case "getPersistentData" -> save;
+                        case "getScripts", "getAllLocations", "getStarSystems" -> java.util.List.of();
+                        case "getIntelManager" -> api(com.fs.starfarer.api.campaign.comm.IntelManagerAPI.class, Map.of("getIntel", java.util.List.of()));
+                        case "getMemoryWithoutUpdate","getPlayerMemoryWithoutUpdate" ->
+                                api(com.fs.starfarer.api.campaign.rules.MemoryAPI.class, Map.of());
                         case "getPlayerFleet" -> fleet;
                         case "getClock" -> campaignClock ? clock : null;
                         default -> defaultValue(method.getReturnType());

@@ -43,7 +43,7 @@ final class CoopRewardShipCapture {
         void add(Hull hull, ObjectValue row, CoopEncounterRecovery.Round origin, Scope scope) {
             hulls.add(hull);
             items.put(row);
-            players = origin == null ? scope.currentPlayers() : origin.players;
+            players = origin == null ? scope.currentPlayers() : origin.eligible();
             permit = origin == null ? scope.permit() : origin.permit;
         }
     }
@@ -129,7 +129,11 @@ final class CoopRewardShipCapture {
             if (!scope.authority().equals(saved.getString("authority"))
                     || !scope.producer().equals(saved.getString("producer"))
                     || !group.permit.equals(saved.getString("permit"))) continue;
-            if (keys.equals(itemKeys(saved.getJSONArray("items")))) return saved;
+            if (keys.equals(itemKeys(saved.getJSONArray("items")))) {
+                if (!CoopRewardCampaignLedger.strings(saved.getJSONArray("players")).equals(group.players))
+                    throw new IllegalStateException("conflicting original ship pool roster");
+                return saved;
+            }
         }
         return null;
     }
@@ -141,7 +145,7 @@ final class CoopRewardShipCapture {
     }
 
     static String itemKey(ObjectValue item) {
-        String round = item.has("recoveryOrigin") ? item.getString("recoveryOrigin") : "";
+        String round = item.has("recoveryOrigin") ? item.getString("recoveryOrigin") : item.has("salvageRound") ? item.getString("salvageRound") : "";
         String loss = item.has("requiredLossLedger") ? item.getString("requiredLossLedger") : "";
         return item.getString("id") + "@" + round + "@" + loss;
     }

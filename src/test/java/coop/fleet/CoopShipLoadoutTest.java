@@ -41,4 +41,35 @@ class CoopShipLoadoutTest {
   int[] installs={0};FleetMemberAPI member=api(FleetMemberAPI.class,(m,a)->{if(m.equals("setVariant"))installs[0]++;return null;});
   assertThrows(IllegalArgumentException.class,()->CoopShipLoadout.apply(member,"L9|0|0"));assertEquals(0,installs[0]);
  }
+
+ @Test void repairingAndRestoringABuiltInDmodRoundTripsEvenOnAnOtherwiseEmptyShip() {
+     String id = "ill_advised";
+     var hull = api(ShipHullSpecAPI.class, (method, args) ->
+             method.equals("getBuiltInMods") ? List.of(id) : null);
+     var ownerMods = new HashSet<String>();
+     var owner = api(ShipVariantAPI.class, (method, args) ->
+             method.equals("getHullMods") ? ownerMods : null);
+     Set<String> suppressed = new HashSet<>();
+     Set<String> active = new HashSet<>(Set.of(id));
+     var clone = api(ShipVariantAPI.class, (method, args) -> switch (method) {
+         case "getHullSpec" -> hull;
+         case "getSuppressedMods" -> suppressed;
+         case "getNonBuiltInWeaponSlots", "getWeaponGroups" -> new ArrayList<>();
+         case "addSuppressedMod" -> { suppressed.add((String) args[0]); active.remove(args[0]); yield null; }
+         case "removeSuppressedMod" -> { suppressed.remove(args[0]); active.add((String) args[0]); yield null; }
+         case "addMod" -> { if (!suppressed.contains(args[0])) active.add((String) args[0]); yield null; }
+         default -> null;
+     });
+     var stock = api(ShipVariantAPI.class, (method, args) -> method.equals("clone") ? clone : null);
+     var mirror = api(FleetMemberAPI.class, (method, args) -> method.equals("getVariant") ? stock : null);
+     String repaired = CoopShipLoadout.capture(owner);
+     assertEquals("L1|0|0", repaired);
+     CoopShipLoadout.apply(mirror, repaired);
+     assertEquals(Set.of(id), suppressed);
+     assertTrue(active.isEmpty());
+     ownerMods.add(id);
+     CoopShipLoadout.apply(mirror, CoopShipLoadout.capture(owner));
+     assertTrue(suppressed.isEmpty());
+     assertEquals(ownerMods, active);
+ }
 }

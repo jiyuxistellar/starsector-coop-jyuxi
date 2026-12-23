@@ -34,6 +34,17 @@ public final class CoopGuestEventide extends BaseCommandPlugin {
         if (dialog == null || ruleId == null || params.isEmpty() || scopes == null) return false;
         String action = params.get(0).getString(scopes);
         String option = params.size() > 1 ? params.get(1).getString(scopes) : null;
+        if ("acceptBar".equals(action)) {
+            if (!CoopCareerIntel.acceptGuestEventideBar(Global.getSector(), dialog, scopes)) {
+                dialog.getTextPanel().addPara("暂时无法登记邀请，请确认联机和本人委任后再试。");
+                return false;
+            }
+            new EndConversation().execute(ruleId, dialog, Misc.tokenize("DO_NOT_FIRE"), scopes);
+            new RestoreSavedVisual().execute(ruleId, dialog, List.of(), scopes);
+            dialog.getOptionPanel().clearOptions();
+            dialog.getOptionPanel().addOption("返回酒馆", "soe_meetCaspianEnd");
+            return true;
+        }
         if ("intercept".equals(action)) return option != null && STOCK.containsKey(option) && !runsStock(dialog);
         if ("interceptResult".equals(action)) return !runsStock(dialog);
         boolean result = "result".equals(action);

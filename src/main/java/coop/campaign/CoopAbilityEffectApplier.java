@@ -1,7 +1,10 @@
 package coop.campaign;
 
+import com.fs.starfarer.api.Global;
 import com.fs.starfarer.api.campaign.CampaignFleetAPI;
+import coop.career.RoomStoryUnlocks;
 import com.fs.starfarer.api.characters.AbilityPlugin;
+import com.fs.starfarer.api.impl.campaign.abilities.DistressCallAbility;
 import com.fs.starfarer.api.impl.campaign.ids.Abilities;
 import coop.fleet.CoopGuestMirrorHandle;
 import coop.util.CoopLog;
@@ -53,8 +56,7 @@ public final class CoopAbilityEffectApplier {
         /**
          * A world-affecting ability with no host-side implementation yet. Today that is
          * {@code remote_survey} (surveys a planet the guest is near: needs the survey-level write to
-         * ride a WORLD_DELTA, not a mirror activation) and {@code generate_slipsurge} (Phase 26 owns
-         * slipstream replication), plus any modded id the arbiter defaulted to world-affecting.
+         * ride a WORLD_DELTA, not a mirror activation) and any modded id the arbiter defaulted to world-affecting.
          */
         SKIP_UNHANDLED
     }
@@ -81,7 +83,8 @@ public final class CoopAbilityEffectApplier {
             // Checked before the mirror test: this is a no-op regardless of whether a mirror exists.
             return Decision.SKIP_ALREADY_REPLICATED;
         }
-        if (!Abilities.INTERDICTION_PULSE.equals(id) && !Abilities.DISTRESS_CALL.equals(id)) {
+        if (!Abilities.INTERDICTION_PULSE.equals(id) && !Abilities.DISTRESS_CALL.equals(id)
+                && !Abilities.GENERATE_SLIPSURGE.equals(id) && !"exerelin_follow_me".equals(id)) {
             return Decision.SKIP_UNHANDLED;
         }
         return mirrorPresent ? Decision.ACTIVATE_ON_MIRROR : Decision.SKIP_NO_MIRROR;
@@ -95,7 +98,7 @@ public final class CoopAbilityEffectApplier {
     public static Decision apply(String abilityId, String playerId) {
         CampaignFleetAPI mirror = null;
         try {
-            mirror = CoopGuestMirrorHandle.current();
+            mirror = CoopGuestMirrorHandle.current(playerId);
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopAbilityEffectApplier.class, "Failed to resolve the guest mirror fleet", ex);
         }
@@ -110,7 +113,7 @@ public final class CoopAbilityEffectApplier {
             case SKIP_UNHANDLED -> CoopLog.warn(CoopAbilityEffectApplier.class,
                     "ABILITY_ACTIVATE " + abilityId + " from " + playerId
                             + " has no host-side effect wired; ignoring");
-            case ACTIVATE_ON_MIRROR -> activateOnMirror(mirror, abilityId, playerId);
+            case ACTIVATE_ON_MIRROR -> activateOnMirror(mirror, abilityId.trim(), playerId);
         }
         return decision;
     }
@@ -128,7 +131,19 @@ public final class CoopAbilityEffectApplier {
     private static void activateOnMirror(CampaignFleetAPI mirror, String abilityId, String playerId) {
         ActivationResult result;
         try {
-            result = activate(mirror, abilityId);
+            if (Abilities.GENERATE_SLIPSURGE.equals(abilityId) && !RoomStoryUnlocks.permitsSlipsurge(Global.getSector())) return;
+            if ("exerelin_follow_me".equals(abilityId)) {
+                if (Global.getSettings() == null || !Global.getSettings().getModManager().isModEnabled("nexerelin")) return;
+                // Keep the optional Nex superclass outside vanilla's verification and load path.
+                try {
+                    var adapter = Class.forName("coop.campaign.CoopNexGuestRally", true, CoopAbilityEffectApplier.class.getClassLoader());
+                    adapter.getMethod("apply", CampaignFleetAPI.class, String.class).invoke(null, mirror, playerId);
+                } catch (ReflectiveOperationException failure) {
+                    CoopLog.warn(CoopAbilityEffectApplier.class, "Nex rally unavailable", failure);
+                }
+                return;
+            }
+            result = activate(mirror, abilityId, playerId);
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopAbilityEffectApplier.class,
                     "Failed to activate " + abilityId + " on the guest mirror", ex);
@@ -138,13 +153,16 @@ public final class CoopAbilityEffectApplier {
                 + " on the guest mirror: " + result);
     }
 
-    private static ActivationResult activate(CampaignFleetAPI mirror, String abilityId) {
+    private static ActivationResult activate(CampaignFleetAPI mirror, String abilityId, String playerId) {
         if (!mirror.hasAbility(abilityId)) {
             mirror.addAbility(abilityId);
         }
         AbilityPlugin plugin = mirror.getAbility(abilityId);
         if (plugin == null) {
             return ActivationResult.NO_PLUGIN;
+        }
+        if (plugin instanceof DistressCallAbility) {
+            return CoopGuestDistressCall.activate(Global.getSector(), mirror, playerId);
         }
         if (!plugin.isUsable()) {
             return ActivationResult.NOT_USABLE;

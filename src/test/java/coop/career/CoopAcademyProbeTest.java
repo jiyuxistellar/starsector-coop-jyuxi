@@ -16,6 +16,7 @@ import com.fs.starfarer.api.campaign.LocationAPI;
 import com.fs.starfarer.api.campaign.ReputationActionResponsePlugin.ReputationAdjustmentResult;
 import com.fs.starfarer.api.campaign.SectorAPI;
 import com.fs.starfarer.api.campaign.SectorEntityToken;
+import com.fs.starfarer.api.campaign.StarSystemAPI;
 import com.fs.starfarer.api.campaign.comm.IntelManagerAPI;
 import com.fs.starfarer.api.campaign.econ.MarketAPI;
 import com.fs.starfarer.api.campaign.rules.MemoryAPI;
@@ -27,6 +28,7 @@ import com.fs.starfarer.api.impl.campaign.CoreReputationPlugin.MissionCompletion
 import com.fs.starfarer.api.impl.campaign.CoreReputationPlugin.RepActionEnvelope;
 import com.fs.starfarer.api.impl.campaign.CoreReputationPlugin.RepRewards;
 import com.fs.starfarer.api.impl.campaign.ids.Factions;
+import com.fs.starfarer.api.impl.campaign.ids.Entities;
 import com.fs.starfarer.api.impl.campaign.ids.MemFlags;
 import com.fs.starfarer.api.impl.campaign.ids.People;
 import com.fs.starfarer.api.impl.campaign.ids.Tags;
@@ -52,12 +54,14 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.Set;
 import java.util.function.BiFunction;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.lwjgl.util.vector.Vector2f;
 
@@ -93,8 +97,8 @@ class CoopAcademyProbeTest {
         Global.setSector(priorSector);
     }
 
-    @Test
-    void authenticPickupRestoresItsCarrierAndTheOfflineEscrowRecipientEarnsStockPaymentOnce() {
+    @ParameterizedTest @ValueSource(booleans = {false, true})
+    void authenticPickupRestoresItsCarrierAndTheOfflineEscrowRecipientEarnsStockPaymentOnce(boolean legacyReceipt) {
         var f = new Fixture();
         assertFalse(f.take(f.atAcademy, "A"));
         f.mission.interrupt = true;
@@ -116,28 +120,36 @@ class CoopAcademyProbeTest {
         assertFalse(f.custody.take("probe", absent.version(), "C", 20, 5));
         assertFalse(f.deliver(f.atAcademy, "A", "ga_market"));
         assertFalse(f.deliver(f.atAcademy, "B", "port_tse"));
+        var restoredCustody = new ResearchCustody(f.save);
+        absent = restoredCustody.presence("probe", false, 21);
+        assertTrue(restoredCustody.take("probe", absent.version(), "C", 26, 5));
+        assertFalse(f.deliver(f.atAcademy, "B", "ga_market"));
+        assertFalse(f.deliver(f.atAcademy, "H", "ga_market"));
         f.mission.interrupt = true;
-        assertThrows(IllegalStateException.class, () -> f.deliver(f.atAcademy, "B", "ga_market"));
+        assertThrows(IllegalStateException.class, () -> f.deliver(f.atAcademy, "C", "ga_market"));
         assertSame(GAProbePackage.Stage.COMPLETED, f.mission.getCurrentStage());
         assertNull(f.global.get("$gaProbe_ref"));
         assertTrue(f.custody.deliveryPending("probe"));
         assertEquals(0f, f.hostCredits.get());
         assertTrue(f.reputation.isEmpty());
-        CareerBoard.table(f.save, "academyProbeDeliveries").put("probe",
-                CoopNexCommandLedger.json(Map.of("player", "B", "credits", 47_000)));
+        var deliveries = CareerBoard.table(f.save, "academyProbeDeliveries");
+        assertNotNull(deliveries.get("probe"));
+        if (legacyReceipt) deliveries.put("probe", CoopNexCommandLedger.json(Map.of("player", "C", "credits", 47_000)));
         CoopAcademyProbe.advance(f.sector, f.mission, "probe", f.custody, reopened);
         CoopAcademyProbe.advance(f.sector, f.mission, "probe", f.custody, reopened);
         assertEquals("DELIVERED", f.custody.get("probe").state());
         assertTrue(reopened.pending("A").isEmpty());
-        assertTrue(reopened.pending("C").isEmpty());
-        assertEquals(3, reopened.pending("B").size());
+        assertTrue(reopened.pending("B").isEmpty());
+        assertTrue(reopened.pending("H").isEmpty());
+        assertEquals(3, reopened.pending("C").size());
         var actorSave = new HashMap<String, Object>();
         Global.setSector(f.sectorFor(f.atAcademy));
-        for (var effect : reopened.pending("B")) {
-            var actor = new CareerTransfers(actorSave, "guest-B");
+        for (var effect : reopened.pending("C")) {
+            var actor = new CareerTransfers(actorSave, "guest-C");
             assertEquals("REFUSED", actor.apply("A", effect, f.atAcademy));
-            assertEquals("APPLIED", actor.apply("B", effect, f.atAcademy));
-            assertEquals("APPLIED", new CareerTransfers(actorSave, "guest-B").apply("B", effect, f.atAcademy));
+            assertEquals("REFUSED", actor.apply("B", effect, f.atAcademy));
+            assertEquals("APPLIED", actor.apply("C", effect, f.atAcademy));
+            assertEquals("APPLIED", new CareerTransfers(actorSave, "guest-C").apply("C", effect, f.atAcademy));
         }
         assertEquals(47_000f, f.actorCredits.get());
         assertEquals(List.of(new RepChange(f.officer, RepRewards.VERY_HIGH),
@@ -162,6 +174,66 @@ class CoopAcademyProbeTest {
         assertTrue(stockGuard.execute("greeting", null, List.of(), Map.of()));
         CareerBoard.table(f.save, "owners").put("probe", "H");
         assertFalse(stockGuard.execute("greeting", null, List.of(), Map.of()));
+    }
+
+    @ParameterizedTest
+    @EnumSource(GAProbePackage.Variation.class)
+    void originalProbeCreationAndAcceptanceKeepTheActionForEachNativeRoll(GAProbePackage.Variation branch) {
+        var f = new Fixture();
+        float oldExplosion = GAProbePackage.PROB_IT_BLEW_UP;
+        float oldMissing = GAProbePackage.PROB_MISSING;
+        float oldScavengers = GAProbePackage.PROB_SCAVENGER;
+        float oldPathers = GAProbePackage.PROB_PATHERS;
+        try {
+            GAProbePackage.PROB_IT_BLEW_UP = branch == GAProbePackage.Variation.IT_BLEW_UP ? 1f : 0f;
+            GAProbePackage.PROB_MISSING = branch == GAProbePackage.Variation.PACKAGE_MISSING ? 1f : 0f;
+            GAProbePackage.PROB_SCAVENGER = branch == GAProbePackage.Variation.SCAVENGER ? 1f : 0f;
+            GAProbePackage.PROB_PATHERS = 1f;
+            var system = proxy(StarSystemAPI.class, Map.of("getNameWithNoType", "original probe system",
+                    "getNameWithLowercaseTypeShort", "original probe system", "getLocation", new Vector2f(160_000f, 0f)));
+            var terrain = proxy(CampaignTerrainAPI.class, Map.of("getStarSystem", system,
+                    "getContainingLocation", f.probeLocation, "getLocation", new Vector2f(10, 0),
+                    "getLocationInHyperspace", system.getLocation()));
+            var nativeMission = new GAProbePackage() {
+                @Override public CampaignTerrainAPI pickTerrain() { return terrain; }
+                @Override public SectorEntityToken spawnEntity(String id, LocData data) {
+                    assertEquals(Entities.GENERIC_PROBE, id);
+                    return f.probe;
+                }
+                @Override public SectorEntityToken spawnDebrisField(float radius, float density, LocData data) { return null; }
+                @Override public void spawnShipGraveyard(String faction, int min, int max, LocData data) { }
+                @Override protected String getObjectNameWithType() { return "an asteroid field"; }
+                @Override protected boolean shouldSendUpdateForStage(Object id) { return false; }
+            };
+            nativeMission.setMissionId("gaProbe");
+            nativeMission.setGenRandom(new Random(93L));
+            nativeMission.setPersonOverride(f.officer);
+            f.global.unset("$gaProbe_ref");
+            nativeMission.createAndAbortIfFailed(f.academy.getMarket(), false);
+            assertFalse(nativeMission.isMissionCreationAborted());
+            assertSame(nativeMission, f.global.get("$gaProbe_ref"));
+            assertTrue(CoopAcademyProbe.supported(nativeMission));
+            String action = switch (branch) {
+                case BASIC -> CoopAcademyProbe.TAKE;
+                case SCAVENGER -> CoopAcademyProbe.TRACE_SCAVENGER;
+                case IT_BLEW_UP -> CoopAcademyProbe.TAKE_DAMAGED;
+                case PACKAGE_MISSING -> CoopAcademyProbe.INSPECT;
+            };
+            assertEquals(action, CoopAcademyProbe.pickupChoice(nativeMission));
+            f.save.put(NativeCareerMissions.REFERENCES, Map.of("probe", nativeMission));
+            CareerBoard.table(f.save, "owners").put("probe", "A");
+            nativeMission.accept(null, null);
+            assertEquals(GAProbePackage.Stage.GO_TO_PROBE, nativeMission.getCurrentStage());
+            assertTrue(CoopAcademyProbe.assignmentSupported(f.sector, nativeMission));
+            assertTrue(f.targetMemory.getBoolean("$gaProbe_probe"));
+            assertEquals(branch == GAProbePackage.Variation.IT_BLEW_UP,
+                    CoopAcademyProbePather.authentic(nativeMission));
+        } finally {
+            GAProbePackage.PROB_IT_BLEW_UP = oldExplosion;
+            GAProbePackage.PROB_MISSING = oldMissing;
+            GAProbePackage.PROB_SCAVENGER = oldScavengers;
+            GAProbePackage.PROB_PATHERS = oldPathers;
+        }
     }
 
     @ParameterizedTest
@@ -520,6 +592,59 @@ class CoopAcademyProbeTest {
 
     private record RepChange(Object target, float delta) { }
 
+    @Test
+    void aLateScavengerSpendAfterTheOriginalFailureRefundsOnlyThatGuestsPointAndExperience() {
+        var f = new Fixture();
+        f.mission.variationIs(GAProbePackage.Variation.SCAVENGER);
+        CareerBoard.table(f.save, "owners").put("probe", "A");
+        f.spawnScavenger(f.scavengerTrigger());
+        var entry = f.custody.get("probe");
+        var option = CoopAcademyProbeEarly.choice(f.sector, f.mission, "probe", "A", f.atProbe, entry);
+        assertTrue(CoopAcademyProbeEarly.begin(f.sector, f.mission, "probe", "A", f.atProbe, option, f.custody, f.transfers));
+        var debit = f.transfers.pending("A").get(0);
+        var guest = new HashMap<String, Object>();
+        var mirror = ApiProxies.memory(new HashMap<>(Map.of(CoopMirrorTags.NPC_MIRROR_TAG, f.scavenger.getId())));
+        f.probeFleets.set(0, f.scavenger(mirror));
+        Global.setSector(f.sectorFor(f.atProbe));
+        assertEquals("APPLIED", new CareerTransfers(guest, "A").apply("A", debit, f.atProbe));
+        assertEquals(1, f.points);
+        assertEquals(70L, f.bonus);
+        assertEquals(60L, f.deferred);
+
+        Global.setSector(f.sector);
+        f.probeFleets.set(0, f.scavenger);
+        f.mission.addFailureStages(GAProbePackage.Stage.FAILED);
+        f.mission.setCurrentStage(GAProbePackage.Stage.FAILED, null, null);
+        assertFalse(f.mission.getResult().success);
+        f.transfers.acknowledge("B", debit.id(), "APPLIED");
+        CoopAcademyProbe.advance(f.sector, f.mission, "probe", f.custody, f.transfers);
+        assertEquals(List.of(debit), f.transfers.pending("A"));
+        f.transfers.acknowledge("A", debit.id(), "APPLIED");
+        var reopened = new CareerTransfers(f.save, "room");
+        CoopAcademyProbe.advance(f.sector, f.mission, "probe", f.custody, reopened);
+        var refunds = reopened.pending("A");
+        assertEquals(List.of(debit.id() + ".refund"), refunds.stream().map(CareerTransfers.Effect::id).toList());
+        var refund = refunds.get(0);
+        assertEquals(1, refund.quantity());
+        assertTrue(reopened.pending("B").isEmpty());
+        assertTrue(reopened.pending("H").isEmpty());
+        Global.setSector(f.sectorFor(f.atAcademy));
+        assertEquals("REFUSED", new CareerTransfers(guest, "A").apply("B", refund, f.atAcademy));
+        assertEquals("APPLIED", new CareerTransfers(guest, "A").apply("A", refund, f.atAcademy));
+        assertEquals("APPLIED", new CareerTransfers(guest, "A").apply("A", refund, f.atAcademy));
+        assertEquals(2, f.points);
+        assertEquals(10L, f.bonus);
+        assertEquals(20L, f.deferred);
+        Global.setSector(f.sector);
+        reopened.acknowledge("A", refund.id(), "APPLIED");
+        CoopAcademyProbe.advance(f.sector, f.mission, "probe", f.custody, reopened);
+        CoopAcademyProbe.advance(f.sector, f.mission, "probe", f.custody, reopened);
+        assertFalse(CoopAcademyProbe.pending(f.sector, "probe"));
+        assertTrue(reopened.pending("A").isEmpty());
+        assertFalse(f.scavengerMemory.getBoolean("$gavePackageToPlayer"));
+        assertEquals("BEFORE", f.custody.get("probe").state());
+    }
+
     private static final class Fixture {
         final Map<String, Object> save = new HashMap<>();
         final MemoryAPI global = ApiProxies.memory(new HashMap<>());
@@ -563,6 +688,9 @@ class CoopAcademyProbeTest {
             case "getDeferredBonusXp" -> deferred;
             case "getTotalBonusAndDeferredXPForStoryPoint" -> 100L;
             case "getBonusXPForSpendingStoryPointBeforeSpendingIt" -> 60L;
+            case "setStoryPoints" -> { points = (int) args[0]; yield null; }
+            case "setBonusXp" -> { bonus = (long) args[0]; yield null; }
+            case "setDeferredBonusXp" -> { deferred = (long) args[0]; yield null; }
             case "spendStoryPoints" -> {
                 assertEquals(1, args[0]);
                 assertEquals(1f, args[4]);
@@ -590,13 +718,16 @@ class CoopAcademyProbeTest {
             var dir = proxy(CommDirectoryAPI.class, Map.of("getEntryForPerson", proxy(CommDirectoryEntryAPI.class, Map.of())));
             var marketData = new HashMap<String, Object>();
             marketData.put("getId", "ga_market");
+            marketData.put("getLocationInHyperspace", new Vector2f());
             marketData.put("getCommDirectory", dir);
             var market = proxy(MarketAPI.class, marketData);
             academy = proxy(SectorEntityToken.class, Map.of("getContainingLocation", academyLocation,
                     "getLocation", new Vector2f(10f, 0f), "getMarket", market));
             marketData.put("getPrimaryEntity", academy);
             officer = proxy(PersonAPI.class, Map.of("getId", People.SEBESTYEN, "getMarket", market,
-                    "getMemoryWithoutUpdate", officerMemory, "getFaction", independent));
+                    "getMemoryWithoutUpdate", officerMemory, "getFaction", independent,
+                    "getRelToPlayer", proxy(com.fs.starfarer.api.characters.RelationshipAPI.class, Map.of("getRel", 0f)),
+                    "getImportance", com.fs.starfarer.api.campaign.PersonImportance.MEDIUM));
             sector = sectorFor(host);
             Global.setSector(sector);
             mission.setMissionId("gaProbe");
@@ -664,7 +795,7 @@ class CoopAcademyProbeTest {
                 case "getImportantPeople" -> people;
                 case "getFaction" -> independent;
                 case "getPlayerFleet" -> local;
-                case "getPlayerStats" -> local == atProbe ? stats : null;
+                case "getPlayerStats" -> local == atProbe || local == atAcademy ? stats : null;
                 case "getIntelManager" -> manager;
                 case "adjustPlayerReputation" -> {
                     var delta = ((MissionCompletionRep) ((RepActionEnvelope) args[0]).param).successDelta;

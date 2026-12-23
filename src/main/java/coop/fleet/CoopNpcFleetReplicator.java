@@ -17,6 +17,7 @@ import coop.util.CoopLog;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -180,6 +181,8 @@ public final class CoopNpcFleetReplicator {
     private final coop.net.CoopStreamCadence motionCadence =
             new coop.net.CoopStreamCadence(MOTION_INTERVAL_MILLIS);
     private String lastSetHash = "";
+    private Map<String, String> lastDistressAid = Map.of();
+    private Map<String, String> lastNearbyDistress = Map.of();
     /**
      * Near hash ({@link CoopNpcFleetSetSnapshot#computeNearHash}) of the last set actually sent — the
      * structural trigger since 2026-09-14. Separate from {@link #lastSetHash}, which stays the
@@ -336,6 +339,8 @@ public final class CoopNpcFleetReplicator {
      */
     public void rearmFullBroadcast() {
         lastSetHash = "";
+        lastDistressAid = Map.of();
+        lastNearbyDistress = Map.of();
         lastNearHash = "";
         lastSoftHash = "";
         nextSoftResendAtMillis = 0L;
@@ -379,6 +384,8 @@ public final class CoopNpcFleetReplicator {
     /** Package-private, like the motion packer beside it, so the send triggers are testable. */
     void sendSetIfChanged(SectorAPI sector, long now) {
         List<CoopNpcFleetSnapshot> fleets = new ArrayList<>();
+        var distressAid = new LinkedHashMap<String, String>();
+        var nearby = new LinkedHashMap<String, String>();
         LocationAPI hostLocation = hostCurrentLocation(sector);
         // Resolved once per send, not per fleet: the two fleets the captured action text has to
         // rewrite (see CoopNpcActionTextCapture's observer-rewrite section) plus the label the guest
@@ -393,20 +400,28 @@ public final class CoopNpcFleetReplicator {
         expireRadiusCache(now);
         forEachReplicatedFleet(sector, fleet -> {
             inflateForGuestIfNeeded(fleet, guestObservers, inflationBudget);
-            fleets.add(toSnapshot(fleet, hostLocation, hostPlayerFleet, guestMirror, hostPlayerLabel));
+            var snapshot = toSnapshot(fleet, hostLocation, hostPlayerFleet, guestMirror, hostPlayerLabel);
+            fleets.add(snapshot);
+            String caller = coop.campaign.CoopDistressAid.caller(fleet);
+            if (caller != null && !caller.isBlank()) distressAid.put(snapshot.coopFleetId(), caller);
+            String signal = coop.career.CoopNearbyDistress.snapshot(fleet);
+            if (signal != null) nearby.put(snapshot.coopFleetId(), signal);
         });
         CoopNpcFleetSetSnapshot set = CoopNpcFleetSetSnapshot.create(fleets);
         // 2026-09-14 (S4-C remainder): the send decision is scoped to where the players are, not to
         // the whole sector. Same observer resolution the motion filter uses.
         SetTriggers triggers = computeTriggers(fleets, observers.locationIds());
-        boolean structuralChanged = !triggers.nearHash().equals(lastNearHash);
+        boolean structuralChanged = !triggers.nearHash().equals(lastNearHash)
+                || !distressAid.equals(lastDistressAid) || !nearby.equals(lastNearbyDistress);
         boolean softChanged = !triggers.softHash().equals(lastSoftHash);
         if (!shouldSendSet(structuralChanged, softChanged, now, nextSoftResendAtMillis)) {
             return;
         }
         service.send(CoopMessages.npcFleetSet(
                 sessionState.sessionId(), service.nextSeq(), now,
-                streamClock.gameTimeMillis(), set.encode()));
+                streamClock.gameTimeMillis(), set.encode(), distressAid, nearby));
+        lastDistressAid = Map.copyOf(distressAid);
+        lastNearbyDistress = Map.copyOf(nearby);
         lastSetHash = set.setHash();
         lastNearHash = triggers.nearHash();
         lastSoftHash = triggers.softHash();
@@ -949,8 +964,7 @@ public final class CoopNpcFleetReplicator {
 
     /** True while {@link CoopFullFidelitySystemDriver} is advancing this location at the real rate. */
     private static boolean isFullFidelityDriven(LocationAPI loc) {
-        String driven = CoopFullFidelitySystemDriver.drivenLocationId();
-        return !driven.isEmpty() && driven.equals(coop.seed.CoopWorldIdentityRegistry.locationKey(loc));
+        return CoopFullFidelitySystemDriver.drives(loc);
     }
 
     private static LocationAPI hostCurrentLocation(SectorAPI sector) {

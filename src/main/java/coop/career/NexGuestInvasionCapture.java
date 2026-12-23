@@ -72,13 +72,13 @@ final class NexGuestInvasionCapture implements GroundBattleCampaignListener, Inv
         }
     }
 
-    private static boolean wins(GroundBattleIntel ground, MarketAPI market, FactionAPI attacker, FactionAPI defender) {
+    static boolean wins(GroundBattleIntel ground, MarketAPI market, FactionAPI attacker, FactionAPI defender) {
         return ground != null && ground.getMarket() == market && !ground.isNoTransfer() && !ground.isPlayerInitiated()
                 && ground.getOutcome() == GroundBattleIntel.BattleOutcome.ATTACKER_VICTORY
                 && ground.getSide(true).getFaction() == attacker && ground.getSide(false).getFaction() == defender;
     }
 
-    private static boolean contributed(InvasionIntel invasion, GroundBattleIntel ground, FactionAPI attacker) {
+    static boolean contributed(InvasionIntel invasion, GroundBattleIntel ground, FactionAPI attacker) {
         return ground.getSide(true).getUnits().stream().anyMatch(unit -> unit.isDeployed() && unit.getSize() > 0
                 && unit.getFaction() == attacker && unit.getRoute() != null && unit.getRoute().getSpawner() == invasion
                 && invasion.getRouteSourceId().equals(unit.getRoute().getSource()));

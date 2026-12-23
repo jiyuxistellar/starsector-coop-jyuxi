@@ -12,21 +12,29 @@ import java.util.List;
 import java.util.function.Function;
 
 record NativeAcademyProjectChoices(SectorAPI sector, String host, AcademyBairdFlow baird,
-                                  Function<String, CampaignFleetAPI> actorFleet, AcademyKallichoreMissionActions kallichore) {
+                                  Function<String, CampaignFleetAPI> actorFleet, AcademyKallichoreMissionActions kallichore,
+                                  ZigguratInvestigation investigation, ZigguratDebrief debrief) {
     void add(Card row, String player, IntelInfoPlugin intel, InteractionDialogAPI dialog, List<Choice> opts) {
         if (host.equals(player) || !row.owner().isEmpty() && !player.equals(row.owner())) return;
         opts.addAll(baird.choices(row.id(), intel, player, actorFleet.apply(player)));
         if (intel instanceof GAKallichore mission) kallichore.addChoices(row, player, mission, actorFleet.apply(player), opts);
-        if (intel instanceof GAProjectZiggurat mission) addZiggurat(row, mission, actorFleet.apply(player), dialog, opts);
+        if (intel instanceof GAProjectZiggurat mission) addZiggurat(row, mission, player, actorFleet.apply(player), dialog, opts);
     }
 
-    private void addZiggurat(Card row, GAProjectZiggurat mission, CampaignFleetAPI fleet, InteractionDialogAPI dialog,
-                             List<Choice> opts) {
+    private void addZiggurat(Card row, GAProjectZiggurat mission, String player, CampaignFleetAPI fleet,
+                             InteractionDialogAPI dialog, List<Choice> opts) {
+        opts.addAll(investigation.choices(row.id(), mission, player, fleet));
+        if (player.equals(row.owner()) && debrief.available(row.id(), mission, player, fleet))
+            opts.add(new Choice(ZigguratDebrief.REPORT, ZigguratDebrief.LABEL));
         if (CoopZigguratEncounter.canScan(sector, mission, fleet)) {
             opts.add(new Choice(CoopZigguratEncounter.SCAN, "扫描黑站的未知舰船"));
         }
-        var offer = CoopZigguratBlackmail.available(sector, mission, row.id(), fleet, dialog);
-        if (offer != null) opts.add(new Choice(offer.choice(),
-                "坚持索取 " + offer.price() + " 信用点（消耗 1 剧情点，100% 奖励经验）"));
+        var offers = CoopZigguratBlackmail.guestOffers(sector, mission, row.id(), player, fleet, investigation.docked());
+        if (!offers.isEmpty()) {
+            for (var offer : offers) opts.add(offer.option());
+        } else {
+            var offer = CoopZigguratBlackmail.available(sector, mission, row.id(), fleet, dialog);
+            if (offer != null) opts.add(offer.option());
+        }
     }
 }

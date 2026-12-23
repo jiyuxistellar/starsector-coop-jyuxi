@@ -17,7 +17,6 @@ import java.util.function.Function;
 /** The campaign consumes exact native casualty objects after the tactical engine returns. */
 final class CoopCombatKillAttribution {
     private static final int MAX_ROUNDS = 4;
-    private static final int MAX_CASUALTIES = 512;
 
     private record Strike(Object cause, ShipAPI attacker, FleetMemberAPI victim, float hitpoints) {}
 
@@ -26,7 +25,6 @@ final class CoopCombatKillAttribution {
 
     void before(Object cause, CombatEntityAPI target) {
         if (!(target instanceof ShipAPI ship) || !wholeShip(ship)) return;
-        if (strikes.size() >= MAX_CASUALTIES && !strikes.containsKey(ship)) return;
         var pending = strikes.computeIfAbsent(ship, ignored -> new ArrayDeque<>());
         if (pending.size() >= 8) {
             // A nested stack that cannot be paired must not become evidence.
@@ -63,7 +61,7 @@ final class CoopCombatKillAttribution {
         if (!rounds.containsKey(round) && rounds.size() >= MAX_ROUNDS)
             rounds.remove(rounds.keySet().iterator().next());
         var kills = rounds.computeIfAbsent(round, ignored -> new IdentityHashMap<>());
-        if (kills.size() < MAX_CASUALTIES) kills.putIfAbsent(victim, identity);
+        kills.putIfAbsent(victim, identity);
     }
 
     Map<FleetMemberAPI, CoopBattleEntityId> fromNativeCasualties(String round, Set<FleetMemberAPI> casualties) {

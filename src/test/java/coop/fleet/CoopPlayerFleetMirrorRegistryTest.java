@@ -83,6 +83,19 @@ class CoopPlayerFleetMirrorRegistryTest {
     }
 
     @Test
+    void changingPrimaryDoesNotShareACommanderOrRosterWithTheFormerPrimary() {
+        var sharedMirror = new FakeMirror();
+        var sharedCache = new CoopRosterCache();
+        var timeline = new CoopMotionTimeline();
+        var registry = new CoopPlayerFleetMirrorRegistry(id -> new FakeMirror());
+        assertTrue(registry.ensurePeer("a", "A", sharedMirror, sharedCache, timeline));
+        assertTrue(registry.ensurePeer("b", "B", sharedMirror, sharedCache, timeline));
+        assertSame(sharedMirror, registry.mirrorFor("a"));
+        assertNotSame(sharedMirror, registry.mirrorFor("b"));
+        assertNotSame(sharedCache, registry.rosterCacheFor("b"));
+    }
+
+    @Test
     void eachPlayerGetsAnIndependentRosterCacheAndMirror() {
         CoopPlayerFleetMirrorRegistry registry = registry(4);
         assertTrue(registry.acceptRoster("alice", "Alice", roster("alice", "Alice", HASH_A),

@@ -91,12 +91,12 @@ class CoopMessagesGoldenTest {
         CoopMessages.Message hello =
                 CoopMessages.lobbyHello(1L, 2L, new CoopPlayerInfo("guest-player", "Guest"));
 
-        assertEquals("{\"playerId\":\"guest-player\",\"playerName\":\"Guest\"}",
+        assertEquals("{\"rosterFlow\":\"2\",\"playerId\":\"guest-player\",\"playerName\":\"Guest\"}",
                 hello.payloadJson());
 
         CoopMessages.Message withProof =
                 CoopMessages.lobbyHello(1L, 2L, new CoopPlayerInfo("guest-player", "Guest"), "abc");
-        assertEquals("{\"playerId\":\"guest-player\",\"playerName\":\"Guest\",\"proof\":\"abc\"}",
+        assertEquals("{\"rosterFlow\":\"2\",\"playerId\":\"guest-player\",\"playerName\":\"Guest\",\"proof\":\"abc\"}",
                 withProof.payloadJson());
     }
 
@@ -106,7 +106,7 @@ class CoopMessagesGoldenTest {
                 CoopMessages.lobbyHello(1L, 2L, new CoopPlayerInfo("guest-player", "Guest"));
 
         assertEquals("{\"type\":\"LOBBY_HELLO\",\"sessionId\":null,\"seq\":1,\"sentAtMillis\":2,"
-                        + "\"payloadJson\":\"{\\\"playerId\\\":\\\"guest-player\\\","
+                        + "\"payloadJson\":\"{\\\"rosterFlow\\\":\\\"2\\\",\\\"playerId\\\":\\\"guest-player\\\","
                         + "\\\"playerName\\\":\\\"Guest\\\"}\",\"senderId\":null}",
                 CoopMessages.encode(hello));
 

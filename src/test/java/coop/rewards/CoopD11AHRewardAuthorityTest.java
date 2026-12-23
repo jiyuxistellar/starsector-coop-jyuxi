@@ -25,9 +25,17 @@ class CoopD11AHRewardAuthorityTest {
         String id(){return session.localPlayerId();}void use(){Global.setSector(world.sector);}
     }
     static class Party implements AutoCloseable {
-        final SectorAPI old=Global.getSector();final End host=new End(),a=new End(),b=new End(),c=new End();
-        Party(){host.session.startHost("主机");for(End e:List.of(a,b,c)){e.session.startGuest(e==a?"客机A":e==b?"客机B":"客机C");host.session.hostAcceptGuest(new CoopPlayerInfo(e.id(),"客机"),3);String sid=host.session.hostAcceptHandshakeForPeer(e.id());e.session.guestAcceptLobby(host.session.provisionalLobbyId(),new CoopPlayerInfo(host.id(),"主机"));e.session.guestAcceptHandshake(sid,"lease-"+e.id());e.init(CoopConnectionRole.GUEST);}host.init(CoopConnectionRole.HOST);host.use();}
-        String permit(Set<String> players){host.use();String id=host.rewards.authorizeBattle("npc",a.id(),players);deliver(host,a);deliver(host,b);deliver(host,c);return id;}
+        final SectorAPI old=Global.getSector();final End host=new End(),a=new End(),b,c;
+        final List<End> all,guests;
+        Party(){this(4);}
+        Party(int n){
+            if(n<2||n>4)throw new IllegalArgumentException("room size");
+            b=n>=3?new End():null;
+            c=n==4?new End():null;
+            all=n==2?List.of(host,a):n==3?List.of(host,a,b):List.of(host,a,b,c);
+            guests=all.subList(1,n);
+            host.session.startHost("主机");for(End e:guests){e.session.startGuest(e==a?"客机A":e==b?"客机B":"客机C");host.session.hostAcceptGuest(new CoopPlayerInfo(e.id(),"客机"),3);String sid=host.session.hostAcceptHandshakeForPeer(e.id());e.session.guestAcceptLobby(host.session.provisionalLobbyId(),new CoopPlayerInfo(host.id(),"主机"));e.session.guestAcceptHandshake(sid,"lease-"+e.id());e.init(CoopConnectionRole.GUEST);}host.init(CoopConnectionRole.HOST);host.use();}
+        String permit(Set<String> players){host.use();String id=host.rewards.authorizeBattle("npc",a.id(),players);for(End e:guests)deliver(host,e);return id;}
         void deliver(End from,End to){var rows=from.net.queue.stream().filter(w->to==host?w.to().isEmpty():w.to().equals(to.id())).toList();from.net.queue.removeAll(rows);to.use();for(var w:rows)to.rewards.handle(w.message());}
         ObjectValue pool(){var stored=(Map<String,String>)host.world.saved.get("coop.sharedRewardPools.v1");return new ObjectValue(stored.values().iterator().next());}
         void cargo(String permit,Set<String> players){a.use();var stock=new ArrayList<>(List.of(stack("supplies",20)));a.rewards.inBattle(permit,()->a.rewards.captureCargo(loot(stock),()->{},players));assertTrue(stock.isEmpty());}

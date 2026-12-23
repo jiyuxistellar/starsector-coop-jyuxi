@@ -30,8 +30,8 @@ class CoopD11DDStationStateTest {
   final IndustrySpecAPI spec=api(IndustrySpecAPI.class,(m,a)->m.equals("hasTag")?true:null);
   final Industry industry;final MarketAPI market;final SectorAPI sector;
   World(String kind){industry=api(Industry.class,(m,a)->{if(m.equals("setDisrupted")){assertEquals(false,a[1]);disrupted=(float)a[0];}return m.equals("getSpec")?spec:m.equals("getId")?kind:m.equals("getDisruptedDays")?disrupted:null;});
-   market=api(MarketAPI.class,(m,a)->m.equals("getIndustries")?List.of(industry):m.equals("getConnectedEntities")?Set.of(token):null);
-   var econ=api(EconomyAPI.class,(m,a)->m.equals("getMarket")&&"jangala".equals(a[0])?market:null);
+   market=api(MarketAPI.class,(m,a)->m.equals("getId")?"jangala":m.equals("getIndustries")?List.of(industry):m.equals("getConnectedEntities")?Set.of(token):null);
+   var econ=api(EconomyAPI.class,(m,a)->m.equals("getMarketsCopy")?List.of(market):m.equals("getMarket")&&"jangala".equals(a[0])?market:null);
    sector=api(SectorAPI.class,(m,a)->m.equals("getEconomy")?econ:null);
   }
  }

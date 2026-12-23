@@ -44,7 +44,7 @@ final class CoopRewardLossDelivery {
         String owner=row.getString("owner"),battle=row.getString("battle"),producer=row.getString("producer");
         for(String f:List.of("authority","producer","owner","battle","ledger")){String v=row.getString(f);if(v.isBlank()||v.length()>1024)throw new IllegalArgumentException("loss identity");}
         if(row.getString("permit").length()>1024||!row.getString("ledger").equals("shared:"+battle+":"+owner)||owner.equals(producer))throw new IllegalArgumentException("loss ledger owner");
-        var a=row.getJSONArray("players");var players=CoopRewardCampaignLedger.strings(a);if(players.isEmpty()||players.size()>4||players.size()!=a.length()||!players.contains(owner)||!players.contains(producer))throw new IllegalArgumentException("loss participants");
+        var a=row.getJSONArray("players");var players=CoopRewardCampaignLedger.strings(a);if(players.isEmpty()||players.size()>CoopNetStartupConfig.MAX_BATTLE_PARTICIPANTS||players.size()!=a.length()||!players.contains(owner)||!players.contains(producer))throw new IllegalArgumentException("loss participants");
         var payload=new ObjectValue(row.getString("payload"));if(!owner.equals(payload.getString("ownerPlayerId"))||!producer.equals(payload.getString("pilotPlayerId"))||!row.getString("ledger").equals(payload.getString("ledgerId")))throw new IllegalArgumentException("loss payload identity");
         var seen=new HashSet<String>();int count=0;
         for(String f:List.of("destroyed","survivors")){String text=payload.getString(f);if(text.isEmpty())continue;for(String line:text.split("\n",-1)){

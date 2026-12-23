@@ -14,7 +14,6 @@ final class CareerEntitlements {
     static final String CARD_PREFIX = "personal.";
     private static final String ASSETS = "personalAssets";
     private static final String CHOICES = "personalChoices";
-    private static final int LIMIT = 4096;
     private static final CareerBoard.Choice CLAIM = new CareerBoard.Choice("CLAIM", "领取");
     private static final CareerBoard.Choice VERIFY_SHIP = new CareerBoard.Choice("VERIFY_SHIP", "重新核对唯一舰");
 
@@ -108,7 +107,6 @@ final class CareerEntitlements {
                 nativeApplied ? State.COMPLETE : State.AVAILABLE);
         String current = assets.get(id);
         if (current == null) {
-            if (assets.size() >= LIMIT) throw new IllegalStateException("personal asset journal full");
             assets.put(id, expected.encode());
         } else {
             var currentAsset = Asset.parse(current);
@@ -127,11 +125,20 @@ final class CareerEntitlements {
         return raw != null && Asset.parse(raw).state() == State.COMPLETE;
     }
 
+    CareerTransfers.Effect completedAward(String player, String award) {
+        for (String raw : assets.values()) {
+            var asset = Asset.parse(raw);
+            if (player.equals(asset.effect().player()) && asset.id().equals(id(asset.mission(), award))
+                    && (asset.state() == State.COMPLETE || "APPLIED".equals(transfers.status(asset.id()))))
+                return asset.effect();
+        }
+        return null;
+    }
+
     void reserveChoice(String mission, String node, String source, String title, String target,
                        String player, String proof, List<CareerBoard.Choice> options) {
         String id = id(mission, node);
         if (choices.containsKey(id)) return;
-        if (choices.size() >= LIMIT) throw new IllegalStateException("personal choice journal full");
         var decision = new Decision(id, mission, node, title, source, target, player, proof,
                 options, State.AVAILABLE, "");
         choices.put(id, decision.encode());
@@ -147,6 +154,13 @@ final class CareerEntitlements {
         return raw instanceof String saved && Decision.parse(saved).state() != State.EXPIRED;
     }
 
+    boolean awaitingChoiceResult(String mission, String node) {
+        String saved = choices.get(id(mission, node));
+        if (saved == null) return false;
+        var decision = Decision.parse(saved);
+        return decision.state() == State.APPLYING || decision.state() == State.REVIEW && !decision.selected().isEmpty();
+    }
+
     List<CareerBoard.Card> cards(String player) {
         List<CareerBoard.Card> result = new ArrayList<>();
         for (String raw : assets.values()) {
@@ -159,17 +173,20 @@ final class CareerEntitlements {
             var decision = Decision.parse(raw);
             if (!decision.player().equals(player)) continue;
             var options = decision.state() == State.AVAILABLE
-                    && nativeChoice.verify(decision) == NativeState.AVAILABLE ? decision.options() : List.<CareerBoard.Choice>of();
+                    && nativeChoice.verify(decision) == NativeState.AVAILABLE ? decision.options()
+                    : decision.state()==State.REVIEW ? List.of(RECHECK) : List.<CareerBoard.Choice>of();
             result.add(CareerBoard.Card.of(decision.id(), 3, decision.title(), "来源 " + decision.source(),
                     player, decision.target(), label(decision.state()), decision.proof(), options));
         }
         return result;
     }
 
+    private static final CareerBoard.Choice RECHECK = new CareerBoard.Choice("RECHECK_ORIGINAL", "复核原归属和入舱记录");
+
     private static List<CareerBoard.Choice> assetOptions(Asset asset) {
         if (asset.state() == State.AVAILABLE) return List.of(CLAIM);
-        if (asset.state() == State.REVIEW && CoopZigguratRecovery.KIND.equals(asset.effect().kind()))
-            return List.of(VERIFY_SHIP);
+        if (asset.state() == State.REVIEW)
+            return List.of(CoopZigguratRecovery.KIND.equals(asset.effect().kind()) ? VERIFY_SHIP : RECHECK);
         return List.of();
     }
 
@@ -180,6 +197,7 @@ final class CareerEntitlements {
             if (!asset.effect().player().equals(player)
                     || assetOptions(asset).stream().noneMatch(choice -> choice.id().equals(option))) return "该物品无法领取";
             if (VERIFY_SHIP.id().equals(option)) transfers.retryZiggurat(asset.effect());
+            else if (RECHECK.id().equals(option)) transfers.recheck(asset.effect());
             assets.put(asset.id(), asset.withState(State.APPLYING).encode());
             reconcileAsset(asset.withState(State.APPLYING));
             return "已确认领取，正在核对到账";
@@ -188,6 +206,13 @@ final class CareerEntitlements {
         raw = choices.get(card.id());
         if (raw == null) return "事项已关闭";
         var decision = Decision.parse(raw);
+        if (decision.player().equals(player) && decision.state()==State.REVIEW && RECHECK.id().equals(option)) {
+            if (decision.selected().isEmpty()) return "原档尚未记录本人确认的剧情选择";
+            var state=nativeChoice.verify(decision);
+            if (state==NativeState.INVALID || state==NativeState.UNKNOWN) return "原目标或剧情结果待核对";
+            reconcileChoice(decision.withState(State.APPLYING,decision.selected()));
+            return "已复核本人的原剧情选择";
+        }
         if (decision.state() != State.AVAILABLE || !decision.player().equals(player)
                 || decision.options().stream().noneMatch(value -> value.id().equals(option))
                 || nativeChoice.verify(decision) != NativeState.AVAILABLE) return "该剧情选项已失效";

@@ -198,4 +198,32 @@ class CoopBattleInputEquivalence310Test {
             }emit("pending/"+scenario,result);
         }));return cases;
     }
+    @org.junit.jupiter.api.Test void manualPauseTracksNativeAutopilotButNeverForwardsMovement() throws Exception {
+        try(var rig=new InputRig(true)){
+            rig.bridge.handle(CoopCombatPause280Test.state(rig.bridge,"test-pause-epoch",1,true));rig.paused=true;
+            var keys=Set.of("C2_TOGGLE_AUTOPILOT","SHIP_ACCELERATE","SHIP_FIRE");
+            rig.bridge.captureCombatInputEvents(rig.engine,List.of(event("press",rig.trace,keys,Set.of(),false,false)));
+            assertTrue(rig.collector().autopilot());
+            assertEquals(0f,rig.collector().state().throttle());
+            assertEquals(0,rig.collector().state().weaponGroupMask());
+            rig.bridge.captureCombatInputEvents(rig.engine,List.of(event("repeat",rig.trace,keys,Set.of(),true,false)));
+            assertTrue(rig.collector().autopilot());
+            rig.bridge.handle(CoopCombatPause280Test.state(rig.bridge,"test-pause-epoch",2,false));rig.paused=false;
+            rig.bridge.captureCombatInputEvents(rig.engine,List.of());
+            assertTrue(rig.collector().autopilot());
+            rig.bridge.captureCombatInputEvents(rig.engine,List.of(event("off",rig.trace,Set.of("C2_TOGGLE_AUTOPILOT"),Set.of(),false,false)));
+            assertFalse(rig.collector().autopilot());
+        }
+    }
+
+    @org.junit.jupiter.api.Test void pausedSpectatorAndBlockingDialogsCannotTakePilotControl() throws Exception {
+        for(var blocked:List.of("dialog","shuttle","deployment","dead","consumed")){
+            try(var rig=new InputRig(true)){
+                rig.bridge.handle(CoopCombatPause280Test.state(rig.bridge,"test-pause-epoch",1,true));rig.paused=true;rig.dialog=blocked.equals("dialog");rig.deployment=blocked.equals("deployment");
+                rig.shuttle=blocked.equals("shuttle");rig.alive=!blocked.equals("dead");
+                rig.bridge.captureCombatInputEvents(rig.engine,List.of(event("u",rig.trace,Set.of("C2_TOGGLE_AUTOPILOT"),Set.of(),false,blocked.equals("consumed"))));
+                assertFalse(rig.collector().autopilot(),blocked);
+            }
+        }
+    }
 }

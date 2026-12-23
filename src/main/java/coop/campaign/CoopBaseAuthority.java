@@ -365,7 +365,9 @@ public final class CoopBaseAuthority {
             if (world == null) {
                 return;
             }
-            int learned = learnMarketIds(desiredSet, world.localBases());
+            var local = world.localBases();
+            int learned = learnMarketIds(desiredSet, local);
+            if (world instanceof SectorBaseWorld engine) marketIds.bindCurrentWorld(engine.sector, pairMarketIds(desiredSet, local));
             if (learned > 0) {
                 CoopLog.info(CoopBaseAuthority.class,
                         "Coop paired base market ids on BASE_SET arrival learned=" + learned);
@@ -408,7 +410,9 @@ public final class CoopBaseAuthority {
             // case where this in-memory table is empty and must be refilled. The host clears its
             // lastSetHash on every session edge (reset()), so a BASE_SET always arrives after a
             // reconnect to drive this.
-            learnMarketIds(desiredSet, world.localBases());
+            var local = world.localBases();
+            learnMarketIds(desiredSet, local);
+            if (world instanceof SectorBaseWorld engine) marketIds.bindCurrentWorld(engine.sector, pairMarketIds(desiredSet, local));
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopBaseAuthority.class, "Failed to reconcile host base set", ex);
         }

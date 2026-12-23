@@ -72,7 +72,6 @@ public final class CareerBoard {
         var card=view(player).stream().filter(c->c.id.equals(id)).findFirst().orElse(null);
         if(card==null||!card.revision.equals(revision)||card.choices.stream().noneMatch(c->c.id.equals(option)))
             return "可用操作已变化，请刷新";
-        if(receipts.size()>=32768)return "战役操作记录已满";
         String check="执行状态待核对";
         receipts.put(key,CoopNexCommandLedger.json(Map.of("key",fingerprint,"result",check)));
         String result=actions.execute(player,card,option);

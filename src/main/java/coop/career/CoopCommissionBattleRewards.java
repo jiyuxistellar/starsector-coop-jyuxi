@@ -24,7 +24,6 @@ import java.util.function.Function;
 /** Independent guest commission credits from proven kills in a committed engagement. */
 public final class CoopCommissionBattleRewards {
     private static final String TABLE = "commissionBattleKills";
-    private static final int MAX_TARGETS = 32768;
 
     private CoopCommissionBattleRewards() {}
 
@@ -33,6 +32,30 @@ public final class CoopCommissionBattleRewards {
         public DelegatedTarget {
             members = Map.copyOf(members);
         }
+    }
+
+    /** Optional issuer prices belong to the same roster snapshot as the commission prices. */
+    public static final class DelegatedRewards {
+        final DelegatedTarget commission;
+        final Map<String, CoopRegionalBounties.Loss> victims;
+        final List<CoopRegionalBounties.Quote> regional;
+        final CoopCommerceRetaliation.Kind commerce;
+
+        DelegatedRewards(DelegatedTarget commission, Map<String, CoopRegionalBounties.Loss> victims,
+                                 List<CoopRegionalBounties.Quote> regional, CoopCommerceRetaliation.Kind commerce) {
+            this.commission = commission;
+            this.victims = victims;
+            this.regional = regional;
+            this.commerce = commerce;
+        }
+    }
+
+    public static DelegatedRewards snapshot(SectorAPI sector, CampaignFleetAPI enemy, CampaignFleetAPI initiator) {
+        var commission = snapshot(enemy);
+        if (commission == null) return null;
+        var members = CoopRegionalBounties.losses(enemy.getFleetData().getMembersListCopy());
+        return new DelegatedRewards(commission, members, CoopRegionalBounties.quotes(sector, enemy, initiator),
+                CoopCommerceRetaliation.kind(sector, enemy));
     }
 
     public static DelegatedTarget snapshot(CampaignFleetAPI enemy) {
@@ -54,6 +77,35 @@ public final class CoopCommissionBattleRewards {
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopCommissionBattleRewards.class, "Coop could not capture a personal commission kill receipt", ex);
         }
+    }
+
+    public static void recordRegional(SectorAPI sector, CoopEncounterRounds.Casualties confirmation,
+                                      CampaignFleetAPI enemy, com.fs.starfarer.api.campaign.BattleAPI battle,
+                                      Map<FleetMemberAPI, CoopBattleEntityId> observations) {
+        try {
+            if (sector == null || confirmation == null || enemy == null || enemy.getFleetData() == null) return;
+            var quotes = CoopRegionalBounties.quotes(sector, enemy, battle.getPrimary(battle.getPlayerSideSnapshot()));
+            if (quotes.isEmpty()) return;
+            var originals = enemy.getFleetData().getMembersListCopy();
+            if (originals == null) return;
+            var exact = new TreeMap<String, CoopBattleEntityId>();
+            for (var victim : originals) {
+                if (victim == null || victim.getId() == null) continue;
+                var player = observations.get(victim);
+                if (player != null) exact.put(victim.getId(), player);
+            }
+            CoopRegionalBountySettlement.reserve(sector,battle,confirmation,enemy,quotes,CoopRegionalBounties.losses(originals),exact);
+        } catch (RuntimeException | LinkageError ex) {
+            CoopLog.warn(CoopCommissionBattleRewards.class,"Coop could not capture the regional bounty receipt",ex);
+        }
+    }
+
+    public static void observeRegionalBattle(com.fs.starfarer.api.campaign.BattleAPI battle) {
+        CoopRegionalBountySettlement.observe(battle);
+    }
+
+    public static void withNativeRegionalAwards(SectorAPI sector,com.fs.starfarer.api.campaign.BattleAPI battle,Runnable nativeAction) {
+        CoopRegionalBountySettlement.run(sector,battle,nativeAction);
     }
 
     static void record(Map<String, Object> save, CoopEncounterRounds.Casualties confirmation, FactionAPI enemy,
@@ -86,6 +138,17 @@ public final class CoopCommissionBattleRewards {
         }
     }
 
+    public static void recordDelegated(SectorAPI sector, String round, String target, DelegatedRewards frozen,
+                                       String roomHost, Map<String,CoopBattleEntityId> proof) {
+        if (sector == null || frozen == null || proof.isEmpty()) return;
+        recordDelegated(sector, round, target, frozen.commission, roomHost, proof);
+        var save = sector.getPersistentData();
+        var confirmed = CoopEncounterRounds.casualties(save, round, target);
+        CoopRegionalBounties.record(save, confirmed, CoopRegionalBounties.stillActive(sector, frozen.regional),
+                frozen.victims, proof, "");
+        CoopCommerceRetaliation.record(sector, confirmed, frozen.commerce, roomHost, frozen.victims, proof);
+    }
+
     private static Map<String, HullSize> sizes(List<FleetMemberAPI> originalMembers) {
         Map<String, HullSize> result = new HashMap<>();
         var seen = new HashSet<String>();
@@ -106,6 +169,15 @@ public final class CoopCommissionBattleRewards {
                                 FactionAPI enemy, Map<String, HullSize> sizes, Map<String, CoopBattleEntityId> observations,
                                 String roomHost, Function<String, FactionAPI> factionResolver, Function<HullSize, Float> nativeRate) {
         if (save == null || confirmation == null || enemy == null || enemy.isPlayerFaction() || observations.isEmpty()) return;
+        recordEligible(save,confirmation,sizes,observations,roomHost,faction->{
+            var commissioner=factionResolver.apply(faction);
+            return commissioner!=null && commissioner.isHostileTo(enemy);
+        },nativeRate);
+    }
+
+    static void recordEligible(Map<String,Object> save,CoopEncounterRounds.Casualties confirmation,
+                               Map<String,HullSize> sizes,Map<String,CoopBattleEntityId> observations,
+                               String roomHost,java.util.function.Predicate<String> hostile,Function<HullSize,Float> nativeRate) {
         var round = CoopEncounterRounds.get(save, confirmation.round());
         var frozen = CoopRoundCommissionEligibility.atVictory(save, confirmation.round(), confirmation.target());
         if (round == null || frozen == null || !round.authority().equals(confirmation.authority())
@@ -115,7 +187,6 @@ public final class CoopCommissionBattleRewards {
         String key = key(confirmation);
         var journal = CareerBoard.table(save, TABLE);
         if (!journal.containsKey(key)) {
-            if (journal.size() >= MAX_TARGETS) return;
             // Hostiles and the original native hull price are read only on the world authority.
             var amounts = new TreeMap<String, Float>();
             var proven = new ArrayList<Map<String, String>>();
@@ -129,8 +200,7 @@ public final class CoopCommissionBattleRewards {
                 proven.add(Map.of("lost", member, "player", source.playerId(), "source", source.localEntityId()));
                 var contract = frozen.contracts().get(source.playerId());
                 if (contract == null) continue;
-                var commissioner = factionResolver.apply(contract.faction());
-                if (commissioner == null || !commissioner.isHostileTo(enemy)) continue;
+                if (!hostile.test(contract.faction())) continue;
                 float rate = nativeRate.apply(size);
                 if (Float.isFinite(rate) && rate > 0f) amounts.merge(source.playerId(), rate, Float::sum);
             }

@@ -21,10 +21,11 @@ class CoopD11BKExperienceTest {
  }
  static class Game extends Party {
   final Map<End,Progress> progress=new IdentityHashMap<>();
-  Game(){for(var e:List.of(host,a,b,c)){var xp=new Progress();progress.put(e,xp);e.world.characterStats=xp.stats;}}
+  Game(){this(4);}
+  Game(int n){super(n);for(var e:all){var xp=new Progress();progress.put(e,xp);e.world.characterStats=xp.stats;}}
   Progress xp(End e){return progress.get(e);}
   void gain(End e,String encounter,String permit,Set<String> players,long amount){e.use();xp(e).xp+=amount;e.rewards.captureBattleExperience(encounter,permit,players,amount);}
-  void deliverAll(){deliver(a,host);deliver(b,host);deliver(c,host);for(var e:List.of(a,b,c))deliver(host,e);deliver(a,host);deliver(b,host);deliver(c,host);}
+  void deliverAll(){for(var e:guests)deliver(e,host);for(var e:guests)deliver(host,e);for(var e:guests)deliver(e,host);}
  }
  static ObjectValue body(CoopMessages.Message m){return new ObjectValue(CoopMessages.payload(m).requiredString("body"));}
  static CoopMessages.Message message(End sender,ObjectValue body){return new CoopMessages.Message(CoopMessages.Type.REWARD_POOL,sender.session.sessionId(),99,1000,new ObjectValue().put("body",body.toString()).toString(),sender.id());}
@@ -87,4 +88,39 @@ class CoopD11BKExperienceTest {
   for(int i=0;i<10;i++){p.a.rewards=new CoopSharedRewardService(p.a.net,p.a.session);p.a.rewards.tick();}
   assertEquals(ack,p.a.net.sent.stream().map(CoopD11BKExperienceTest::body).filter(m->m.getString("action").equals("XP_ACK")).count());
  }}
+
+ @Test void lateNativeDecisionMustNotChangeLocalCharacterBeforeHostCommits() throws Exception {
+  try(var p=new Game()){
+   p.host.use();
+   var players=Set.of(p.a.id(),p.b.id());
+   String permit=p.host.rewards.authorizeSharedBattle("b290",p.a.id(),players,"round-789");
+   p.host.rewards.sealBattleParticipants(permit,players);
+   p.deliver(p.host,p.a);
+   p.a.use();
+   var hook=Class.forName("coop.compat.CoopNativeRewardHooks").getDeclaredMethod("run",
+      com.fs.starfarer.api.campaign.InteractionDialogPlugin.class,com.fs.starfarer.api.campaign.InteractionDialogAPI.class,
+      CoopSharedRewardService.class,Set.class,Object.class,String.class,Runnable.class);
+   hook.setAccessible(true);
+   var plugin=api(com.fs.starfarer.api.campaign.InteractionDialogPlugin.class,(m,a)->null);
+   var dialog=api(com.fs.starfarer.api.campaign.InteractionDialogAPI.class,(m,a)->null);
+   var option=com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.CONTINUE_LOOT;
+   Runnable gain=()->p.xp(p.a).xp+=24817;
+   assertTrue(p.a.rewards.awaitingNativeSettlement(permit,option));
+   assertFalse(p.a.rewards.awaitingNativeSettlement(permit,null),"do not block the native return/loss callback itself");
+   assertFalse(p.a.rewards.awaitingNativeSettlement(permit,com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.ENGAGE));
+   assertTrue(p.a.rewards.awaitingNativeSettlement(permit+"-foreign",option));
+   hook.invoke(null,plugin,dialog,p.a.rewards,players,option,permit,gain);
+   assertEquals(0,p.xp(p.a).xp,"D3-16 must fence the native callback before the experience mutation");
+   p.a.rewards=new CoopSharedRewardService(p.a.net,p.a.session);
+   hook.invoke(null,plugin,dialog,p.a.rewards,players,option,permit,gain);
+   assertEquals(0,p.xp(p.a).xp);
+   p.host.use();p.host.rewards.commitBattleSettlement(permit);p.deliver(p.host,p.a);p.a.use();
+   hook.invoke(null,plugin,dialog,p.a.rewards,players,option,permit,gain);
+   assertEquals(24817,p.xp(p.a).xp,"original receipt must reopen the same callback");
+   assertFalse(p.a.rewards.awaitingNativeSettlement(permit,option));
+   p.deliver(p.host,p.b);p.b.use();
+   assertTrue(p.b.rewards.awaitingNativeSettlement(permit,option),"a replica may not produce a second settlement");
+   assertEquals(0,p.xp(p.b).xp);
+  }
+ }
 }

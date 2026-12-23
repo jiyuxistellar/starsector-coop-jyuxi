@@ -42,6 +42,7 @@ final class NativeBountyFlow {
     void advance() {
         mobile.advance();
         military.advance();
+        CoopPatherBaseBounty.advance(sector, host);
         CoopGuestMilitaryBounty.reconcile(sector, host);
         NexGuestMobileBounties.reconcile(sector, null);
     }

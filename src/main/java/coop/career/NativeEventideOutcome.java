@@ -68,7 +68,7 @@ final class NativeEventideOutcome {
         if (global.get(NativeEventideInvitation.REF) != mission || market == null || target == null || target.getMarket() != market
                 || options == null || !options.hasOption(option) || local == null || !option.equals(local.get("$option"))) return false;
         var stats = sector.getPlayerStats();
-        if (stats == null || receipts.size() >= 4096 || receipts.containsKey(id)) return false;
+        if (stats == null || receipts.containsKey(id)) return false;
         int pointsBefore = stats.getStoryPoints();
         if (pointsBefore < 0) return false;
         receipts.put(id, new Receipt(host, outcome, pointsBefore, Status.PENDING).wire());

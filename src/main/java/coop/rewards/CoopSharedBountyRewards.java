@@ -67,7 +67,7 @@ final class CoopSharedBountyRewards {
     private boolean allAcknowledged(ObjectValue p){var players=p.getJSONArray("players");var a=p.getJSONObject("acks");for(int i=0;i<players.length();i++)if(!a.has(players.getString(i)))return false;return true;}
     private ObjectValue grant(ObjectValue p,String player){return new ObjectValue().put("action","BOUNTY_GRANT").put("id",p.getString("id")).put("authority",p.getString("authority")).put("player",player).put("title",p.getString("title")).put("amount",p.getInt("amount"));}
     void observeNativeVictory(com.fs.starfarer.api.campaign.BattleAPI battle, Set<String> players){
-        if(!host()||battle==null||players.isEmpty()||players.size()>4)return;
+        if(!host()||battle==null||players.isEmpty()||players.size()>CoopNetStartupConfig.MAX_BATTLE_PARTICIPANTS)return;
         var enemies=battle.getNonPlayerSideSnapshot();
         if(enemies==null||enemies.isEmpty())return;
         for(var bounty:all()){
@@ -81,7 +81,7 @@ final class CoopSharedBountyRewards {
         }
     }
     void observeNativeVictory(BattleAPI battle,EngagementResultAPI result,Set<String> players){
-        if(!host()||Global.getSector()==null||players.isEmpty()||players.size()>4)return;
+        if(!host()||Global.getSector()==null||players.isEmpty()||players.size()>CoopNetStartupConfig.MAX_BATTLE_PARTICIPANTS)return;
         var clock=Global.getSector().getClock();
         if(clock==null)return;
         for(var bounty:all()){
@@ -215,7 +215,7 @@ final class CoopSharedBountyRewards {
     }
 
     private void complete(String key,ObjectValue p,int amount,boolean nativeHostPaid,Set<String> players){
-        if(amount<=0||amount>1_000_000_000||players.isEmpty()||players.size()>4)throw new IllegalArgumentException("bounty eligibility");
+        if(amount<=0||amount>1_000_000_000||players.isEmpty()||players.size()>CoopNetStartupConfig.MAX_BATTLE_PARTICIPANTS)throw new IllegalArgumentException("bounty eligibility");
         var ack=new ObjectValue();if(nativeHostPaid&&players.contains(session.localPlayerId()))ack.put(session.localPlayerId(),"NATIVE");
         p.put("key",key).put("authority",session.localPlayerId()).put("amount",amount).put("players",new ArrayValue(players)).put("acks",ack).put("state","PAYING");save(key,p);nextSend=0;
         coop.util.CoopLog.info(getClass(),"Coop shared bounty confirmed id="+p.getString("id")+" perPlayer="+amount+" players="+players.size()+" nativeHostPaid="+nativeHostPaid);
@@ -241,13 +241,38 @@ final class CoopSharedBountyRewards {
     private boolean apply(ObjectValue p,String player){
         int amount=p.getInt("amount");String id=p.getString("id"),authority=p.getString("authority");
         if(amount<=0||amount>1_000_000_000||id.isBlank()||id.length()>128||!session.localPlayerId().equals(player))throw new IllegalArgumentException("bounty grant scope");
-        String key=authority+":"+player+":"+id;String previous=store(RECEIPTS).get(key);
-        if(previous!=null){var receipt=new ObjectValue(previous);if(receipt.getInt("amount")!=amount)throw new IllegalArgumentException("changed bounty amount");return receipt.getString("state").equals("APPLIED");}
-        var fleet=Global.getSector().getPlayerFleet();if(fleet==null||fleet.getCargo()==null||fleet.getCargo().getCredits()==null)return false;
-        var receipt=new ObjectValue().put("amount",amount).put("state","APPLYING");store(RECEIPTS).put(key,receipt.toString());
-        try{fleet.getCargo().getCredits().add(amount);receipt.put("state","APPLIED");store(RECEIPTS).put(key,receipt.toString());assetsChanged.run();
-            var ui=Global.getSector().getCampaignUI();if(ui!=null)ui.addMessage("联合赏金到账："+amount+" 星币（每人独立获得）");return true;
-        }catch(RuntimeException|LinkageError ex){coop.util.CoopLog.warn(getClass(),"Coop bounty application uncertain; preserve save, no blind replay id="+id,ex);return false;}
+        var journal=store(RECEIPTS);
+        String key=authority+":"+player+":"+id;
+        String previous=journal.get(key);
+        ObjectValue receipt=previous==null?null:new ObjectValue(previous);
+        if(receipt!=null){
+            if(receipt.getInt("amount")!=amount)throw new IllegalArgumentException("changed bounty amount");
+            if("APPLIED".equals(receipt.getString("state")))return true;
+        }
+        var fleet=Global.getSector().getPlayerFleet();
+        if(fleet==null || fleet.getCargo()==null || fleet.getCargo().getCredits()==null)return false;
+        var wallet=fleet.getCargo().getCredits();
+        if(receipt==null){
+            float before=wallet.get(),after=before+amount;
+            if(!Float.isFinite(before)||!Float.isFinite(after)||after<=before)return false;
+            receipt=new ObjectValue().put("amount",amount).put("state","APPLYING").put("after",Float.toHexString(after));
+            journal.put(key,receipt.toString());
+            try{wallet.add(amount);}
+            catch(RuntimeException|LinkageError ex){coop.util.CoopLog.warn(getClass(),"Bounty credit interrupted, checking the recorded payment id="+id,ex);}
+        }
+        // Earlier formats have no expected balance. Never issue another payment against an ambiguous receipt.
+        if(!"APPLYING".equals(receipt.getString("state")) || !receipt.has("after")
+                || !Float.toHexString(wallet.get()).equals(receipt.getString("after")))return false;
+        receipt.put("state","APPLIED");
+        journal.put(key,receipt.toString());
+        try{
+            assetsChanged.run();
+            var ui=Global.getSector().getCampaignUI();
+            if(ui!=null)ui.addMessage("联合赏金到账："+amount+" 星币（每人独立获得）");
+        }catch(RuntimeException|LinkageError ex){
+            coop.util.CoopLog.warn(getClass(),"Bounty credited; notification unavailable id="+id,ex);
+        }
+        return true;
     }
     boolean handle(String action,ObjectValue body,String sender){
         if(!action.startsWith("BOUNTY_"))return false;

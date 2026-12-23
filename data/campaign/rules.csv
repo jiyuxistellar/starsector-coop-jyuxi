@@ -165,25 +165,159 @@ $global.daysSinceStart > 180
 !$player.metBaird
 !$global.interactedWithGABarEvent
 RollProbability 0.2
-!$global.isInTutorial
-!$global.coopIsGuest","AddBarEvent goToGA_barEvent ""Talk to the distinguished academician"" ""A distinguished, uniformed academician seems to be holding court with a handful of successful-looking ship officers."" highlight",,,
+!$global.isInTutorial","AddBarEvent goToGA_barEvent ""Talk to the distinguished academician"" ""A distinguished, uniformed academician seems to be holding court with a handful of successful-looking ship officers."" highlight",,,
 goToGA_barEvent,DialogOptionSelected,"$option == goToGA_barEvent
-GenGAIntroAcademician
-!$global.coopIsGuest",BeginConversation ga_recruiter,"As you approach, he looks over and says ""Captain $playerName! Don't look so surprised, you've got a fascinating reputation to, shall we say, movers and shakers the Sector over."" 
+GenGAIntroAcademician",BeginConversation ga_recruiter,"As you approach, he looks over and says ""Captain $playerName! Don't look so surprised, you've got a fascinating reputation to, shall we say, movers and shakers the Sector over.""
 
 He dismisses the other officers with a promise to join them in a moment, then catches your eye, ""Dilettantes. Compared to yourself, I mean. I trust you've heard of the academy's new provost?""","goToGA_barEvent1a:""The new what?""
 goToGA_barEvent1b:""Oh, the Galatia Academy has a new chief executive?""",
 gaAddOptionMeetProvost,PopulateOptions,"$id == station_galatia_academy
-!$player.metBaird
-!$global.coopIsGuest",,,1:gaRequestMeeting:Request a meeting with the provost,
+!$player.metBaird",,,1:gaRequestMeeting:Request a meeting with the provost,
+coopAcademyGuestReception,PickGreeting,"$id == sebestyen score:1000000
+$global.coopIsGuest
+$market.id == ga_market
+$market.coopGaReceptionActive
+!$metAlready",ShowPersonVisual,塞贝斯蒂安接通了通讯。请确认本人的学院引介。,"coopAcademy.REPORT:与塞贝斯蒂安会面
+cutCommLink:结束通讯",
+coopAcademyContactMenu,PopulateOptions,"$id == station_galatia_academy
+$global.coopIsGuest",CoopAcademyContactMenu show,,,
+coopAcademyContactChoice,DialogOptionSelected,"$global.coopIsGuest
+CoopAcademyContactMenu matches score:1000000",CoopAcademyContactMenu select,,,
+coopAcademyResearchAtContact,DialogOptionSelected,"$option == mh_open
+$id == sebestyen
+$global.coopIsGuest
+!$global.asebSayBairdWantsToTalk
+!$global.gaATG_missionCompleted score:3000",CoopAcademyContactMenu research,,,
+coopAcademyBairdMessage,DialogOptionSelected,"$option == mh_open
+$id == sebestyen
+$global.coopIsGuest
+$global.asebSayBairdWantsToTalk score:3000",CoopAcademyContactMenu bairdMessage,,cutCommLink:离开,
+coopAcademyKantaDen,PopulateOptions,"$id == kantas_den
+$global.coopIsGuest",CoopAcademyKantaRoute show,,,
+coopAcademyKantaReturn,OpenInteractionDialog,"$id == kantas_den
+$global.coopIsGuest
+CoopAcademyKantaRoute arrival score:3000",ShowDefaultVisual,"坎塔拒绝按约交人。扎尔切断了坎塔的通讯，正在请求登舰。你的舰队可以放洛克携生存装备离船，再从 Magec 星门脱离。","coopKanta.ACADEMY_KANTA.DEPART:接扎尔登舰，准备从 Magec 星门撤离
+coopKanta.ACADEMY_KANTA.DEPART_AIRLOCK:让扎尔登舰，将未穿生存装备的洛克推出气闸
+defaultLeave:稍后返回",
+coopAcademyKantaEpiphany,PopulateOptions,"$market.id == epiphany
+$global.coopIsGuest",CoopAcademyKantaRoute show,,,
+coopAcademyKantaCotton,AddBarEvents,"$market.id == epiphany
+$global.coopIsGuest
+CoopAcademyKantaRoute bar","AddBarEvent coopKantaTeaRoom ""在茶室见科顿"" ""科顿和他的人已在酒馆后室等候。""",,,
+coopAcademyKantaTeaRoom,DialogOptionSelected,"$option == coopKantaTeaRoom
+$global.coopIsGuest score:1000000",CoopAcademyKantaRoute tea,,,
+coopAcademyKantaChoice,DialogOptionSelected,"$global.coopIsGuest
+CoopAcademyKantaRoute matches score:1000000",CoopAcademyKantaRoute select,,,
+coopAcademyKantaReserved,DialogOptionSelected,"!$global.coopIsGuest
+CoopAcademyKantaRoute reserved score:1000000",,"请由当前受托的客机继续此次会面。",defaultLeave:离开,
+coopHamatsuKantaStationKing,KDStationKingOptions,"$market.id == kantas_den
+$global.coopIsGuest",CoopHamatsuKanta king,,,
+coopHamatsuKantaDen,PopulateOptions,"$id == kantas_den
+$global.coopIsGuest",CoopHamatsuKanta show,,,
+coopHamatsuKantaChoice,DialogOptionSelected,"$global.coopIsGuest
+CoopHamatsuKanta matches score:1000000",CoopHamatsuKanta select,,,
+coopAcademyEmbassyContact,PopulateOptions,"$isPerson
+$global.coopIsGuest",CoopAcademyEmbassy show,,,
+coopAcademyEmbassyShipyard,PopulateOptions,"$market.id == chicomoztoc
+$menuState == main
+$global.coopIsGuest",CoopAcademyEmbassy show,,,
+coopAcademyEmbassyChoice,DialogOptionSelected,"$global.coopIsGuest
+CoopAcademyEmbassy matches score:1000000",CoopAcademyEmbassy select,,,
+coopAcademyEmbassyReserved,DialogOptionSelected,"!$global.coopIsGuest
+CoopAcademyEmbassy reserved score:1000000",,"请由当前受托的客机继续这次会谈。",defaultLeave:离开,
+coopAcademyGateSurveyChoice,DialogOptionSelected,"$option == gateScan
+$global.coopIsGuest
+CoopAcademyGateSurvey available score:1000000",CoopAcademyGateSurvey scan,,,
+coopAcademyGateInterference,OpenInteractionDialog,"$tag:gate
+$global.coopIsGuest
+CoopAcademyGateSurvey interference score:1000000","ShowDefaultVisual
+CoopAcademyGateSurvey showInterference",,,
+coopAcademyGateJammerDestroy,DialogOptionSelected,"$option == gaATG_scanJammerDestroy2
+$global.coopIsGuest score:1000000",CoopAcademyGateSurvey gaATG_scanJammerDestroy2,,,
+coopAcademyGateJammerRecover,DialogOptionSelected,"$option == gaATG_scanJammerRecover3
+$global.coopIsGuest score:1000000",CoopAcademyGateSurvey gaATG_scanJammerRecover3,,,
+coopAcademyGateAlarm,DialogOptionSelected,"$option == coopGateSurveyAlarm
+$global.coopIsGuest score:1000000",CoopAcademyGateSurvey coopGateSurveyAlarm,,,
+coopAcademyGateMarketScan,OpenCommLink,"$global.coopIsGuest
+CoopAcademyGateSurvey trade score:1000000","CoopAcademyGateSurvey showTrade
+FireAll GAATGttScanFleetHubOptions",,,
+coopAcademyGateMarketBuy,DialogOptionSelected,"$option == gaATG_ttScanFleet2accept
+$global.coopIsGuest score:1000000",CoopAcademyGateSurvey gaATG_ttScanFleet2accept,,,
+coopAcademyGateMarketRecheck,DialogOptionSelected,"$option == coopGateSurveyPaymentReview
+$global.coopIsGuest score:1000000",CoopAcademyGateSurvey coopGateSurveyPaymentReview,,,
+coopAcademyGateParley,OpenCommLink,"$global.coopIsGuest
+CoopAcademyGateSurvey parley score:1000000",CoopAcademyGateSurvey showParley,,,
+coopAcademyGateHegCommission,DialogOptionSelected,"$option == gaATG_hegFleetCom6
+$global.coopIsGuest score:1000000",CoopAcademyGateSurvey gaATG_hegFleetCom6,,,
+coopAcademyGateHegStory,DialogOptionSelected,"$option == gaATG_hegFleetStory6
+$global.coopIsGuest score:1000000",CoopAcademyGateSurvey gaATG_hegFleetStory6,,,
+coopAcademyGateHegSend,DialogOptionSelected,"$option == gaATG_hegFleetScanTransmit3
+$global.coopIsGuest score:1000000",CoopAcademyGateSurvey gaATG_hegFleetScanTransmit3,,,
+coopAcademyGatePirateBribe,DialogOptionSelected,"$option == gaATG_pirateScanPay
+$global.coopIsGuest score:1000000",CoopAcademyGateSurvey gaATG_pirateScanPay,,,
+coopAcademyGatePirateStory,DialogOptionSelected,"$option == gaATG_pirateScanReason6
+$global.coopIsGuest score:1000000",CoopAcademyGateSurvey gaATG_pirateScanReason6,,,
+coopAcademyGateHegChallenge,DialogOptionSelected,"$option == gaATG_hegFleetMove2
+$global.coopIsGuest score:1000000",CoopAcademyGateSurvey gaATG_hegFleetMove2,,,
+coopAcademyGatePirateChallenge,DialogOptionSelected,"$option == gaATG_pirateScanThreaten1
+$global.coopIsGuest score:1000000",CoopAcademyGateSurvey gaATG_pirateScanThreaten1,,,
+coopAcademyGateTTWithdraw,DialogOptionSelected,"$option == gaATG_ttScanFleet3
+$global.coopIsGuest score:1000000",CoopAcademyGateSurvey gaATG_ttScanFleet3,,,
+coopAcademyGateTTChallenge,DialogOptionSelected,"$option == gaATG_ttScanFleet3attack
+$global.coopIsGuest score:1000000",CoopAcademyGateSurvey gaATG_ttScanFleet3attack,,,
+coopAcademyGateScavengers,OpenCommLink,"$global.coopIsGuest
+CoopAcademyGateSurvey scavenger score:1000000","CoopAcademyGateSurvey showScavenger
+FireAll GAATGscavScanHub",,,
+coopAcademyGateScavengerLeave,DialogOptionSelected,"$option == gaATG_scavScanDialog11
+$global.coopIsGuest score:1000000",CoopAcademyGateSurvey gaATG_scavScanDialog11,,,
+coopAcademyGateScavengerCache,DialogOptionSelected,"$option == gaATG_scavScanDialog22
+$global.coopIsGuest score:1000000",CoopAcademyGateSurvey gaATG_scavScanDialog22,,,
+coopAcademyGateVigilContact,OpenCommLink,"$global.coopIsGuest
+CoopAcademyGateSurvey vigil score:1000000",CoopAcademyGateSurvey show,"卢德信徒正在这座星门守夜。可以请他们到你的旗舰继续守夜，暂时让出扫描位置。",,
+coopAcademyGateVigilDonation,DialogOptionSelected,"$option == coopDonateForGateVigil
+$global.coopIsGuest score:1000000",CoopAcademyGateSurvey donate,,,
+coopAcademyMagecSurvey,OpenInteractionDialog,"$tag:gate
+$global.coopIsGuest
+CoopAcademyMagecGate scanAvailable score:3000",ShowDefaultVisual,扎尔准备了临时雅努斯。先扫描这座星门。,"coopAcademyMagecScan:扫描原任务星门
+defaultLeave:离开",
+coopAcademyMagecScan,DialogOptionSelected,"$option == coopAcademyMagecScan score:1000000
+$global.coopIsGuest",CoopAcademyMagecGate scan,,,
+coopAcademyMagecStockScan,DialogOptionSelected,"$option == gaATG_magecGateDoScan score:1000000
+$global.coopIsGuest",CoopAcademyMagecGate scan,,,
+coopAcademyMagecReserved,DialogOptionSelected,CoopAcademyMagecGate reserved score:1000000,,请由当前执行人在原星门的联机互动中继续。,defaultLeave:离开,
+coopAcademyMagecGate,OpenInteractionDialog,"$tag:gate
+$global.coopIsGuest
+CoopAcademyMagecGate available score:3000",ShowDefaultVisual,"扎尔已准备好将临时雅努斯接入你的旗舰。确认后将消耗一次星门航行所需的燃料，前往 Galatia。","coopAcademyMagecTransit:接通临时雅努斯并跃迁
+defaultLeave:离开",
+coopAcademyMagecTransit,DialogOptionSelected,"$option == coopAcademyMagecTransit score:1000000
+$global.coopIsGuest",CoopAcademyMagecGate select,,,
+coopNexMarketInvasionConfirm,DialogOptionSelected,"$option == nex_mktInvadeConfirm score:1000000
+$global.coopIsGuest",CoopNexMarketInvasion,,,
+coopNexGroundTutorialAccept,DialogOptionSelected,"$option == nex_gbTut_barEventAccept score:1000000
+$global.coopIsGuest",CoopNexMarketInvasion tutorial,,,
+coopNexGroundTutorialMenu,PopulateOptions,"$market.id == ilm
+$global.coopIsGuest",CoopNexMarketInvasion tutorialMenu,,,
+coopNexGroundTutorialStart,DialogOptionSelected,"$option == coopNexTutorial.start score:1000000
+$global.coopIsGuest",CoopNexMarketInvasion start,,,
+coopNexGroundTutorialFinish,DialogOptionSelected,"$option == coopNexTutorial.finish score:1000000
+$global.coopIsGuest",CoopNexMarketInvasion finish,,,
+coopNexGroundTutorialHelp,DialogOptionSelected,"$option == coopNexTutorial.help score:1000000
+$global.coopIsGuest",CoopNexMarketInvasion help,,,
+coopNexGroundTutorialStockStart,DialogOptionSelected,"$option == nex_gbTut_diamondConvo5 score:1000000
+CoopNexMarketInvasion tutorialGuard",CoopNexMarketInvasion start,,,
+coopNexGroundTutorialStockLateStart,DialogOptionSelected,"$option == nex_gbTut_diamondConvo5Post score:1000000
+CoopNexMarketInvasion tutorialGuard",CoopNexMarketInvasion start,,,
+coopNexGroundTutorialStockReport,DialogOptionSelected,"$option == nex_gbTut_diamondPostConvoEnd score:1000000
+CoopNexMarketInvasion tutorialGuard",CoopNexMarketInvasion finish,,,
+coopNexGroundTutorialStockEarlyReport,DialogOptionSelected,"$option == nex_gbTut_diamondPostConvoExit score:1000000
+CoopNexMarketInvasion tutorialGuard",CoopNexMarketInvasion finish,,,
 gaIntro2surveyOpen,DialogOptionSelected,"$option == surveyPerform
 !$global.gaIntro2found
 !$market.isSurveyed
 !$tag:not_random_mission_target
 !$player.locTag:theme_hidden
 !$player.locTag:theme_core
-RollProbability 0.3 score:1000
-!$global.coopIsGuest","$global.gaIntro2found = true
+RollProbability 0.3 score:1000","$global.gaIntro2found = true
 $option = gaIntro2_start1 0
 FireBest DialogOptionSelected","Your sensors officer frowns at a blinking indicator. ""Captain, there appears to be a faint signal coming from low orbit.""
 
@@ -370,6 +504,25 @@ coopKallichorePatrolCommGuard,OpenCommLink,"$entity.gaKA_patrol score:1000000
 CoopKallichorePatrolDialog OPEN",,这次巡逻队盘查属于档案执行人。,cutCommLinkNoText:结束通话,
 coopKallichorePatrolOptionGuard,DialogOptionSelected,"$entity.gaKA_patrol score:1000000
 CoopKallichorePatrolDialog $local.option",,巡逻队盘查的执行权或遭遇已变化。,cutCommLinkNoText:结束通话,
+coopCoureuseArchonGuard,DialogOptionSelected,"$option == gaFC_archonSuccessEnd score:1000000
+CoopCoureuseHeldElsewhere",,请由调查人在生涯情报提交两条线索。,cutCommLinkNoText:结束通话,
+coopCoureuseSwitchProbesGuard,DialogOptionSelected,"$option == gaFC_BairdSwitchToProbesFinal score:1000000
+CoopCoureuseHeldElsewhere",,请由调查人通过生涯情报确认改线。,cutCommLinkNoText:结束通话,
+coopCoureuseSwitchFikenhildGuard,DialogOptionSelected,"$option == gaFC_BairdSwitchToFikenhildFinal score:1000000
+CoopCoureuseHeldElsewhere",,请由调查人通过生涯情报确认改线。,cutCommLinkNoText:结束通话,
+coopCoureuseSafehouseGuard,DialogOptionSelected,"$option == gaFC_laicailleEnd2 score:1000000
+CoopCoureuseHeldElsewhere",,请由调查人本人接库鲁兹登舰。,defaultLeave:离开,
+coopCoureuseAcademyOpenGuard,OpenInteractionDialog,"$market.gaFC_returnHere score:1000000
+CoopCoureuseHeldElsewhere","ShowDefaultVisual
+FireAll PopulateOptions",请由护送人本人向拜尔德交接。,,
+coopCoureuseAcademyPaymentGuardA,DialogOptionSelected,"$option == gaFC_returnToAcademy7 score:1000000
+CoopCoureuseHeldElsewhere",,请由护送人在生涯情报完成交接与结算。,defaultLeave:离开,
+coopCoureuseAcademyPaymentGuardB,DialogOptionSelected,"$option == gaFC_returnToAcademy7b2 score:1000000
+CoopCoureuseHeldElsewhere",,请由护送人在生涯情报完成交接与结算。,defaultLeave:离开,
+coopCoureuseAcademyReturnGuardA,DialogOptionSelected,"$option == gaFC_return9a score:1000000
+CoopCoureuseHeldElsewhere",,请由护送人本人向拜尔德交接。,defaultLeave:离开,
+coopCoureuseAcademyReturnGuardB,DialogOptionSelected,"$option == gaFC_return14b score:1000000
+CoopCoureuseHeldElsewhere",,请由护送人本人向拜尔德交接。,defaultLeave:离开,
 coopAcademyTransverseExtractionGuard,OpenInteractionDialog,"$gaTJ_targetPlanet score:1000000
 NativeTransverseJump",ShowDefaultVisual,请由有权玩家通过生涯情报接回研究人员。,defaultLeave:离开,
 coopAcademyTransverseReturnGuard,PickGreeting,"$gaTJ_needToReturn
@@ -381,12 +534,15 @@ coopStrandedJumpReceipt,DialogOptionSelected,"$option == strandedInDeepSpace3c
 CoopStrandedJump terminal score:1002000",CoopStrandedJump finish,,,
 
 # The remote Baird meeting progresses through the host-owned career Intel actions.,,,,,,
+coopAcademyGuestBairdShuttle,DialogOptionSelected,"$option == gaBairdShuttle
+$id == station_galatia_academy
+$global.coopIsGuest score:1000100",CoopAcademyContactMenu bairdShuttle,,defaultLeave:离开,
 coopRemoteBairdShuttleGuard,DialogOptionSelected,"$option == gaBairdShuttle
 $id == station_galatia_academy score:1000000
 CoopBairdShuttleHeldElsewhere",,"由获授权的玩家通过生涯情报继续这次会谈。",defaultLeave:离开,
 ,,,,,,
 coopCareerJanusChoiceGuard,DialogOptionSelected,"$option == gaATG_conclusion
-CoopCareerJanusGuard score:1000000","AddText ""请在待处理战后／剧情事项中，由有权玩家继续结尾剧情。""",,defaultLeave:离开,
+CoopCareerJanusGuard score:1000000",CoopCareerJanusGuard relay,,defaultLeave:离开,
 
 # The current research execution right is checked before the stock data pickup paths.,,,,,,
 coopDecivNativeRaidOpen,OpenInteractionDialog,CoopDecivGroundRaid open score:1002000,"ShowDefaultVisual
@@ -417,6 +573,19 @@ CoopRuinsDataHeldElsewhere",,请由获授权的玩家通过生涯情报处理原
 coopRuinsPirateTermsGuard,DialogOptionSelected,"$gaData_pirate score:1000000
 CoopRuinsDataHeldElsewhere $option",,研究委托的当前执行人已变化。,cutCommLink:结束通讯,
 
+coopAcademyPurchaseSellerGuard,PickGreeting,"$gaBA_contact score:1000000
+CoopAcademyPurchaseReserved",ShowPersonVisual,请由当前执行人在生涯情报处理这份采购委托。,cutCommLink:结束通讯,
+coopAcademyPurchaseTermsGuard,DialogOptionSelected,"$gaBA_contact score:1000000
+CoopAcademyPurchaseReserved $option",,请由当前执行人在生涯情报处理这份采购委托。,cutCommLink:结束通讯,
+coopAcademyPurchaseReturnGuard,PickGreeting,"$gaBA_returnHere score:1000000
+CoopAcademyPurchaseReserved",ShowPersonVisual,请由当前持有人在生涯情报向塞贝斯蒂安交货。,cutCommLink:结束通讯,
+coopAcademyRansomContactGuard,PickGreeting,"$gaRR_contact score:1000000
+CoopAcademyRansomReserved",ShowPersonVisual,请由当前执行人在生涯情报与对方交涉。,cutCommLink:结束通讯,
+coopAcademyRansomTermsGuard,DialogOptionSelected,"$gaRR_contact score:1000000
+CoopAcademyRansomReserved $option",,请由当前执行人在生涯情报与对方交涉。,cutCommLink:结束通讯,
+coopAcademyRansomReturnGuard,PickGreeting,"$gaRR_returnHere score:1000000
+CoopAcademyRansomReserved",ShowPersonVisual,请由当前护送人在生涯情报向塞贝斯蒂安交接。,cutCommLink:结束通讯,
+
 # The same native destination cannot complete a passenger owned by another room player.,,,,,,
 coopVipDockGuard,MarketPostDock,"$market.gaVIP_target score:1000000
 CoopAcademyVipHeldElsewhere","$menuState = main 0
@@ -428,6 +597,20 @@ coopVipPirateSurrenderGuard,DialogOptionSelected,"$option == gaVIP_gaveVIPtoPira
 CoopAcademyVipHeldElsewhere pirate",,当前舰队没有把这位贵宾交给海盗的权限。,cutCommLinkNoText:关闭通讯,
 coopVipMercSurrenderGuard,DialogOptionSelected,"$option == gaVIP_mercTransferCont score:1000000
 CoopAcademyVipHeldElsewhere merc",,当前舰队没有把这位贵宾交给佣兵的权限。,cutCommLinkNoText:关闭通讯,
+coopVipPirateOtherSeat,OpenCommLink,"$entity.gaVIP_pirate score:1000000
+CoopAcademyVipHeldElsewhere pirate",,请由贵宾持有人处理这次原生拦截。,cutCommLinkNoText:关闭通讯,
+coopVipMercOtherSeat,OpenCommLink,"$entity.gaVIP_merc score:1000000
+CoopAcademyVipHeldElsewhere merc",,请由贵宾持有人处理这次原生拦截。,cutCommLinkNoText:关闭通讯,
+coopVipKantaContactGuard,DialogOptionSelected,"$option == gaVIP_informPirate2 score:1000000
+$global.gaVIP_workingForKanta
+CoopAcademyVipHeldElsewhere",,请由坎塔贵宾的持有人出示委托。,cutCommLinkNoText:关闭通讯,
+coopGuestKantaFavorPledge,DialogOptionSelected,"$option == kpGiftFavor score:2000000
+$market.id == kantas_den
+$global.coopIsGuest",CoopKantaFavor pledge,,,
+coopGuestKantaFavorCourier,OpenCommLink,"$global.coopIsGuest score:2000000
+CoopKantaFavor courier",CoopKantaFavor open,,,
+coopGuestKantaFavorChoice,DialogOptionSelected,"$global.coopIsGuest score:2000000
+CoopKantaFavor matches",CoopKantaFavor $option,,,
 coopKantaRetaliationOtherSeat,OpenCommLink,"$entity.gaVIP_kantaConsequences score:2000000
 $entity.coopVipKantaSchedule
 !$global.coopIsGuest",,这支舰队只回应原委托的执行人。,cutCommLinkNoText:关闭通讯,
@@ -489,7 +672,7 @@ CoopSideStoryChoiceGuard $option","AddText ""请由拥有剧情执行权的玩�
 coopEventideDuelReadback,MarketPostOpen,"$market.id == eventide score:1000000
 CoopSideStoryChoiceGuard COOP_EVENTIDE_MARKET_RETURN",,,,
 coopGuestEventideAcceptance,DialogOptionSelected,"$option == soe_meetCaspian6 score:2000000
-$global.coopIsGuest","AddText ""此邀请由房主接取，执行人可在事件湖的生涯情报中确认出席。""",,cutCommLink:结束通话,
+$global.coopIsGuest",CoopGuestEventide acceptBar,,,
 coopGuestEventideSelection,DialogOptionSelected,"$market.id == eventide score:2000000
 $global.coopIsGuest
 CoopGuestEventide intercept $option",CoopGuestEventide select $option,,,
@@ -500,12 +683,89 @@ CoopGuestEventide interceptResult",CoopGuestEventide result,,,
 coopPlanetkillerRelayGuard,DialogOptionSelected,"$tag:comm_relay score:1000000
 CoopSideStoryChoiceGuard $option","AddText ""请由拥有委任和剧情执行权的玩家在生涯情报中使用通讯中继。""",,,
 ,,,,,,
+coopGuestPlanetkillerNexus,PKNexusDefeated,"$global.coopIsGuest score:2000000",,,,
+coopGuestPlanetkillerPatherOffer,DialogOptionSelected,"$option == pkPather_where score:2000000
+$global.coopIsGuest",CoopPlanetkillerLead $option,,,
+coopGuestPlanetkillerPatherAccept,DialogOptionSelected,"$option == coopPkLeadAccept score:2000000
+$global.coopIsGuest",CoopPlanetkillerLead $option,,,
+coopGuestPlanetkillerPatherLie,DialogOptionSelected,"$option == coopPkLeadLie score:2000000
+$global.coopIsGuest",CoopPlanetkillerLead $option,,,
 coopPlanetkillerCacheGuard,BeginSalvage,"$core_pkCache score:1000000
 CoopSideStoryChoiceGuard PK_CACHE_SALVAGE","AddText ""请由拥有剧情执行权的玩家在生涯情报中回收藏匿点。""",,defaultLeave:Leave,
 coopPlanetkillerCacheChoiceGuard,DialogOptionSelected,"$core_pkCache score:1000000
 $option == pk_salvage2
 CoopSideStoryChoiceGuard $option","AddText ""请由拥有剧情执行权的玩家在生涯情报中回收藏匿点。""",,defaultLeave:Leave,
 ,,,,,,
+coopGuestPilgrimageLead,DialogOptionSelected,"$option == lpp_hookCurateUpload2 score:2000000
+$global.coopIsGuest",CoopPilgrimageLead,,,
+coopGuestGileadAudience,DialogOptionSelected,"$option == lpp_gileadShrineVisitStart score:2000000
+$global.coopIsGuest
+$global.coopKnightShrineInvite
+$market.id == gilead","ShowLargePlanet
+$option = shrineDoLeavePostEnd 0
+FireBest DialogOptionSelected",,,
+coopGuestJaspisAudience,DialogOptionSelected,"$option == lpp_jaspisWrapUp5 score:2000000
+$global.coopIsGuest
+$market.id == gilead","CoopKnightLead
+EndConversation DO_NOT_FIRE
+ShowLargePlanet
+FireAll PopulateOptions",,,
+coopGuestJaspisCommission,DialogOptionSelected,"$option == lke_jaspisStartEnd1 score:2000000
+$global.coopIsGuest
+$market.id == gilead","CoopKnightLead
+EndConversation DO_NOT_FIRE
+ShowDefaultVisual",,,
+coopGuestJaspisCommissionTry,DialogOptionSelected,"$option == lke_jaspisStartEnd1b score:2000000
+$global.coopIsGuest
+$market.id == gilead","CoopKnightLead
+EndConversation DO_NOT_FIRE
+ShowDefaultVisual",,,
+coopJaspisOwnerGuard,DialogOptionSelected,"!$global.coopIsGuest
+$market.id == gilead
+CoopKnightLead $option score:2000000","AddText \"这次会面或委托应由原接洽人继续。\"",,,
+coopGuestAsharuPassage,DialogOptionSelected,"$option == anh_cantinaAccept score:2000000
+$global.coopIsGuest
+$market.id == asharu","CoopVolturnPassageLead
+EndConversation DO_NOT_FIRE
+RestoreSavedVisual",,,
+coopGuestUsurpersOpening,DialogOptionSelected,"$option == sdtu_ramStartMission score:2000000
+$global.coopIsGuest
+$faction.id == sindrian_diktat","CoopUsurpersOpening
+ShowDefaultVisual
+EndConversation NO_CONTINUE
+FireAll PopulateOptions",,,
+coopGuestFalseIdolsIncoming,PopulateOptions,"$global.coopIsGuest
+$global.coopFalseIdolsInvite
+!$global.bfin_didStart
+$faction.id == luddic_church
+$player.atrocities == 0
+RepGTE $faction.id SUSPICIOUS
+$player.transponderOn
+$menuState == main
+RollProbability 0.3
+CoopFalseIdolsOpening call","$option = bfin_start2 0
+FireBest DialogOptionSelected",,,
+coopGuestFalseIdolsCallAgain,PopulateOptions,"$global.coopIsGuest
+$global.coopFalseIdolsInvite
+$global.bfin_didStart
+$market.id == $global.coopFalseIdolsCallPort
+$faction.id == luddic_church
+$player.atrocities == 0
+RepGTE $faction.id SUSPICIOUS
+$player.transponderOn
+$menuState == main",,,BFIN_start2:接通博恩纽的来电,
+coopGuestFalseIdolsDeferred,PopulateOptions,"$global.coopIsGuest
+$global.coopFalseIdolsReprise
+$market.id == gilead
+$id == bornanew",,,BFIN_repriseStart:继续谈那件赝品圣物,
+coopGuestFalseIdolsAccept,DialogOptionSelected,"$option == BFFI_accept score:2000000
+$global.coopIsGuest",CoopFalseIdolsOpening decide,,,
+coopGuestFalseIdolsDefer,DialogOptionSelected,"$option == BFIN_notNow score:2000000
+$global.coopIsGuest",CoopFalseIdolsOpening decide,,,
+coopGuestFalseIdolsClose,DialogOptionSelected,"$option == BFIN_notNow2 score:2000000
+$global.coopIsGuest",CoopFalseIdolsOpening decide,,,
+coopFalseIdolsGuestReservation,DialogOptionSelected,"!$global.coopIsGuest
+CoopFalseIdolsOpening reserved $option score:2000000","AddText ""这次接洽由收到博恩纽来电的玩家继续。""",,,
 coopBeholderVisitGuard,DialogOptionSelected,"$id == beholder_station score:1000000
 $global.lpp_inProgress
 !$global.lpp_visitedShrineBeholderStation
@@ -602,6 +862,7 @@ CoopRecoveredPlanetkillerTurnIn enter",CoopRecoveredPlanetkillerTurnIn execute,,
 
 coopZigguratBlackmailEnter,DialogOptionSelected,"$option == gaPZ_sellFakes score:1000000
 CoopZigguratBlackmail",,等待档案执行人的交易回执。,cutCommLinkNoText:结束通话,
+coopZigguratInvestigationGuard,DialogOptionSelected,CoopZigguratInvestigationGuard $local.option score:1000000,,请由原调查人在任务情报提交该步骤。,defaultLeave:离开,
 coopZigguratBlackmailStartPaid,DialogOptionSelected,"$option == gaPZSellFakes3 score:1000000
 CoopZigguratBlackmail",,等待档案执行人的交易回执。,cutCommLinkNoText:结束通话,
 coopZigguratBlackmailPaid,DialogOptionSelected,"$option == gaPZSellFakes3c score:1000000
@@ -613,3 +874,335 @@ CoopZigguratBlackmail",,等待档案执行人的交易回执。,cutCommLinkNoTex
 
 coopRemoteZigguratPatrolHail,BeginFleetEncounter,CoopZigguratPostPatrolGuard score:1000000,FleetDesc,,,
 coopRemoteZigguratPatrolComm,OpenCommLink,CoopZigguratPostPatrolGuard score:1000000,,巡逻队正在与泽古拉特的持有人交涉。,cutCommLinkNoText:结束通话,
+
+coopNexPersonalMissionChoice,DialogOptionSelected,CoopNexMissionDialog matches $option score:1000000,CoopNexMissionDialog open $option,,,
+coopNexCaptiveIntro,DialogOptionSelected,"$option == nex_remM1_barEvent score:2000000
+$global.coopIsGuest
+CoopNexCaptiveOpening remember",FireBest DialogOptionSelected,,,
+coopNexCaptiveAccept,DialogOptionSelected,"$option == nex_remM1_accept score:2000000
+$global.coopIsGuest",CoopNexCaptiveOpening decide,,backToBar:返回酒吧,
+coopNexCaptiveReject,DialogOptionSelected,"$option == nex_remM1_reject score:2000000
+$global.coopIsGuest",CoopNexCaptiveOpening decide,,backToBar:返回酒吧,
+coopGuestBaseRumorBar,AddBarEvents,"$global.coopIsGuest
+CoopBaseRumorDialog available","AddBarEvent coopRumorMenu ""向酒馆打听基地传闻"" ""有人知道这附近的敌对基地。""",,,
+coopGuestBaseRumorMenu,DialogOptionSelected,"$option == coopRumorMenu
+$global.coopIsGuest",CoopBaseRumorDialog menu,,,
+coopGuestBaseRumorBuy,DialogOptionSelected,"$global.coopIsGuest
+CoopBaseRumorDialog matches $option score:1000000","CoopBaseRumorDialog buy $option
+BarCMD returnFromEvent false",,,
+coopGuestBaseRumorLeave,DialogOptionSelected,"$option == coopRumorLeave
+$global.coopIsGuest",BarCMD returnFromEvent false,,,
+coopSecurityCodesPurchased,ContactPostAccept,"$missionId == seco
+CoopSecurityCodeSale matches score:1000000",CoopSecurityCodeSale buy,,,
+coopContactProductionPicked,CPCBlueprintsPicked,CoopProductionPicker matches score:1000000,CoopProductionPicker open,,,
+coopWreckSalvage,DialogOptionSelected,CoopSharedWreck matches $option score:1000000,CoopSharedWreck run $option,,,
+coopSharedCargoPodWait,DialogOptionSelected,"$option == podsOpen score:1000001
+CoopCargoPodClaim pending","FireAll CargoPodsOptions
+FireAll CargoPodsOptionsUpdate",正在确认这处货舱的开启权。,,
+coopSharedCargoPodOpen,DialogOptionSelected,"$option == podsOpen score:1000000
+CoopCargoPodClaim managed",CoopCargoPodClaim open,,,
+coopCheapCommodityAccepted,ContactPostAccept,CoopCheapCommodity matches score:1000000,CoopCheapCommodity settle,,,
+coopRemoteCommodityPickupGuard,DialogOptionSelected,"$option == cheapCom_pickup score:1000000
+CoopSideStoryChoiceGuard $option",,这份异地报价的商人、期限或取货权已变化。请查看联机生涯情报。,cutCommLink:结束通话,
+coopNexShipSaleInvalid,DialogOptionSelected,"$option == contact_accept score:1000000
+$missionId == nex_bShip
+CoopNexShipSale invalid",,所选舰船或报价已改变，请重新选择。,"nex_bShip_pickShip:重新选择舰船
+contact_decline:取消交易",
+coopNexShipSaleInvalidBar,DialogOptionSelected,"$option == contact_acceptBar score:1000000
+$missionId == nex_bShip
+CoopNexShipSale invalid",,所选舰船或报价已改变，请重新选择。,"nex_bShip_pickShip:重新选择舰船
+contact_declineBarNoContinue:取消交易",
+coopNexShipSaleAccepted,ContactPostAccept,"$missionId == nex_bShip
+CoopNexShipSale active score:1000000",CoopNexShipSale settle,,,
+coopNexMercenaryOffer,DialogOptionSelected,"$option == nex_mercOffer score:1000000
+CoopNexMercenaryDeal quote","CoopMercenaryCommand clear
+ShowPersonVisual
+CoopMercenaryCommand displayCommander
+FireBest Nex_MercMeetBlurb
+SetStoryOption nex_mercHire 1 nex_hireMerc general ""雇用雇佣兵小队 $nex_mercCompanyName""
+SetShortcut nex_mercHire RETURN
+SetShortcut nex_mercHireCancel ESCAPE",请选择是否确认本人的雇佣合同。,"nex_mercHire:确认雇佣
+nex_mercHireCancel:改变主意",
+coopNexMercenaryOfferStale,DialogOptionSelected,"$option == nex_mercOffer score:1000000
+CoopNexMercenaryDeal invalidOffer",CoopNexMercenaryDeal explainOffer,,nex_mercViewHires:重新查看佣兵,
+coopNexMercenaryHireStale,DialogOptionSelected,"$option == nex_mercHire score:1000000
+CoopNexMercenaryDeal invalidHire",CoopNexMercenaryDeal explainOffer,,nex_mercViewHires:重新查看佣兵,
+coopNexMercenaryDebtStale,DialogOptionSelected,"$option == nex_mercPayDebt score:1000000
+CoopNexMercenaryDeal invalidDebt",,本人的债务或信用点余额已变化。,cutCommLink:切断通讯,
+coopNexMercenaryRenewOffer,DialogOptionSelected,"$option == nex_mercLeave_answer score:1000000
+CoopNexMercenaryDeal canRenew",FireBest Nex_MercsLeavingGreeting,,coopNexMercenaryRenew:按原月薪续约一期,
+coopNexMercenaryRenewAccept,DialogOptionSelected,"$option == coopNexMercenaryRenew score:1000000
+CoopNexMercenaryDeal canRenew",CoopNexMercenaryDeal renew,佣兵继续按原月薪服务。先前的预付款留待合同最终结清。,nex_mercLeaving_continue:继续,
+coopNexMercenaryRenewStale,DialogOptionSelected,$option == coopNexMercenaryRenew,,当前合同已变化，请重新核对。,nex_mercLeaving_continue:继续,
+coopNexMercenaryReturn,DialogOptionSelected,"$option == nex_mercLeaving_letGo score:1000000
+CoopNexMercenaryDeal active
+!CoopNexMercenaryDeal invalidReturn","CoopNexMercenaryDeal reserveReturn
+$nex_mercLetGoType = normal 0
+FireBest Nex_MercLetGoBlurb
+CoopMercenaryCommand processPayment
+CallEvent $nex_mercContract_ref endEvent $market.id
+CoopNexMercenaryDeal confirmReturn",,nex_mercLeaving_continue:继续,
+coopNexMercenaryReturnInsult,DialogOptionSelected,"$option == nex_mercLeaving_letGoJerk score:1000000
+CoopNexMercenaryDeal active
+!CoopNexMercenaryDeal invalidInsult","CoopNexMercenaryDeal reserveReturn
+$nex_mercLetGoType = jerk 0
+FireBest Nex_MercLetGoBlurb
+CoopMercenaryCommand processPayment
+$player.wasJerkToMerc = true 1000
+CoopMercenaryCommand reportInsult
+CallEvent $nex_mercContract_ref endEvent $market.id
+CoopNexMercenaryDeal confirmReturn",,nex_mercLeaving_continue:继续,
+coopNexMercenaryReturnDebt,DialogOptionSelected,"$option == nex_mercLeaving_letGoRefusePay score:1000000
+CoopNexMercenaryDeal active
+!CoopNexMercenaryDeal invalidRefusal","CoopNexMercenaryDeal reserveReturn
+$nex_mercLetGoType = refusePay 0
+FireBest Nex_MercLetGoBlurb
+CoopMercenaryCommand reportNonPayment $nex_mercNetPaymentVal
+CallEvent $nex_mercContract_ref endEvent $market.id
+$player.wasJerkToMerc = true 1000
+CoopNexMercenaryDeal confirmReturn",,nex_mercLeaving_continue:继续,
+coopNexMercenaryReturnStale,DialogOptionSelected,"$option == nex_mercLeaving_letGo score:1000000
+CoopNexMercenaryDeal invalidReturn",,原合同或清算金额已变化。请重新打开归还会谈。,nex_mercLeaving_continue:继续,
+coopNexMercenaryReturnInsultStale,DialogOptionSelected,"$option == nex_mercLeaving_letGoJerk score:1000000
+CoopNexMercenaryDeal invalidInsult",,原合同或清算金额已变化。请重新打开归还会谈。,nex_mercLeaving_continue:继续,
+coopNexMercenaryReturnDebtStale,DialogOptionSelected,"$option == nex_mercLeaving_letGoRefusePay score:1000000
+CoopNexMercenaryDeal invalidRefusal",,原合同或清算金额已变化。请重新打开归还会谈。,nex_mercLeaving_continue:继续,
+coopGateHaulerSurvey,DialogOptionSelected,"$option == gh_explore score:1000000
+CoopGateHaulerOrder",,请在生涯联机情报中评估原运输船。,defaultLeave:返回,
+coopGateHaulerActivate,DialogOptionSelected,"$option == gh_activate score:1000000
+CoopGateHaulerOrder",,请在生涯联机情报中确认本人的激活物资。,defaultLeave:返回,
+coopGateHaulerDeparture,DialogOptionSelected,"$option == gh_selectDestination score:1000000
+CoopGateHaulerOrder",,请在生涯联机情报中选择运输船航点。,defaultLeave:返回,
+coopGateHaulerDeployment,DialogOptionSelected,"$option == gh_deployConfirm score:1000000
+CoopGateHaulerOrder",,请在生涯联机情报中确认星门部署。,defaultLeave:返回,
+coopAcademyContactRaidFinished,CoopAcademyContactRaidFinished,,,陆战队已完成学院委托的现场目标。,,
+coopHypershuntRepair,DialogOptionSelected,"$option == cTap_repair
+CoopRepairHypershunt check score:1002000",CoopRepairHypershunt run,,,
+coopLegacyLockerOption,PopulateOptions,"$global.coopIsGuest
+CoopLegacyStorageChoice available",,,coopLegacyLockerReview:核对本机旧仓与共享仓库,
+coopLegacyLockerReview,DialogOptionSelected,"$option == coopLegacyLockerReview
+CoopLegacyStorageChoice available",,本机旧仓和房主仓库均有物品。可以保留现状，或离港时把本机整份旧库存封存进此存档，再次停靠时使用房主的共享仓库。封存的物品不会发放给任何玩家。,"coopLegacyLockerConfirm:封存本机旧仓并切换
+marketLeave:保留本机旧仓，离开",
+coopLegacyLockerConfirm,DialogOptionSelected,"$option == coopLegacyLockerConfirm
+CoopLegacyStorageChoice available",CoopLegacyStorageChoice confirm,,,
+coopSwapRaidFinished,CoopRuinsDataSwapFinished,,,陆战队已掩护回收小组取得原委托的数据。,,
+coopSecretOutpostFinished,CoopSecretOutpostRaidFinished,,,陆战队已攻下原委托的秘密前哨。,,
+coopAcademyOutpostChoiceGuard,DialogOptionSelected,"$global.gaOp_ref score:2000000
+CoopSideStoryChoiceGuard $option","AddText ""请由拥有此任务执行权的玩家在生涯情报中处理前哨。""",,defaultLeave:离开,
+coopAcademyCelestialScanGuard,DialogOptionSelected,"$option == gaCO_scan score:2000000
+CoopSideStoryChoiceGuard $option","AddText ""请由观测仪器的执行人在生涯情报中操作。""",,defaultLeave:离开,
+coopDeadDropGuard,DialogOptionSelected,"$option == ddro_scan score:2000000
+CoopSideStoryChoiceGuard $option",,请在原轨道点脱离追踪后，由当前执行人在联机生涯情报投递。,defaultLeave:离开,
+coopAcademyCelestialPatrolCommGuard,OpenCommLink,"$entity.gaCO_patherPermanentFlag score:2000000
+CoopSideStoryChoiceGuard COOP_CELESTIAL_PATROL",,请由观测委托的执行人在生涯情报中答复原左径巡逻。,cutCommLink:结束通话,
+coopAcademyCelestialPatrolChoiceGuard,DialogOptionSelected,"$entity.gaCO_patherPermanentFlag score:2000000
+CoopSideStoryChoiceGuard $option",,请由观测委托的执行人在生涯情报中答复原左径巡逻。,cutCommLink:结束通话,
+coopSecretOutpostChoiceGuard,DialogOptionSelected,"$global.rsom_ref score:2000000
+CoopSideStoryChoiceGuard $option","AddText ""当前行动请在生涯情报的前哨委托中确认。""",,defaultLeave:离开,
+coopSecretOutpostNativeRaidGuard,DialogOptionSelected,"$rsom_targetPlanet score:2000000
+$option == mktRaidNonMarket
+CoopSideStoryChoiceGuard COOP_RSO_RAID","AddText ""请由执行人从生涯情报中打开前哨陆战。""",,defaultLeave:离开,
+coopArtifactPirateContactGuard,OpenCommLink,"$entity.gaDA_pirate score:2000000
+CoopSideStoryChoiceGuard COOP_GADA_CONTACT","AddText ""请由学院任务的执行人在生涯情报中处理取物交涉。""",,cutCommLink:结束通话,
+coopArtifactScavengerContactGuard,OpenCommLink,"$entity.gaDA_scavenger score:2000000
+CoopSideStoryChoiceGuard COOP_GADA_CONTACT","AddText ""请由学院任务的执行人在生涯情报中处理取物交涉。""",,cutCommLink:结束通话,
+coopBarHullCheckout,DialogOptionSelected,CoopBarHullCheckout matches $option score:1002000,CoopBarHullCheckout open $option,,,
+coopSpySatelliteProxy,OpenInteractionDialog,CoopSpySatelliteDialog matches score:1002000,"ShowDefaultVisual
+CoopSpySatelliteDialog show",,defaultLeave:离开,
+coopSpySatelliteDeploy,DialogOptionSelected,"$option == coopDeploySpySatellite score:1002000
+CoopSpySatelliteDialog matches",CoopSpySatelliteDialog deploy,,defaultLeave:离开,
+coopSpySatelliteOwner,DialogOptionSelected,"$option == ssat_scan score:1002000
+CoopSpySatelliteDialog locked","AddText ""请由委托执行人的舰队在原部署点部署。""",,defaultLeave:离开,
+coopJailbreakMercenaryGuard,DialogOptionSelected,"$option == fwt_accept
+$entity.jabr_ref score:2000000
+CoopSideStoryChoiceGuard $option","AddText ""请由越狱委托的当前护送者在生涯情报中决定。""",,cutCommLink:结束通话,
+coopNexMiningStart,DialogOptionSelected,"$nex_canMine
+$option == nex_miningStart
+CoopNexMiningStart matches score:1002000",CoopNexMiningStart record,,,
+coopOfficerPodRecovery,CheckSalvageSpecial,"$salvageSpecialData != null
+CoopOfficerPodRecovery matches score:1002000","ShowDefaultVisual
+CoopOfficerPodRecovery open",,,
+coopHeldScavengerCharts,DialogOptionSelected,"$option == buyHTDataConfirm score:1002000
+CoopScavengerChartGuard","AddText ""请核对本舰的联机航图报价。""
+FireAll PopulateOptions",,,
+coopScavengerChartOffer,PopulateOptions,"$menuState == fleetConvMain
+CoopScavengerChartGuard available",,,coopScavengerChartQuote:查看本地航图报价,
+coopScavengerChartQuote,DialogOptionSelected,$option == coopScavengerChartQuote score:1002000,CoopScavengerChartGuard quote,,,
+coopScavengerChartPurchase,DialogOptionSelected,CoopScavengerChartGuard confirm $option score:1002000,"CoopScavengerChartGuard buy $option
+FireAll PopulateOptions",,,
+coopRuinsDataSwapChoiceGuard,DialogOptionSelected,"$global.rdsm_ref score:2000000
+CoopSideStoryChoiceGuard $option","AddText ""请由数据托管人在生涯情报中处理原委托。""",,defaultLeave:离开,
+coopRuinsDataSwapRaidGuard,DialogOptionSelected,"$rdsm_targetPlanet score:2000000
+$option == mktRaidNonMarket
+CoopSideStoryChoiceGuard COOP_RDSM_RAID","AddText ""请由执行人从生涯情报中打开遗迹陆战。""",,defaultLeave:离开,
+coopNexRemoteDirectoryOption,ExerelinMarketSpecial,CoopNexRemoteDirectory available,,,coopNexRemoteDirectory:打开本人殖民地的远程通讯录,
+coopNexRemoteDirectoryOpen,DialogOptionSelected,$option == coopNexRemoteDirectory score:2000000,CoopNexRemoteDirectory open,,,
+coopNexPersonalPrisonerAction,DialogOptionSelected,CoopNexPrisonerAction matches $option score:2000000,CoopNexPrisonerAction apply $option,,,
+coopNexCaptiveNativeRaid,OpenInteractionDialog,"$market.nex_remM1_target score:2000000
+!$nex_remM1_addedRaidObjective
+CoopNexMissionDialog matches coopNexCaptiveRaid","$nex_remM1_addedRaidObjective = true 0
+FireBest OpenInteractionDialog",,,
+coopVolturnPatrolChoiceGuard,DialogOptionSelected,"$global.anh_ref score:2000000
+CoopSideStoryChoiceGuard $option","AddText ""请由乘客的执行人在生涯情报中处理巡逻舰或交付。""",,cutCommLink:结束通话,
+coopSmugglingShipmentGuard,DialogOptionSelected,"$option == smug_deliverContinue score:2000000
+CoopSideStoryChoiceGuard $option","CoopSmugglingDelivery deliver
+FireAll PopulateOptions",,,
+coopSmugglingShipmentOffer,PopulateOptions,CoopSmugglingDelivery available,,,coopSmugglingDeliver:交付走私货物,
+coopSmugglingShipmentDelivery,DialogOptionSelected,$option == coopSmugglingDeliver score:2000000,"CoopSmugglingDelivery deliver
+FireAll PopulateOptions",,,
+coopNexStationInterceptComply,DialogOptionSelected,"$option == nex_buildStation_interceptHail_comply score:2000000
+CoopNexMissionDialog matches $option",CoopNexMissionDialog open $option,,,
+coopNexStationInterceptScan,DialogOptionSelected,"$option == nex_buildStation_interceptHail_noCargoContinue score:2000000
+CoopNexMissionDialog matches $option",CoopNexMissionDialog open $option,,,
+coopNexStationInterceptRefuse,DialogOptionSelected,"$option == nex_buildStation_interceptHail_resist score:2000000
+CoopNexMissionDialog matches $option",CoopNexMissionDialog open $option,,,
+coopStrayFlockTransportGuard,DialogOptionSelected,"CoopSideStoryChoiceGuard $option score:2000000
+$global.locrlf_ref","AddText ""请由原委托的执行人在生涯情报中登记登舰或回报。""",,cutCommLink:结束通话,
+coopStrayFlockOffloadOffer,PopulateOptions,CoopFlockOffload available,,,coopStrayFlockOffload:安排幸存者下船,
+coopStrayFlockOffload,DialogOptionSelected,$option == coopStrayFlockOffload score:2000000,"CoopFlockOffload offload
+FireAll PopulateOptions",,,
+coopKnightChalcedonGuard,DialogOptionSelected,"$market.id == chalcedon score:2000000
+$global.lke_ref
+CoopSideStoryChoiceGuard $option","AddText ""请由原游侠骑士剧情的执行人确认交涉。""",,,
+coopKnightGileadGuard,DialogOptionSelected,"$market.id == gilead score:2000000
+$global.lke_ref
+CoopSideStoryChoiceGuard $option","AddText ""请由原游侠骑士剧情的执行人确认结局。""",,,
+coopNexFragmentsFieldGuard,DialogOptionSelected,"$global.nex_remFragments_ref score:2000000
+CoopNexMissionDialog matches $option",CoopNexMissionDialog open $option,,defaultLeave:离开,
+coopNexRemnantPersonalMerit,DialogOptionSelected,CoopNexMissionDialog matchRemnantMerit $option score:2000000,CoopNexMissionDialog runRemnantMerit $option,,,
+coopNexFragmentsPointGuard,OpenInteractionDialog,"$nex_remFragments_target score:2000000
+CoopNexMissionDialog matches coopNexFragmentsNode",CoopNexMissionDialog open coopNexFragmentsNode,,defaultLeave:离开,
+coopNexFragmentsHullGuard,OpenInteractionDialog,"$nex_remFragments_mothership score:2000000
+CoopNexMissionDialog matches coopNexFragmentsNode",CoopNexMissionDialog open coopNexFragmentsNode,,defaultLeave:离开,
+coopScientistCacheSend,DialogOptionSelected,"$option == saic_continueGiveCore score:2000000
+$coopScientistCacheOwner",CoopScientistSalvage send,,,
+coopScientistCacheKeep,DialogOptionSelected,"$option == saic_continueTakeCore score:2000000
+$coopScientistCacheOwner",CoopScientistSalvage keep,,,
+coopKnightsHandoverGuard,DialogOptionSelected,"$option == kolt_handoverConfirm score:2000000
+$entity.KOLT_armada
+CoopSideStoryChoiceGuard $option","AddText ""请由殖民地的管理者在生涯情报中确认接管。""",,cutCommLink:结束通话,
+coopUsurpersInterventionGuard,DialogOptionSelected,"$global.sdtu_ref score:2000000
+CoopSideStoryChoiceGuard $option","AddText ""请由原「篡位者们」委托的执行人在生涯情报中确认。""",,defaultLeave:离开,
+coopTactistarRedirectGuard,DialogOptionSelected,"$option == ttma_bribeConfirm score:2000000
+$entity.TTMA_command
+CoopSideStoryChoiceGuard $option","AddText ""请由实际出资者在生涯情报中确认雇佣合同。""",,cutCommLink:结束通话,
+coopNexPersonalDonateAdmin,DialogOptionSelected,"$option == nex_donateAdmin score:2000000
+CoopNexMissionDialog matches $option",CoopNexMissionDialog open $option,,,
+coopNexPersonalDonateSpecificAdmin,DialogOptionSelected,"CoopNexMissionDialog matchAdminSelection $option score:2000000",CoopNexMissionDialog open $option,,,
+coopFalseIdolsDecisionGuard,DialogOptionSelected,"$global.bffi_ref score:2000000
+CoopSideStoryChoiceGuard $option","AddText ""请由原「伪像」委托的执行人在生涯情报中确认交易或指控。""",,defaultLeave:离开,
+coopPatherPersonalTithe,DialogOptionSelected,"$option == payTithe score:2000000
+CoopNexMissionDialog matches $option",CoopNexMissionDialog open $option,,,
+coopPatherColonyTithe,DialogOptionSelected,"$option == payMegaTitheConfirm score:2000000
+CoopNexMissionDialog matches $option",CoopNexMissionDialog open $option,,,
+coopNexOutpostPersonalBuild,DialogOptionSelected,"$option == nex_outpostBuildStart score:2000000
+CoopNexMissionDialog matches $option",CoopNexMissionDialog open $option,,,
+coopNexOutpostPersonalDismantle,DialogOptionSelected,"$option == nex_outpostDismantleConfirm score:2000000
+CoopNexMissionDialog matches $option",CoopNexMissionDialog open $option,,,
+coopDeployPersonalWormholeAnchor,DialogOptionSelected,"$option == SL_select score:2000000
+CoopNexMissionDialog matches $option",CoopNexMissionDialog open $option,,,
+coopNexSettlementRaidFinished,CoopNexSettlementRaidFinished,,,地面行动完成。本次行动的回执已登记在实际参战玩家名下。,,
+coopDiscoverOddityOnOriginalArray,DialogOptionSelected,"$option == gaDHO_justFoundArray5 score:2000000
+CoopNexMissionDialog matches $option",CoopNexMissionDialog open $option,,,
+coopNexPersonalDebtAudience,DialogOptionSelected,"$option == kpLeaveProt score:2000000
+CoopNexMissionDialog matches $option","KantaCMD gainProtection
+CoopNexMissionDialog open $option",,,
+coopNexPersonalDebtDiscuss,DialogOptionSelected,"$option == coopNexDebtDiscuss score:2000000
+CoopNexMissionDialog matches $option",CoopNexMissionDialog open $option,,,
+coopPersonalPirateProtection,DialogOptionSelected,"$option == psk_accept score:2000000
+CoopNexMissionDialog matches $option",CoopNexMissionDialog open $option,,,
+coopCancelPersonalPirateProtection,DialogOptionSelected,"$option == psk_cancelDealConfirm score:2000000
+CoopNexMissionDialog matches $option",CoopNexMissionDialog open $option,,,
+coopOddityGuestInvite,MarketPostDock,"$global.coopIsGuest
+!$global.foundOneslaught
+!$global.gaDHO_didInvite
+!$global.gaDHO_inProgress
+!$global.gaDHO_completed
+$marketSize > 3
+$faction.id != pirates
+$faction.id != luddic_path
+$faction.id != luddic_church
+$player.transponderOn
+$market.mc:comm_relay
+$market.daysExisted > 60
+$global.daysSinceStart > 365
+$player.ability:fracture_jump
+RollProbability 0.3",,停靠后，通讯官收到了一条银河学院发来的私人邀请。,coopOddityAnswerInvite:接收艾莱克的邀请,
+coopOddityGuestAnswerInvite,DialogOptionSelected,"$option == coopOddityAnswerInvite score:2000000
+CoopNexMissionDialog matches $option",CoopNexMissionDialog open $option,,,
+coopSubstrateCargoOpen,ShroudedSubstrateRightClick,CoopDwellerWeapons enabled score:2001000,CoopDwellerWeapons open,,,
+coopSubstrateAnalyze,DialogOptionSelected,"$option == shroudedSubstrate_optSelF score:2001000
+CoopDwellerWeapons enabled",CoopDwellerWeapons analyze,,,
+coopSubstrateWeaponPicker,DialogOptionSelected,"$option == substrate_selectWeapons score:2001000
+CoopDwellerWeapons enabled",CoopDwellerWeapons picker,,,
+coopSubstrateCargoClose,DialogOptionSelected,"$option == defaultLeave score:2001000
+CoopDwellerWeapons inPopup",CoopDwellerWeapons close,,,
+coopGalatiaPersonalCourier,PickGreeting,"$market.id == jangala score:2001000
+CoopGalatiaCourier ready","ShowPersonVisual
+CoopGalatiaCourier deliver",,,
+coopKnightCompoundRaidFinished,CoopKnightCompoundRaidFinished,,,陆战队已从原据点押回维伦斯。联机生涯情报已登记本次行动。,,
+coopStrayFlockColonyRelief,DialogOptionSelected,"$option == locrl_removeBecauseColonyA score:2000000
+CoopFlockOffload refugeAvailable","CoopFlockOffload refuge
+$menuState = main 0
+FireAll PopulateOptions",,,
+coopStrayFlockKnownColonyRelief,DialogOptionSelected,"$option == locrl_removeBecauseColonyB score:2000000
+CoopFlockOffload refugeAvailable","CoopFlockOffload refuge
+$menuState = main 0
+FireAll PopulateOptions",,,
+coopKnightPatherHail,OpenCommLink,"CoopKnightPatrolRule matches score:2000000",CoopKnightPatrolRule show,,,
+coopKnightPatherReply,DialogOptionSelected,"CoopKnightPatrolRule accepts $option score:2000000",CoopKnightPatrolRule select $option,,,
+coopPirateMercenaryHail,OpenCommLink,"CoopKnightPatrolRule pirate matches score:2000000",CoopKnightPatrolRule pirate show,,,
+coopPirateMercenaryReply,DialogOptionSelected,"CoopKnightPatrolRule pirate accepts $option score:2000000",CoopKnightPatrolRule pirate select $option,,,
+coopNexAIMPatrolConfirm,DialogOptionSelected,"$option == nex_mercPatrolPackageConfirm score:2000000
+CoopNexMercPatrol owned",CoopNexMercPatrol sign,,,
+coopDebrisTransmitter33,CheckSalvageSpecial,"$salvageSpecialData != null
+CoopDebrisTransmitter matches score:1500000",CoopDebrisTransmitter run,,,
+coopSharedDebrisSalvage,DialogOptionSelected,"CoopSharedDebris matches $option score:1500000",CoopSharedDebris run $option,,,
+coopStableFacilityBuild,DialogOptionSelected,"$option == SL_buildProceed score:1500000
+CoopFacilityBuild matches",CoopFacilityBuild confirm $slBuildType,,,
+coopDismantleFacility,DialogOptionSelected,"$option == COB_confirmAction score:1500000
+$cob_action == salvage
+CoopSharedWreck matches coopStripFacility",CoopSharedWreck run coopStripFacility,,,
+coopSharedGalatiaContact,PickGreeting,"CoopSharedGalatia score:1400000",,"加拉提亚的行动由本房间共同推进。可以在联机生涯情报中提交本人到场的步骤。",cutCommLinkPolite:切断通讯,
+coopPrivateSpecialForcesComms,OpenCommLink,"CoopPrivateSpecialForcesGuard score:1600000",,"这支私人特遣队由所属玩家在联机生涯情报中调度。",cutCommLinkPolite:切断通讯,
+coopPrivateSpecialForcesOptions,DialogOptionSelected,"CoopPrivateSpecialForcesGuard $option score:1600000",,"私人特遣队的资产由所属玩家在联机生涯情报中整编。",cutCommLinkPolite:切断通讯,
+coopGuestUnderworldBountyBar,DialogOptionSelected,"$option == contact_acceptBar score:1000000
+$global.coopIsGuest
+$missionId == ucb
+CoopGuestMilitaryBountyAcceptance eligible bar",CoopGuestMilitaryBountyAcceptance request bar,,ucb_showOptionsBar:返回地下赏金列表,
+coopGuestUnderworldBountyContact,DialogOptionSelected,"$option == contact_accept score:1000000
+$global.coopIsGuest
+$missionId == ucb
+CoopGuestMilitaryBountyAcceptance eligible contact",CoopGuestMilitaryBountyAcceptance request contact,,ucb_showOptions:返回地下赏金列表,
+coopGuestMotrAccept,DialogOptionSelected,"$option == motr_accept score:1000000
+$global.coopIsGuest
+CoopGuestMercenaryPatrol matches","CoopGuestMercenaryPatrol before
+FireBest DialogOptionSelected
+CoopGuestMercenaryPatrol after",,,
+coopGuestMotrOwnColony,DialogOptionSelected,"$option == motr_playerColonyAccept score:1000000
+$global.coopIsGuest
+CoopGuestMercenaryPatrol matches","CoopGuestMercenaryPatrol before
+FireBest DialogOptionSelected
+CoopGuestMercenaryPatrol after",,,
+sal_defenders,DialogOptionSelected,"$option == salExplore
+$hasDefenders","CoopBlueprintSearch visit
+FireBest TriggerAutomatedDefenses",,,
+sal_noDefenders,DialogOptionSelected,$option == salExplore,"CoopBlueprintSearch visit
+FireBest CheckSalvageSpecial",,,
+coopGalatiaTetraRecovery,CheckSalvageSpecial,"$salvageSpecialData != null
+CoopSharedWreck matches coopGalatiaTetraRecover score:1000000","ShowDefaultVisual
+CoopSharedWreck run coopGalatiaTetraRecover",,,
+coopAcademyGateDerelict,CheckSalvageSpecial,"$salvageSpecialData != null
+CoopSharedWreck matches coopRecoverGateDerelict score:1000000","ShowDefaultVisual
+CoopSharedWreck run coopRecoverGateDerelict",,,
+salRuins_postSalvagePerform,PostSalvagePerform,$market.hasRuins score:1000,"$market.ruinsExplored = true
+CoopBlueprintSearch found
+UpdateMemory
+FireAll PopulateOptions",,,
+coopBlueprintPostSalvage,PostSalvagePerform,,CoopBlueprintSearch found,,,
+coopSharedCoreGovernor,RemoveAICoreAdmin,CoopSharedCoreGovernor score:1000000,,这枚核心由联机生涯中的原安装者管理。请由原安装者从生涯情报发起撤任。,coopSharedCoreGovernorClose:返回,
+coopSharedCoreGovernorClose,DialogOptionSelected,$option == coopSharedCoreGovernorClose,DismissDialog ignore,,,
+coopSharedCoreGovernorRejectForce,DialogOptionSelected,"$option == RACA_confirm
+CoopSharedCoreGovernor score:1000000",DismissDialog ignore,,,
+coopSharedCoreGovernorRejectOverride,DialogOptionSelected,"$option == (dev)RACA_override
+CoopSharedCoreGovernor score:1000000",DismissDialog ignore,,,

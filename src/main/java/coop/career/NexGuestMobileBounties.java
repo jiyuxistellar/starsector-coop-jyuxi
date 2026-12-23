@@ -28,7 +28,7 @@ import java.util.UUID;
 
 import static coop.compat.CoopNexCommandLedger.json;
 
-/** Exact stock Dissonant mobile offers, with owner-bound acceptance and battle receipts. */
+/** Exact stock Dissonant bounty offers, with owner-bound acceptance and battle receipts. */
 public final class NexGuestMobileBounties {
     static final String PREFIX = "nex.mobile-bounty.";
     static final String REP = "NEX_GUEST_MOBILE_REP";
@@ -38,7 +38,6 @@ public final class NexGuestMobileBounties {
     private static final String JOURNAL = "nexGuestMobileBounties";
     private static final String PINS = "coop.nex.guestMobileBountyRefs.v1";
     private static final String TARGETS = "coop.nex.guestMobileBountyTargets.v1";
-    private static final int MAX = 128;
     private static final List<String> DIFFICULTIES = List.of("LOW", "NORMAL", "HIGH");
 
     private final SectorAPI sector;
@@ -59,11 +58,12 @@ public final class NexGuestMobileBounties {
 
     private record Offer(BaseCustomBounty bounty, BaseMissionHub hub, InteractionDialogAPI dialog,
                          Map<String, MemoryAPI> scopes, CustomBountyData preview, CampaignFleetAPI actor,
-                         CampaignFleetAPI target, String commander, String flagship, String difficulty, int price, String revision) {
+                         CampaignFleetAPI target, String targetId, String commander, String flagship, String difficulty, int price, String revision) {
         boolean same(Offer next) {
             return bounty == next.bounty && hub == next.hub && dialog == next.dialog && scopes == next.scopes
                     && preview == next.preview && actor == next.actor && target == next.target && price == next.price
-                    && commander.equals(next.commander) && flagship.equals(next.flagship) && difficulty.equals(next.difficulty);
+                    && targetId.equals(next.targetId) && commander.equals(next.commander)
+                    && flagship.equals(next.flagship) && difficulty.equals(next.difficulty);
         }
     }
 
@@ -85,7 +85,7 @@ public final class NexGuestMobileBounties {
             var commander = (String) row.get("commander");
             var flagship = (String) row.get("flagship");
             long at = ((Number) row.get("at")).longValue();
-            return validId(commander) && validId(flagship) && at >= 0
+            return commander != null && (commander.isEmpty() || validId(commander)) && validId(flagship) && at >= 0
                     ? new Preview(commander, flagship, at, Long.valueOf(1).equals(row.get("quoteConfirmed"))) : null;
         }
     }
@@ -166,15 +166,20 @@ public final class NexGuestMobileBounties {
     private static Offer offer(CampaignFleetAPI actor, BaseCustomBounty bounty, BaseMissionHub hub,
                                InteractionDialogAPI dialog, Map<String, MemoryAPI> scopes, CustomBountyData preview,
                                String difficulty, int price, String revision) {
-        if (preview == null || preview.fleet == null || preview.fleet.isStationMode() || preview.fleet.getCommander() == null
-                || preview.fleet.getId() == null || preview.fleet.getId().isBlank() || preview.fleet.getId().length() > 200
-                || preview.fleet.getFlagship() == null || preview.fleet.getFlagship().getCaptain() != preview.fleet.getCommander()
-                || difficulty == null || !DIFFICULTIES.contains(difficulty)) return null;
-        String commander = preview.fleet.getCommander().getId();
-        String flagship = preview.fleet.getFlagship().getId();
-        return price > 0 && price <= 100_000_000 && validId(commander) && validId(flagship)
-                ? new Offer(bounty, hub, dialog, scopes, preview, actor, preview.fleet, commander, flagship, difficulty,
-                        price, revision) : null;
+        if (preview == null || preview.fleet == null || difficulty == null || !DIFFICULTIES.contains(difficulty)
+                || price <= 0 || price > 100_000_000) return null;
+        var target = preview.fleet;
+        var flagship = target.getFlagship();
+        String targetId = NexRemnantBountyTarget.fleetIdentity(target);
+        if (targetId.isEmpty() || flagship == null || !validId(flagship.getId())) return null;
+        String commanderId = "";
+        if (!target.isStationMode()) {
+            var commander = target.getCommander();
+            if (commander == null || flagship.getCaptain() != commander || !validId(commander.getId())) return null;
+            commanderId = commander.getId();
+        }
+        return new Offer(bounty, hub, dialog, scopes, preview, actor, target, targetId, commanderId, flagship.getId(),
+                difficulty, price, revision);
     }
 
     private Offer detachedOffer(String player, CampaignFleetAPI actor, String difficulty) {
@@ -186,15 +191,16 @@ public final class NexGuestMobileBounties {
                 || bounty.getRewardLimitFaction() != RepLevel.COOPERATIVE
                 || bounty.getPenaltyLimitPerson() != RepLevel.VENGEFUL || bounty.getPenaltyLimitFaction() != RepLevel.VENGEFUL) return null;
         CustomBountyData data = NativePreview.variant(bounty, difficulty);
-        if (data == null || data.fleet == null || data.fleet.getCommander() == null || data.fleet.getFlagship() == null
-                || Global.getFactory() == null) return null;
+        if (data == null || data.fleet == null || Global.getFactory() == null) return null;
         var scope = Global.getFactory().createMemory();
         scope.set(NexDetachedMobileOffer.DIFFICULTY, difficulty);
         int amount = BaseHubMission.getRoundNumber(data.baseReward * bounty.getRewardMult());
+        var flagship = data.fleet.getFlagship();
+        var commander = data.fleet.isStationMode() ? null : data.fleet.getCommander();
         return offer(actor, bounty, nativeOffer.hub(), null, Map.of(MemKeys.LOCAL, scope), data, difficulty, amount,
                 CareerBoard.hash(json(List.of(nativeOffer.revision(), difficulty, amount,
-                        String.valueOf(data.fleet.getId()), String.valueOf(data.fleet.getCommander().getId()),
-                        String.valueOf(data.fleet.getFlagship().getId())))));
+                        NexRemnantBountyTarget.fleetIdentity(data.fleet), commander == null ? "" : String.valueOf(commander.getId()),
+                        flagship == null ? "" : String.valueOf(flagship.getId())))));
     }
 
     List<CareerBoard.Card> cards(String player, CampaignFleetAPI actor) {
@@ -212,12 +218,12 @@ public final class NexGuestMobileBounties {
                 case "FAILED" -> "原生委托已失败";
                 default -> "等待确切原生记录";
             };
-            rows.add(CareerBoard.Card.of(PREFIX + claim.id(), 11, "余晖移动舰队赏金",
+            rows.add(CareerBoard.Card.of(PREFIX + claim.id(), 11, "余晖联系人赏金",
                     "原版目标 " + claim.target() + " · 赏金 " + claim.credits() + " 信用点", player,
                     claim.target(), state, claim.state(), List.of()));
         }
         var prior = offers.remove(player);
-        if (busy || claims.size() >= MAX) return rows;
+        if (busy) return rows;
         var current = inspect(actor);
         if (current == null) {
             addDetachedOffers(player, actor, rows);
@@ -242,9 +248,9 @@ public final class NexGuestMobileBounties {
     }
 
     private static CareerBoard.Card card(String player, Offer offer, String kind) {
-        return new CareerBoard.Card(PREFIX + kind, 11, "异响 · 原生移动舰队赏金",
-                "当前报酬 " + offer.price() + " 信用点 · " + offer.difficulty(), player, offer.target().getId(),
-                "可接取", offer.revision(), List.of(new CareerBoard.Choice("ACCEPT", "接取当前原版移动赏金")));
+        return new CareerBoard.Card(PREFIX + kind, 11, "异响 · 原生余晖赏金",
+                "当前报酬 " + offer.price() + " 信用点 · " + offer.difficulty(), player, offer.targetId(),
+                "可接取", offer.revision(), List.of(new CareerBoard.Choice("ACCEPT", "接取当前原版赏金")));
     }
 
     String accept(String player, CampaignFleetAPI actor, CareerBoard.Card card, String choice) {
@@ -254,7 +260,7 @@ public final class NexGuestMobileBounties {
             if (detached.current(player, actor) != null
                     && DIFFICULTIES.stream().noneMatch(difficulty -> detachedOffer(player, actor, difficulty) != null)) {
                 detached.dismiss();
-                return "异响这次没有可接取的移动舰队赏金";
+                return "异响这次没有可接取的赏金";
             }
             return outcome;
         }
@@ -264,7 +270,7 @@ public final class NexGuestMobileBounties {
         var fresh = isDetached ? prior : inspect(actor);
         if (!"ACCEPT".equals(choice) || (!isDetached && !card.id().equals(PREFIX + "offer"))
                 || prior == null || fresh == null || !prior.same(fresh) || !prior.revision().equals(card.revision())
-                || !prior.target().getId().equals(card.target()))
+                || !prior.targetId().equals(card.target()))
             return "当前原生报价已变化，请刷新";
 
         return acceptOffer(player, actor, prior, isDetached);
@@ -273,7 +279,7 @@ public final class NexGuestMobileBounties {
     private String acceptOffer(String player, CampaignFleetAPI actor, Offer prior, boolean isDetached) {
         var data = sector.getPersistentData();
         var claims = CareerBoard.table(data, JOURNAL);
-        if (claims.size() >= MAX || pins(data).values().stream().anyMatch(bounty -> bounty == prior.bounty())) return "原生报价已登记";
+        if (pins(data).values().stream().anyMatch(bounty -> bounty == prior.bounty())) return "原生报价已登记";
         var bounty = prior.bounty();
         if (!validDelta(prior.preview().repPerson) || !validDelta(prior.preview().repFaction)
                 || !validDelta(bounty.getRepPenaltyFailurePerson()) || !validDelta(bounty.getRepPenaltyFailureFaction())
@@ -281,7 +287,7 @@ public final class NexGuestMobileBounties {
         if (isDetached && !detached.arm(player, actor, bounty)) return "联系人或原生委托状态已变化，请刷新";
         String id = UUID.randomUUID().toString();
         var preview = new Preview(prior.commander(), prior.flagship(), sector.getClock().getTimestamp(), false);
-        var claim = new Claim(id, player, prior.target().getId(), prior.price(), bounty.getXPReward(),
+        var claim = new Claim(id, player, prior.targetId(), prior.price(), bounty.getXPReward(),
                 prior.preview().repPerson, prior.preview().repFaction,
                 bounty.getRepPenaltyFailurePerson(), bounty.getRepPenaltyFailureFaction(), null, "REVIEW", preview);
         claims.put(id, claim.encode());
@@ -298,7 +304,7 @@ public final class NexGuestMobileBounties {
         }
         try {
             var resumed = resumeReview(sector, claims, claim, bounty);
-            if (resumed.state().equals("ACTIVE")) return "已原生接取移动舰队赏金";
+            if (resumed.state().equals("ACTIVE")) return "已原生接取余晖联系人赏金";
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(getClass(), "Native mobile bounty acceptance readback deferred " + id, ex);
         }
@@ -323,7 +329,7 @@ public final class NexGuestMobileBounties {
         if (preview == null || !preview.quoteConfirmed() || sector.getIntelManager() == null) return claim;
         var data = sector.getPersistentData();
         var target = targets(data).get(claim.id());
-        if (target == null || target.isStationMode() || !claim.target().equals(target.getId())
+        if (target == null || !claim.target().equals(NexRemnantBountyTarget.fleetIdentity(target))
                 || NexRemnantBountyTarget.exactFleet(bounty) != target) return claim;
         var binding = claim.binding();
         if (binding == null) {
@@ -392,8 +398,8 @@ public final class NexGuestMobileBounties {
         boolean win = match != null && (roundId == null || match.round().id().equals(roundId));
         if (win && bounty.getCurrentStage() == BaseCustomBounty.Stage.BOUNTY) {
             var target = NexRemnantBountyTarget.exactFleet(bounty);
-            if (target == null || targets(data).get(claim.id()) != target || target.isStationMode()
-                    || !claim.target().equals(target.getId())) return;
+            if (target == null || targets(data).get(claim.id()) != target
+                    || !claim.target().equals(NexRemnantBountyTarget.fleetIdentity(target))) return;
             claims.put(claim.id(), claim.with("SETTLING", claim.binding()).encode());
             bounty.setCurrentStage(BaseCustomBounty.Stage.COMPLETED, null, null);
         }

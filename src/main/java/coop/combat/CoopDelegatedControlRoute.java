@@ -11,7 +11,8 @@ import static coop.net.CoopMessages.Type.*;
 /** Wire identity and direction rules for the room host's delegated combat relay. */
 final class CoopDelegatedControlRoute {
     private static final Set<CoopMessages.Type> CONTROL = Set.of(
-            COMBAT_SYNC, DEPLOYMENT_POOL, BATTLE_TRANSITION, COMBAT_ENTITY_ACK, COMBAT_ENTITY_REQUEST, COMBAT_PAUSE);
+            COMBAT_SYNC, DEPLOYMENT_POOL, BATTLE_TRANSITION, COMBAT_ENTITY_ACK, COMBAT_ENTITY_REQUEST, COMBAT_PAUSE,
+            FLEET_COMMAND_REQUEST, FLEET_COMMAND_RESULT);
     private static final Set<String> AUTHORITY_SYNC = Set.of("HELLO", "BEGIN", "PART", "COMMIT", "EVENT", "HELD", "INPUT_ACK");
     private static final Set<String> REPLICA_SYNC = Set.of("REPORT", "REQUEST", "ACK", "EVENT_ACK", "INPUT");
     private static final Set<String> REPLICA_DEPLOYMENT = Set.of("REQUEST", "PLAN");
@@ -23,7 +24,7 @@ final class CoopDelegatedControlRoute {
     }
 
     static boolean directed(CoopMessages.Type type) {
-        return type == COMBAT_SYNC || type == COMBAT_PAUSE;
+        return type == COMBAT_SYNC || type == COMBAT_PAUSE || type == FLEET_COMMAND_REQUEST || type == FLEET_COMMAND_RESULT;
     }
 
     static boolean checkTacticalControl(CoopMessages.Message message, CoopMessages.Payload payload,
@@ -42,6 +43,16 @@ final class CoopDelegatedControlRoute {
             case COMBAT_PAUSE -> {
                 if (phase != CoopBattleTransition.Phase.ACTIVE) return false;
                 checkPause(payload, authority);
+            }
+            case FLEET_COMMAND_REQUEST -> {
+                var request = CoopMessages.parseFleetCommandRequest(message);
+                return phase == CoopBattleTransition.Phase.ACTIVE && !authority && binding.battleId().equals(request.battleId())
+                        && message.senderId().equals(request.playerId());
+            }
+            case FLEET_COMMAND_RESULT -> {
+                var result = CoopMessages.parseFleetCommandResult(message);
+                return phase == CoopBattleTransition.Phase.ACTIVE && authority && binding.battleId().equals(result.battleId())
+                        && payload.requiredString("target").equals(result.playerId());
             }
             default -> {
                 if (authority) throw new IllegalArgumentException("authority cannot acknowledge its replica");

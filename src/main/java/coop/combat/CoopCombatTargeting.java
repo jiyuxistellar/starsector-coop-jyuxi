@@ -1,21 +1,31 @@
 package coop.combat;
 
 import com.fs.starfarer.api.combat.*;
-import java.lang.reflect.Method;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import static java.lang.invoke.MethodType.methodType;
 
-/** Local selection and native HUD presentation; no damage or target-state authority. */
+/** The optional reticle is presentation only. Native ship selection always uses the public API. */
 final class CoopCombatTargeting {
-    private static final ClassValue<Method> RETICLE_GETTER=new ClassValue<>() {
-        @Override protected Method computeValue(Class<?> type){try{return type.getMethod("getTargetReticleRenderer");}catch(NoSuchMethodException e){return null;}}
-    };
-    private static final ClassValue<Method> RETICLE_SHOW=new ClassValue<>() {
-        @Override protected Method computeValue(Class<?> type){
-            // 0.98a-RC8's public reticle method: super(Ship,float), verified from engine bytecode.
-            for(var m:type.getMethods())if(m.getName().equals("super")&&m.getParameterCount()==2
-                    &&ShipAPI.class.isAssignableFrom(m.getParameterTypes()[0])&&m.getParameterTypes()[1]==float.class)return m;
-            return null;
+    private record Reticle(Class<?> ui,Class<?> ship,MethodHandle getter,MethodHandle show) {}
+    private static final class Binding {
+        static final Reticle INSTANCE=resolve();
+        private static Reticle resolve(){
+            try{
+                var lookup=MethodHandles.publicLookup();
+                var loader=CoopCombatTargeting.class.getClassLoader();
+                var ui=Class.forName("com.fs.starfarer.combat.CombatState",false,loader);
+                var renderer=Class.forName("com.fs.starfarer.renderers.A.new",false,loader);
+                var ship=Class.forName("com.fs.starfarer.combat.entities.Ship",false,loader);
+                return new Reticle(ui,ship,lookup.findVirtual(ui,"getTargetReticleRenderer",methodType(renderer)),
+                        lookup.findVirtual(renderer,"super",methodType(void.class,ship,float.class)));
+            }catch(ReflectiveOperationException|LinkageError|RuntimeException failure){
+                coop.util.CoopLog.warn(CoopCombatTargeting.class,"RC8 optional target renderer unavailable",failure);
+                return null;
+            }
         }
-    };
+    }
+    static boolean reticleAvailable(){return Binding.INSTANCE!=null;}
     static ShipAPI select(CombatEngineAPI engine,ShipAPI pilot){
         return select(engine,pilot,ship->true);
     }
@@ -35,10 +45,14 @@ final class CoopCombatTargeting {
     static void refresh(CombatEngineAPI engine,ShipAPI pilot){
         if(engine==null||pilot==null)return;var target=pilot.getShipTarget();var ui=engine.getCombatUI();
         if(ui==null||target==null||!target.isAlive()||target.isHulk())return;
+        var binding=Binding.INSTANCE;
+        if(binding==null||!binding.ui().isInstance(ui)||!binding.ship().isInstance(target))return;
         try{
-            var getter=RETICLE_GETTER.get(ui.getClass());if(getter==null)return;
-            var reticle=getter.invoke(ui);if(reticle==null)return;
-            var show=RETICLE_SHOW.get(reticle.getClass());if(show!=null&&show.getParameterTypes()[0].isInstance(target))show.invoke(reticle,target,1f);
-        }catch(ReflectiveOperationException|RuntimeException ignored){/* Public ShipAPI target remains usable on other engine versions. */}
+            Object renderer=binding.getter().invoke(ui);
+            if(renderer!=null)binding.show().invoke(renderer,target,1f);
+        }catch(Throwable failure){
+            if(failure instanceof Error fatal && !(fatal instanceof LinkageError))throw fatal;
+            coop.util.CoopLog.warn(CoopCombatTargeting.class,"RC8 target refresh failed",failure);
+        }
     }
 }

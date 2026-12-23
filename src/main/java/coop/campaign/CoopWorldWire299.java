@@ -14,12 +14,14 @@ import coop.net.CoopJson;
 import coop.net.CoopMessageTransport;
 import coop.net.CoopMessages;
 import coop.net.CoopOutboundDiscardListener;
+import coop.net.CoopReliableTextParts;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 
@@ -127,15 +129,37 @@ public final class CoopWorldWire299 {
                 fields.put("colony", mappedEvent.encode());
                 if (mappedMgmt != null) fields.put("mgmt", mappedMgmt.encode());
             }
-            case COLONY_MGMT -> fields.put("mgmt", management(
-                    CoopColonyManagement.decode(decoded.requiredString("mgmt")), ids).encode());
+            case COLONY_MGMT -> {
+                String progress = decoded.optionalString("buildProgress", "");
+                if (!decoded.optionalString("rejectedEdit", "").isEmpty()) {
+                    fields.put("market", map(ids.market(), decoded.requiredString("market"), "market"));
+                } else if (progress.isEmpty()) {
+                    var state = CoopColonyManagement.decode(decoded.requiredString("mgmt"));
+                    fields.put("mgmt", management(state, ids).encode());
+                    String baseline = decoded.optionalString("baseline", "");
+                    if (!baseline.isEmpty()) {
+                        var before = CoopColonyManagement.decode(baseline);
+                        if (!before.marketId().equals(state.marketId())) throw new IllegalArgumentException("mismatched colony edit market");
+                        fields.put("baseline", management(before, ids).encode());
+                        fields.put("planet", map(ids.entity(), decoded.requiredString("planet"), "entity"));
+                    }
+                } else {
+                    fields.put("market", map(ids.market(), decoded.requiredString("market"), "market"));
+                    int end = progress.indexOf('\n');
+                    if (end < 0) throw new IllegalArgumentException("missing construction timer rows");
+                    var header = CoopDelimited.split(progress.substring(0, end));
+                    if (header.size() != 2) throw new IllegalArgumentException("invalid construction timer scope");
+                    fields.put("buildProgress", CoopDelimited.field(map(ids.entity(), header.get(0), "entity")) + '|'
+                            + CoopDelimited.field(header.get(1)) + progress.substring(end));
+                }
+            }
             case MARKET_OPEN, MARKET_SNAPSHOT, MARKET_TXN ->
                     fields.put("marketId", map(ids.market(), decoded.requiredString("marketId"), "market"));
             case WORLD_DELTA -> {
                 var kind = CoopWorldDelta.Kind.valueOf(decoded.requiredString("kind"));
                 String entity = decoded.requiredString("entityId");
                 fields.put("entityId", switch (kind) {
-                    case DECIV, STORAGE_UNLOCK -> map(ids.market(), entity, "market");
+                    case DECIV, STORAGE_UNLOCK, MARKET_GOVERNMENT -> map(ids.market(), entity, "market");
                     // The SPAWN id is already an explicit runtime coopEntityId, not a native body.
                     case SPAWN, COMMISSION -> entity;
                     default -> map(ids.entity(), entity, "entity");
@@ -143,6 +167,11 @@ public final class CoopWorldWire299 {
                 if (kind == CoopWorldDelta.Kind.SPAWN) {
                     var spawn = CoopWorldEntitySpawn.decode(decoded.requiredString("newStateJson"));
                     fields.put("newStateJson", spawn(spawn, ids).encode());
+                }
+                if (kind == CoopWorldDelta.Kind.MARKET_GOVERNMENT) {
+                    var government = CoopMarketGovernment.State.decode(decoded.requiredString("newStateJson"));
+                    fields.put("newStateJson",government.map(id -> map(ids.entity(),id,"entity"),
+                            id -> map(ids.market(),id,"market")).encode());
                 }
             }
             case ORBIT_SNAPSHOT -> {
@@ -223,7 +252,7 @@ public final class CoopWorldWire299 {
         return new CoopRaidOutcomeSync.Outcome(r.outcomeId(), r.kind(),
                 map(ids.market(), r.marketId(), "market"), r.actingPlayerId(), r.marketSize(),
                 r.unrestPenalty(), r.unrestReason(), r.pollutionAdded(), r.solarArrayRemoved(),
-                r.decivilized(), r.industries(), r.deficits());
+                r.decivilized(), r.industries(), r.deficits(), r.protectionOrder());
     }
 
     public static CoopWorldEntitySpawn spawn(CoopWorldEntitySpawn s, Ids ids) {
@@ -324,15 +353,30 @@ public final class CoopWorldWire299 {
                 var index = currentIndex.get();
                 return index != null && supports(local.type()) ? outbound(local, index) : local;
             }
+            private boolean sendMapped(CoopMessages.Message local, Predicate<CoopMessages.Message> send) {
+                var mapped = wire(local);
+                if (local.type() != CoopMessages.Type.MARKET_TXN) return send.test(mapped);
+                boolean[] sent = {true};
+                boolean supported = CoopReliableTextParts.send(mapped,delegate::nextSeq,part -> {
+                    if (!send.test(part)) sent[0] = false;
+                });
+                return supported && sent[0];
+            }
             @Override public CoopConnectionRole role() { return delegate.role(); }
             @Override public boolean isConnected() { return delegate.isConnected(); }
             @Override public boolean isPeerConnected(String id) { return delegate.isPeerConnected(id); }
             @Override public int peerCapacity() { return delegate.peerCapacity(); }
             @Override public long nextSeq() { return delegate.nextSeq(); }
-            @Override public void send(CoopMessages.Message local) { delegate.send(wire(local)); }
-            @Override public void sendTo(String id, CoopMessages.Message local) { delegate.sendTo(id, wire(local)); }
+            @Override public void send(CoopMessages.Message local) {
+                if (!sendMapped(local, message -> { delegate.send(message); return true; }))
+                    throw new IllegalArgumentException("world message exceeds transport capacity");
+            }
+            @Override public void sendTo(String id, CoopMessages.Message local) {
+                if (!sendMapped(local, message -> { delegate.sendTo(id,message); return true; }))
+                    throw new IllegalArgumentException("world message exceeds transport capacity");
+            }
             @Override public boolean sendToPeerIfConnected(String id, CoopMessages.Message local) {
-                return delegate.sendToPeerIfConnected(id, wire(local));
+                return sendMapped(local,message -> delegate.sendToPeerIfConnected(id,message));
             }
             @Override public boolean sendDatagramToPeerIfConnected(String id, String wirePayload) {
                 return delegate.sendDatagramToPeerIfConnected(id, wirePayload);

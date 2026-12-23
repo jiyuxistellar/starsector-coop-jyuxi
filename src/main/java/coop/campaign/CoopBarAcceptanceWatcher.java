@@ -18,6 +18,8 @@ import com.fs.starfarer.api.impl.campaign.missions.cb.BaseCustomBounty;
 import com.fs.starfarer.api.impl.campaign.missions.hub.HubMission;
 import com.fs.starfarer.api.util.TimeoutTracker;
 
+import coop.career.CheapCommodityTrade;
+import coop.career.CoopCareerIntel;
 import coop.util.CoopLog;
 
 /**
@@ -240,7 +242,8 @@ public final class CoopBarAcceptanceWatcher {
                     }
                     // Intel-backed offers are never replicated and remove themselves from the pool
                     // on their own schedule; claiming one would name a mission the board never had.
-                    if (CoopBarPoolCapture.isIntelBacked(event.getClass().getSimpleName())) {
+                    if (CoopBarPoolCapture.isIntelBacked(event.getClass().getSimpleName()) || CoopPersonalBarOffer.isPersonal(event)
+                            || CoopPersonalBarOffer.isKind(event.getClass().getSimpleName())) {
                         continue;
                     }
                     String barEventId = event.getBarEventId();
@@ -307,7 +310,9 @@ public final class CoopBarAcceptanceWatcher {
         private boolean decide(PortsideBarEvent event, Boolean managerOwned) {
             try {
                 if (event instanceof com.fs.starfarer.api.impl.campaign.missions.hub.HubMissionBarEventWrapper wrapper
-                        && !nativeBountyEnrolled(wrapper.getMission())) return false;
+                        && (CheapCommodityTrade.roomBarPurchase(Global.getSector(), wrapper)
+                        || CoopCareerIntel.roomContactMissionAccepted(Global.getSector(), wrapper.getMission())
+                        || !nativeBountyEnrolled(wrapper.getMission()))) return false;
                 BarEventManager manager = BarEventManager.getInstance();
                 if (manager != null && manager.getCreatorFor(event) != null) {
                     // Still registered after leaving the pool: notifyWasInteractedWith, i.e. accepted.

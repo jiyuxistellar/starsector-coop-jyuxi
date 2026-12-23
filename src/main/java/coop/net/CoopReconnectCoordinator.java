@@ -19,10 +19,7 @@ import java.util.Objects;
  * guest that quit to the menu and loaded its co-op save has neither — the session id is minted per
  * session at lobby accept and its save predates the one being held. Such a guest can only speak
  * {@code LOBBY_HELLO}, so what it gets is an ordinary lobby round on a fresh session rather than the
- * held one; see {@code CoopNetPump.handleLobbyHello}. What it no longer has to do is wait the whole
- * window out first: an authenticated hello ends the wait on the spot
- * ({@link #REASON_PARTNER_RELAUNCHED}), which is what the live smoke found missing when the host
- * player kept pressing "wait longer" while the partner was already knocking.
+ * held one. A fresh lobby hello can rebuild a pregame lobby. During play it must wait for expiry.
  *
  * <p><b>Why a stranger cannot end the wait early.</b> {@link #evaluateResumeRequest} matches both the
  * session id and the remote player id before it will accept, and a mismatch is answered with a reject
@@ -108,16 +105,7 @@ public final class CoopReconnectCoordinator {
      */
     public static final String REASON_PARTNER_LEFT = "the partner left the game";
 
-    /**
-     * Reject text a {@code LOBBY_HELLO} used to get while a window is open.
-     *
-     * <p>No longer sent by this build: a hello that clears the host's password gate ends the wait
-     * instead of being turned away (see {@link #REASON_PARTNER_RELAUNCHED}), and one that does not
-     * clear it gets a challenge or the password reject. It stays in the vocabulary because the guest
-     * still has to handle it — a host on an older build sends it, and that reject arrives before the
-     * handshake that would have caught the version skew. The guest's rule for it is unchanged and
-     * must stay that way: retryable, because the host's answer changes on its own.
-     */
+    /** Retry after the current campaign member's reservation expires. */
     public static final String LOBBY_REJECT_IN_GRACE = "session in reconnect grace";
 
     /**
@@ -203,6 +191,16 @@ public final class CoopReconnectCoordinator {
     }
 
     /** Milliseconds left in the window, floored at zero; zero when idle. */
+    boolean holdsHostSeat(String room, String id, long at) {
+        return hostWaiting() && room != null && room.equals(sessionId)
+                && id != null && id.equals(peerPlayerId)
+                && at >= graceStartedAtMillis && at < graceEndsAtMillis;
+    }
+
+    String saveWindow() {
+        return !active()?"":coop.compat.CoopNexCommandLedger.json(java.util.List.of(
+                java.util.Objects.toString(peerPlayerId,""),graceStartedAtMillis,graceEndsAtMillis));
+    }
     public long remainingMillis(long nowMillis) {
         if (state == State.IDLE) {
             return 0L;
