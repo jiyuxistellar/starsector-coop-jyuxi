@@ -1,0 +1,48 @@
+仓库根目录（本包仅列新增文件）
+├── .github/
+│   ├── ISSUE_TEMPLATE/
+│   │   └── collaboration.md
+│   └── pull_request_template.md
+├── docs/
+│   ├── baseline/
+│   │   ├── 1.1/
+│   │   │   ├── 01_DEVELOPMENT_BASELINE_ZH.md
+│   │   │   ├── 02_BATTLE_BASELINE_ZH.md
+│   │   │   ├── 03_CAREER_BASELINE_ZH.md
+│   │   │   ├── 04_DEVELOPMENT_ROADMAP_ZH.md
+│   │   │   ├── 05_CHANGE_RECORD_1.1_ZH.md
+│   │   │   ├── 06_CORE_SMOKE_MATRIX.tsv
+│   │   │   ├── 07_ACCEPTANCE_TEMPLATE.tsv
+│   │   │   ├── 08_PERFORMANCE_TEMPLATE.tsv
+│   │   │   ├── 09_REVIEW_CASES.tsv
+│   │   │   ├── FREEZE_RECORD_2026-12-12.md
+│   │   │   ├── README.md
+│   │   │   └── SHA256SUMS.txt
+│   │   ├── MOD_COMPATIBILITY_SUPPLEMENT.md
+│   │   └── README.md
+│   ├── research/
+│   │   └── mod-compatibility/
+│   │       ├── ADAPTATION_MATRIX.md
+│   │       ├── COVERAGE.md
+│   │       ├── EVIDENCE_INDEX.json
+│   │       ├── MOD_SOURCES.tsv
+│   │       ├── NEX_MECHANISMS.md
+│   │       └── README.md
+│   ├── status/
+│   │   ├── ARTIFACT_CHECKS.json
+│   │   ├── DISPOSITION_198.tsv
+│   │   ├── PROTECTED_REGRESSIONS.tsv
+│   │   └── SOURCE_MAP.tsv
+│   ├── ARCHITECTURE.md
+│   ├── COLLABORATION_FILES.txt
+│   ├── COLLABORATION_HANDOFF.md
+│   ├── COLLABORATION_SHA256.txt
+│   ├── COLLABORATION_TREE.txt
+│   ├── DEVELOPMENT_STATUS.md
+│   ├── MAINTAINER_REVIEW.md
+│   ├── SERVER_DEVELOPMENT.md
+│   └── TESTING.md
+├── scripts/
+│   └── check_collaboration_docs.py
+├── AGENTS.md
+└── CONTRIBUTING.md

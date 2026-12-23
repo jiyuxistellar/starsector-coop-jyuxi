@@ -1,0 +1,37 @@
+{
+  "public_commit": "93b606f49245dc9167afd8101320e4f268e8b1e8",
+  "candidate_commit": "d45dddbe7a5dd7def06a8e243b4f7cfe4a89ea62",
+  "candidate_files": 2849,
+  "public_files": 1981,
+  "candidate_only_paths": 868,
+  "public_only_paths": 0,
+  "shared_paths_changed_content": 434,
+  "inner_source_sha256": "2f1f69d117803a0fa4cdb6b537dcda0871e448ba8c4e6c3d30c2c9833cb30c58",
+  "candidate_source_archive_files_equal_git": 2849,
+  "class_major": [
+    61
+  ],
+  "frozen_baseline_zip_sha256": "fcf4ec7184b99c8aa791919eff5cbf269ae78431cd12c5c9dc7022800930b5bf",
+  "baseline_sums_verified": 11,
+  "checked_artifacts": {
+    "Starsector-Coop-0.3.3-d45dddb.zip": "59574c6daaa21ae62e9c4ab914d26db3ec1675c0762445a287cc9c894fa07db5",
+    "星际共航-033-d45dddb-源码与离线验收.zip": "746c85a66d13ead05164f8bcdef0299a735061bfa92a64ea5522a9b84c5b31fe",
+    "星际共航-033-d45dddb-独立复测指令.md": "9d7e3f443a8f52d1dbb4f7ed516c506f4690df534ff8a7f011bff63c5a1bdd4a",
+    "星际共航-033-d45dddb-198条处置.tsv": "432b77fce3d60d68bfbd566fe6324661edd12cbb01121438e4f4574af168951c",
+    "coop/jars/coop.jar": "2d0bba1200ba71239544558b8fcff8b7ca21ef331d767d581320b8121a06371c",
+    "coop/jars/coop-forks.jar": "446d4ad223c9da6131c5c59b4672597dfcc414ca7cf943e48a0f115540b0a437",
+    "coop/jars/coop-launcher.jar": "07ebf28d9d8f9efbf471c463fdb8c1dbad0f5bb22c12d3609af4a59a8c8b95c2",
+    "coop/CoopBrowser/payload/jars/coop.jar": "2d0bba1200ba71239544558b8fcff8b7ca21ef331d767d581320b8121a06371c",
+    "coop/CoopBrowser/payload/jars/coop-forks.jar": "446d4ad223c9da6131c5c59b4672597dfcc414ca7cf943e48a0f115540b0a437",
+    "coop/CoopBrowser/payload/jars/coop-launcher.jar": "07ebf28d9d8f9efbf471c463fdb8c1dbad0f5bb22c12d3609af4a59a8c8b95c2"
+  },
+  "checked_internal_package_records": 143,
+  "checked_internal_development_records": 733,
+  "reported_offline_id_recount_by_environment": {
+    "nex-d": 15551,
+    "vanilla": 14407
+  },
+  "reported_offline_group_count": 148,
+  "reported_new_environment_test_ids": 42,
+  "independent_real_machine_in_this_document_task": false
+}
