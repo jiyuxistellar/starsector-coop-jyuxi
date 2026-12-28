@@ -1,8 +1,10 @@
 # 星际共航：开发入口
 
-**第71批交接修订 r3。** 93b606f 是旧论坛公开底本，d45dddb 是开发构建。完整候选源码、项目素材、31份夹具、91份新增 ADR 及协作文件在核验后的源码分支 review/b71-source-r3 / 附注标签 v0.3.3-b71-dev-preview.3 或对应源码附件；文档分支本身不是完整候选。三场实机档、日志和结果在独立证据附件。尚未获准公开推送或发布，不代表已合入主线。F38 P0 失败，未冻结；N01/N12 仅指定分支通过。
+**当前状态（2026-12-28）：暂停开发与实机派单，未冻结。** [最新检查点](docs/status/CHECKPOINT_2026-12-28.md) 优先于以下历史 R3 记录。
 
-本项目在 AyoKeito 的 Starsector Coop 上继续扩展生涯联机及同场 PvE。贡献的起点是本仓库已有的 `xingji-gonghang`，不是上游的 `main`，也不是新建空仓库。首次接手请按下面顺序阅读。本次须先恢复 Git 对象，参见[交接方法与目录树](docs/COLLABORATION_HANDOFF.md)。
+**历史第71批交接修订 R3。** `93b606f` 是旧论坛公开底本，`d45dddb` 是当时的开发构建。源码预览分支 `review/b71-source-r3` 和注释标签 `v0.3.3-b71-dev-preview.3` 保留历史定位；协作文档及源码 PR #3、#4 已于 2026-12-23 合入 `xingji-gonghang`。R3 并非正式冻结版本，F38 P0 失败，N01/N12 仅指定分支通过。
+
+本项目在 AyoKeito 的 Starsector Coop 上继续扩展生涯联机及同场 PvE。贡献的起点是本仓库已有的 `xingji-gonghang`，不是上游的 `main`，也不是新建空仓库。首次接手请按下面顺序阅读。公共贡献直接从 `xingji-gonghang` 开始；复现历史 R3 前先核对精确标签与 Git 对象，参见[交接方法与目录树](docs/COLLABORATION_HANDOFF.md)。
 
 1. [当前状态与第一项任务](docs/DEVELOPMENT_STATUS.md)：先核对手里的提交。公开论坛源码和第 71 批开发候选都是 0.3.3，却不是同一棵树。不要在缺少的旧实现上代修并宣布新候选通过。
 2. [正式 1.1 基线及冻结记录](docs/baseline/1.1/README.md) → [路线图](docs/baseline/1.1/04_DEVELOPMENT_ROADMAP_ZH.md)。正式四卷优先于口头进度、研究提案和旧版 README。
