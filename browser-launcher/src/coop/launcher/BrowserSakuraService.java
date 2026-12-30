@@ -15,10 +15,16 @@ final class BrowserSakuraService implements AutoCloseable {
     private String token="",message="尚未启动樱花客户端。",nonce="";
     private Process supervisor;private Path control;private long attachedGame;private boolean available=true,closed;
     BrowserSakuraService(Path base) throws Exception {
+        this(base, false);
+    }
+    BrowserSakuraService(Path base, boolean explicit) throws Exception {
         state=base.resolve("sakura").toAbsolutePath().normalize();settings=state.resolve("connection.json");
-        try {BrowserSakuraClient.safe(state);Files.createDirectories(state);if(!Files.isDirectory(state,LinkOption.NOFOLLOW_LINKS)||!Files.isWritable(state))throw new IOException("樱花状态目录不可用");
-        try{Files.setPosixFilePermissions(state,java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"));}catch(UnsupportedOperationException ignored){ }
-        } catch(IOException invalidDirectory){available=false;message="樱花运行目录不可用，请检查启动服务状态目录；直连和 Steam 可继续使用。";return;}
+        if (explicit) { BrowserSakuraClient.safe(state); BrowserDataDirectory.checkDirectory(state); }
+        else {
+            try {BrowserSakuraClient.safe(state);Files.createDirectories(state);if(!Files.isDirectory(state,LinkOption.NOFOLLOW_LINKS)||!Files.isWritable(state))throw new IOException("樱花状态目录不可用");
+            try{Files.setPosixFilePermissions(state,java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"));}catch(UnsupportedOperationException ignored){ }
+            } catch(IOException invalidDirectory){available=false;message="樱花运行目录不可用，请检查启动服务状态目录；直连和 Steam 可继续使用。";return;}
+        }
         if(Files.exists(settings,LinkOption.NOFOLLOW_LINKS))try {BrowserSakuraClient.safe(settings);if(Files.size(settings)>8192)throw new IOException();JSONObject saved=new JSONObject(Files.readString(settings));validate(saved,false);config=clean(saved);}
         catch(Exception invalid){message="樱花配置无法读取，已使用默认值；原有连接方式仍可使用。";}
     }

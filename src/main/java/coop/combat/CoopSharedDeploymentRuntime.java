@@ -29,13 +29,31 @@ final class CoopSharedDeploymentRuntime {
  private final Map<String,Set<String>> nativeMemberKeys=new HashMap<>();
  private final Set<String> localMemberIds=new HashSet<>();
  private Predicate<String> pendingDeployment=id->false;
+ private String remoteEntry="";
+ private float remoteEntryCost;
+ // A manager may add the body on its next tick. Reserve the DP now but never
+ // count this as a charge or a deployment until the native body is seen.
+ private FleetMemberAPI pendingSupport;
+ void holdRemoteEntry(String key,float dp){holdRemoteEntry(key,dp,null,null);}
+ void holdRemoteEntry(String key,float dp,FleetMemberAPI support,CoopCombatSpawnPlacement.Reserved slot){
+  if(!remoteEntry.isEmpty() || key==null || key.isBlank() || !Float.isFinite(dp) || dp<0 || dp>remoteRemaining())throw new IllegalStateException("remote admission busy");
+  if((support==null)!=(slot==null))throw new IllegalArgumentException("support slot");
+  if(slot!=null)slots.add(slot);
+  remoteEntry=key;remoteEntryCost=dp;pendingSupport=support;
+ }
+ private float remoteHold(){return remoteEntry.isEmpty()||pool.contains(remoteEntry)?0:remoteEntryCost;}
  void pendingDeployment(Predicate<String> pending){pendingDeployment=Objects.requireNonNull(pending);}
  private final Set<ShipAPI> reinforcementShips=Collections.newSetFromMap(new IdentityHashMap<>());
- boolean isReinforcement(ShipAPI ship){return reinforcementShips.contains(ship);}
+ boolean isReinforcement(ShipAPI ship){
+  // Preserve the original entry edge if a late spawn callback precedes readback.
+  // An outstanding request is never evidence of participation or control.
+  return ship!=null && (reinforcementShips.contains(ship)
+          || pendingSupport!=null && pendingSupport==ship.getFleetMember());
+ }
  private final List<CoopCombatSpawnPlacement.Reserved> slots=new ArrayList<>();
  CoopSharedDeploymentRuntime(CoopMessageTransport net,CoopSessionState session){this(net,session,null);}
  CoopSharedDeploymentRuntime(CoopMessageTransport net,CoopSessionState session,java.util.function.BiConsumer<CombatEngineAPI,String> painter){this.net=net;this.session=session;fallbackPainter=painter==null?fallbackHud::render:painter;}
- void clear(){fallbackHud.clear();lastHudValue=Float.NaN;hudText=counterText="";plans.clear();planMembers.clear();planSeen.clear();nextPlanScan=nextPlanRetry=0;lastStateSequence=Long.MIN_VALUE;sentPlan=List.of();engine=null;pool.begin("");players=Set.of();ledgerPlayers.clear();verifiedReplicaLedger=Set.of();pending="";pendingMembers=List.of();acknowledged.clear();processed.clear();slots.clear();nativeMemberKeys.clear();localMemberIds.clear();reinforcementShips.clear();nextState=nextRetry=nextScan=0;}
+ void clear(){remoteEntry="";remoteEntryCost=0;pendingSupport=null;fallbackHud.clear();lastHudValue=Float.NaN;hudText=counterText="";plans.clear();planMembers.clear();planSeen.clear();nextPlanScan=nextPlanRetry=0;lastStateSequence=Long.MIN_VALUE;sentPlan=List.of();engine=null;pool.begin("");players=Set.of();ledgerPlayers.clear();verifiedReplicaLedger=Set.of();pending="";pendingMembers=List.of();acknowledged.clear();processed.clear();slots.clear();nativeMemberKeys.clear();localMemberIds.clear();reinforcementShips.clear();nextState=nextRetry=nextScan=0;}
  List<FleetMemberAPI> localRoster(){var sector=Global.getSector();var f=sector==null?null:sector.getPlayerFleet();return f==null||f.getFleetData()==null?List.of():Objects.requireNonNullElse(f.getFleetData().getMembersListCopy(),List.of());}
  String key(ShipAPI ship){String id=remoteKey.apply(ship);if(id!=null&&!id.isBlank())return id;if(localMemberIds.contains(ship.getFleetMemberId()))return new CoopBattleEntityId(session.localPlayerId(),ship.getFleetMemberId()).wireKey();return "";}
  /** Bind presentation before the first simulation callback. No network, selection scan or charge. */
@@ -53,20 +71,66 @@ final class CoopSharedDeploymentRuntime {
   if(!prepare(engine,battle,authority,authorityId,players,remoteKey,remoteMember))return;
   updateLocalPlan(now);
   if(authority){
-   if(now>=nextScan){nextScan=now+100;localMemberIds.clear();for(var m:localRoster())if(m!=null)localMemberIds.add(m.getId());
-   for(var ship:Objects.requireNonNullElse(engine.getShips(),List.<ShipAPI>of())){
-    if(ship==null||ship.getOwner()!=0||ship.isFighter()||ship.isDrone()||ship.isShuttlePod()||ship.isStationModule()||ship.getParentStation()!=null||ship.getFleetMember()==null)continue;
-    String id=key(ship);if(id.isBlank())continue;var owner=CoopBattleEntityId.fromWireKey(id).playerId();if(!players.contains(owner))continue;
-    charge(id,ship.getFleetMember().getDeploymentPointsCost());nativeMemberKeys.computeIfAbsent(ship.getFleetMember().getId(),x->new HashSet<>()).add(id);if(!ship.isAlive()||ship.isHulk())pool.destroyed(id);
-   }
-   var manager=engine.getFleetManager(0);if(manager!=null)for(var list:List.of(Objects.requireNonNullElse(manager.getDestroyedCopy(),List.<FleetMemberAPI>of()),Objects.requireNonNullElse(manager.getDisabledCopy(),List.<FleetMemberAPI>of())))for(var m:list)if(m!=null)for(String id:nativeMemberKeys.getOrDefault(m.getId(),Set.of()))pool.destroyed(id);
-   }
+   if(now>=nextScan){nextScan=now+100;scanNativeBudget();}
 
    for(var id:new ArrayList<>(plans.keySet()))if(!players.contains(id)||now-planSeen.getOrDefault(id,now)>3000){plans.remove(id);planSeen.remove(id);planMembers.remove(id);nextState=0;}
    if(now>=nextState){broadcast(now);nextState=now+500;}
   }else if(!pending.isEmpty()&&now>=nextRetry){sendRequest(now);nextRetry=now+1000;}
   refreshBudget();refreshHud();
   engine.maintainStatusForPlayerShip("coop.shared.dp",null,"联机共享部署点",hudText,pool.remaining()-reservedPoints()<0);
+ }
+ // Remote desks do not have a local deployment engine. Check the same
+ // authority ledger synchronously, including a host spawn since the last scan.
+ private void scanNativeBudget(){
+   localMemberIds.clear();for(var m:localRoster())if(m!=null)localMemberIds.add(m.getId());
+   for(var ship:Objects.requireNonNullElse(engine.getShips(),List.<ShipAPI>of())){
+    if(ship==null||ship.getOwner()!=0||ship.isFighter()||ship.isDrone()||ship.isShuttlePod()||ship.isStationModule()||ship.getParentStation()!=null||ship.getFleetMember()==null)continue;
+    String id=key(ship);if(id.isBlank())continue;var owner=CoopBattleEntityId.fromWireKey(id).playerId();if(!players.contains(owner))continue;
+    if(id.equals(remoteEntry))continue; // The explicit observer must first prove the body and cost.
+    charge(id,ship.getFleetMember().getDeploymentPointsCost());nativeMemberKeys.computeIfAbsent(ship.getFleetMember().getId(),x->new HashSet<>()).add(id);if(!ship.isAlive()||ship.isHulk())pool.destroyed(id);
+   }
+   var manager=engine.getFleetManager(0);if(manager!=null)for(var list:List.of(Objects.requireNonNullElse(manager.getDestroyedCopy(),List.<FleetMemberAPI>of()),Objects.requireNonNullElse(manager.getDisabledCopy(),List.<FleetMemberAPI>of())))for(var m:list)if(m!=null)for(String id:nativeMemberKeys.getOrDefault(m.getId(),Set.of()))pool.destroyed(id);
+ }
+ boolean remoteAvailable(String player,String key,FleetMemberAPI member){
+  if(!authority || !active() || !players.contains(player) || engine.getShips()==null
+          || !CoopBattleEntityId.belongsToPlayer(key,player))return false;
+  scanNativeBudget();
+  var manager=engine.getFleetManager(0);
+  if(manager==null || manager.getRetreatedCopy()==null || manager.getDisabledCopy()==null
+          || manager.getDestroyedCopy()==null || manager.getDeployedCopy()==null)return false;
+  for(var known:manager.getRetreatedCopy())if(known!=null&&(known==member||Objects.equals(known.getId(),member.getId())))return false;
+  return !alreadyDeployed(member,key);
+ }
+ float remoteRemaining(){return pool.remaining()-reservedPoints();}
+ // The host can only select after the remote confirmations. Preserve a first
+ // affordable hull until it is actually selected or present in the pool.
+ float firstLocalReserve(){
+  String owner=session.localPlayerId();
+  if(plans.getOrDefault(owner,0f)>0)return 0f;
+  float minimum=Float.POSITIVE_INFINITY;
+  for(var m:localRoster()){
+   if(m==null || m.isFighterWing() || m.isStation() || m.getId()==null || m.getId().isBlank())continue;
+   if(pool.contains(new CoopBattleEntityId(owner,m.getId()).wireKey()))return 0f;
+   if(!m.canBeDeployedForCombat())continue;
+   float cost=m.getDeploymentPointsCost();
+   if(Float.isFinite(cost) && cost>=0)minimum=Math.min(minimum,cost);
+  }
+  return Float.isFinite(minimum)?minimum:0f;
+ }
+ void recordRemoteBody(String id,FleetMemberAPI member){
+  if(!remoteEntry.equals(id) || Float.compare(member.getDeploymentPointsCost(),remoteEntryCost)!=0)
+   throw new IllegalStateException("remote entry cost or identity changed");
+  charge(id,remoteEntryCost);
+  nativeMemberKeys.computeIfAbsent(member.getId(),x->new HashSet<>()).add(id);
+  remoteEntry="";remoteEntryCost=0;pendingSupport=null;nextState=0;
+ }
+ List<CoopCombatSpawnPlacement.Reserved> supportSlots(List<CoopCombatSpawnPlacement.Reserved> reservations){
+  var combined=new ArrayList<CoopCombatSpawnPlacement.Reserved>(slots);
+  if(reservations!=null)combined.addAll(reservations);
+  return combined;
+ }
+ void markRemoteSupport(ShipAPI ship,CoopCombatSpawnPlacement.Reserved slot){
+  if(reinforcementShips.add(ship) && !slots.contains(slot))slots.add(slot);
  }
  void refreshBudget(){if(!active())return;float remaining=visibleRemaining();var manager=engine.getFleetManager(0);if(manager!=null){int maximum=Math.max(0,(int)Math.ceil(manager.getCurrStrength()+remaining));if(manager.getMaxStrength()!=maximum)manager.setMaxStrength(maximum);}}
  private void refreshHud(){float shared=pool.remaining()-reservedPoints();if(Float.compare(lastHudValue,shared)!=0){lastHudValue=shared;String value=String.valueOf(Math.round(shared*10f)/10f);hudText="剩余 "+value+" / "+(int)CoopSharedDeploymentPool.CAPACITY;counterText="DP: "+value+" / "+(int)CoopSharedDeploymentPool.CAPACITY;}}
@@ -86,10 +150,15 @@ final class CoopSharedDeploymentRuntime {
   return false;
  }
 
- private float reservedPoints(){float result=0;for(float cost:plans.values())result+=cost;return result;}
- private float remainingFor(String player){float result=pool.remaining();for(var e:plans.entrySet())if(!e.getKey().equals(player))result-=e.getValue();return result;}
+ private float reservedPoints(){float result=remoteHold();for(float cost:plans.values())result+=cost;return result;}
+ private float remainingFor(String player){float result=pool.remaining()-remoteHold();for(var e:plans.entrySet())if(!e.getKey().equals(player))result-=e.getValue();return result;}
  float visibleRemaining(){float result=remainingFor(session.localPlayerId());if(!authority&&engine!=null)for(var m:CoopCombatDeploymentSelection.members(engine,Global.getSector()==null?null:Global.getSector().getPlayerFleet())){String id=new CoopBattleEntityId(session.localPlayerId(),m.getId()).wireKey();if(!pool.contains(id))result-=m.getDeploymentPointsCost();}return result;}
  boolean active(){return engine!=null&&!pool.battle().isBlank()&&players.contains(session.localPlayerId());}
+ static FleetMemberAPI strongestAffordable(Collection<FleetMemberAPI> roster,Predicate<FleetMemberAPI> eligible,float left){
+  if(!Float.isFinite(left) || left<0)return null;
+  return CoopSharedDeploymentPool.strongest(roster,m->m!=null && !m.isStation()
+      && m.getDeploymentPointsCost()>=0 && m.getDeploymentPointsCost()<=left && eligible.test(m),left);
+ }
  void request(long now){
   if(!active()||!net.isConnected()||!pending.isEmpty()||visibleRemaining()<0)return;
   var ids=new ArrayList<String>();for(var m:localRoster())if(m!=null&&!m.isFighterWing()&&m.canBeDeployedForCombat()&&ids.size()<256&&!alreadyDeployed(m,new CoopBattleEntityId(session.localPlayerId(),m.getId()).wireKey()))ids.add(m.getId());
@@ -150,7 +219,7 @@ final class CoopSharedDeploymentRuntime {
    }else if(action.equals("REQUEST")&&authority){
     String player=message.senderId(),nonce=p.getString("nonce");if(nonce.length()>64)throw new IllegalArgumentException("reinforcement token");var seen=processed.computeIfAbsent(player,x->new LinkedHashSet<>());if(seen.contains(nonce)){broadcast(now);return;}if(seen.size()>=512)throw new IllegalArgumentException("reinforcement request limit");var ids=p.getJSONArray("members");if(ids.length()>256)throw new IllegalArgumentException("reinforcement roster");var candidates=new ArrayList<FleetMemberAPI>();var identities=new IdentityHashMap<FleetMemberAPI,String>();
     for(int i=0;i<ids.length();i++){String id=ids.getString(i);if(id.length()>128)throw new IllegalArgumentException("reinforcement member");String key=new CoopBattleEntityId(player,id).wireKey();var member=player.equals(session.localPlayerId())?localRoster().stream().filter(m->m.getId().equals(id)).findFirst().orElse(null):remoteMember.apply(key);if(member!=null){String old=identities.putIfAbsent(member,key);if(old!=null&&!old.equals(key))throw new IllegalArgumentException("ambiguous reinforcement member");if(old==null)candidates.add(member);}}
-    var manager=engine.getFleetManager(0);var chosen=CoopSharedDeploymentPool.strongest(candidates,m->!alreadyDeployed(m,identities.get(m)),remainingFor(player));
+    var manager=engine.getFleetManager(0);var chosen=strongestAffordable(candidates,m->!alreadyDeployed(m,identities.get(m)),remainingFor(player));
     if(chosen!=null){float radius=chosen.getHullSpec()==null?300:Math.max(300,chosen.getHullSpec().getCollisionRadius());var at=CoopCombatSpawnPlacement.reinforcement(engine,radius,slots);
      if(at==null)return; // no safe entry slot: same token may retry without charging
      String chosenId=identities.get(chosen);var prior=Collections.newSetFromMap(new IdentityHashMap<ShipAPI,Boolean>());prior.addAll(CoopCombatDeploymentEntry.enteredShips(engine));prior.addAll(Objects.requireNonNullElse(engine.getShips(),List.<ShipAPI>of()));for(var member:Objects.requireNonNullElse(manager.getDeployedCopy(),List.<FleetMemberAPI>of()))if(member!=null){var body=manager.getShipFor(member);if(body!=null)prior.add(body);}

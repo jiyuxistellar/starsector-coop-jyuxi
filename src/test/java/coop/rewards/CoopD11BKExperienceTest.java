@@ -51,6 +51,26 @@ class CoopD11BKExperienceTest {
   p.gain(p.host,"one","",players,500);var newest=state(p.host);p.deliverAll();
   p.a.rewards=new CoopSharedRewardService(p.a.net,p.a.session);p.a.use();p.a.rewards.handle(message(p.host,newest));p.a.rewards.handle(message(p.host,old));p.a.rewards.tick();assertEquals(1500,p.xp(p.a).xp);assertEquals(1500,p.xp(p.host).xp);
  }}
+ @org.junit.jupiter.params.ParameterizedTest
+ @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+ void f26TwoRoundsDetachedSeatAndDuplicateStateCannotBorrowExperience(boolean firstOnly){try(var p=new Game(3)){
+  var first=firstOnly?Set.of(p.host.id(),p.a.id(),p.b.id()):Set.of(p.host.id(),p.a.id());
+  var child=Set.of(p.host.id(),p.a.id());
+  p.gain(p.host,"parent","",first,1122);var one=state(p.host);p.deliverAll();
+  p.gain(p.host,"pursuit","",child,2603);var two=state(p.host);p.deliverAll();
+  for(int i=0;i<2;i++)for(var seat:List.of(p.a,p.b)){
+   seat.rewards=new CoopSharedRewardService(seat.net,seat.session);seat.use();
+   for(var packet:List.of(two,one,two)){
+    if(seat==p.b && (packet==two || !firstOnly)){
+     var err=assertThrows(IllegalArgumentException.class,()->seat.rewards.handle(message(p.host,packet)));
+     assertEquals("XP grant scope",err.getMessage());
+    }else seat.rewards.handle(message(p.host,packet));
+   }
+   seat.rewards.tick();
+   assertEquals(3725,p.xp(p.a).xp);assertEquals(firstOnly?1122:0,p.xp(p.b).xp);
+   assertEquals(3725,p.xp(p.host).xp);
+  }
+ }}
  @Test void continuedEncounterAndNextEncounterAccumulateWithoutCopyingLifetimeXP(){try(var p=new Game()){
   p.xp(p.host).xp=15000;p.xp(p.a).xp=100;
   var players=Set.of(p.host.id(),p.a.id());p.gain(p.host,"engagement+chase","",players,1000);p.deliverAll();p.gain(p.host,"engagement+chase","",players,250);p.deliverAll();p.gain(p.host,"new-battle","",players,500);p.deliverAll();

@@ -27,6 +27,116 @@ class CoopGuestEntryEquivalence311Test {
         try {Global.setSettings(ApiProxies.whiteSettings());Class.forName("com.fs.starfarer.api.util.Misc");Class.forName("com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl");}
         finally {Global.setSettings(old);}
     }
+    @org.junit.jupiter.api.Test void soloManualChoiceWithoutNegotiationMustNotIssueFreshInvite() throws Exception {
+        try(var r=new Rig(false,2)){
+            var owner=r.session.localPlayerId();
+            var round=CoopBattleIdentity.createId(r.session.sessionId(),owner,103);
+            var scope=new CoopGuestForce.Scope(r.session.sessionId(),round,owner,r.session.peerSessionId(),"npc","original");
+            set(r.bridge,"soloOrigin",scope);set(r.bridge,"soloBattle",r.battle);
+            set(r.bridge,"soloVictory",true);set(r.bridge,"soloUntil",60_000L);
+            ((Map<BattleAPI,String>)get(r.bridge,"soloRewardPermits")).put(r.battle,scope.permit());
+            r.bridge.onGuestFleetEngageSelected(r.dialog,"pursue",OptionId.PURSUE,"native");
+            assertTrue(r.net.sent.isEmpty(), "N04 ordinary invite lost the parent " + r.net.sent);
+            assertTrue(r.bridge.shouldBlockStaleGuestEngage(r.dialog,OptionId.PURSUE));
+            assertFalse(r.bridge.dispatchPursuit(r.dialog,()->fail("unauthorized native dispatch")));
+            assertFalse(r.trace.stream().anyMatch(t->t.startsWith("battle.finish")||t.startsWith("dialog.dismiss")));
+            assertEquals(scope,get(r.bridge,"soloOrigin"));
+        }
+    }
+    @TestFactory Stream<DynamicTest> deniedChildDoesNotAbandonSoloParent() {
+        return Stream.of("active","expired","preparation","wrong-sequence","other-dialog").map(mode->
+            DynamicTest.dynamicTest("cn04-"+mode,()->{
+                try(var r=new Rig(false,2)){
+                    var sender=r.session.remotePlayerId();
+                    var ui=r.nativeApi("original-ui",CampaignUIAPI.class,(m,a)->m.equals("getCurrentInteractionDialog")?r.dialog:null);
+                    Global.setSector(r.nativeApi("scope-sector",SectorAPI.class,(m,a)->switch(m){
+                        case "getCampaignUI"->ui;case "getPersistentData"->r.data;case "getPlayerFleet"->r.player;default->null;
+                    }));
+                    var owner=r.session.localPlayerId();
+                    var round=CoopBattleIdentity.createId(r.session.sessionId(),owner,103);
+                    var scope=new CoopGuestForce.Scope(r.session.sessionId(),round,owner,r.session.peerSessionId(),"npc","original");
+                    boolean stock=!mode.equals("preparation");
+                    var original=mode.equals("other-dialog")?r.nativeApi("other",BattleAPI.class,(m,a)->null):r.battle;
+                    if(stock){
+                        set(r.bridge,"soloOrigin",scope);set(r.bridge,"soloBattle",original);
+                        set(r.bridge,"soloVictory",true);set(r.bridge,"soloUntil",mode.equals("expired")?900L:60_000L);
+                        ((Map<BattleAPI,String>)get(r.bridge,"soloRewardPermits")).put(original,scope.permit());
+                    }
+                    set(r.bridge,"requestedGuestFleetId","npc");set(r.bridge,"requestedGuestInviteSeq",7L);
+                    var message=CoopMessages.battleInvite(r.session.sessionId(),100,1000,true,"npc",mode.equals("wrong-sequence")?6L:7L).withSenderId(sender);
+                    r.clear();
+                    r.bridge.handle(message);r.bridge.handle(message);
+                    assertEquals(mode.equals("wrong-sequence")?"npc":"",get(r.bridge,"requestedGuestFleetId"));
+                    boolean dismiss=!stock || mode.equals("other-dialog");
+                    assertEquals(dismiss?1:0,r.trace.stream().filter(s->s.startsWith("dialog.dismiss")).count(),r.trace.toString());
+                    if(!dismiss){
+                        assertFalse(r.trace.stream().anyMatch(s->s.startsWith("battle.finish")||s.startsWith("battle.leave")));
+                        assertSame(original,get(r.bridge,"soloBattle"));
+                        assertEquals("original",((Map<?,?>)get(r.bridge,"soloRewardPermits")).get(original));
+                        assertTrue(r.net.sent.isEmpty());
+                    }
+                }
+            }));
+    }
+    @TestFactory Stream<DynamicTest> unresolvedPaidSoloTargetSurvivesLossOfAllLiveNegotiationState() {
+        return Stream.of("paid","entered","settled","unreserved","corrupt","race").map(mode->
+            DynamicTest.dynamicTest("cold-"+mode,()->{
+                try(var r=new Rig(true,2)){
+                    var owner=r.peers.get(0);
+                    var other=r.peers.get(1);
+                    var sid=r.session.sessionId();
+                    String parent=CoopBattleIdentity.createId(sid,owner,81), child=CoopBattleIdentity.createId(sid,owner,82);
+                    var scope=new CoopGuestForce.Scope(sid,parent,owner,"old-lease","npc","original");
+                    String op=UUID.randomUUID().toString();
+                    var stored=new TreeMap<String,Object>();
+                    var request=CoopMessages.battleInvite(sid,100,900,false,"npc",91).withSenderId(other);
+                    if(mode.equals("race")){
+                        r.bridge.handle(request);assertEquals("npc",get(r.bridge,"requestedHostFleetId"));
+                    }
+                    assertTrue(CoopGuestForce.record(stored,scope,op,false,
+                        new coop.save.CoopGuestFleetImage.ForceImage("r1","r0",20,"same","before"),1));
+                    assertTrue(CoopGuestForce.record(stored,scope,op,true,
+                        new coop.save.CoopGuestFleetImage.ForceImage("r2","r1",19,"same","after"),2));
+                    if(!mode.equals("unreserved"))assertTrue(CoopGuestForce.reserveSolo(stored,scope,op,child));
+                    if(mode.equals("entered")||mode.equals("settled"))assertTrue(CoopGuestForce.enterSolo(stored,scope,op,child));
+                    if(mode.equals("settled"))CoopGuestForce.closeSolo(stored,parent,child);
+                    String wire=coop.compat.CoopNexCommandLedger.json(stored);
+                    r.data.putAll(CoopJson.parseObject(wire));
+                    if(mode.equals("corrupt")){
+                        var rows=(Map<String,String>)r.data.get("coop.career.guestForceReceipts.v1");
+                        rows.put(parent,rows.get(parent).replace("before","corrupted"));
+                    }
+                    boolean block=!Set.of("settled","unreserved").contains(mode);
+                    r.clear();
+                    if(mode.equals("race")){
+                        var original=get(r.bridge,"queuedRequest");
+                        var valid=r.bridge.getClass().getDeclaredMethod("currentRequest",original.getClass());
+                        valid.setAccessible(true);assertEquals(false,valid.invoke(r.bridge,original));
+                    } else {
+                        r.bridge.handle(request);
+                        assertEquals(block?"":"npc",get(r.bridge,"requestedHostFleetId"));
+                        if(block)assertTrue(r.net.sent.stream().anyMatch(m->m.type()==CoopMessages.Type.BATTLE_INVITE_DECLINE));
+                    }
+                    assertEquals(block,r.bridge.holdsBattleEncounterTargetId("npc"));
+                    assertEquals(block,r.bridge.holdsEncounterTarget(r.target));
+                    assertFalse(r.bridge.holdsBattleEncounterTargetId("nearby"));
+                    var stale=CoopBattleIdentity.createId(sid,other,400);
+                    r.bridge.handle(CoopMessages.battleBegin(sid,119,990,stale,other,"Corvus","enemy","npc",
+                            CoopMessages.BattleKind.PLAYER,"unrelated").withSenderId(other));
+                    assertEquals(!block,r.bridge.isRemotePlayerInCombat(other),"a standalone BEGIN must not take a protected target");
+                    if(block){
+                        r.bridge.handle(CoopMessages.battleBegin(sid,120,991,child,owner,"Corvus","enemy","npc",
+                                CoopMessages.BattleKind.PLAYER,"original").withSenderId(owner));
+                        assertFalse(r.bridge.isRemotePlayerInCombat(owner),"a receipt is not live permission after reload");
+                        var distinct=CoopBattleIdentity.createId(sid,other,401);
+                        r.bridge.handle(CoopMessages.battleBegin(sid,121,992,distinct,other,"Corvus","enemy","nearby",
+                                CoopMessages.BattleKind.PLAYER).withSenderId(other));
+                        assertTrue(r.bridge.isRemotePlayerInCombat(other));
+                    }
+                    if(!mode.equals("corrupt"))assertEquals("19",CoopGuestForce.read(r.data,parent).get("remaining"));
+                }
+            }));
+    }
     @TestFactory Stream<DynamicTest> explicitGuestEngage() {
         var tests=new ArrayList<DynamicTest>();
         for(int guests=1;guests<=3;guests++) for(String mode:List.of("fresh","duplicate","offered-consent","offered-no-consent","accepted","starting","active","wrong-target","disconnected","drop-second-poll","wrong-option","null-dialog","target-throws","native-retarget")) {

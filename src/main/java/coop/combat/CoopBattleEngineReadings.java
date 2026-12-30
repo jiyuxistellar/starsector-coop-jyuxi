@@ -132,18 +132,21 @@ final class CoopBattleEngineReadings {
     }
 
     static String mirrorCoopFleetId(CampaignFleetAPI fleet) {
-        String defender=coop.campaign.CoopExplorationDefenders.id(fleet);if(!defender.isBlank())return defender;
-        String stationId=CoopStationFleetIdentity.id(fleet);if(!stationId.isBlank())return stationId;
         try {
-            MemoryAPI memory = fleet.getMemoryWithoutUpdate();
-            if (memory == null || !memory.contains(CoopMirrorTags.NPC_MIRROR_TAG)) {
-                return "";
-            }
-            Object value = memory.get(CoopMirrorTags.NPC_MIRROR_TAG);
-            return value == null ? "" : String.valueOf(value);
+            return readMirrorId(fleet);
         } catch (RuntimeException | LinkageError ex) {
             return "";
         }
+    }
+
+    static String readMirrorId(CampaignFleetAPI fleet) {
+        String defender=coop.campaign.CoopExplorationDefenders.id(fleet);if(!defender.isBlank())return defender;
+        String stationId=CoopStationFleetIdentity.id(fleet);if(!stationId.isBlank())return stationId;
+        MemoryAPI memory = fleet.getMemoryWithoutUpdate();
+        if (memory == null || !memory.contains(CoopMirrorTags.NPC_MIRROR_TAG)) return "";
+        Object value = memory.get(CoopMirrorTags.NPC_MIRROR_TAG);
+        if(value==null || value.toString().isBlank())throw new IllegalStateException("Missing NPC mirror identity");
+        return value.toString();
     }
 
     static long elapsedMillis(CombatEngineAPI engine) {

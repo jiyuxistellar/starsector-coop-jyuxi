@@ -11,6 +11,9 @@ final class CoopSelectedShipRepair {
     record Result(boolean complete, String reason) {}
 
     static Result restore(FleetMemberAPI member) {
+        return restore(member,"","");
+    }
+    static Result restore(FleetMemberAPI member,String observation,String shipId) {
         try {
             if (member == null || member.getStatus() == null) return new Result(false, "missing-status");
             RepairTrackerAPI tracker = member.getRepairTracker();
@@ -34,7 +37,8 @@ final class CoopSelectedShipRepair {
             if (count > 0 && permanent[0]) return new Result(false, "permanent-root");
             // This restores repairable armor grids and detachable modules. It does
             // not touch variant/D-mods, ammo state, crew, or mothball/override state.
-            status.repairFully();
+            if(coop.presence.Flight.on())coop.presence.Flight.log("REWARD","REPAIR_BEGIN","BEFORE","INFO","SELECTED_ONLY",observation,"","",shipId,"member",coop.presence.Flight.ref(member),"base",raw,"cap",cap,"active",active,"target",target,"hp",count==0?null:hull[0]);
+        status.repairFully();
             if (status.getNumStatuses() != count) return new Result(false, "changed-module-layout");
             if (count == 0) {
                 if (!full(status.getHullFraction())) return new Result(false, "incomplete-root");
@@ -54,12 +58,14 @@ final class CoopSelectedShipRepair {
             // the native raw value may be written, bounded by this hull's cap.
             if (target > raw) tracker.setCR(target);
             float restored = tracker.getBaseCR();
+        if(coop.presence.Flight.on())coop.presence.Flight.log("REWARD","REPAIR_READBACK","AFTER",!unit(restored)||restored+.0001f<target?"FAIL":"OK","BASE_CR",observation,"","",shipId,"member",coop.presence.Flight.ref(member),"base",restored,"target",target);
             if (!unit(restored) || restored + .0001f < target) return new Result(false, "incomplete-readiness");
             // Historical counters are cleared only after current damage passes.
             status.resetDamageTaken();
             member.setStatUpdateNeeded(true);
             return new Result(true, "complete");
         } catch (RuntimeException | LinkageError ex) {
+            coop.presence.Flight.caught("REPAIR_EXECUTION","UNRESOLVED",ex);
             CoopLog.warn(CoopSelectedShipRepair.class, "Coop selected owner repair incomplete; safe repair retry retained", ex);
             return new Result(false, "native-repair-failure");
         }

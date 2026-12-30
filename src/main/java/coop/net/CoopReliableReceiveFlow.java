@@ -16,6 +16,8 @@ final class CoopReliableReceiveFlow {
     private final BooleanSupplier gameplayActive;
     private final Function<CoopMessages.Message, String> authenticatedGuest;
     private final LongSupplier clock;
+    private String receiptSession;
+    private final java.util.Map<String,Long> receiptGeneration=new java.util.HashMap<>();
     private final CoopReliableInboundLedger reliableInbound = new CoopReliableInboundLedger(MAX_APPLIED_SEQUENCES);
 
     CoopReliableReceiveFlow(CoopNetService transport, CoopSessionState session, BooleanSupplier gameplayActive,
@@ -30,6 +32,13 @@ final class CoopReliableReceiveFlow {
     boolean admitOneShot(CoopMessages.Message message, boolean preDropProven) {
         String sender = admittedSender(message, preDropProven);
         if (sender == null) return false;
+        if (!java.util.Objects.equals(receiptSession, message.sessionId())) {
+            clear();
+            receiptSession = message.sessionId();
+        }
+        long generation=transport.peerConnectionGeneration(sender);
+        Long old=receiptGeneration.put(sender,generation);
+        if (old!=null && old.longValue()!=generation) reliableInbound.retireReceipts(sender);
         // Record before dispatch, even if the handler throws. A duplicate still earns a fresh ACK.
         if (reliableInbound.record(sender, message.seq())) return true;
         CoopLog.info(CoopNetPump.class, "Coop dropping duplicate reliable type=" + message.type()
@@ -48,13 +57,15 @@ final class CoopReliableReceiveFlow {
         if (!reliableInbound.hasPending()) return;
         String sessionId = session.sessionId();
         long now = clock.getAsLong();
-        reliableInbound.flush(CoopMessages.MAX_RELIABLE_ACK_SEQS, (sender, seqs) -> {
+        if (sessionId == null || !sessionId.equals(receiptSession) || !gameplayActive.getAsBoolean()) return;
+        reliableInbound.flushAccepted(CoopMessages.MAX_RELIABLE_ACK_SEQS, (sender, seqs) -> {
             try {
                 var ack = CoopMessages.reliableAck(sessionId, transport.nextSeq(), now, seqs);
-                transport.sendReliableAckTo(sender, ack);
+                return transport.sendReceiptOn(receiptGeneration.getOrDefault(sender,-1L),sender,ack);
             } catch (RuntimeException ex) {
                 CoopLog.warn(CoopNetPump.class, "Coop could not acknowledge " + seqs.size()
                         + " reliable message(s) from " + sender, ex);
+                return false;
             }
         });
     }
@@ -62,7 +73,7 @@ final class CoopReliableReceiveFlow {
     long duplicates() { return reliableInbound.duplicates(); }
     int count(String sender) { return reliableInbound.count(sender); }
     int total() { return reliableInbound.total(); }
-    void clear() { reliableInbound.clear(); }
+    void clear() { reliableInbound.clear(); receiptGeneration.clear(); receiptSession=null; }
 
     private String admittedSender(CoopMessages.Message message, boolean preDropProven) {
         String sessionId = session.sessionId();

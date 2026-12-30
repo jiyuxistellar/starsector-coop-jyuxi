@@ -32,6 +32,7 @@ class CoopAcceptedNativeEntry292Test {
         Global.setSettings(api(SettingsAPI.class, (method, args) -> switch (method) {
             case "getColor" -> Color.WHITE;
             case "getString" -> "Native encounter option";
+            case "getCurrentState" -> GameState.CAMPAIGN;
             default -> null;
         }));
         Global.setFactory(api(FactoryAPI.class, (method, args) -> switch (method) {
@@ -72,10 +73,26 @@ class CoopAcceptedNativeEntry292Test {
         final CoopBattleBridge bridge;
         final Map<Object, Object> options = new LinkedHashMap<>();
         final Map<Object, Boolean> enabled = new LinkedHashMap<>();
+        // Opt in only for tests that require native dismissal readback.
+        boolean hostile = true;
+        private boolean trackRelease;
+        CampaignFleetAPI additionalEnemy;
+        BattleAPI attachedPlayer, attachedTarget;
+        int leaves, finishes, dismissals;
+        boolean faultBeforeLeave, faultAfterLeave, faultAfterDismiss;
+        NativeUI trackRelease() {
+            if (!trackRelease) {
+                trackRelease = true;
+                attachedPlayer = attachedTarget = battle;
+            }
+            return this;
+        }
         final AtomicReference<InteractionDialogPlugin> plugin = new AtomicReference<>();
         final List<BattleCreationContext> starts = new ArrayList<>();
         final AtomicReference<SectorEntityToken> target = new AtomicReference<>();
         InteractionDialogAPI activeDialog;
+        boolean coveredByMenu,tabFault;
+        CoreUITabId visibleTab;
         Object confirming;
         boolean confirmContinue;
         boolean sawAutoresolvePage;
@@ -137,16 +154,18 @@ class CoopAcceptedNativeEntry292Test {
             var location = api(LocationAPI.class, (method, args) ->
                     method.equals("getId") ? "corvus" : method.equals("getName") ? "Corvus" : null);
             own = api(CampaignFleetAPI.class, (method, args) -> switch (method) {
+                case "getBattle" -> attachedPlayer;
                 case "getId" -> "own-" + local.id();
                 case "getName" -> "Own fleet";
                 case "getFleetData" -> data;
                 case "getContainingLocation" -> location;
                 case "getCommanderStats" -> stats;
                 case "getCargo" -> cargo;
-                case "isHostileTo" -> true;
+                case "isHostileTo" -> hostile;
                 default -> null;
             });
             CampaignFleetAPI baseEnemy = api(CampaignFleetAPI.class, (method, args) -> switch (method) {
+                case "getBattle" -> attachedTarget;
                 case "getId" -> "npc";
                 case "getName" -> "Enemy fleet";
                 case "getFleetData" -> data;
@@ -157,7 +176,7 @@ class CoopAcceptedNativeEntry292Test {
                 case "getAI" -> retreating ? api(com.fs.starfarer.api.campaign.ai.CampaignFleetAIAPI.class,
                         (m, a) -> m.equals("pickEncounterOption")
                                 ? com.fs.starfarer.api.campaign.ai.CampaignFleetAIAPI.EncounterOption.DISENGAGE : null) : null;
-                case "isHostileTo" -> true;
+                case "isHostileTo" -> hostile;
                 default -> null;
             });
             if (station == null) enemy = baseEnemy;
@@ -178,15 +197,40 @@ class CoopAcceptedNativeEntry292Test {
                 station.body.set(enemy);
             }
             battle = api(BattleAPI.class, (method, args) -> switch (method) {
-                case "isPlayerInvolved", "isInvolved" -> true;
+                case "isPlayerInvolved" -> !trackRelease || attachedPlayer != null;
+                case "isInvolved" -> !trackRelease || (args[0] == own ? attachedPlayer : attachedTarget) != null;
+                case "isDone" -> finishes > 0;
+                case "leave" -> {
+                    if (trackRelease) {
+                        if (faultBeforeLeave) throw new IllegalStateException("interrupted leave");
+                        assertSame(own, args[0]); assertEquals(false, args[1]);
+                        leaves++; attachedPlayer = null;
+                        if (faultAfterLeave) throw new IllegalStateException("interrupted after leave");
+                    }
+                    yield null;
+                }
+                case "finish" -> {
+                    if (trackRelease) {
+                        assertEquals(BattleAPI.BattleSide.NO_JOIN, args[0]); assertEquals(false, args[1]);
+                        finishes++; attachedTarget = null;
+                    }
+                    yield null;
+                }
                 case "isStationInvolved" -> station != null;
                 case "getPlayerCombined" -> own;
                 case "getNonPlayerCombined" -> enemy;
                 case "getPlayerSide", "getPlayerSideSnapshot", "getSideOne", "getSnapshotSideOne" -> List.of(own);
-                case "getNonPlayerSide", "getNonPlayerSideSnapshot", "getSideTwo", "getSnapshotSideTwo" -> List.of(enemy);
+                case "getNonPlayerSide", "getNonPlayerSideSnapshot", "getSideTwo", "getSnapshotSideTwo" -> additionalEnemy==null?List.of(enemy):List.of(enemy,additionalEnemy);
                 default -> null;
             });
             dialog = api(InteractionDialogAPI.class, (method, args) -> switch (method) {
+                case "dismiss" -> {
+                    if (trackRelease) {
+                        dismissals++; activeDialog = null;
+                        if (faultAfterDismiss) throw new IllegalStateException("interrupted after dismissal");
+                    }
+                    yield null;
+                }
                 case "getPlugin" -> plugin.get();
                 case "setPlugin" -> { plugin.set((InteractionDialogPlugin) args[0]); yield null; }
                 case "getInteractionTarget" -> target.get();
@@ -222,7 +266,15 @@ class CoopAcceptedNativeEntry292Test {
             }
         }
         void show() {
-            var ui = api(CampaignUIAPI.class, (method, args) -> method.equals("getCurrentInteractionDialog") ? activeDialog : null);
+            var ui = api(CampaignUIAPI.class, (method, args) -> switch(method){
+                case "getCurrentInteractionDialog" -> activeDialog;
+                case "isShowingMenu" -> coveredByMenu;
+                case "getCurrentCoreTab" -> {
+                    if(tabFault)throw new IllegalStateException("unreadable tab");
+                    yield visibleTab;
+                }
+                default -> null;
+            });
             Global.setSector(api(SectorAPI.class, (method, args) -> switch (method) {
                 case "getCampaignUI" -> ui;
                 case "getPlayerFleet" -> own;
@@ -475,6 +527,7 @@ class CoopAcceptedNativeEntry292Test {
         Global.setSettings(api(SettingsAPI.class, (method, args) -> switch (method) {
             case "getColor" -> Color.WHITE;
             case "getString" -> "Native encounter option";
+            case "getCurrentState" -> GameState.CAMPAIGN;
             case "getModManager" -> manager;
             default -> null;
         }));

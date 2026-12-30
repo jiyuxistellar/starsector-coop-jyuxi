@@ -391,4 +391,44 @@ class DebrisMarketRecoveryTest {
         assertEquals(1000f,f.archived("A").getCredits());
         assertEquals(3f,port.stock().get("supplies"));
     }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"accept-save","refund-save","accept-unlock","refund-unlock"})
+    void marketReceiptMustSurviveInterruptedPublicationAndRestart(String cut) throws Exception {
+        boolean accepted=cut.startsWith("accept");
+        String id=trade();
+        if(!accepted)port.stock().put("supplies",1f);
+        assertTrue(pull().contains("原市场订单"));
+        var answer=deliver(request());
+        String key="coop.marketCommodityCheckouts.recovered.v1";
+        var fault=new java.util.AbstractMap<String,Object>(){
+            boolean dropped;
+            public java.util.Set<Map.Entry<String,Object>> entrySet(){return save.entrySet();}
+            @Override public Object put(String k,Object v){
+                if(!dropped && cut.endsWith("save") && k.equals(key)){
+                    dropped=true;return save.get(k);
+                }
+                return save.put(k,v);
+            }
+            @Override public Object remove(Object k){
+                if(!dropped && cut.endsWith("unlock") && k.equals("coop.guestSnapshots.debrisHold.v1")){
+                    dropped=true;return save.get(k);
+                }
+                return save.remove(k);
+            }
+        };
+        var wrapped=DebrisHostJournalTest.with(com.fs.starfarer.api.campaign.SectorAPI.class,
+                f.a.sector,Map.of("getPersistentData",fault));
+        port.finish(wrapped,answer);
+        assertTrue(fault.dropped);
+        assertTrue(CoopDebrisCargo.localHold(save),"lost market receipt must not release the salvage lock");
+        assertTrue(((Map<?,?>)save.get(LOCAL)).containsKey(id),"original order required on retry");
+        assertEquals(accepted?920f:1000f,f.a.hold.credits.get());
+        port.restart();
+        port.poll(f.a.sector);
+        port.finish(f.a.sector,answer);
+        port.finish(f.a.sector,answer);
+        assertTrue(((Map<?,?>)save.get(key)).containsKey(id));
+        verify(accepted);
+    }
 }

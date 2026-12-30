@@ -61,7 +61,7 @@ public final class CoopHostMarketUiClock implements CampaignInputListener {
         var current=tradingDialog(sector);
         if(current==null){reset();return;}
         if(dialog!=current){dialog=current;nativePaused=sector.isPaused();}
-        if(sector.isPaused()!=nativePaused)sector.setPaused(nativePaused);
+        if(sector.isPaused()!=nativePaused){sector.setPaused(nativePaused); coop.presence.Flight.changeFlag("DIALOG_LOCAL",nativePaused);}
         inputPhase=true;
     }
     private void refreshBarFacts(SectorAPI sector,List<InputEventAPI> events) {
@@ -91,7 +91,8 @@ public final class CoopHostMarketUiClock implements CampaignInputListener {
         if(tradingDialog(sector)!=dialog){reset();return;}
         nativePaused=sector.isPaused();
         boolean paused=worldPaused.getAsBoolean();
-        if(sector.isPaused()!=paused)sector.setPaused(paused);
+        if(coop.presence.Flight.on())coop.presence.Flight.log("PAUSE","TRADE_RESTORE","CHANGE","INFO","NATIVE_LOCAL","","","","","pausedBefore",nativePaused,"paused",paused,"market",true,"scope","WORLD");
+        if(sector.isPaused()!=paused){sector.setPaused(paused); coop.presence.Flight.changeFlag("MARKET_WORLD",paused);}
     }
     /** Called only by the existing host pause coordinator, before the next engine world step. */
     public void applyWorldPause(SectorAPI sector, boolean paused) {
@@ -101,6 +102,6 @@ public final class CoopHostMarketUiClock implements CampaignInputListener {
         else if(current!=dialog){dialog=current;nativePaused=sector.isPaused();}
         // A rare missing PreFleetControl callback must not leave a private UI phase in the world.
         if(inputPhase && current==dialog){nativePaused=sector.isPaused();inputPhase=false;}
-        if(sector.isPaused()!=paused)sector.setPaused(paused);
+        if(sector.isPaused()!=paused){sector.setPaused(paused); coop.presence.Flight.changeFlag("MARKET_WORLD",paused);}
     }
 }

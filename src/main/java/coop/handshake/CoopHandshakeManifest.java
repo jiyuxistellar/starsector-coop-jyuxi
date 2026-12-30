@@ -55,7 +55,7 @@ public record CoopHandshakeManifest(
         List<ModEntry> mods = Global.getSettings().getModManager().getEnabledModsCopy().stream()
                 .map(CoopHandshakeManifest::fromModSpec)
                 .toList();
-        return new CoopHandshakeManifest(gameVersion, captureBuildVersion(), captureGitCommit(),
+        return new CoopHandshakeManifest(gameVersion, coop.combat.CoopFreeSoloLedger.version(coop.rewards.CoopCrGuard.version(captureBuildVersion())), captureGitCommit(),
                 captureForksBuild(), mods);
     }
 

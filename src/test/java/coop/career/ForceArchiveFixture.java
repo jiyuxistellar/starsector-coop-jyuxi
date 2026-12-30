@@ -26,6 +26,9 @@ public final class ForceArchiveFixture {
         org.junit.jupiter.api.Assertions.assertEquals(frame,CoopGuestFleetImage.forceImage(copy));
         return frame;
     }
+    public CoopGuestSnapshot snapshot(String session,long seq) {
+        return CoopGuestSnapshotFactory.capture(player.sector,session,player.owner,"owner","campaign","seed",seq);
+    }
     public CoopGuestFleetImage.ForceImage frame(String session,long seq) {
         var snap=CoopGuestSnapshotFactory.capture(player.sector,session,player.owner,"owner","campaign","seed",seq);
         var copy=CoopGuestSnapshot.decodeBody(snap.encodeBody());

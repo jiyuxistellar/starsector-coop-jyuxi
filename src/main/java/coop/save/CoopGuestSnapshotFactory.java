@@ -42,6 +42,12 @@ public final class CoopGuestSnapshotFactory {
         if (sector == null) {
             return null;
         }
+        var data = sector.getPersistentData();
+        if (data != null && data.get(coop.seed.CoopSeedSync.PERSISTENT_LOCAL_PLAYER_ID) instanceof String owner
+                && !owner.isBlank() && !owner.equals(playerId)) {
+            CoopLog.warn(CoopGuestSnapshotFactory.class,"Guest snapshot held: loaded fleet belongs to another player");
+            return null;
+        }
         CampaignFleetAPI fleet;
         try {
             fleet = sector.getPlayerFleet();

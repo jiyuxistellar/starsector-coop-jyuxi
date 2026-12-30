@@ -119,7 +119,7 @@ final class DebrisReturnTransfer {
                 return "打捞原单已核对。正在向房主核实原市场订单，确认前请保留本地存档。";
             }
             if (fingerprint(offer.snapshot()).equals(proof.get("posted"))) {
-                CoopDebrisCargo.install(sector,offer.snapshot(),(String)op.get("ticket"),(String)op.get("before"),
+                CoopDebrisCargo.install(sector,offer.snapshot(),op,
                         id,(String)proof.get("batch"),CoopDebrisArchive.Materials.read(proof.get("debit")));
             } else CoopDebrisReturn.resume(sector,offer.snapshot(),op,proof,id,active);
             return "本人货舱已按房主原单核对，未领取的货物仍可逐项领取。";

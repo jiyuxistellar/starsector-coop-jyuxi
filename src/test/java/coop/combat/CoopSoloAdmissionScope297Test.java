@@ -233,8 +233,8 @@ class CoopSoloAdmissionScope297Test {
                 room.h.net.connected.add(room.a.id());host.use();rewards.submitChoice(id,Set.of());
                 var guestSaved=new LinkedHashMap<String,Object>();var received=new LinkedHashMap<String,Float>();
                 var guestCredits=new MutableValue(0);var guestCargo=api(CargoAPI.class,(m,a)->switch(m){
-                    case "getCredits"->guestCredits;case "getStacksCopy"->List.of();
-                    case "addItems"->{received.merge((String)a[1],((Number)a[2]).floatValue(),Float::sum);yield null;}default->null;
+                    case "getCredits"->guestCredits;case "getStacksCopy"->CoopOrderedPairFlow297Test.resourceStacks(received);
+                    case "addItems"->{assertEquals(CargoAPI.CargoItemType.RESOURCES,a[0]);received.merge((String)a[1],((Number)a[2]).floatValue(),Float::sum);yield null;}default->null;
                 });
                 var guestData=api(FleetDataAPI.class,(m,a)->switch(m){case "getSnapshot"->new ArrayList<>();case "getMembersListCopy"->List.of();default->null;});
                 var guestFleet=api(CampaignFleetAPI.class,(m,a)->m.equals("getCargo")?guestCargo:m.equals("getFleetData")?guestData:null);

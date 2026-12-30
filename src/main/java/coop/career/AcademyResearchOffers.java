@@ -73,8 +73,11 @@ final class AcademyResearchOffers {
     boolean refresh(CampaignFleetAPI actor) {
         var contact = contact(actor);
         if (contact == null || !canRefresh(contact)) return false;
+        boolean restore = missingTransientListWithinWindow(contact);
         contact.hub().updateOfferedMissions(null, Map.of(MemKeys.LOCAL, Global.getFactory().createMemory()));
-        BaseMissionHub.setDaysSinceLastOpened(contact.officer());
+        if (contact.hub().getOfferedMissions()==null)
+            throw new IllegalStateException("Academy hub did not initialize its native list");
+        if (!restore) BaseMissionHub.setDaysSinceLastOpened(contact.officer());
         return true;
     }
 
@@ -125,8 +128,18 @@ final class AcademyResearchOffers {
         return new Contact(officer, hub);
     }
 
+    // RC8 serializes the opening time, seed and creator timeouts but not
+    // BaseMissionHub.offered. A restored null list must be prepared by H once.
+    // A real empty list remains subject to the original interval.
+    private boolean missingTransientListWithinWindow(Contact contact) {
+        if (contact.hub().getOfferedMissions()!=null) return false;
+        float days=BaseMissionHub.getDaysSinceLastOpened(contact.officer());
+        return days>=0f && days<BaseMissionHub.UPDATE_INTERVAL;
+    }
+
     private boolean canRefresh(Contact contact) {
         if (!nativeOffers(contact).isEmpty()) return false;
+        if (missingTransientListWithinWindow(contact)) return true;
         float elapsed = BaseMissionHub.getDaysSinceLastOpened(contact.officer());
         return elapsed < 0f || elapsed >= BaseMissionHub.UPDATE_INTERVAL;
     }

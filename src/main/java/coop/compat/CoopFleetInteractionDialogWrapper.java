@@ -103,6 +103,28 @@ public final class CoopFleetInteractionDialogWrapper implements InteractionDialo
     private boolean engageHookAccepted;
     // A void native callback also returns normally after a protected refusal.
     // Count only a staged deferred selection or an accepted native invocation.
+    // Only the live native onEngage callback may originate a menu witness. The
+    // deferred call must still address the same panel, native button and owner.
+    private boolean readingPursue;
+    public record PursueMenu(CoopFleetInteractionDialogWrapper owner,
+                             com.fs.starfarer.api.campaign.OptionPanelAPI panel,
+                             com.fs.starfarer.api.ui.ButtonAPI button, String revision) {
+        public boolean current(InteractionDialogAPI dialog) {
+            return owner.dialog==dialog && dialog.getPlugin()==owner && panel==dialog.getOptionPanel()
+                    && owner.supportsOrdinaryRestoredPursuit() && panel.hasOption(OptionId.PURSUE)
+                    && button==CoopNativeOptionConfirmation.nativeButton(panel,OptionId.PURSUE)
+                    && (button!=null ? button.isEnabled() : !CoopNativeOptionConfirmation.nativePanel(panel))
+                    && CoopNativeOptionConfirmation.canRelay(panel,OptionId.PURSUE)
+                    && owner.canRelayContinuationOption(OptionId.PURSUE);
+        }
+    }
+    public PursueMenu captureFreePursue() {
+        if (!readingPursue || dialog==null || dialog.getOptionPanel()==null) return null;
+        var panel=dialog.getOptionPanel();
+        var menu=new PursueMenu(this,panel,CoopNativeOptionConfirmation.nativeButton(panel,OptionId.PURSUE),
+                java.util.UUID.randomUUID().toString());
+        return menu.current(dialog)?menu:null;
+    }
     private long pursuitSelections;
     public long pursuitSelections(){return pursuitSelections;}
     private DeferredOption deferredEngage;
@@ -123,6 +145,45 @@ public final class CoopFleetInteractionDialogWrapper implements InteractionDialo
 
     /** Explicit Join supplies consent for the stock hostility warning only. */
     public boolean hasDeferredEngage(){return deferredEngage!=null;}
+
+    /** Retire only this guest contact's unexecuted choice before dismissing its campaign desk. */
+    public boolean releaseRemoteEntry(InteractionDialogAPI original) {
+        if (original == null || original != dialog || !ownsNativeDialog()
+                || nativeBattleEntryRequested || battleReturned) return false;
+        var abandoned = deferredEngage;
+        deferredEngage = null;
+        inheritedPursuit = false;
+        engageHookAccepted = false;
+        if (abandoned != null) notifyDeferredCancelled(abandoned);
+        return true;
+    }
+
+    private static final String SOLO_CHOICE="coop.soloAfterDecline:";
+    private String soloKey;
+    private java.util.function.BooleanSupplier soloApproval;
+
+    // A declined invitation retires the deferred click. A fresh, distinct
+    // selection may request ordinary solo Engage on this exact native page.
+    public void offerSoloAfterDecline(InteractionDialogAPI original,java.util.function.BooleanSupplier approve){
+        if(original==null || dialog!=original || !ownsNativeDialog() || nativeBattleEntryRequested
+                || battleReturned || settlementOnly || parentValid!=null || waitingForPatrol
+                || deferredEngage==null || deferredEngage.optionData()!=OptionId.ENGAGE)return;
+        if(!releaseRemoteEntry(original) || !ownsNativeDialog() || dialog!=original
+                || acceptedFleetEntryOption()!=OptionId.ENGAGE)return;
+        var panel=dialog.getOptionPanel();
+        var context=delegate.getContext();
+        var button=CoopNativeOptionConfirmation.nativeButton(panel,OptionId.ENGAGE);
+        boolean relay=CoopNativeOptionConfirmation.canRelay(panel,OptionId.ENGAGE);
+        soloKey=SOLO_CHOICE+java.util.UUID.randomUUID();
+        soloApproval=()->dialog==original && ownsNativeDialog() && !nativeBattleEntryRequested && !battleReturned
+                && !settlementOnly && parentValid==null && !waitingForPatrol && deferredEngage==null
+                && dialog.getOptionPanel()==panel && delegate.getContext()==context
+                && acceptedFleetEntryOption()==OptionId.ENGAGE
+                && button==CoopNativeOptionConfirmation.nativeButton(panel,OptionId.ENGAGE)
+                && (button!=null?button.isEnabled():!CoopNativeOptionConfirmation.nativePanel(panel))
+                && relay==CoopNativeOptionConfirmation.canRelay(panel,OptionId.ENGAGE) && approve.getAsBoolean();
+        panel.addOption(relay?"队友已拒绝，仅我参战":"仅我参战（需再点原生交战并确认）",soloKey);
+    }
 
     public boolean canStageAcceptedEngage(Object option) {
         if(option==com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.ENGAGE
@@ -146,6 +207,20 @@ public final class CoopFleetInteractionDialogWrapper implements InteractionDialo
     /** Stock dialogs apply native losses before presenting the next pursuit choice. */
     public boolean supportsRestoredPursuit() {
         return ownsNativeDialog() && CoopOptionalFleetDialogs.stockFleetOptions(delegate);
+    }
+
+    /** The last guest may expire while combat hides the host's stock FID. Mark only
+     * the original wrapper; the inactive panel still belongs to the native engine. */
+    public boolean fenceSuspendedReturn(InteractionDialogAPI original,BattleAPI battle) {
+        if (dialog==null || original!=dialog || battle==null || parentValid!=null || cancelledPatrolContact
+                || deferredEngage!=null || !CoopOptionalFleetDialogs.stockFleetOptions(delegate)
+                || !(delegate.getContext() instanceof FleetEncounterContext context)
+                || CoopEncounterBattleIdentity.original(context.getBattle())!=battle) return false;
+        var sector=com.fs.starfarer.api.Global.getSector();
+        var ui=sector==null?null:sector.getCampaignUI();
+        if(ui==null || ui.getCurrentInteractionDialog()!=null)return false;
+        settlementOnly=true;
+        return true;
     }
 
     public boolean supportsOrdinaryRestoredPursuit() {
@@ -317,6 +392,11 @@ public final class CoopFleetInteractionDialogWrapper implements InteractionDialo
         }
     }
     public boolean ownsNativeDialog(){return ownsOptionCallbacks();}
+    // An outstanding remote loot decision is replayable. An invitation,
+    // pursuit, repair or unrecognized wait is not a licence to cover it.
+    private java.util.function.BooleanSupplier heldLoot;
+    public void observeHeldLoot(java.util.function.BooleanSupplier current){heldLoot=current;}
+    boolean allowsHeldLoot(){return ownsNativeDialog() && heldLoot!=null && heldLoot.getAsBoolean();}
 
     /**
      * Stock contact initialization temporarily moves ships into the combined battle fleets.
@@ -376,6 +456,44 @@ public final class CoopFleetInteractionDialogWrapper implements InteractionDialo
         initializeWhenPrepared();
     }
 
+    // RC8 chooses join vs create inside init. A wrapper attached to an already
+    // initialized dialog cannot reconstruct that choice from the current sides.
+    private CampaignFleetAPI initTarget;
+    private BattleAPI initBattle;
+    private Boolean joinedExisting;
+    public Boolean originalOngoing(CampaignFleetAPI target,BattleAPI battle){
+        return initTarget==target && initBattle==battle ? joinedExisting : null;
+    }
+    private void initializeNative(){
+        var bound=CoopNativeRewardHooks.bind(delegate,dialog);
+        initTarget=null;
+        initBattle=null;
+        joinedExisting=null;
+        BattleAPI previous=null;
+        boolean fresh=false;
+        try{
+            if(delegate instanceof FleetInteractionDialogPluginImpl
+                    && delegate.getContext() instanceof FleetEncounterContext context && context.getBattle()==null
+                    && dialog.getInteractionTarget() instanceof CampaignFleetAPI target){
+                previous=CoopEncounterBattleIdentity.original(target.getBattle());
+                fresh=previous==null || previous.isDone();
+                initTarget=target;
+            }
+        }catch(RuntimeException | LinkageError unavailable){initTarget=null;}
+        delegate.init(bound);
+        if(initTarget==null)return;
+        try{
+            var current=CoopEncounterBattleIdentity.original(initTarget.getBattle());
+            if(current!=null && dialog.getInteractionTarget()==initTarget
+                    && delegate.getContext() instanceof FleetEncounterContext context
+                    && CoopEncounterBattleIdentity.original(context.getBattle())==current
+                    && (fresh?current!=previous:current==previous)){
+                initBattle=current;
+                joinedExisting=!fresh;
+            }
+        }catch(RuntimeException | LinkageError unavailable){initTarget=null;}
+    }
+
     private void initializeWhenPrepared() {
         if (cancelledPatrolContact) return;
         var state = engageListener.prepareEncounterInitialization(dialog);
@@ -395,7 +513,7 @@ public final class CoopFleetInteractionDialogWrapper implements InteractionDialo
         if (waitingForPatrol) dialog.getOptionPanel().clearOptions();
         waitingForPatrol = false;
         runNativeInitialization(()->{try{CoopNativeRemnantSalvage.initialize(dialog,
-                ()->delegate.init(CoopNativeRewardHooks.bind(delegate,dialog)));rememberBattle();}finally{restoreWrapper();}});
+                this::initializeNative);rememberBattle();}finally{restoreWrapper();}});
     }
 
     private void cancelPatrolContact() {
@@ -439,6 +557,34 @@ public final class CoopFleetInteractionDialogWrapper implements InteractionDialo
         return true;
     }
 
+    private java.util.function.BooleanSupplier verifyExpiredMenu;
+    private Runnable witnessedFreeExit;
+    public void watchExpiredFreeExit(java.util.function.BooleanSupplier valid, Runnable witnessed) {
+        if (!settlementOnly || parentValid!=null || !supportsRestoredPursuit() || verifyExpiredMenu!=null) return;
+        verifyExpiredMenu=valid;
+        witnessedFreeExit=witnessed;
+    }
+
+    private boolean heldDecisionFinal;
+    /** The original option was selected but never called. Preserve an existing settlement
+     * path only. LET_THEM_GO would replace the decision and cannot be used here. */
+    public boolean preserveHeldSettlement() {
+        if (deferredEngage==null || nativeBattleEntryRequested || dialog==null || dialog.getOptionPanel()==null
+                || (deferredEngage.optionData()!=OptionId.PURSUE && deferredEngage.optionData()!=OptionId.FORCE_ENGAGE))
+            return false;
+        for (var id : List.of(OptionId.CONTINUE_FROM_VICTORY_TRIGGERS,OptionId.RECOVERY_CONTINUE,OptionId.CONTINUE_LOOT,
+                OptionId.LOOT_THEN_LEAVE,OptionId.CONTINUE_LEAVE,OptionId.LEAVE)) {
+            if (!dialog.getOptionPanel().hasOption(id) || !CoopNativeOptionConfirmation.canRelay(dialog.getOptionPanel(),id)) continue;
+            heldDecisionFinal=true;
+            restrictToSettlement();
+            return true;
+        }
+        return false;
+    }
+    private boolean blockedRoundOption(Object id) {
+        return startsAnotherRound(id) || heldDecisionFinal && id==OptionId.LET_THEM_GO;
+    }
+
     private boolean settlementOnly;
     public boolean settlementOnly(){return settlementOnly;}
     private static boolean startsAnotherRound(Object option) {
@@ -450,7 +596,7 @@ public final class CoopFleetInteractionDialogWrapper implements InteractionDialo
         settlementOnly=true;
         if (dialog==null || !ownsNativeDialog() || dialog.getOptionPanel()==null) return;
         var panel=dialog.getOptionPanel();
-        for (var id:OptionId.values()) if(startsAnotherRound(id) && panel.hasOption(id)) {
+        for (var id:OptionId.values()) if(blockedRoundOption(id) && panel.hasOption(id)) {
             panel.setEnabled(id,false);
             panel.removeOption(id);
         }
@@ -458,18 +604,49 @@ public final class CoopFleetInteractionDialogWrapper implements InteractionDialo
 
     @Override
     public void optionSelected(String optionId, Object optionData) {
+        if(coop.presence.Flight.on())coop.presence.Flight.log("INPUT","NATIVE_OPTION","CALLBACK","INFO","CALLBACK_ONLY","","","","","dialog",coop.presence.Flight.ref(dialog),"button",optionData instanceof OptionId code?code.name():"OTHER","callbackOnly",true);
         if (parentValid!=null) {
             if (optionData==OptionId.LET_THEM_GO || parentReleased && optionData==firstTerminal) return;
             if (!parentReleased && (optionData!=firstTerminal || !parentValid.getAsBoolean()
                     || !parentStep(optionData))) return;
         }
-        if (settlementOnly && startsAnotherRound(optionData)) return;
+        if (settlementOnly && blockedRoundOption(optionData)) return;
+        // RC8 can re-run reputation adjustments even when it has already generated loot.
+        // A terminal callback from an earlier page carries no authority on this one.
+        if (settlementOnly && (optionData==OptionId.CONTINUE_FROM_VICTORY_TRIGGERS
+                || optionData==OptionId.CONTINUE_LOOT || optionData==OptionId.LOOT_THEN_LEAVE
+                || optionData==OptionId.RECOVERY_CONTINUE || optionData==OptionId.CONTINUE_LEAVE
+                || optionData==OptionId.LET_THEM_GO || optionData==OptionId.LEAVE)
+                && (dialog==null || dialog.getOptionPanel()==null || !dialog.getOptionPanel().hasOption(optionData)))return;
         if (optionData instanceof CoopRewardUiGuard.ProtectedRewardOption || !ownsOptionCallbacks()) return;
         if (waitingForPatrol) {
             if (CANCEL_PATROL_CONTACT.equals(optionData)) cancelPatrolContact();
             return;
         }
         restoreWrapper();
+        if(optionData==OptionId.ENGAGE && soloKey!=null || optionData instanceof String k && k.startsWith(SOLO_CHOICE)){
+            String key=optionData==OptionId.ENGAGE ? soloKey : (String)optionData;
+            var approve=soloApproval;
+            var panel=dialog.getOptionPanel();
+            if(!key.equals(soloKey) || approve==null || panel==null || !panel.hasOption(key))return;
+            // Never relay a synthetic choice past a native confirmation. The
+            // actual ENGAGE callback runs only after RC8 accepts its own warning.
+            if (optionData!=OptionId.ENGAGE && !CoopNativeOptionConfirmation.canRelay(panel,OptionId.ENGAGE))return;
+            soloKey=null;soloApproval=null;
+            panel.removeOption(key);
+            if(!CoopMarketAttackGuard.allow(delegate,dialog,OptionId.ENGAGE)
+                    || engageListener.blockPostBattleOption(dialog,OptionId.ENGAGE)
+                    || !CoopPursuitContextGuard.allow(delegate,dialog,OptionId.ENGAGE)
+                    || shouldBlockNativeEngage(optionId,OptionId.ENGAGE) || !approve.getAsBoolean())return;
+            rememberBattle();
+            dispatchNativeOption(optionId,OptionId.ENGAGE);
+            return;
+        }
+        if(soloKey!=null){
+            var old=soloKey;soloKey=null;soloApproval=null;
+            var panel=dialog.getOptionPanel();
+            if(panel!=null && panel.hasOption(old))panel.removeOption(old);
+        }
         if(engageListener.relayContinuationChoice(dialog,optionData))return;
         if(!CoopMarketAttackGuard.allow(delegate,dialog,optionData))return;
         if (coop.career.CoopCareerIntel.nearbyDistressOption(dialog, optionData)) return;
@@ -487,8 +664,11 @@ public final class CoopFleetInteractionDialogWrapper implements InteractionDialo
         if (CoopNexerelinCompat.isPrimaryEngageOption(optionData) || pursuit) {
             if (!engageHookAccepted) {
                 try {
-                    engageHookAccepted = engageListener.onEngage(dialog, optionId, optionData,
-                            delegatePluginClassName());
+                    readingPursue=optionData==OptionId.PURSUE;
+                    try {
+                        engageHookAccepted = engageListener.onEngage(dialog, optionId, optionData,
+                                delegatePluginClassName());
+                    } finally { readingPursue=false; }
                 } catch (RuntimeException | LinkageError ex) {
                     CoopLog.warn(CoopFleetInteractionDialogWrapper.class,
                             "Coop pre-battle hook failed", ex);
@@ -537,12 +717,13 @@ public final class CoopFleetInteractionDialogWrapper implements InteractionDialo
             dispatchDeferredEngage();
             return;
         }
-        notifyPreBattleCancellation(optionId, optionData);
         DeferredOption abandoned = deferredEngage;
+        notifyPreBattleCancellation(optionId, optionData);
+        if(deferredEngage!=abandoned)return;
         deferredEngage = null;
         engageHookAccepted = false;
         notifyDeferredCancelled(abandoned);
-        dispatchNativeOption(optionId, optionData);
+        if(ownsNativeDialog() && !nativeBattleEntryRequested)dispatchNativeOption(optionId, optionData);
     }
 
     @Override
@@ -613,6 +794,11 @@ public final class CoopFleetInteractionDialogWrapper implements InteractionDialo
             engageListener.onUnavailableMarketTarget(dialog);
             return;
         }
+        boolean freeExit = verifyExpiredMenu!=null
+                && (data==OptionId.LET_THEM_GO || data==OptionId.CONTINUE_LEAVE || data==OptionId.LEAVE)
+                && ownsNativeDialog() && dialog.getOptionPanel()!=null && dialog.getOptionPanel().hasOption(data)
+                && CoopNativeOptionConfirmation.canRelay(dialog.getOptionPanel(),data)
+                && verifyExpiredMenu.getAsBoolean();
         // Resolve identity-keyed reward membership BEFORE the temporary side view changes
         // context.getBattle(); otherwise a valid shared battle appears to have no participants.
         var rewards=engageListener.sharedRewards(dialog);
@@ -640,6 +826,12 @@ public final class CoopFleetInteractionDialogWrapper implements InteractionDialo
             }
         }
         finally { restoreWrapper(); engageListener.afterNativeOption(dialog); }
+        if (freeExit && witnessedFreeExit!=null) {
+            var done=witnessedFreeExit;
+            witnessedFreeExit=null;
+            verifyExpiredMenu=null;
+            done.run();
+        }
         if (parentReleased && parentClosed!=null &&
                 (data==OptionId.LEAVE || data==OptionId.CONTINUE_LEAVE || data==OptionId.LOOT_THEN_LEAVE))
             parentClosed.run();
@@ -751,19 +943,47 @@ public final class CoopFleetInteractionDialogWrapper implements InteractionDialo
 
     @Override
     public void backFromEngagement(EngagementResultAPI battleResult) {
-        if(!ownsOptionCallbacks())return;
-        runNativeCall(false,()->backFromNativeEngagement(battleResult));
+        if(coop.presence.Flight.on())coop.presence.Flight.log("BATTLE","NATIVE_RETURN","CALLBACK","INFO","BEFORE_OWNER_GUARD","","","","","dialog",coop.presence.Flight.ref(dialog),"observed",coop.presence.Flight.ref(battleResult));
+        if(!ownsOptionCallbacks()){CoopLog.info(getClass(),"Coop CR callback skipped=NOT_OWNER");return;}
+        CoopLog.info(getClass(),"Coop CR callback enter");
+        try(var audit=coop.rewards.CoopReturnAudit.begin(dialog,battleResult)) {
+            runNativeCall(false,()->backFromNativeEngagement(battleResult));
+        }
     }
     private void backFromNativeEngagement(EngagementResultAPI battleResult) {
         battleReturned=true;nativeBattleEntryRequested=false;
-        if(engageListener.onBackFromEngagement(dialog,battleResult)) return;
-        if(delegate.getContext() instanceof com.fs.starfarer.api.campaign.FleetEncounterContextPlugin c)CoopEncounterSideView.remember(c.getBattle());
-        if(!CoopPursuitContextGuard.allow(delegate,dialog,com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.REINIT_CONTINUE))return;
+        if(engageListener.onBackFromEngagement(dialog,battleResult)){CoopLog.info(getClass(),"Coop CR callback skipped=LISTENER");return;}
+        if(delegate.getContext() instanceof com.fs.starfarer.api.campaign.FleetEncounterContextPlugin c) {
+            var observed=c.getBattle();
+            coop.rewards.CoopReturnAudit.context(c,observed);
+            CoopEncounterSideView.remember(observed);
+        }
+        if(!CoopPursuitContextGuard.allow(delegate,dialog,com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.REINIT_CONTINUE)){
+            CoopLog.info(getClass(),"Coop CR callback skipped=PURSUIT");return;
+        }
         var rewards=engageListener.sharedRewards(dialog);var players=engageListener.rewardPlayers(dialog);var permit=engageListener.rewardPermit(dialog);
         try {
             CoopEncounterSideView.run(delegate,com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.REINIT_CONTINUE,
-                    ()->CoopNativeRewardHooks.run(delegate,dialog,rewards,players,null,permit,()->delegate.backFromEngagement(battleResult)));
+                    ()->CoopNativeRewardHooks.run(delegate,dialog,rewards,players,null,permit,()->{
+                        // A held/failed hook is not a native CR calculation. Pair only the callback it executed.
+                        if(coop.presence.Flight.on())coop.presence.Flight.log("CR","NATIVE_PRE","BEFORE","INFO","RETURN_SCOPE","","","","","observed",coop.presence.Flight.ref(battleResult),"participants",players==null?null:players.size(),"held",rewards==null);
+        if(rewards!=null)rewards.auditNativeReadiness(battleResult,false);
+                        try {
+                            delegate.backFromEngagement(battleResult);
+                            if(coop.presence.Flight.on())coop.presence.Flight.log("CR","NATIVE_CALL","RETURN","OK","ORIGINAL_RETURNED","","","","","observed",coop.presence.Flight.ref(battleResult));
+                        }
+                        catch(RuntimeException | Error failure) {
+                            coop.presence.Flight.caught("NATIVE_FAILURE","ABORT_SAMPLE",failure);
+        if(rewards!=null)try { rewards.abortNativeReadiness(battleResult); }
+                            catch(RuntimeException | LinkageError ledgerFailure){ failure.addSuppressed(ledgerFailure); }
+                            throw failure;
+                        }
+                        if(rewards!=null)rewards.auditNativeReadiness(battleResult,true);
+        if(coop.presence.Flight.on())coop.presence.Flight.log("CR","NATIVE_POST","RETURN","INFO","AUDIT_SCOPE","","","","","observed",coop.presence.Flight.ref(battleResult),"held",rewards==null);
+                    }));
+            CoopLog.info(getClass(),"Coop CR callback hook returned rewards="+(rewards!=null));
             engageListener.afterNativeEngagement(dialog, battleResult);
+        if(coop.presence.Flight.on())coop.presence.Flight.log("BATTLE","NATIVE_HANDOFF","RETURN","INFO","HANDLER_RETURNED","","","","","dialog",coop.presence.Flight.ref(dialog));
         }
         finally { restoreWrapper(); engageListener.refreshContinuation(dialog); }
     }

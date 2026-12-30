@@ -309,6 +309,7 @@ final class CareerTransfers {
             if (CareerAssetCheckpoint.refusedOrder(book,player,effect) && !"REFUSED".equals(results.get(id))
                     && CareerAssetCheckpoint.matchesAuthority(book,effect,assetTickets.get(id))) {
                 if (isDisputed(results.get(id))) reopen(effect);
+                coop.presence.Flight.log("CAREER","ASSET_PROOF","VERIFY","OK","REFUSAL_MATCH",id,"",player,"","outcome","REFUSED");
                 acknowledge(player,id,"REFUSED");
                 confirmed++;continue;
             }
@@ -320,6 +321,7 @@ final class CareerTransfers {
                 continue;
             }
             if (isDisputed(results.get(id))) reopen(effect);
+            coop.presence.Flight.log("CAREER","ASSET_PROOF","VERIFY","OK","AUTHORITY_MATCH",id,"",player,"","outcome","APPLIED");
             updateCreditFact(player,id,CareerAssetCheckpoint.walletProof(book,id));
             acknowledge(player,id,"APPLIED");
             confirmed++;
@@ -406,10 +408,15 @@ final class CareerTransfers {
 
     void acknowledge(String player,String id,String status){
         var raw=effects.get(id);
-        if(raw==null || status==null || results.containsKey(id))return;
+        if(raw==null || status==null || results.containsKey(id)){
+            coop.presence.Flight.log("CAREER","ASSET_ACK","CHECK","SKIP",raw==null?"NO_ORDER":status==null?"NO_STATUS":"ALREADY_RECORDED",id,"",player,"","dedup",raw!=null&&status!=null);
+            return;
+        }
         var effect=Effect.parse(CoopJson.parseObject(raw));
         if(!effect.player.equals(player) || !Set.of("APPLIED","REFUSED","REVIEW").contains(status)
-                && !(NexFragmentsSupport.TECH_FAILED.equals(status) && NexFragmentsSupport.techFailureReceipt(effect,status)))return;
+                && !(NexFragmentsSupport.TECH_FAILED.equals(status) && NexFragmentsSupport.techFailureReceipt(effect,status))){
+            coop.presence.Flight.log("CAREER","ASSET_ACK","CHECK","HOLD","OWNER_OR_RESULT",id,"",player,"");return;
+        }
         results.put(id,status);
         var pending=waiting.get(player);
         if (pending!=null) pending.remove(id);
@@ -417,6 +424,7 @@ final class CareerTransfers {
         if (held!=null) held.remove(id);
         if (isDisputed(status)) review.computeIfAbsent(player,ignored->new LinkedHashSet<>()).add(id);
         effects.put(id,compactOrderEffect(id,raw,status));
+        coop.presence.Flight.log("CAREER","ASSET_ACK","WRITE","OK","ACK_RECORDED",id,"",player,"","outcome",coop.presence.Flight.outcome(status),"sideEffect","RESULT_TABLE","rebuildable","UNKNOWN");
     }
     String apply(String player,Effect effect,CampaignFleetAPI fleet){
         return apply(player,effect,fleet,receipts);

@@ -1,0 +1,14 @@
+{
+  "scenario": "V2_SINGLE_01", "enabled_by_default": false, "entry": "explicit_internal_new_campaign",
+  "environment": "V-RC8", "room": "ordinary_native_host_participates",
+  "remoteBattleControl": false, "remoteBattlePrepare": false,
+  "seed": "MN-987654321", "sector_size": "normal", "sector_age": "mixed",
+  "system": "Corvus", "coordinate_space": "system_local", "party_xy": {"H":[11500,8500],"A":[11500,8620]},
+  "ships_per_player": ["wolf_Assault","kite_Standard"],
+  "initial_totals_per_player": {"fuel":20,"supplies":24,"crew":24,"credits":20000},
+  "maintenance": "native", "fleet_target": {"slot":"T1","faction":"pirates","xy":[13300,8560],"variants":["lasher_Strike","hound_Standard"],"fleet_count":1},
+  "create_shared_when": "host_authority_established_and_fresh_opt_in",
+  "target_key": ["campaign","scenario","slot"], "grant_key":["campaign","scenario","player"],
+  "never_recreate_on_absence": true, "forced_engage": false, "fixed_outcome": false,
+  "optional_diagnostics": true, "ready_to_engage_goal_s": [60,180]
+}

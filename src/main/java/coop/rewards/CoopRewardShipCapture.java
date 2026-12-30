@@ -10,7 +10,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
+import java.util.Map;
 import java.util.List;
 import java.util.Set;
 import java.util.function.Consumer;
@@ -71,23 +71,18 @@ final class CoopRewardShipCapture {
         }
 
         var prepared = new ArrayList<PreparedPool>();
-        var existing = new ArrayList<ObjectValue>();
+        var existing = new LinkedHashMap<String,ObjectValue>();
         var newShared = new ArrayList<FleetMemberAPI>();
         for (var group : groupByRound(shared, scope)) {
-            var pool = findExistingPool(group, scope);
-            if (pool != null) {
-                if (!"READY".equals(pool.getString("escrow")))
-                    throw new IllegalStateException("native recovery remains uncertain");
-                existing.add(pool);
-                continue;
-            }
+            group = remaining(group, scope, existing);
+            if (group.hulls.isEmpty()) continue;
             prepared.add(new PreparedPool(group, journal.preparePool(group.players, group.items, group.permit)));
             for (var hull : group.hulls) newShared.add(hull.member());
         }
         if (journal.storedPools().size() + prepared.size() > MAX_POOLS)
             throw new IllegalStateException("reward journal full; native picker retained");
 
-        for (var pool : existing) journal.publish(pool);
+        for (var pool : existing.values()) journal.publish(pool);
         if (prepared.isEmpty()) return;
         reserve(prepared);
         recover.accept(nativeSelection(candidates, sharedMembers, newShared));
@@ -122,25 +117,45 @@ final class CoopRewardShipCapture {
         return groups.values();
     }
 
-    private ObjectValue findExistingPool(ShipGroup group, Scope scope) {
-        var keys = itemKeys(group.items);
+    // Native picker lists are cumulative and can shrink between callbacks. Reuse
+    // the original sealed pool for each matching hull, including a partial replay.
+    private ShipGroup remaining(ShipGroup group, Scope scope, Map<String,ObjectValue> existing) {
+        var unseen = new LinkedHashMap<String,Integer>();
+        for (int i = 0; i < group.items.length(); i++)
+            if (unseen.put(itemKey(group.items.getJSONObject(i)), i) != null)
+                throw new IllegalArgumentException("duplicate recovery candidate");
+        var keys = Set.copyOf(unseen.keySet());
         for (var raw : journal.storedPools()) {
             var saved = new ObjectValue(raw);
             if (!scope.authority().equals(saved.getString("authority"))
                     || !scope.producer().equals(saved.getString("producer"))
                     || !group.permit.equals(saved.getString("permit"))) continue;
-            if (keys.equals(itemKeys(saved.getJSONArray("items")))) {
-                if (!CoopRewardCampaignLedger.strings(saved.getJSONArray("players")).equals(group.players))
-                    throw new IllegalStateException("conflicting original ship pool roster");
-                return saved;
+            var rows = saved.getJSONArray("items");
+            for (int i = 0; i < rows.length(); i++) {
+                var prior = rows.getJSONObject(i);
+                if (!"SHIP".equals(prior.getString("kind"))) continue;
+                String key = itemKey(prior);
+                if (!keys.contains(key)) continue;
+                Integer index = unseen.remove(key);
+                if (index == null) throw new IllegalStateException("ambiguous original recovery pools");
+                var candidate = group.items.getJSONObject(index);
+                if (!"READY".equals(saved.getString("escrow"))
+                        || !CoopRewardCampaignLedger.strings(saved.getJSONArray("players")).equals(group.players)
+                        || !prior.getString("memberId").equals(candidate.getString("memberId"))
+                        || prior.has("fixedOwner") != candidate.has("fixedOwner")
+                        || prior.has("fixedOwner") && !prior.getString("fixedOwner").equals(candidate.getString("fixedOwner")))
+                    throw new IllegalStateException("conflicting or unconfirmed original ship pool");
+                existing.put(saved.getString("id"),saved);
             }
         }
-        return null;
-    }
-
-    private static Set<String> itemKeys(ArrayValue items) {
-        var result = new LinkedHashSet<String>();
-        for (int index = 0; index < items.length(); index++) result.add(itemKey(items.getJSONObject(index)));
+        if (unseen.size() == group.hulls.size()) return group;
+        var result = new ShipGroup();
+        result.players = group.players;
+        result.permit = group.permit;
+        for (var i : unseen.values()) {
+            result.hulls.add(group.hulls.get(i));
+            result.items.put(group.items.getJSONObject(i));
+        }
         return result;
     }
 

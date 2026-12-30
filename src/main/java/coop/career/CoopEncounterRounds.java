@@ -55,8 +55,10 @@ public final class CoopEncounterRounds {
 
     public static void recordReturnOutcome(Map<String, Object> data, String id, String authority, boolean victory) {
         var round = get(data, id);
-        if (round == null || !round.authority().equals(authority)) return;
-        table(data, RETURN_OUTCOMES).putIfAbsent(id, victory ? "WIN" : "LOSS");
+        if (round == null || !round.authority().equals(authority)) {
+            coop.presence.Flight.log("BATTLE","RETURN_RESULT","CHECK","SKIP",round==null?"NO_ROUND":"OTHER_AUTHORITY","",id,authority,"");return;}
+        var previous=table(data, RETURN_OUTCOMES).putIfAbsent(id, victory ? "WIN" : "LOSS");
+        coop.presence.Flight.log("BATTLE","RETURN_RESULT","WRITE","INFO",previous==null?"FIRST":"EXISTING","",id,authority,"","prior",coop.presence.Flight.code(previous),"outcome",victory?"WIN":"LOSS");
     }
 
     public static boolean confirmedReturn(Map<String,Object> data,String id,String authority,boolean victory) {
@@ -86,12 +88,17 @@ public final class CoopEncounterRounds {
                 || players.stream().anyMatch(String::isBlank))
             throw new IllegalArgumentException("invalid committed battle");
         Round existing = get(data, id);
-        if (existing != null) return existing;
+        if (existing != null) {
+            coop.presence.Flight.log("BATTLE","ROUND_SEAL","READ","SKIP","EXISTING",existing.encounter(),id,existing.authority(),"");return existing;}
         Round prior = get(data, parent);
         String root = prior == null ? (parent.isEmpty() ? id : parent) : prior.encounter();
         Round row = new Round(root, id, parent, prior == null ? initiator : prior.initiator(), authority,
                 players, new LinkedHashSet<>(targets));
         storeRound(data, row);
+        if(coop.presence.Flight.on()){
+            coop.presence.Flight.log("BATTLE","ROUND_SEAL","WRITE","OK",prior==null?"FIRST":"CHILD",root,id,authority,"","prior",coop.presence.Flight.hash("round",parent));
+            for(String target:row.targets())coop.presence.Flight.log("BATTLE","ROUND_OPPONENT","WRITE","INFO","SEALED",target,id,authority,"");
+        }
         return row;
     }
 

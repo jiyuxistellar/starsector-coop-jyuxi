@@ -16,6 +16,39 @@ class CoopNativeWriteTest {
             else CoopNativeWrite.complete(owner);
         });}
     };
+    @Test void expiredCutIsAbandonedEvenWhenTheFirstReturningFrameIsClear(){
+        cp.setResultReporter((id,result,delay)->events.add(id+":"+result));
+        assertTrue(cp.acceptBound(1,0));
+        clear=true;
+        assertFalse(cp.tick(target,CoopSaveCheckpoint.SAFETY_CAP_MILLIS));
+        assertEquals(List.of("1:abandoned"),events);
+        assertFalse(cp.isAutosavePending());
+        assertTrue(cp.acceptBound(2,CoopSaveCheckpoint.SAFETY_CAP_MILLIS+1));
+        var good=new CoopSaveCheckpoint.AutosaveTarget(){
+            public boolean canAutosaveNow(){return true;}
+            public void autosave(){CoopNativeWrite.run(owner,()->{CoopNativeWrite.begin(owner);CoopNativeWrite.complete(owner);});}
+        };
+        assertTrue(cp.tick(good,CoopSaveCheckpoint.SAFETY_CAP_MILLIS+2));
+        assertEquals(List.of("1:abandoned","2:saved"),events);
+    }
+    @Test void deferredCutChecksAssetsBeforeDiskAndFreshRequestCanRetry(){
+        cp.setResultReporter((id,result,delay)->events.add(id+":"+result));
+        assertTrue(cp.acceptBound(1,0));
+        assertFalse(cp.tick(target,5005));
+        clear=true;
+        var writes=new java.util.concurrent.atomic.AtomicInteger();
+        var file=new CoopSaveCheckpoint.AutosaveTarget(){
+            public boolean canAutosaveNow(){return true;}
+            public void autosave(){writes.incrementAndGet();CoopNativeWrite.run(owner,()->{CoopNativeWrite.begin(owner);CoopNativeWrite.complete(owner);});}
+        };
+        assertFalse(cp.tick(file,382267,()->{throw new IllegalStateException("changed cargo");}));
+        assertEquals(0,writes.get());
+        assertFalse(cp.acceptBound(1,382268));
+        assertTrue(cp.acceptBound(2,382269));
+        assertTrue(cp.tick(file,382270));
+        assertEquals(1,writes.get());
+        assertEquals(List.of("1:deferred","1:abandoned","2:saved"),events);
+    }
     @Test void wx3bRejectedWriteCannotBecomeSavedOnReturnAndCleanRetryOnlyReportsOnce(){
         cp.setResultReporter((id,result,delay)->events.add(id+":"+result));
         assertTrue(cp.acceptBound(1,0));

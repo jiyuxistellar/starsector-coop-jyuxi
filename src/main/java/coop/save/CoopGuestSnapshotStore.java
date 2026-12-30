@@ -145,8 +145,11 @@ public final class CoopGuestSnapshotStore {
             if (!lastComplete.containsKey(id) && sameCampaign(previous,fresh) && !previous.getFleetImage().isEmpty()) {
                 lastComplete.put(id, previous);
             }
-            if (!keepComplete(persistentData,lastComplete,fresh) && CoopDebrisFence.tracked(persistentData,id))
-                continue;
+            // An ordinary save may still publish a summary, but must not expose a
+            // rejected full image in the current or legacy slot while keeping a
+            // conflicting version as lastComplete.
+            if (!keepComplete(persistentData,lastComplete,fresh)
+                    && (!fresh.getFleetImage().isEmpty() || CoopDebrisFence.tracked(persistentData,id))) continue;
             archive.put(id, fresh);
             if (selected == null || id.equals(latestPlayerId)) selected = fresh;
         }
@@ -185,8 +188,7 @@ public final class CoopGuestSnapshotStore {
     public static synchronized boolean rememberComplete(Map<String,Object> data,CoopGuestSnapshot snapshot) {
         if (!CoopDebrisFence.accepts(data,snapshot)) return false;
         if (!saveComplete(data,snapshot)) return false;
-        CoopDebrisFence.confirmUpload(data,snapshot);
-        return true;
+        return CoopDebrisFence.confirmUpload(data,snapshot);
     }
 
     static synchronized boolean canCommitCheckout(Map<String,Object> data,CoopGuestSnapshot source,CoopGuestSnapshot next) {
@@ -200,16 +202,45 @@ public final class CoopGuestSnapshotStore {
 
     /** Only for the verified native order. The host never promotes an unapproved purchase. */
     static synchronized boolean commitCheckout(Map<String,Object> data,CoopGuestSnapshot source,CoopGuestSnapshot next) {
-        if (!canCommitCheckout(data,source,next) || !saveComplete(data,next)) return false;
-        var current = savedMap(data.get(PERSISTENT_MAP_KEY));
-        current.put(next.getPlayerId(),next);
-        data.put(PERSISTENT_MAP_KEY,current);
+        if (!canCommitCheckout(data,source,next)) return false;
+        // STOCK already records the physical sale. Stage only the five copy-on-write
+        // archive slots. A failed publication must leave that receipt retryable
+        // against its exact source, without ever visiting the shelf a second time.
+        var staged=new LinkedHashMap<>(data);
+        if (!saveComplete(staged,next)) return false;
+        String owner=next.getPlayerId();
+        var current=savedMap(data.get(PERSISTENT_MAP_KEY));
+        current.put(owner,next);
+        staged.put(PERSISTENT_MAP_KEY,current);
         if (data.get(PERSISTENT_KEY) instanceof CoopGuestSnapshot legacy
-                && next.getPlayerId().equals(legacy.getPlayerId())) data.put(PERSISTENT_KEY,next);
-        latestByPlayer.remove(next.getPlayerId());
-        if (next.getPlayerId().equals(latestPlayerId)) latestPlayerId=null;
-        CoopDebrisFence.confirmCheckout(data,next,source);
-        return CoopDebrisFence.confirmedImage(data,next);
+                && owner.equals(legacy.getPlayerId())) staged.put(PERSISTENT_KEY,next);
+        if (!CoopDebrisFence.confirmCheckout(staged,next,source)) return false;
+        var prior=new LinkedHashMap<String,Object>();
+        var live=latestByPlayer.get(owner);
+        boolean committed=false;
+        try {
+            for (String key : java.util.List.of(PERSISTENT_MAP_KEY,PERSISTENT_KEY,CoopDebrisFence.UPLOADS,
+                    CoopDebrisFence.CONFIRMED,LAST_COMPLETE_KEY)) {
+                if (data.get(key)==staged.get(key)) continue;
+                prior.put(key,data.get(key));
+                data.put(key,staged.get(key));
+                if (data.get(key)!=staged.get(key)) return false;
+            }
+            latestByPlayer.remove(owner);
+            committed=CoopDebrisFence.confirmedImage(data,next);
+            if (committed && owner.equals(latestPlayerId)) latestPlayerId=null;
+            return committed;
+        } finally {
+            if (!committed) {
+                if (live!=null) latestByPlayer.putIfAbsent(owner,live);
+                prior.forEach((key,old)->{
+                    if (data.get(key)==staged.get(key)) {
+                        if (old==null) data.remove(key);
+                        else data.put(key,old);
+                    }
+                });
+            }
+        }
     }
 
     /** Refuse to discard a more recent, unpublished owner image when taking the reservation. */
@@ -231,8 +262,12 @@ public final class CoopGuestSnapshotStore {
         var archive = savedMap(data.get(PERSISTENT_MAP_KEY));
         archive.put(next.getPlayerId(),next);
         data.put(PERSISTENT_MAP_KEY,archive);
+        if (data.get(PERSISTENT_MAP_KEY)!=archive) return false;
         if (!(data.get(PERSISTENT_KEY) instanceof CoopGuestSnapshot legacy)
-                || next.getPlayerId().equals(legacy.getPlayerId())) data.put(PERSISTENT_KEY,next);
+                || next.getPlayerId().equals(legacy.getPlayerId())) {
+            data.put(PERSISTENT_KEY,next);
+            if (data.get(PERSISTENT_KEY)!=next) return false;
+        }
         return true;
     }
 
@@ -245,7 +280,7 @@ public final class CoopGuestSnapshotStore {
         }
         if (!keepComplete(data,saved,snapshot)) return false;
         data.put(LAST_COMPLETE_KEY,saved);
-        return true;
+        return data.get(LAST_COMPLETE_KEY)==saved;
     }
 
     private static boolean keepComplete(Map<String,Object> data,Map<String,CoopGuestSnapshot> saved,CoopGuestSnapshot snapshot) {

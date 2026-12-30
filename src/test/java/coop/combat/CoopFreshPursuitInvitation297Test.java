@@ -149,10 +149,13 @@ class CoopFreshPursuitInvitation297Test {
     }
     static final class Stage {
         final String targetId;final CampaignFleetAPI target;final BattleAPI battle;
+        boolean done, released;
+        int finishCalls;
         final AtomicReference<Object> context=new AtomicReference<>();final NativeMenu menu;
         final CoopRemoteHostMenu288Test.Page page;
         final InteractionDialogAPI dialog;final CoopFleetInteractionDialogWrapper wrapper;
-        Stage(Host host,String targetId){
+        Stage(Host host,String targetId){this(host,targetId,false);}
+        Stage(Host host,String targetId,boolean compositeSides){
             this.targetId=targetId;page=new CoopRemoteHostMenu288Test.Page(host.current);
             var battleRef=new AtomicReference<BattleAPI>();
             var memory=coop.testing.ApiProxies.memory(new HashMap<>(Map.of("$coopNpcFleetId",targetId)));
@@ -160,11 +163,17 @@ class CoopFreshPursuitInvitation297Test {
                 case "getId","getName"->targetId;case "getBattle"->battleRef.get();case "getFleetData"->host.fleetData;
                 case "getMemoryWithoutUpdate"->memory;case "isHostileTo"->true;default->null;
             });
+            // RC8 may create two synthetic sides without the source fleets' identifiers.
+            var playerSide=compositeSides?api(CampaignFleetAPI.class,(m,a)->m.equals("getId")?"combinedH":null):host.player;
+            var enemySide=compositeSides?api(CampaignFleetAPI.class,(m,a)->m.equals("getId")?"combinedEnemy":null):target;
             battle=api(BattleAPI.class,(m,a)->switch(m){
-                case "getPlayerCombined"->host.player;case "getNonPlayerCombined"->target;
+                case "getPlayerCombined"->playerSide;case "getNonPlayerCombined"->enemySide;
                 case "getPlayerSide","getPlayerSideSnapshot"->List.of(host.player);
                 case "getNonPlayerSide","getNonPlayerSideSnapshot"->List.of(target);
-                case "isPlayerInvolved","isInvolved"->true;default->null;
+                case "isPlayerInvolved","isInvolved"->!released;
+                case "isDone"->done;
+                case "finish"->{ finishCalls++; yield null; }
+                default->null;
             });battleRef.set(battle);host.currentBattle.set(battle);
             context.set(api(FleetEncounterContextPlugin.class,(m,a)->m.equals("getBattle")?battle:null));
             menu=new NativeMenu(context);dialog=page.dialog;wrapper=CoopFleetInteractionCampaignPlugin.wrap(host.bridge,menu);

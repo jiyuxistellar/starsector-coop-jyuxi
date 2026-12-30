@@ -42,7 +42,9 @@ final class CoopHeldCheckout {
     }
     private void persist(String stage) {
         row.put("stage",stage);
-        receipts.put(key,json(Map.of("data",row,"hash",CoopChecksum.sha256Text(json(row)))));
+        String record=json(Map.of("data",row,"hash",CoopChecksum.sha256Text(json(row))));
+        receipts.put(key,record);
+        require(record.equals(receipts.get(key)));
     }
     boolean current(Map<String,Object> data,String seed) {
         var ticket=(List<?>)CoopJson.parse((String)trade.get("ticket"));

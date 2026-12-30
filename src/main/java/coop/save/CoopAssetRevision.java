@@ -68,13 +68,34 @@ enum CoopAssetRevision {
 
     // Campaign thread. A local capture is the only authority for a transition
     // after load. A copied map, an installed archive or a new sector has none.
+    // The amount is transient and is never proof by itself. A consumer must
+    // still reconstruct every stack and match its original revision.
+    record Capture(Revision revision,String supplies) {}
+    private static Capture measured(Revision now,Object inventory) {
+        String key=CoopDebrisArchive.key(com.fs.starfarer.api.impl.campaign.ids.Commodities.SUPPLIES);
+        if(inventory instanceof Map<?,?> map) {
+            if(!map.containsKey(key))return new Capture(now,"0.0");
+            if(map.get(key) instanceof String amount)return new Capture(now,amount);
+        }
+        return new Capture(now,"");
+    }
     private record Observed(java.lang.ref.WeakReference<Map<String,Object>> data,
-                            String owner, Revision previous, Revision current) {}
+                            String owner, Revision previous, Revision current, List<Capture> history) {}
     private Observed lastCapture;
     Revision observedParent(Map<String,Object> data,String owner,Revision current) {
         var seen=lastCapture;
         return seen!=null && seen.data.get()==data && seen.owner.equals(owner) && seen.current.equals(current)
                 ? seen.previous : null;
+    }
+
+    // Volatile, per-sector evidence. Never reconstruct a capture by matching
+    // amounts, and invalidate on archive install or on a different owner.
+    List<Capture> observedSince(Map<String,Object> data,String owner,Revision current,int depth) {
+        var seen=lastCapture;
+        if (observedParent(data,owner,current)==null) return List.of();
+        var h=seen.history;
+        for(int i=0;i<h.size();i++) if(h.get(i).revision().path().size()==depth) return h.subList(i,h.size());
+        return List.of();
     }
 
     Revision record(Map<String,Object> save,String player,Object inventory,boolean pristine) {
@@ -86,15 +107,40 @@ enum CoopAssetRevision {
         if (prior!=null) path.addAll(prior.path());
         path.add(UUID.randomUUID().toString());
         var now=new Revision(hash,List.copyOf(path));
+        var captures=new ArrayList<Capture>();
+        if (this==CARGO && prior!=null) {
+            if(observedParent(save,player,prior)!=null) captures.addAll(lastCapture.history);
+            else captures.add(new Capture(prior,""));
+            if(captures.size()>=64) captures.remove(0);
+            captures.add(measured(now,inventory));
+        }
         install(save,player,now);
-        if (this==CARGO && prior!=null)
-            lastCapture=new Observed(new java.lang.ref.WeakReference<>(save),player,prior,now);
+        if(this==CARGO && Boolean.getBoolean("coop.cutAudit"))
+            coop.util.CoopCutTrace.change("B16_CAPTURE",player,()->{
+                var cargo=(Map<?,?>)inventory;
+                return "depth="+now.path().size()+" revision="+now.head()+" inventory="+now.inventory()
+                        +" prior="+(prior==null?"-":prior.head())+" supplies="+measured(now,inventory).supplies()
+                        +" machine="+cargo.get(CoopDebrisArchive.key("heavy_machinery"))
+                        +" crew="+cargo.get(CoopDebrisArchive.key("crew"))
+                        +" fuel="+cargo.get(CoopDebrisArchive.key("fuel"));
+            });
+        if (!captures.isEmpty())
+            lastCapture=new Observed(new java.lang.ref.WeakReference<>(save),player,prior,now,List.copyOf(captures));
         return now;
     }
 
     void install(Map<String,Object> save,String player,Revision revision) {
         if (this==CARGO) lastCapture=null;
-        if (revision==null) save.remove(key(player));
-        else save.put(key(player),revision.wire());
+        // Do not advance PRE_SUPPLY, advertise a capture or complete an archive
+        // restore until this exact head (including its lineage) is readable.
+        var slot=key(player);
+        if (revision==null) {
+            save.remove(slot);
+            if (save.containsKey(slot)) throw new IllegalStateException("个人资产版本未能移除");
+        } else {
+            var expected=revision.wire();
+            save.put(slot,expected);
+            if (!expected.equals(save.get(slot))) throw new IllegalStateException("个人资产版本写后核对失败");
+        }
     }
 }

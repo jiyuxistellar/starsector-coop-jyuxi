@@ -33,6 +33,7 @@ public final class CoopLog {
     }
 
     public static void warn(Class<?> source, String message, Throwable throwable) {
+        coop.presence.Flight.caught("LOG_WARN","ORIGINAL_HANDLER",throwable);
         getLogger(source).warn(message, throwable);
     }
 
@@ -41,6 +42,7 @@ public final class CoopLog {
     }
 
     public static void error(Class<?> source, String message, Throwable throwable) {
+        coop.presence.Flight.caught("LOG_ERROR","ORIGINAL_HANDLER",throwable);
         getLogger(source).error(message, throwable);
     }
 }

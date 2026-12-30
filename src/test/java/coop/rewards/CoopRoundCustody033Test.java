@@ -19,6 +19,21 @@ class CoopRoundCustody033Test {
                 default->m.invoke(base,a);
             });
     }
+    @Test void deferredDismissalCannotCrossAChangeOfRoundOrParty() {
+        try(var p=new Party(2)){
+            p.host.use();var s=p.host.rewards;var battle=Coop274RecoverySettlementTest.battle();
+            var first=Set.of(p.host.id(),p.a.id());var next=Set.of(p.host.id());
+            s.bindRecoveryEncounter(battle,"opening",first,"");
+            s.nativeLosses(battle,List.of(enemy("6155")));s.finishRecoveryRound(battle);
+            s.bindRecoveryEncounter(battle,"solo",next,"",true);s.finishRecoveryRound(battle);
+            assertNull(s.deferredLootExperience(battle,"field","",Set.of(p.a.id())));
+            var callback=s.deferredLootExperience(battle,"field","",next);
+            assertNotNull(callback);
+            s.bindRecoveryEncounter(battle,"successor",next,"",true);
+            assertThrows(IllegalStateException.class,()->callback.accept(93159));
+            assertNull(p.host.world.saved.get("coop.sharedBattleXp.v1"));
+        }
+    }
     @Test void originalSixAndHostPursuit6174CannotSharePoolOrLostLease() {
         var fac=Global.getFactory();var settings=Global.getSettings();
         try(var p=new Party(2)){

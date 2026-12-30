@@ -99,6 +99,59 @@ class CoopDelegatedDefeatReceiptTest {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"lateFirst","lateConflict","lateExact","latePartial",
+            "sealedWithoutPersistence","noAlly","staleWing","noPair","latePair","faultFirst","faultExact"})
+    void f47ARejectedFactCannotBeAcknowledgedAsAnAppliedOne(String cut) throws Exception {
+        try(var rig=new CoopDelegatedBattleCoordinatorTest.Rig()) {
+            String id=rig.invite();rig.active(id);
+            var room=((Map<?,?>)CoopDelegatedBattleCoordinatorTest.get(rig.h.co,"rooms")).get(id);
+            rig.h.net.wire.clear();rig.a.net.wire.clear();
+            boolean seen=Set.of("lateConflict","lateExact","faultExact").contains(cut);
+            var proof=new CoopPursuitDamage(Set.of("lost"),Map.of("live",new CoopPursuitDamage.Ship(400,500)));
+            if(seen){
+                rig.a.co.reportTargetDefeat(id,"npc",false,Set.of("lost"));
+                rig.deliver(rig.a,rig.h);assertEquals(1,rig.h.casualtyReports);
+                assertTrue(rig.h.net.wire.removeIf(w->"ROUND_DEFEAT_ACK".equals(action(w.m()))));
+            }
+            if(cut.equals("sealedWithoutPersistence")){
+                rig.a.co.reportPartialSurvivor(id,proof);
+                rig.deliver(rig.a,rig.h);
+                assertNotNull(CoopDelegatedBattleCoordinatorTest.get(room,"partialSurvivor"));
+                rig.action(id,rig.a,CoopMessages.BattleTransitionAction.RETURN_BEGIN);
+                rig.loss(id);rig.action(id,rig.b,CoopMessages.BattleTransitionAction.RETURN_READY);
+                rig.action(id,rig.a,CoopMessages.BattleTransitionAction.RETURN_COMMIT);
+            }
+            rig.h.net.wire.clear();rig.a.net.wire.clear();
+            if(cut.startsWith("fault")||cut.equals("staleWing"))CoopDelegatedBattleCoordinatorTest.set(room,"fault","injected");
+            else if(!cut.startsWith("no"))CoopDelegatedBattleCoordinatorTest.set(room,"campaignEnded",true);
+            var frame=new java.util.LinkedHashMap<String,String>();
+            frame.put("battle",id);frame.put("lease",rig.a.session.peerSessionId());
+            frame.put("action","ROUND_CASUALTIES");frame.put("target","npc");
+            frame.put("casualties",CoopCombatEngineReplica.pack(Set.of(cut.equals("lateConflict")?"other":"lost")));
+            switch(cut){
+                case "latePartial","sealedWithoutPersistence"->{frame.put("action","PARTIAL_SURVIVOR");frame.put("damage",proof.wire());}
+                case "noPair","latePair"->{
+                    var hash=CoopPursuitDamage.fingerprint(proof.survivors());
+                    var wing=new CoopEncounterTargetHolds.PursuitWing("wing",hash,hash);
+                    var pair=new CoopPursuitPair(java.util.List.of(wing),proof.survivors().keySet(),proof,Map.of());
+                    frame.put("action","PURSUIT_PAIR");frame.put("pair",pair.wire());
+                }
+                case "noAlly"->{frame.put("action","NATIVE_ALLY_OUTCOME");frame.put("ally","unknown");}
+                case "staleWing"->{
+                    CoopDelegatedBattleCoordinatorTest.set(room,"frozenWings",Set.of("wing"));
+                    frame.put("action","PURSUIT_WING_CASUALTIES");frame.put("wing","wing");
+                    frame.put("losses",CoopCombatStringListCodec.pack(Set.of("wing-loss")));
+                }
+            }
+            rig.h.co.handle(new CoopMessages.Message(CoopMessages.Type.DELEGATED_BATTLE,rig.h.session.sessionId(),
+                    71,rig.now.get(),new JSONObject(frame).toString(),rig.a.id()));
+            boolean accepted=rig.h.net.wire.stream().anyMatch(w->action(w.m()).endsWith("_ACK"));
+            assertEquals(cut.endsWith("Exact"),accepted,cut);
+            assertEquals(seen?1:0,rig.h.casualtyReports);
+        }
+    }
+
     private static void send(CoopDelegatedBattleCoordinatorTest.Rig room, String battle,
                              CoopDelegatedBattleCoordinatorTest.End sender, String target, String lease) {
         String body = new JSONObject(Map.of("action", "ROUND_DEFEAT", "battle", battle, "target", target,

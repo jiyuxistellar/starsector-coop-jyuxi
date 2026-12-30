@@ -43,7 +43,9 @@ public class CoopSectorProcGen extends SectorProcGen {
         // application-load rebind is not sufficient: startup scripts and menu activity share
         // Misc.random and can advance it by a different number of draws on the two clients.
         reseedProcgenRandom("generate");
+        if(Boolean.getBoolean("coop.cutAudit"))coop.career.DebrisTransmitter.observe(Global.getSector(),"BEFORE_PROCGEN");
         super.generate(data, progress);
+        if(Boolean.getBoolean("coop.cutAudit"))coop.career.DebrisTransmitter.observe(Global.getSector(),"AFTER_PROCGEN");
         forceCoopSeedOntoSector();
     }
 

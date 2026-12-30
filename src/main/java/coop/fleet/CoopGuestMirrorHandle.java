@@ -45,6 +45,7 @@ public final class CoopGuestMirrorHandle {
         }
         String id = playerId.trim();
         playerMirrors.put(id, fleet);
+        if(coop.presence.Flight.on()) coop.presence.Flight.log("BATTLE","MIRROR_OWNER","CHANGE","INFO","PUBLISHED","","",id,"","fleet",coop.presence.Flight.ref(fleet));
         if (primaryPlayerId == null || !isInWorld(playerMirrors.get(primaryPlayerId))) {
             primaryPlayerId = id;
         }
@@ -54,6 +55,21 @@ public final class CoopGuestMirrorHandle {
     public static void publish(String playerId, CampaignFleetAPI fleet, Map<String, String> rosterIds) {
         publish(playerId, fleet);
         sourceIds.put(fleet, rosterIds);
+        if(coop.presence.Flight.on())coop.presence.Flight.log("BATTLE","MIRROR_ROSTER","CHANGE","INFO","MAP_ATTACHED","","",playerId,"","fleet",coop.presence.Flight.ref(fleet),"map",coop.presence.Flight.ref(rosterIds));
+    }
+
+    /** Settlement must never use the legacy “engine id is the original id” fallback.
+     * A single source hull also cannot be represented by two different engine members. */
+    public static boolean confirmsSource(String owner, CampaignFleetAPI fleet, String engine, String original) {
+        if (fleet == null || playerMirrors.get(owner) != fleet || engine == null || engine.isBlank()
+                || original == null || original.isBlank()) return mirrorEvidence(owner,fleet,engine,original,"PLAYER_OR_ID",false);
+        var roster = sourceIds.get(fleet);
+        if (roster == null || !original.equals(roster.get(engine))) return mirrorEvidence(owner,fleet,engine,original,"ORIGINAL_MISMATCH",false);
+        for (var entry : roster.entrySet())
+            if (!engine.equals(entry.getKey()) && original.equals(entry.getValue())) return mirrorEvidence(owner,fleet,engine,original,"DUPLICATE_SOURCE",false);
+        for (var entry : playerMirrors.entrySet())
+            if (!owner.equals(entry.getKey()) && entry.getValue() == fleet) return mirrorEvidence(owner,fleet,engine,original,"MULTIPLE_OWNERS",false);
+        return mirrorEvidence(owner,fleet,engine,original,"CONFIRMED",true);
     }
 
     public static String sourceMemberId(CampaignFleetAPI fleet, String localMemberId) {
@@ -62,8 +78,31 @@ public final class CoopGuestMirrorHandle {
         return roster == null ? localMemberId : roster.get(localMemberId);
     }
 
-    /** Session end / teardown / game load. */
+    /** Observation only. Neither resolve a fallback mirror nor evict a published one. */
+    public static CampaignFleetAPI publishedForObservation(String owner) {
+        return playerMirrors.get(owner);
+    }
+
+    /** Read-only identity check, without discovery or eviction. */
+    public static String bindingStatus(String owner, CampaignFleetAPI source){
+        var current=playerMirrors.get(owner);
+        return current==null?"UNPUBLISHED":current!=source?"OTHER_FLEET":"BOUND";
+    }
+
+    private static boolean mirrorEvidence(String owner,CampaignFleetAPI fleet,String engine,String original,String reason,boolean valid){
+        if(coop.presence.Flight.on()) coop.presence.Flight.log("BATTLE","MIRROR_UNIQUE","CHANGE",valid?"OK":"HOLD",reason,"","",owner,original,"fleet",coop.presence.Flight.ref(fleet),"engine",coop.presence.Flight.hash("engine",engine),"actual",valid);
+        return valid;
+    }
+
+    private static void noteClear(String owner){
+        coop.presence.Flight.log("BATTLE","MIRROR_RELEASE","WRITE","INFO","UNPUBLISH","","",owner,"");
+        try{coop.util.CoopLog.info(CoopGuestMirrorHandle.class,"Coop CR unpublish owner="
+                +coop.handshake.CoopChecksum.sha256Text(coop.compat.CoopNexCommandLedger.json(owner)).substring(0,12));}
+        catch(RuntimeException|LinkageError ignored){}
+    }
+
     public static void clear() {
+        for(String owner:playerMirrors.keySet())noteClear(owner);
         legacyMirror = null;
         primaryPlayerId = null;
         playerMirrors.clear();
@@ -85,6 +124,7 @@ public final class CoopGuestMirrorHandle {
             }
         }
         for (String id : remove) {
+            noteClear(id);
             playerMirrors.remove(id);
             if (id.equals(primaryPlayerId)) {
                 primaryPlayerId = null;
@@ -101,6 +141,7 @@ public final class CoopGuestMirrorHandle {
         }
         String id = playerId.trim();
         if (playerMirrors.get(id) == fleet) {
+            noteClear(id);
             playerMirrors.remove(id);
             if (id.equals(primaryPlayerId)) {
                 primaryPlayerId = null;
@@ -135,7 +176,9 @@ public final class CoopGuestMirrorHandle {
         CampaignFleetAPI fleet = playerMirrors.get(playerId);
         if (!isInWorld(fleet)) {
             if (fleet != null && playerMirrors.get(playerId) == fleet) {
-                playerMirrors.remove(playerId);
+                CampaignFleetAPI removed = playerMirrors.remove(playerId);
+                if (coop.presence.Flight.on()) coop.presence.Flight.log("BATTLE","MIRROR_EXPIRE_ONE","WRITE","INFO",
+                        removed == null ? "EMPTY_RETURN" : "REMOVED","","",playerId,"","removed",removed != null,"fleet",coop.presence.Flight.ref(removed));
                 if (playerId.equals(primaryPlayerId)) {
                     primaryPlayerId = null;
                 }
@@ -170,7 +213,9 @@ public final class CoopGuestMirrorHandle {
             }
         }
         for (String id : stale) {
-            playerMirrors.remove(id);
+            CampaignFleetAPI removed = playerMirrors.remove(id);
+            if (coop.presence.Flight.on()) coop.presence.Flight.log("BATTLE","MIRROR_EXPIRE_BATCH","WRITE","INFO",
+                    removed == null ? "EMPTY_RETURN" : "REMOVED","","",id,"","removed",removed != null,"fleet",coop.presence.Flight.ref(removed));
             if (id.equals(primaryPlayerId)) {
                 primaryPlayerId = null;
             }

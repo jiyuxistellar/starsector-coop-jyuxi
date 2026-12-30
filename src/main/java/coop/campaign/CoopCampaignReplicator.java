@@ -969,6 +969,7 @@ public final class CoopCampaignReplicator
 
     @Override
     public void onEconomyTick(int iterIndex) {
+        if(Boolean.getBoolean("coop.cutAudit"))CoopMarketCutTrace.sample("TICK",session.localPlayerId(),null,iterIndex);
         if (!isHost() || replayGuard.isReplaying() || !isActive()) {
             return;
         }
@@ -2086,7 +2087,10 @@ public final class CoopCampaignReplicator
         if (colonyRecoveryBlocksMarket(state.marketId())) return false;
         replayGuard.begin();
         try {
-            return colonySession.applyManagement(state);
+            if(Boolean.getBoolean("coop.cutAudit"))CoopMarketCutTrace.sample("BEFORE",session.localPlayerId(),state.marketId(),-1);
+            boolean applied=colonySession.applyManagement(state);
+            if(Boolean.getBoolean("coop.cutAudit"))CoopMarketCutTrace.sample(applied?"AFTER":"INCOMPLETE",session.localPlayerId(),state.marketId(),-1);
+            return applied;
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopCampaignReplicator.class, "Failed to apply COLONY_MGMT", ex);
             return false;
@@ -2104,14 +2108,20 @@ public final class CoopCampaignReplicator
             return;
         }
         var state = edit.after();
-        if (colonyRecoveryBlocksMarket(state.marketId())) return;
+        if(Boolean.getBoolean("coop.cutAudit"))CoopMarketCutTrace.sample("EDIT",session.localPlayerId(),state.marketId(),-1);
+        boolean isolated=colonyRecoveryBlocksMarket(state.marketId());
         if (isGuest()) {
             if (edit.before() == null || market == null || market.getPrimaryEntity() == null
                     || market.getFactionId() == null || market.getFactionId().isBlank()) return;
             String planet = market.getPrimaryEntity().getId();
             if (planet == null || planet.isBlank()) return;
             var proposal = state.withReportId(java.util.UUID.randomUUID().toString());
-            long revision = colonyRecovery().committedRevision(planet);
+            long revision = isolated ? colonyRecovery().witnessedImprovementRevision(planet,edit)
+                    : colonyRecovery().committedRevision(planet);
+            if (isolated && (revision<1 || !session.lobbyReleased())) {
+                CoopLog.warn(getClass(),"Coop colony edit isolated, awaiting matching baseline market="+state.marketId());
+                return;
+            }
             var local = new CoopColonyManagement.Edit(edit.before(), proposal);
             var pending = new CoopCampaignColonySession.ManagementEdit(local, planet, market.getFactionId(), revision);
             if (!colonyRecovery().enqueueManagementEdit(proposal.reportId(), pending.save())) return;
@@ -2157,6 +2167,24 @@ public final class CoopCampaignReplicator
         if(m==null || !m.isPlayerOwned() || !m.isInEconomy() || m.isPlanetConditionMarketOnly()
                 || !(m.getPrimaryEntity() instanceof PlanetAPI p) || p.getMarket()!=m
                 || !incoming.reportId().startsWith(facilityScope(m)))return;
+        var baseline=CoopColonyManagement.capture("prior",session.localPlayerId(),m);
+        if (coop.colony.CoopColonyRecovery.improvementOnly(baseline,incoming)) {
+            if (!colonyRecovery().storageAuthorityConflicts(m.getId())
+                    || !colonyRecovery().pendingManagementEdits().isEmpty()
+                    || !colonySession.acceptsBuildProgress(m.getId(),seq)) return;
+            // This is the authenticated host's scoped receipt, never a guest request.
+            replayGuard.begin();
+            try {
+                var industry=m.getIndustry("commerce");
+                if (industry==null || industry.isImproved()) return;
+                industry.setImproved(true);
+                m.reapplyIndustries();
+                var after=CoopColonyManagement.capture("verify",session.localPlayerId(),m);
+                if(!after.sameStateAs(incoming))throw new IllegalStateException("改良未对齐，保留原存档");
+                colonySession.managementPoll().markSynced(after);
+            } finally { replayGuard.end(); }
+            return;
+        }
         var plan=colonyRecovery().facilityPlan(p.getId(),m.getId());
         if(plan==coop.colony.CoopColonyRecovery.FacilityPlan.HOLD
                 || !colonySession.acceptsBuildProgress(m.getId(),seq))return;
@@ -2328,7 +2356,19 @@ public final class CoopCampaignReplicator
         }
 
         var current = CoopColonyManagement.capture(java.util.UUID.randomUUID().toString(), session.localPlayerId(), market);
+        boolean improvement=coop.colony.CoopColonyRecovery.improvementOnly(baseline,requested);
+        if (improvement) current=current.withReportId(facilityScope(market)+java.util.UUID.randomUUID());
         if (!recovery.managementEditCommitted(sender, requested.reportId())) {
+            // markSynced retains H's actor until the next poll. The authenticated
+            // editor remains the sender; only the origin of the exact base may be H.
+            boolean ownBase = sender.equals(baseline.actingPlayerId())
+                    || session.localPlayerId().equals(baseline.actingPlayerId());
+            if (improvement && (!ownBase
+                    || !current.sameStateAs(baseline) && !current.sameStateAs(requested))) {
+                sendTo(sender,CoopMessages.colonyMgmtRejected(session.sessionId(),service.nextSeq(),now(),
+                        requested.marketId(),requested.reportId()));
+                return;
+            }
             var merged = new CoopColonyManagement.Edit(baseline, requested).mergeOnto(current);
             replayGuard.begin();
             try {
@@ -2336,8 +2376,9 @@ public final class CoopCampaignReplicator
             } finally {
                 replayGuard.end();
             }
-            recovery.commitManagementEdit(sender, requested.reportId());
             current = CoopColonyManagement.capture(current.reportId(), session.localPlayerId(), market);
+            if (improvement && !current.sameStateAs(requested)) return;
+            recovery.commitManagementEdit(sender, requested.reportId());
         }
         colonySession.managementPoll().markSynced(current);
         send(CoopMessages.colonyMgmtReceipt(session.sessionId(), service.nextSeq(), now(), current.encode(), requested.reportId()));
@@ -2365,6 +2406,9 @@ public final class CoopCampaignReplicator
         }
         String actor=session.localPlayerId();
         if (actor==null || !isActive()) return;
+        coop.net.CoopCareerCutTrace.event("PREVIOUS_REPORT",()->"seat="+coop.util.CoopCutTrace.tag(actor)
+                +" period="+coop.util.CoopCutTrace.tag(period)+" stamp="+report.getTimestamp()
+                +" income="+totals.income()+" upkeep="+totals.upkeep());
         CoopColonyEarnings.observeLocal(sector,report,period,actor);
         if (isHost()) {
             var plan=CoopColonyEarnings.prepare(sector,report,period,actor,incomePeers());
@@ -2403,6 +2447,8 @@ public final class CoopCampaignReplicator
 
     private void reconcileColonyIncome(SectorAPI sector,String actor) {
         for (var receipt:CoopColonyEarnings.reconcile(sector,actor)) if (receipt.share()!=0L || receipt.corrected()!=0L) {
+            coop.net.CoopCareerCutTrace.event("RECONCILED",()->"seat="+coop.util.CoopCutTrace.tag(actor)
+                    +" share="+receipt.share()+" correction="+receipt.corrected());
             CoopLog.info(CoopCampaignReplicator.class, "Coop colony receipt actor="+actor
                     +" share="+receipt.share()+" correction="+receipt.corrected());
             queueIncomeBanner("联机：本月殖民地结算 " + (receipt.share()>=0 ? "+" : "") + receipt.share() + " 信用点。");

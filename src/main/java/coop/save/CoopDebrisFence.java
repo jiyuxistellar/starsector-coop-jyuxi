@@ -11,8 +11,8 @@ import static coop.save.CoopDebrisArchive.fingerprint;
 public final class CoopDebrisFence {
     private static final String OPERATIONS = "coop.career.debrisOperations.v1";
     private static final String RESULTS = "coop.career.debrisNativeResults.v1";
-    private static final String CONFIRMED = "coop.guestSnapshots.debrisConfirmed.v1";
-    private static final String UPLOADS = "coop.guestSnapshots.debrisUploads.v1";
+    static final String CONFIRMED = "coop.guestSnapshots.debrisConfirmed.v1";
+    static final String UPLOADS = "coop.guestSnapshots.debrisUploads.v1";
     private enum State { FREE, BUSY, AWAITING, POSTED }
 
     private CoopDebrisFence() {}
@@ -77,26 +77,29 @@ public final class CoopDebrisFence {
     }
 
     /** Only the validated full guest upload can release a paired H checkout. Never an H save or replay. */
-    static void confirmUpload(Map<String,Object> save,CoopGuestSnapshot snapshot) {
-        confirmCheckout(save,snapshot,snapshot);
+    static boolean confirmUpload(Map<String,Object> save,CoopGuestSnapshot snapshot) {
+        return confirmCheckout(save,snapshot,snapshot);
     }
 
     // A verified checkout has an independent, exactly reversible market delta. Validate the
     // paired B16 portion against the source and acknowledge the actual complete upload only.
-    static void confirmCheckout(Map<String,Object> save,CoopGuestSnapshot snapshot,CoopGuestSnapshot debris) {
-        if (!save.containsKey(OPERATIONS)) return;
+    static boolean confirmCheckout(Map<String,Object> save,CoopGuestSnapshot snapshot,CoopGuestSnapshot debris) {
+        if (!save.containsKey(OPERATIONS)) return true;
         var ack = new LinkedHashMap<String,Object>();
         String player = snapshot.getPlayerId();
         var status = state(save,player,debris,ack);
-        if (status != State.AWAITING && status != State.POSTED) return;
+        if (status != State.AWAITING && status != State.POSTED) return status==State.FREE;
         var uploads = new LinkedHashMap<>(map(save.getOrDefault(UPLOADS,Map.of())));
         uploads.put(player,fingerprint(snapshot));
         save.put(UPLOADS,uploads);
+        if (save.get(UPLOADS)!=uploads) return false;
         if (!ack.isEmpty()) {
             var confirmed = new LinkedHashMap<>(map(save.getOrDefault(CONFIRMED,Map.of())));
             confirmed.putAll(ack);
             save.put(CONFIRMED,confirmed);
+            if (save.get(CONFIRMED)!=confirmed) return false;
         }
+        return true;
     }
 
     /** An ACK for an earlier batch, or a save-only replacement, does not attest to this image. */

@@ -54,6 +54,16 @@ final class CoopCombatPilotInputCollector {
             try{if(event.isLMBUpEvent()){fire=false;mouseFire=false;}}catch(RuntimeException|LinkageError ignored){}
             if(up(event,"SHIP_USE_SYSTEM"))systemHeld=false;
             if(event.isConsumed()){
+                // A UI that took focus after a manual press can consume its release.
+                // Never accept a consumed press or clear an unrelated held control.
+                if(up(event,"SHIP_ACCELERATE"))accelerate=false;
+                if(up(event,"SHIP_ACCELERATE_BACKWARDS"))reverse=false;
+                if(up(event,"SHIP_DECELERATE"))decelerate=false;
+                if(up(event,"SHIP_TURN_LEFT"))turnLeft=false;
+                if(up(event,"SHIP_TURN_RIGHT"))turnRight=false;
+                if(up(event,"SHIP_STRAFE_KEY"))strafeKey=false;
+                if(up(event,"SHIP_STRAFE_LEFT_NOTURN"))strafeLeft=false;
+                if(up(event,"SHIP_STRAFE_RIGHT_NOTURN"))strafeRight=false;
                 if(up(event,"SHIP_FIRE"))fire=false;
                 continue;
             }

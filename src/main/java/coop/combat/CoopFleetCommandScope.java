@@ -6,6 +6,13 @@ import java.util.*;
 
 /** Combat-thread snapshot of host-registered remote fleet members; side is never ownership. */
 final class CoopFleetCommandScope {
+    // Owner mapping is only identity evidence. Native pods or detached parts
+    // can retain their parent id and may never inherit its pilot or CP budget.
+    static boolean commandHull(ShipAPI ship) {
+        return ship.isAlive() && !ship.isHulk() && !ship.isFighter() && !ship.isDrone()
+                && !ship.isShuttlePod() && !ship.isStationModule();
+    }
+
     record Binding(String entityId, String playerId, ShipAPI ship, CombatFleetManagerAPI manager,
                    DeployedFleetMemberAPI deployed, CombatTaskManagerAPI tasks) {
         boolean sameDeployment(Binding other) {
@@ -59,8 +66,8 @@ final class CoopFleetCommandScope {
         CoopBattleEntityId identity = member.identity();
         if (identity.playerId().equals(observation.hostId()) || identity.localEntityId().isBlank()
                 || identity.localEntityId().startsWith("transient:")) return null;
-        if (ship == player || ship.getOwner() != player.getOwner() || !ship.isAlive()
-                || ship.isHulk() || ship.isFighter() || ship.isStation() || ship.isStationModule()
+        if (ship == player || ship.getOwner() != player.getOwner() || !commandHull(ship)
+                || ship.isStation()
                 || !engine.isEntityInPlay(ship)) return null;
         if (ship.getShipAI() instanceof CoopCombatPilotShipAI pilot && !pilot.canAcceptFleetCommand() && !pilot.nativePilotEngaged()) return null;
         CombatFleetManagerAPI manager = engine.getFleetManager(ship.getOwner());

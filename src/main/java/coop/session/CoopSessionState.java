@@ -19,6 +19,58 @@ public class CoopSessionState {
      */
     private final CoopPeerSessionRegistry peerRegistry = new CoopPeerSessionRegistry();
 
+    // Isolated experiment. Never update the choice in a live room or persist it in a campaign.
+    private final boolean remotePreparation = Boolean.getBoolean("coop.remoteBattlePrepare");
+    private final boolean remoteControl = Boolean.getBoolean("coop.remoteBattleControl");
+    private record RemoteAgreement(String session, String local, String lease) {}
+    private final java.util.Map<String, RemoteAgreement> remoteAgreements = new java.util.HashMap<>();
+
+    public boolean reversibleRemoteBattleEnabled() { return remotePreparation && !remoteControl; }
+    public boolean remoteControlEnabled() { return remoteControl && !remotePreparation; }
+    public boolean requiresRemoteBattleProof() { return remoteControl || remotePreparation; }
+    public boolean conflictingRemoteModes() { return remoteControl && remotePreparation; }
+
+    // Distinct mandatory handshake vocabularies. An admission on one cannot release the other.
+    public boolean reversibleRemoteBattleAgreed(String peerId) {
+        return reversibleRemoteBattleEnabled() && liveRemoteAgreement(peerId);
+    }
+
+    public boolean remoteControlAgreed(String peerId) {
+        return remoteControlEnabled() && liveRemoteAgreement(peerId);
+    }
+
+    /** Only the live connection can start a new operation. This is not readiness or combat authority. */
+    private synchronized boolean liveRemoteAgreement(String peerId) {
+        if (peerId == null || sessionId == null) return false;
+        var peer = peerRegistry.find(peerId).orElse(null);
+        return peer != null && peer.status() == CoopPeerSessionRegistry.Status.CONNECTED && peer.seedLocked()
+                && hasRemoteBattleAgreement(peerId, role == CoopConnectionRole.GUEST ? peerSessionId : peer.peerSessionId());
+    }
+
+    /** Grace renewal verifies the original agreement even while the peer is disconnected. */
+    public synchronized boolean hasRemoteBattleAgreement(String id, String lease) {
+        return validRemotePeer(id, lease)
+                && new RemoteAgreement(sessionId, localPlayerId, lease).equals(remoteAgreements.get(id));
+    }
+
+    /** Called after an echoed offer/seed receipt or a proved resume on the same agreement. */
+    public synchronized boolean confirmRemoteBattleCapability(String id, String sid, String lease) {
+        if (!validRemotePeer(id, lease) || !sessionId.equals(sid)) return false;
+        remoteAgreements.put(id, new RemoteAgreement(sessionId, localPlayerId, lease));
+        return true;
+    }
+
+    private boolean validRemotePeer(String id, String lease) {
+        if (!requiresRemoteBattleProof() || conflictingRemoteModes() || !handshakeValidated
+                || sessionId == null || id == null || remoteControl && peerRegistry.size() > 2
+                || lease == null || lease.isBlank() || lease.equals(sessionId)) return false;
+        var peer = peerRegistry.find(id).orElse(null);
+        return peer != null && peer.handshakeValidated() && sessionId.equals(peer.sessionId())
+                && (role == CoopConnectionRole.GUEST
+                        ? id.equals(remotePlayerId) && lease.equals(peerSessionId)
+                        : role == CoopConnectionRole.HOST && lease.equals(peer.peerSessionId()));
+    }
+
     private String sessionId;
     /** Host-issued token scoped to this guest connection, separate from the shared campaign session. */
     private String peerSessionId;
@@ -130,7 +182,7 @@ public class CoopSessionState {
                 && connectionState != CoopLobbyState.HOST_CONNECTED)) {
             return false;
         }
-        int effectiveCapacity = Math.min(maximumGuests, peerRegistry.capacity());
+        int effectiveCapacity = lobbyGuestLimit(maximumGuests);
         if (effectiveCapacity < 1) {
             return false;
         }
@@ -158,6 +210,12 @@ public class CoopSessionState {
                 .orElse(true);
     }
 
+    // Count reservations too. A replacement socket must recover its original lease via resume.
+    private int lobbyGuestLimit(int maximumGuests) {
+        if (conflictingRemoteModes()) return 0;
+        return Math.min(maximumGuests, remoteControl ? 2 : peerRegistry.capacity());
+    }
+
     /** Legacy single-guest admission API. */
     public synchronized void hostAcceptGuest(CoopPlayerInfo guest) {
         hostAcceptGuest(guest, 1);
@@ -177,6 +235,7 @@ public class CoopSessionState {
         if (!peerRegistry.register(guest)) {
             throw new IllegalStateException("Remote peer registry is full");
         }
+        remoteAgreements.remove(guest.playerId());
         if (remotePlayerId == null) {
             remotePlayerId = guest.playerId();
             remoteName = guest.name();
@@ -203,6 +262,7 @@ public class CoopSessionState {
                 && connectionState != CoopLobbyState.HOST_CONNECTED) {
             return "Host lobby is not accepting guests";
         }
+        if (conflictingRemoteModes()) return "Conflicting remote battle modes";
         if (guest.playerId().equals(localPlayerId)) {
             return HOST_ID_CONFLICT;
         }
@@ -214,7 +274,7 @@ public class CoopSessionState {
             return maximumGuests <= 1 ? "Lobby already has a guest"
                     : "Player is already connected to this lobby";
         }
-        int effectiveCapacity = Math.min(maximumGuests, peerRegistry.capacity());
+        int effectiveCapacity = lobbyGuestLimit(maximumGuests);
         if (effectiveCapacity < 1 || peerRegistry.size() >= effectiveCapacity && existing == null) {
             return effectiveCapacity <= 1 && remotePlayerId != null
                     ? "Lobby already has a guest"
@@ -382,7 +442,29 @@ public class CoopSessionState {
         }
         handshakeValidated = true;
         peerRegistry.markHandshakeValidated(id, sessionId);
+        remoteAgreements.remove(id);
         return sessionId;
+    }
+
+    /** Commit the fresh host lease only after its permit has been written locally. */
+    public synchronized boolean renewPeerAfterPermit(String id, String sid, String current,
+                                                       java.util.function.Predicate<String> write) {
+        return commitAppliedPermit(id,sid,current,java.util.UUID.randomUUID().toString(),write);
+    }
+
+    public synchronized boolean commitAppliedPermit(String id,String sid,String current,String next,
+                                                     java.util.function.Predicate<String> write) {
+        if (next==null || next.isBlank() || next.equals(sid)) return false;
+        var peer=peerRegistry.find(id).orElse(null);
+        if (role!=CoopConnectionRole.HOST || connectionState!=CoopLobbyState.HOST_CONNECTED
+                || peer==null || !handshakeValidated || !java.util.Objects.equals(sessionId,sid)
+                || !java.util.Objects.equals(current,peer.peerSessionId())
+                || requiresRemoteBattleProof() && !validRemotePeer(id,current)) return false;
+        if (!write.test(next)) return false;
+        peerRegistry.markHandshakeValidated(id,sid,next);
+        remoteAgreements.remove(id);
+        if (requiresRemoteBattleProof()) remoteAgreements.put(id,new RemoteAgreement(sid,localPlayerId,next));
+        return true;
     }
 
     /** Records a host's outgoing seed-lock offer without marking the recipient ready before its ACK. */
@@ -425,6 +507,7 @@ public class CoopSessionState {
     /** Removes one rejected/expired peer without clearing the canonical shared campaign. */
     public synchronized boolean removePeer(String playerId) {
         if (!peerRegistry.remove(playerId)) return false;
+        remoteAgreements.remove(playerId);
         if (independentGuestRecovery && Objects.equals(remotePlayerId, playerId)) {
             var remaining = peerRegistry.snapshot();
             var next = remaining.stream().filter(peer -> peer.status() == CoopPeerSessionRegistry.Status.CONNECTED
@@ -447,6 +530,7 @@ public class CoopSessionState {
         }
         sessionId = requireText(acceptedSessionId, "sessionId");
         peerSessionId = requireText(acceptedPeerSessionId, "peerSessionId");
+        remoteAgreements.clear();
         handshakeValidated = true;
         if (remotePlayerId != null) {
             peerRegistry.markHandshakeValidated(remotePlayerId, sessionId);
@@ -508,6 +592,21 @@ public class CoopSessionState {
         }
         lobbyReleased = true;
         updateGuestRecoveryMode();
+        return true;
+    }
+
+    /**
+     * Called at H's remote-control admission boundary, before a guest can own any live command.
+     * Reuse per-seat drops even in a two-player battle. Otherwise the primary-grace expiry
+     * clears H's entire campaign session. Never switch back underneath an outstanding receipt.
+     */
+    public synchronized boolean armRemoteControlRecovery() {
+        if (!remoteControlEnabled() || role != CoopConnectionRole.HOST || !lobbyReleased
+                || sessionId == null || seedLong == null) return false;
+        var peers = peerRegistry.snapshot();
+        if (peers.isEmpty() || peers.size() > 2
+                || !peers.stream().allMatch(p -> remoteControlAgreed(p.playerId()))) return false;
+        independentGuestRecovery = true;
         return true;
     }
 
@@ -612,6 +711,7 @@ public class CoopSessionState {
     }
 
     public synchronized void reset() {
+        remoteAgreements.clear();
         lifecycleEpoch++;
         sessionId = null;
         peerSessionId = null;
@@ -643,6 +743,7 @@ public class CoopSessionState {
     }
 
     private void clearCanonicalSession() {
+        remoteAgreements.clear();
         sessionId = null;
         peerSessionId = null;
         handshakeValidated = false;

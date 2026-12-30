@@ -45,6 +45,7 @@ final class CoopRewardPoolSettlement {
                 selectable.put(row);
             }
         }
+        if(coop.presence.Flight.on())coop.presence.Flight.log("REWARD","SELECTABLE","CHANGE","INFO","CHOICE_ONLY","","",player,"","pool",coop.presence.Flight.ref(pool),"countBefore",items.length(),"countAfter",selectable.length());
         return selectable;
     }
 

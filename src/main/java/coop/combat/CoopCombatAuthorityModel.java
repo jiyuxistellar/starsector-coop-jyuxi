@@ -63,6 +63,9 @@ public final class CoopCombatAuthorityModel {
     /** Logical ship/entity ownership established by the authority before accepting controls. */
     private final Map<String, String> entityOwners;
     private final Map<String, Long> lastInputSequenceByPlayer = new LinkedHashMap<>();
+    // A reliable edge can arrive on either side of an automatic or spectator
+    // snapshot. Only older edges retire. New manual actions may already be here.
+    private final Map<String, Long> retiredManualThrough = new LinkedHashMap<>();
     private final Map<String, Long> lastClientTimeByPlayer = new LinkedHashMap<>();
     private final Map<String, ReceivedInput> latestInputByEntity = new LinkedHashMap<>();
     /** Connection lease is independent for every visitor even though all players share a campaign session. */
@@ -121,6 +124,7 @@ public final class CoopCombatAuthorityModel {
             } else if (!old.peerSessionId().equals(nextToken)) {
                 peerBindings.put(entry.getKey(), new PeerBinding(requireText(nextToken, "peerSessionId"), true));
                 reliableReceived.remove(entry.getKey());
+                retiredManualThrough.remove(entry.getKey());
                 lastInputSequenceByPlayer.remove(entry.getKey());
                 lastClientTimeByPlayer.remove(entry.getKey());
                 removeLatestInputsForPlayer(entry.getKey());
@@ -147,6 +151,13 @@ public final class CoopCombatAuthorityModel {
     /** Suppress paused intent without forgetting authenticated sequence/time/reliable-action watermarks. */
     synchronized void pauseInputs(boolean paused){inputsPaused=paused;if(paused){latestInputByEntity.clear();pendingActions.clear();}}
     synchronized boolean inputsPaused(){return inputsPaused;}
+
+    synchronized void discardAmbiguousInput(String entityId) {
+        // Preserve both sequence watermarks. Losing the duplicate wrapper must not reanimate a held turn or vent.
+        latestInputByEntity.remove(entityId);
+        var actions=pendingActions.get(entityOwners.get(entityId));
+        if(actions!=null)actions.removeIf(i->entityId.equals(i.command().controlledEntityId()));
+    }
 
     private void removeLatestInputsForPlayer(String playerId) {
         pendingActions.remove(playerId);
@@ -196,13 +207,6 @@ public final class CoopCombatAuthorityModel {
                 && !CoopBattleEntityId.belongsToPlayer(command.controlledEntityId(), authenticatedSenderId)) {
             return rejected(InputStatus.ENTITY_IDENTITY_MISMATCH, "controlled entity namespace does not match authenticated player");
         }
-        if(!command.deploymentOnly()){
-            String expectedOwner = entityOwners.get(command.controlledEntityId());
-            if (expectedOwner == null) return rejected(InputStatus.UNKNOWN_ENTITY, "entity is not a registered player-controlled ship");
-            if (!expectedOwner.equals(authenticatedSenderId)) {
-                return rejected(InputStatus.NOT_ENTITY_OWNER, "sender does not own the controlled entity");
-            }
-        }
         Long lastSequence = lastInputSequenceByPlayer.get(authenticatedSenderId);
         if (lastSequence != null && command.inputSequence() <= lastSequence) {
             return rejected(command.inputSequence() == lastSequence ? InputStatus.DUPLICATE : InputStatus.STALE,
@@ -212,8 +216,20 @@ public final class CoopCombatAuthorityModel {
         if (lastClientTime != null && command.clientSimulationMillis() < lastClientTime) {
             return rejected(InputStatus.CLIENT_TIME_REVERSED, "client simulation time moved backwards");
         }
+        if(!command.deploymentOnly()){
+            String expectedOwner = entityOwners.get(command.controlledEntityId());
+            if (expectedOwner == null) return rejected(InputStatus.UNKNOWN_ENTITY, "entity is not a registered player-controlled ship");
+            if (!expectedOwner.equals(authenticatedSenderId)) {
+                return rejected(InputStatus.NOT_ENTITY_OWNER, "sender does not own the controlled entity");
+            }
+        }
         lastInputSequenceByPlayer.put(authenticatedSenderId, command.inputSequence());
         lastClientTimeByPlayer.put(authenticatedSenderId, command.clientSimulationMillis());
+        if(command.autopilot() || command.deploymentOnly() || inputsPaused) {
+            retiredManualThrough.put(authenticatedSenderId,command.inputSequence());
+            var pending = pendingActions.get(authenticatedSenderId);
+            if(pending!=null)pending.removeIf(i->i.command().inputSequence()<=command.inputSequence());
+        }
         if(inputsPaused)return new InputResult(InputStatus.ACCEPTED,"paused intent discarded; watermark retained");
         if(command.deploymentOnly()){
             removeLatestInputsForPlayer(authenticatedSenderId);
@@ -222,9 +238,9 @@ public final class CoopCombatAuthorityModel {
         var actions=pendingActions.get(authenticatedSenderId);
         if(actions!=null&&!actions.isEmpty()&&!actions.peekLast().command().controlledEntityId().equals(command.controlledEntityId()))actions.clear();
         var previous=latestInputByEntity.get(command.controlledEntityId());
-        long priorMask=previous==null||receivedAtMillis-previous.receivedAtMillis()>250?0:previous.command().weaponGroupMask();
+        long priorMask=previous==null||previous.command().autopilot()||receivedAtMillis-previous.receivedAtMillis()>250?0:previous.command().weaponGroupMask();
         boolean fireEdge=(command.weaponGroupMask()&~priorMask)!=0;
-        if(command.ventRequested()||command.systemActivationRequested()||fireEdge){
+        if(!command.autopilot() && (command.ventRequested()||command.systemActivationRequested()||fireEdge)){
             actions=pendingActions.computeIfAbsent(authenticatedSenderId,k->new java.util.ArrayDeque<>());
             if(actions.size()>=MAX_PENDING_ACTIONS_PER_PLAYER){actions.removeFirst();droppedActions++;}
             actions.addLast(new ReceivedInput(reliableActions?withoutDiscrete(command):command,receivedAtMillis));
@@ -266,6 +282,11 @@ public final class CoopCombatAuthorityModel {
 
         var seen=reliableReceived.computeIfAbsent(authenticatedSenderId,k->new java.util.LinkedHashSet<>());
         if(seen.contains(command.inputSequence()))return new InputResult(InputStatus.ACCEPTED,"already enqueued reliable action");
+        if(command.autopilot() || command.inputSequence()<=retiredManualThrough.getOrDefault(authenticatedSenderId,Long.MIN_VALUE)) {
+            seen.add(command.inputSequence());
+            while(seen.size()>512)seen.remove(seen.iterator().next());
+            return new InputResult(InputStatus.ACCEPTED,"retired manual impulse discarded; ACK retained");
+        }
         if(inputsPaused){seen.add(command.inputSequence());while(seen.size()>512)seen.remove(seen.iterator().next());return new InputResult(InputStatus.ACCEPTED,"paused reliable intent discarded; ACK retained");}
         var actions=pendingActions.computeIfAbsent(authenticatedSenderId,k->new java.util.ArrayDeque<>());
         if(actions.size()>=MAX_PENDING_ACTIONS_PER_PLAYER)return rejected(InputStatus.STALE,"reliable action budget busy; retry without ACK");

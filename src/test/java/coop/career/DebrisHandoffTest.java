@@ -92,6 +92,25 @@ class DebrisHandoffTest {
         assertNull(BaseSalvageSpecial.getExtraSalvage(f.world.field.getEntity()));
         f.finish(b);
     }
+    @ParameterizedTest @ValueSource(strings={"owner","credits","truncated","before"})
+    void obsStaleSalvageCannotSignAfterProofInputsChange(String variation){
+        cut();
+        assertEquals(MANIFEST,f.journal.advance(f.ticket));
+        var parent=f.archived("A");
+        var received=CoopGuestSnapshot.decodeBody(parent.encodeBody());
+        var expected=CoopGuestFleetImage.portableSalvage(received);
+        assertFalse(expected.isEmpty());
+        switch(variation){
+            case "owner" -> received.setPlayerId("B");
+            case "credits" -> received.setCredits(received.getCredits()+1);
+            case "truncated" -> received.setFleetImage("bad");
+            case "before" -> received.setFleetImage(f.archived("B").getFleetImage());
+        }
+        assertTrue(CoopGuestFleetImage.portableSalvage(received).isEmpty());
+        assertEquals(expected,CoopGuestFleetImage.portableSalvage(parent));
+        assertEquals(MANIFEST,f.journal.inspect(f.ticket));
+    }
+
     void denied() {
         assertThrows(IllegalStateException.class,()->f.journal.reserve(f.newTicket("B","debris"),visitor(),f.world.field));
     }
@@ -108,6 +127,49 @@ class DebrisHandoffTest {
         }
         assertTrue(g.cards().isEmpty());
         return Map.copyOf(g.hold.goods);
+    }
+    @ParameterizedTest @ValueSource(strings={"original","backup","none","damaged","wrongBatch","conflictingPrimary"})
+    void postedParentCannotDonateItsOwnRollOrBorrowAProof(String mode) throws Exception {
+        cut();assertEquals(MANIFEST,f.journal.advance(f.ticket));
+        String id=f.ticket.id(),proof=f.proofs().get(id);
+        var copies=CareerBoard.table(f.host,"debrisResultCopies");
+        var parent=Map.copyOf(CoopGuestFleetImage.portableSalvage(f.archived("A")));
+        String posted=f.archived("A").encodeBody();
+        denied();addStock();
+        if(!mode.equals("original"))f.proofs().remove(id);
+        if(mode.equals("none"))copies.remove(id);
+        if(mode.equals("damaged"))copies.put(id,proof+" ");
+        if(mode.equals("wrongBatch"))copies.put(id,proof.replace(id,b.id()));
+        if(mode.equals("conflictingPrimary"))f.proofs().put(id,"contradiction");
+        if(!Set.of("original","backup").contains(mode)){
+            denied();assertEquals(posted,f.archived("A").encodeBody());assertEquals(1,f.rolls.get());return;
+        }
+        handOver();
+        assertEquals(posted,f.archived("A").encodeBody());
+        assertEquals(parent,CoopGuestFleetImage.portableSalvage(f.archived("A")));
+        assertTrue(f.journal.syncGuest(b,f.b.sector,"B"));
+        assertEquals(Map.of("crew",500f,"heavy_machinery",500f,"metals",2f,"supplies",7f),receive(f.b,300,2));
+        if(mode.equals("backup")){
+            assertEquals(RECONCILING,f.journal.inspect(f.ticket));
+            assertFalse(f.journal.restoreEvidence(f.ticket,f.proofs().get(b.id())));
+            assertTrue(f.journal.restoreEvidence(f.ticket,proof));
+        }
+        assertEquals(MANIFEST,f.journal.inspect(f.ticket));
+        assertEquals(MANIFEST,f.journal.cancel(f.ticket));
+        assertEquals(COMMITTED,f.journal.advance(f.ticket));
+        assertEquals(COMMITTED,f.journal.advance(f.ticket));
+        assertEquals(COMMITTED,f.journal.cancel(f.ticket));
+        assertTrue(f.journal.syncGuest(f.ticket,f.a.sector,"A"));
+        assertEquals(Map.of("crew",497f,"heavy_machinery",489f,"metals",5f,"ore",20f),receive(f.a,400,1));
+        for(int pass=0;pass<2;pass++){
+            reload();
+            assertEquals(COMMITTED,f.journal.advance(b));assertEquals(COMMITTED,f.journal.advance(f.ticket));
+            assertEquals(1,f.rolls.get());
+            for(var owner:List.of(f.a,f.b)){
+                var blank=f.new Guest(owner.id,false);blank.restore(f.archived(owner.id));
+                assertTrue(blank.cards().isEmpty());assertEquals(owner.hold.goods,blank.hold.goods);
+            }
+        }
     }
     @ParameterizedTest @ValueSource(ints={0,1,2,3})
     void sameFieldFrozenDebitThenRemainingFixedStacksAndLateOwner(int variant) throws Exception {

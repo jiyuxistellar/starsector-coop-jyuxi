@@ -114,6 +114,14 @@ class CoopDelegatedExpiry789Test {
                 }else{
                     assertTrue((Boolean)call(view.bridge,"suppressCancelledNativeSettlement",new Class<?>[]{InteractionDialogAPI.class},view.dialog));
                     assertTrue((Boolean)call(view.bridge,"suppressCancelledNativeSettlement",new Class<?>[]{InteractionDialogAPI.class},view.dialog));
+                    assertTrue((boolean)get(view.bridge,"localBattleActive"));
+                    assertTrue(view.bridge.needsOriginalSceneForSave());
+                    var previous=Global.getSettings();var oldEngine=Global.getCombatEngine();
+                    try {
+                        Global.setCombatEngine(null);
+                        Global.setSettings(api(com.fs.starfarer.api.SettingsAPI.class,(m,a)->m.equals("getCurrentState")?com.fs.starfarer.api.GameState.CAMPAIGN:null));
+                        call(view.bridge,"observeCancelledReturn",new Class<?>[]{SectorAPI.class},view.sector);
+                    }finally{Global.setSettings(previous);Global.setCombatEngine(oldEngine);}
                     assertFalse((boolean)get(view.bridge,"localBattleActive"));
                     assertFalse(r.saved.containsKey("coop.sharedRewardPools.v1"));
                 }

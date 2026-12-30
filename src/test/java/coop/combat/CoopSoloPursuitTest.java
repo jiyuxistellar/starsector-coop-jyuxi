@@ -83,6 +83,76 @@ class CoopSoloPursuitTest {
         try {com.fs.starfarer.api.Global.setSettings(coop.testing.ApiProxies.whiteSettings());verifyDebit();}
         finally {com.fs.starfarer.api.Global.setSettings(settings);}
     }
+    private void witnesses(CoopGuestForce.Scope from, String next, AtomicInteger points, long now) {
+        var fixture=new coop.career.ForceArchiveFixture(owner,points);
+        String op=UUID.randomUUID().toString();
+        var before=fixture.frame(session,10);
+        assertNotNull(host.frame(room,owner,lease,session,from.round(),from.binding(),op,"PREPARE",next,before,1,now,true));
+        points.decrementAndGet();
+        var after=fixture.frame(session,11);
+        assertNotNull(host.frame(room,owner,lease,session,from.round(),from.binding(),op,"AFTER",next,after,2,now+1,true));
+    }
+    private boolean unconnectedRound(int number,long now) {
+        var name="visitor"+number;
+        return host.begin(new CoopGuestForce.Scope(session,CoopBattleIdentity.createId(session,name,100+number),
+                name,lease,"fresh"+number,"permit"+number),true,now,room);
+    }
+    @ParameterizedTest @ValueSource(strings={"limit","parentFirst","parentLate","pressure","grandchild","replay"})
+    void childMustActuallyEnterAndRetainItsOriginalReceiptUntilFinalReconciliation(String mode) {
+        var settings=com.fs.starfarer.api.Global.getSettings();
+        try {
+            com.fs.starfarer.api.Global.setSettings(coop.testing.ApiProxies.whiteSettings());
+            var points=new AtomicInteger(20);
+            assertTrue(host.begin(scope,true,1,room));host.end(owner,parent,"WIN","member",100);
+            assertTrue(host.held(target,101));
+            var next=new CoopGuestForce.Scope(session,child,owner,lease,target,permit);
+            assertFalse(host.begin(next,true,110,room));
+            witnesses(scope,child,points,150);
+            long now=300;
+            if(mode.equals("limit")){
+                for(int i=0;i<127;i++)assertTrue(unconnectedRound(i,2));
+                assertFalse(host.begin(next,true,now,room));
+                assertEquals("PAID",CoopGuestForce.read(room,parent).get("state"));
+                assertTrue(host.pending(now));now=60004;
+            }
+            if(mode.equals("parentFirst"))host.reconciled(room,owner,parent,Set.of(target));
+            if(mode.equals("replay")){
+                var paid=CoopGuestForce.read(room,parent);
+                var image=new ForceImage((String)paid.get("paidRevision"),"other-lineage",19,(String)paid.get("other"),"unrelated");
+                assertNull(host.frame(room,owner,"rotated",session,parent,scope.binding(),(String)paid.get("id"),
+                        "RETRY",child,image,1,250,true));
+            }
+            assertTrue(host.begin(next,true,now,room));
+            assertTrue(host.begin(next,true,now,room));
+            assertEquals("ENTERED",CoopGuestForce.read(room,parent).get("state"));
+            if(mode.equals("pressure")){
+                for(int i=0;i<126;i++)assertTrue(unconnectedRound(i,400));
+                assertFalse(unconnectedRound(201,60101)); // parent TTL ends earlier than the paid child
+                assertEquals(scope,host.origin(parent));now=60102;
+            }
+            host.end(owner,child,"WIN","member2",now+1);
+            if(mode.equals("parentLate")){
+                host.reconciled(room,owner,parent,Set.of(target));
+                assertTrue(host.held(target,now+2));
+                assertEquals("ENTERED",CoopGuestForce.read(room,parent).get("state"));
+            }
+            var last=child;
+            if(mode.equals("grandchild")){
+                last=CoopBattleIdentity.createId(session,owner,2334);
+                witnesses(next,last,points,now+3);
+                assertTrue(host.begin(new CoopGuestForce.Scope(session,last,owner,lease,target,permit),true,now+6,room));
+                host.end(owner,last,"LOSS","",now+7);
+            }
+            host.reconciled(room,owner,last,Set.of("wrong"));
+            assertEquals("ENTERED",CoopGuestForce.read(room,parent).get("state"));
+            host.reconciled(room,owner,last,Set.of(target));
+            host.reconciled(room,owner,last,Set.of(target));
+            assertEquals("SETTLED",CoopGuestForce.read(room,parent).get("state"));
+            if(!last.equals(child))assertEquals("SETTLED",CoopGuestForce.read(room,child).get("state"));
+            assertEquals(last.equals(child)?19:18,points.get());
+            assertFalse(host.held(target,now+10));
+        } finally {com.fs.starfarer.api.Global.setSettings(settings);}
+    }
     private void verifyDebit() throws Exception {
         assertTrue(host.begin(scope,true,1,room));host.end(owner,parent,"WIN","member",100);
         var points=new AtomicInteger(19);var fixture=new coop.career.ForceArchiveFixture(owner,points);

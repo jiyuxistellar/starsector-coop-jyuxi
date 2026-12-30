@@ -33,7 +33,7 @@ import java.util.UUID;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
-/** Creates a one-click, self-contained support archive. IP addresses and source log text are kept verbatim. */
+/** The public game action only exports the selected, redacted local session. */
 public final class CoopDiagnosticReportExporter {
     public static final int MAX_LOG_FILES = 4;
     public static final int MAX_LOG_BYTES = 2 * 1024 * 1024;
@@ -48,19 +48,14 @@ public final class CoopDiagnosticReportExporter {
 
     private record LogAttachment(Path source, String entryName, byte[] bytes, coop.util.CoopPerformanceHistory.Slice slice) { }
 
-    /** Export the currently published session snapshot, bridge event ring and discoverable game logs. */
+    /** Export a local trace or an explicitly requested, numeric-only intel snapshot. */
     public static ExportResult exportCurrent() throws IOException {
         return exportCurrent(defaultOutputDirectory());
     }
 
-    /** Explicit output boundary for controlled callers; feed, log collection and ZIP handling stay real. */
+    /** The in-game button invokes the same exporter asynchronously. */
     static ExportResult exportCurrent(Path outputDirectory) throws IOException {
-        CoopSessionIntelFeed feed = CoopSessionIntelFeed.active();
-        CoopSessionIntelModel model = feed == null ? CoopSessionIntelModel.empty() : feed.snapshot();
-        List<BridgeEvent> events = feed == null ? List.of() : feed.bridgeEvents(CoopSessionIntelFeed.MAX_BRIDGE_EVENTS);
-        Map<String, String> properties = safeRuntimeProperties();
-        return export(outputDirectory, model, events, discoverGameLogs(), properties,
-                Instant.now(), currentVersion());
+        return CoopLocalDiagnostics.exportNow(outputDirectory);
     }
 
     static Path defaultOutputDirectory() throws IOException {

@@ -44,6 +44,37 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static coop.testing.ProxyDefaults.defaultValue;
 
 class CoopNetPumpTest {
+    @Test void paymentPairRetryNeverPublishesAnOlderFleetOrAnUnboundSpendingWitness(){
+        var account=new java.util.concurrent.atomic.AtomicInteger(3);
+        var source=new coop.career.ForceArchiveFixture("actor",account);
+        var retry=new CoopNetPump.ForceRetry();
+        var tag=new java.util.TreeMap<>(java.util.Map.of("forceId","id","forceBind","A","forceRound","parent"));
+        for(String stage:List.of("BEFORE","AFTER")){
+            tag.put("forceStage",stage);
+            var s=source.snapshot("room",30);
+            retry.remember(tag,s,coop.save.CoopGuestFleetImage.forceImage(s));
+            assertFalse(coop.save.CoopGuestFleetImage.paymentOnly(s));
+            if(stage.equals("BEFORE"))account.decrementAndGet();
+        }
+        tag.put("forceStage","REPLAY");
+        var frame=source.frame("room",32);
+        var sent=new ArrayList<String>();
+        java.util.function.BiPredicate<java.util.Map<String,String>,String> wire=(fields,body)->{
+            var row=coop.save.CoopGuestSnapshot.decodeBody(body);
+            assertTrue(coop.save.CoopGuestFleetImage.paymentOnly(row));
+            var f=coop.save.CoopGuestFleetImage.forceImage(row);
+            assertEquals(frame.other(),f.other());assertEquals("id",fields.get("forceId"));
+            assertEquals(fields.get("forceStage").equals("BEFORE")?frame.parent():frame.revision(),f.revision());
+            sent.add(fields.get("forceStage")+f.points());return true;
+        };
+        assertFalse(retry.resend(tag,frame,(t,b)->false));assertTrue(retry.resend(tag,frame,wire));
+        for(var field:List.of("forceId","forceBind","forceRound")){
+            var bad=new java.util.TreeMap<>(tag);bad.put(field,"different");assertFalse(retry.resend(bad,frame,wire));
+        }
+        account.decrementAndGet();assertFalse(retry.resend(tag,source.frame("room",33),wire));
+        account.incrementAndGet();assertFalse(retry.resend(tag,source.frame("room",34),wire));
+        retry.clear();assertFalse(retry.resend(tag,frame,wire));assertEquals(List.of("BEFORE3","AFTER2"),sent);
+    }
     /** A valid, empty {@code NPC_FLEET_MOTION} section body (Phase 20 M4 v2 format). */
     private static final String EMPTY_MOTION_BODY =
             coop.fleet.CoopNpcFleetMotion.encodeFullSection(java.util.List.of());
@@ -136,6 +167,65 @@ class CoopNetPumpTest {
         assertEquals(CoopLobbyState.GUEST_CONNECTING, session.connectionState());
     }
 
+    @Test
+    void obsoleteHelloOnDrainedSocketCannotClaimAnExpiredSeat() {
+        var socket=new RecordingNetService(CoopConnectionRole.HOST);
+        var session=new CoopSessionState(new SequencedIds("lobby-a","host-player"));
+        session.startHost("Host");
+        socket.connectionGeneration=12L;
+        var player=new CoopPlayerInfo("guest-player","A");
+        var pump=new CoopNetPump(socket,session,()->8000L);
+        socket.inboundGenerations.add(11L);
+        socket.inbound.add(CoopMessages.lobbyHello(7550L,7000L,player).withSenderId(player.playerId()));
+        pump.advance(0f);
+        assertTrue(session.peerRegistry().find(player.playerId()).isEmpty());
+        socket.inbound.add(CoopMessages.lobbyHello(7551L,7001L,player).withSenderId(player.playerId()));
+        pump.advance(0f);
+        assertEquals(1,session.peerRegistry().size());
+        assertEquals(1,socket.sent.stream().filter(m->m.type()==CoopMessages.Type.LOBBY_ACCEPT).count());
+        pump.close();
+    }
+
+    @Test void pendingHelloMayRetryOnReplacementButCannotStealAnAuthenticatedSeat() {
+        // The primary stays connected. Only the secondary slot changes
+        // connection generation, so the whole room never tears down.
+        var socket=new RecordingNetService(CoopConnectionRole.HOST) {
+            long slot;
+            @Override public int peerCapacity(){return 2;}
+            @Override public boolean isCurrentInboundConnection(long gen,String id){
+                return gen==slot && "guest-player".equals(id);
+            }
+            @Override public boolean sendToConnection(long gen,String id,CoopMessages.Message m){
+                if(!isCurrentInboundConnection(gen,id))return false;
+                sendTo(id,m);return true;
+            }
+        };
+        var session=new CoopSessionState(new SequencedIds("lobby-a","host-player","campaign"));
+        session.startHost("Host");
+        session.hostAcceptGuest(new CoopPlayerInfo("guest-b","B"),2);
+        session.hostAcceptHandshakeForPeer("guest-b");
+        session.recordSeedLock(123,"seed","fp");
+        socket.connectedPeerIds.add("guest-b");
+        socket.remoteSenderId="guest-b";
+        var player=new CoopPlayerInfo("guest-player","A");
+        var pump=new CoopNetPump(socket,session,()->8000L);
+        for(long generation:new long[]{11,12,13}) {
+            socket.slot=generation;
+            socket.inboundGenerations.add(generation);
+            if(generation==13)session.hostAcceptHandshakeForPeer(player.playerId());
+            socket.inbound.add(CoopMessages.lobbyHello(7539+generation,7000L,player).withSenderId(player.playerId()));
+            pump.advance(0f);
+            assertEquals(2,session.peerRegistry().size());
+            assertTrue(session.peerRegistry().find("guest-b").orElseThrow().handshakeValidated());
+            assertEquals(generation-10,socket.sent.stream().filter(m->m.type()==CoopMessages.Type.LOBBY_REJECT
+                        ||m.type()==CoopMessages.Type.LOBBY_ACCEPT).count());
+            assertEquals(generation==13?CoopMessages.Type.LOBBY_REJECT:CoopMessages.Type.LOBBY_ACCEPT,
+                    socket.sent.stream().filter(m->m.type()==CoopMessages.Type.LOBBY_REJECT
+                        ||m.type()==CoopMessages.Type.LOBBY_ACCEPT).reduce((a,b)->b).orElseThrow().type());
+        }
+        assertTrue(session.peerRegistry().find(player.playerId()).orElseThrow().handshakeValidated());
+        pump.close();
+    }
     @Test
     void hostAcceptsFirstLobbyHelloAndRecordsRemoteGuest() {
         RecordingNetService service = new RecordingNetService(CoopConnectionRole.HOST);
@@ -389,7 +479,7 @@ class CoopNetPumpTest {
         var valid=host?CoopMessages.handshakeManifest(2,1,manifest,false)
                 :CoopMessages.handshakeResultAccept(2,1,"session-a","lease");
         assertEquals(CoopMessages.ROOM_PROTOCOL_MAJOR,CoopMessages.payload(valid).requiredString("protocolMajor"));
-        String changed=valid.payloadJson().replace("\"protocolMajor\":\"1\",", switch(mode) {
+        String changed=valid.payloadJson().replace("\"protocolMajor\":\"2\",", switch(mode) {
             case "bad" -> "\"protocolMajor\":\"99\",";
             case "number" -> "\"protocolMajor\":1,";
             default -> "";
@@ -3832,9 +3922,13 @@ class CoopNetPumpTest {
         now.addAndGet(4_000L);
         service.inbound.add(coop.testing.TestSessions.sessionResumeRequest(pump.sessionStateForBridge(), "session-a", 9L, now.get(), "guest-player"));
         pump.advance(0f);
+        assertTrue(pump.reconnectCoordinatorForTest().active());
+        service.inbound.add(ResumeExchange.applied(service.lastOfType(CoopMessages.Type.SESSION_RESUME_ACCEPT),
+                "guest-player",pump.sessionStateForBridge().peerRegistry().peerSessionId("guest-player")));
+        pump.advance(0f);
 
         assertFalse(pump.reconnectCoordinatorForTest().active());
-        assertEquals(1, countOf(service, CoopMessages.Type.SESSION_RESUME_ACCEPT));
+        assertEquals(2, countOf(service, CoopMessages.Type.SESSION_RESUME_ACCEPT));
         assertEquals(0, countOf(service, CoopMessages.Type.SESSION_RESUME_REJECT));
         // The token is back, so the guest's datagrams are accepted again on the same session.
         assertEquals(CoopMessages.wireToken("session-a"),
@@ -3878,6 +3972,10 @@ class CoopNetPumpTest {
         service.connected = true;
         now.addAndGet(4_000L);
         service.inbound.add(coop.testing.TestSessions.sessionResumeRequest(pump.sessionStateForBridge(), "session-a", 9L, now.get(), "guest-player"));
+        pump.advance(0f);
+        assertTrue(pump.reconnectCoordinatorForTest().active());
+        service.inbound.add(ResumeExchange.applied(service.lastOfType(CoopMessages.Type.SESSION_RESUME_ACCEPT),
+                "guest-player",pump.sessionStateForBridge().peerRegistry().peerSessionId("guest-player")));
         pump.advance(0f);
 
         assertFalse(pump.reconnectCoordinatorForTest().active(), "the request resumed the session");
@@ -3963,6 +4061,10 @@ class CoopNetPumpTest {
         now.addAndGet(4_000L);
         service.inbound.add(coop.testing.TestSessions.sessionResumeRequest(pump.sessionStateForBridge(), "session-a", 9L, now.get(), "guest-player"));
         pump.advance(0f);
+        assertTrue(pump.reconnectCoordinatorForTest().active());
+        service.inbound.add(ResumeExchange.applied(service.lastOfType(CoopMessages.Type.SESSION_RESUME_ACCEPT),
+                "guest-player",pump.sessionStateForBridge().peerRegistry().peerSessionId("guest-player")));
+        pump.advance(0f);
         now.addAndGet(2_000L);
         pump.advance(0f);
 
@@ -4043,6 +4145,10 @@ class CoopNetPumpTest {
         // After a matching resume the same message is ordinary session traffic again.
         service.inbound.add(coop.testing.TestSessions.sessionResumeRequest(pump.sessionStateForBridge(), "session-a", 6L, 2000L, "guest-player"));
         pump.advance(0f);
+        assertTrue(pump.reconnectCoordinatorForTest().active());
+        service.inbound.add(ResumeExchange.applied(service.lastOfType(CoopMessages.Type.SESSION_RESUME_ACCEPT),
+                "guest-player",pump.sessionStateForBridge().peerRegistry().peerSessionId("guest-player")));
+        pump.advance(0f);
 
         assertEquals(0, pump.graceBufferedPendingForTest(), "the resume released what was held");
         assertEquals(1, pump.graceBufferedReleasedForTest());
@@ -4092,7 +4198,12 @@ class CoopNetPumpTest {
         // One batch, replay first: the order the live capture recorded.
         service.inbound.add(CoopMessages.creditsGrant("session-a", 26610L, 2000L,
                 "ledger-a", 5_000, "gift").withSenderId("host-player"));
-        service.inbound.add(CoopMessages.sessionResumeAccept("session-a", 26773L, 2000L));
+        var offer = CoopMessages.sessionResumeAccept("session-a", 26773L, 2000L);
+        service.inbound.add(ResumeExchange.phase(offer,"PROPOSE"));
+        pump.advance(0f);
+        assertTrue(pump.reconnectCoordinatorForTest().active());
+        assertEquals("APPLIED",CoopMessages.payload(service.lastOfType(CoopMessages.Type.SESSION_RESUME_REQUEST)).requiredString("resumeStep"));
+        service.inbound.add(ResumeExchange.phase(offer,"COMPLETE"));
         pump.advance(0f);
 
         assertFalse(pump.reconnectCoordinatorForTest().active(), "the accept still resumed");
@@ -4188,6 +4299,10 @@ class CoopNetPumpTest {
         service.inbound.add(coop.testing.TestSessions.sessionResumeRequest(pump.sessionStateForBridge(), "session-a", 6L, now.get(),
                 "guest-player"));
         pump.advance(0f);
+        assertTrue(pump.reconnectCoordinatorForTest().active());
+        service.inbound.add(ResumeExchange.applied(service.lastOfType(CoopMessages.Type.SESSION_RESUME_ACCEPT),
+                "guest-player",pump.sessionStateForBridge().peerRegistry().peerSessionId("guest-player")));
+        pump.advance(0f);
 
         assertFalse(pump.reconnectCoordinatorForTest().active());
         assertEquals(0, pump.graceBufferedPendingForTest());
@@ -4221,6 +4336,10 @@ class CoopNetPumpTest {
 
         service.inbound.add(coop.testing.TestSessions.sessionResumeRequest(pump.sessionStateForBridge(), "session-a", 9L, now.get(),
                 "guest-player"));
+        pump.advance(0f);
+        assertTrue(pump.reconnectCoordinatorForTest().active());
+        service.inbound.add(ResumeExchange.applied(service.lastOfType(CoopMessages.Type.SESSION_RESUME_ACCEPT),
+                "guest-player",pump.sessionStateForBridge().peerRegistry().peerSessionId("guest-player")));
         pump.advance(0f);
 
         assertEquals(cap, pump.graceBufferedReleasedForTest());
@@ -4446,7 +4565,11 @@ class CoopNetPumpTest {
         assertEquals(3,countOf(service,CoopMessages.Type.LOBBY_REJECT));
         service.inbound.add(coop.testing.TestSessions.sessionResumeRequest(pump.sessionStateForBridge(),"session-a",9999,now.get(),"guest-player"));
         pump.advance(0f);
-        assertEquals(1,countOf(service,CoopMessages.Type.SESSION_RESUME_ACCEPT));
+        assertTrue(pump.reconnectCoordinatorForTest().active());
+        service.inbound.add(ResumeExchange.applied(service.lastOfType(CoopMessages.Type.SESSION_RESUME_ACCEPT),
+                "guest-player",pump.sessionStateForBridge().peerRegistry().peerSessionId("guest-player")));
+        pump.advance(0f);
+        assertEquals(2,countOf(service,CoopMessages.Type.SESSION_RESUME_ACCEPT));
         assertFalse(pump.reconnectCoordinatorForTest().active());
         assertEquals("session-a",session.sessionId());
     }
@@ -4569,9 +4692,13 @@ class CoopNetPumpTest {
         service.inbound.add(coop.testing.TestSessions.sessionResumeRequest(pump.sessionStateForBridge(), "session-a", 9L, now.get(),
                 "guest-player"));
         pump.advance(0f);
+        assertTrue(pump.reconnectCoordinatorForTest().active());
+        service.inbound.add(ResumeExchange.applied(service.lastOfType(CoopMessages.Type.SESSION_RESUME_ACCEPT),
+                "guest-player",pump.sessionStateForBridge().peerRegistry().peerSessionId("guest-player")));
+        pump.advance(0f);
 
         assertFalse(pump.reconnectCoordinatorForTest().active());
-        assertEquals(1, countOf(service, CoopMessages.Type.SESSION_RESUME_ACCEPT));
+        assertEquals(2, countOf(service, CoopMessages.Type.SESSION_RESUME_ACCEPT));
         assertEquals(0, countOf(service, CoopMessages.Type.LOBBY_ACCEPT));
         assertEquals(0, countOf(service, CoopMessages.Type.LOBBY_REJECT));
         // Resumed, not rejoined: the session id, the handshake and the released lobby all stand.
@@ -4673,7 +4800,12 @@ class CoopNetPumpTest {
 
         service.connected = true;
         pump.advance(0f);
-        service.inbound.add(CoopMessages.sessionResumeAccept("session-a", 3L, 2000L));
+        var offer = CoopMessages.sessionResumeAccept("session-a", 3L, 2000L);
+        service.inbound.add(ResumeExchange.phase(offer,"PROPOSE"));
+        pump.advance(0f);
+        assertTrue(pump.reconnectCoordinatorForTest().active());
+        assertEquals("APPLIED",CoopMessages.payload(service.lastOfType(CoopMessages.Type.SESSION_RESUME_REQUEST)).requiredString("resumeStep"));
+        service.inbound.add(ResumeExchange.phase(offer,"COMPLETE"));
         pump.advance(0f);
         advancePastTheHeadlessLobbyValve(pump);
 
@@ -4873,7 +5005,12 @@ class CoopNetPumpTest {
 
         service.connected = true;
         pump.advance(0f);
-        service.inbound.add(CoopMessages.sessionResumeAccept("session-a", 3L, 2000L));
+        var offer = CoopMessages.sessionResumeAccept("session-a", 3L, 2000L);
+        service.inbound.add(ResumeExchange.phase(offer,"PROPOSE"));
+        pump.advance(0f);
+        assertTrue(pump.reconnectCoordinatorForTest().active());
+        assertEquals("APPLIED",CoopMessages.payload(service.lastOfType(CoopMessages.Type.SESSION_RESUME_REQUEST)).requiredString("resumeStep"));
+        service.inbound.add(ResumeExchange.phase(offer,"COMPLETE"));
         pump.advance(0f);
 
         assertFalse(pump.reconnectCoordinatorForTest().active());
@@ -6616,8 +6753,12 @@ class CoopNetPumpTest {
         service.inbound.add(coop.testing.TestSessions.sessionResumeRequest(pump.sessionStateForBridge(), "session-a", 10L, now.get(),
                 "guest-player", CoopMessages.passwordProof(PASSWORD, nonce)));
         pump.advance(0f);
+        assertTrue(pump.reconnectCoordinatorForTest().active());
+        service.inbound.add(ResumeExchange.applied(service.lastOfType(CoopMessages.Type.SESSION_RESUME_ACCEPT),
+                "guest-player",pump.sessionStateForBridge().peerRegistry().peerSessionId("guest-player")));
+        pump.advance(0f);
 
-        assertEquals(1, countOfType(service, CoopMessages.Type.SESSION_RESUME_ACCEPT));
+        assertEquals(2, countOfType(service, CoopMessages.Type.SESSION_RESUME_ACCEPT));
         assertFalse(pump.reconnectCoordinatorForTest().active());
     }
 
@@ -6853,8 +6994,12 @@ class CoopNetPumpTest {
         service.inbound.add(coop.testing.TestSessions.sessionResumeRequest(pump.sessionStateForBridge(), "session-a", 20L, now.get(),
                 "guest-player"));
         pump.advance(0f);
+        assertTrue(pump.reconnectCoordinatorForTest().active());
+        service.inbound.add(ResumeExchange.applied(service.lastOfType(CoopMessages.Type.SESSION_RESUME_ACCEPT),
+                "guest-player",pump.sessionStateForBridge().peerRegistry().peerSessionId("guest-player")));
+        pump.advance(0f);
 
-        assertEquals(1, countOfType(service, CoopMessages.Type.SESSION_RESUME_ACCEPT));
+        assertEquals(2, countOfType(service, CoopMessages.Type.SESSION_RESUME_ACCEPT));
         assertFalse(pump.reconnectCoordinatorForTest().active());
         assertEquals("session-a", session.sessionId());
     }
@@ -7756,6 +7901,10 @@ class CoopNetPumpTest {
         service.sent.clear();
         service.inbound.add(coop.testing.TestSessions.sessionResumeRequest(pump.sessionStateForBridge(), "session-a", 9L, now.get(), "guest-player"));
         pump.advance(0f);
+        assertTrue(pump.reconnectCoordinatorForTest().active());
+        service.inbound.add(ResumeExchange.applied(service.lastOfType(CoopMessages.Type.SESSION_RESUME_ACCEPT),
+                "guest-player",pump.sessionStateForBridge().peerRegistry().peerSessionId("guest-player")));
+        pump.advance(0f);
 
         assertFalse(pump.reconnectCoordinatorForTest().active());
         assertFalse(session.lobbyReleased(), "the lobby is still the lobby; nobody pressed Start");
@@ -8428,7 +8577,12 @@ class CoopNetPumpTest {
         // ...and the next real socket gets the request again, which is what actually proves the link.
         service.connected = true;
         pump.advance(0f);
-        service.inbound.add(CoopMessages.sessionResumeAccept("session-a", 4L, 3000L));
+        var offer = CoopMessages.sessionResumeAccept("session-a", 4L, 3000L);
+        service.inbound.add(ResumeExchange.phase(offer,"PROPOSE"));
+        pump.advance(0f);
+        assertTrue(pump.reconnectCoordinatorForTest().active());
+        assertEquals("APPLIED",CoopMessages.payload(service.lastOfType(CoopMessages.Type.SESSION_RESUME_REQUEST)).requiredString("resumeStep"));
+        service.inbound.add(ResumeExchange.phase(offer,"COMPLETE"));
         pump.advance(0f);
         assertFalse(pump.reconnectCoordinatorForTest().active(),
                 "the same accept on a live socket resumes normally");
@@ -8823,6 +8977,10 @@ class CoopNetPumpTest {
         service.inbound.add(coop.testing.TestSessions.sessionResumeRequest(pump.sessionStateForBridge(), "session-a", 9L, now.get(),
                 "guest-player").withSenderId("guest-player"));
         pump.advance(0f);
+        assertTrue(pump.reconnectCoordinatorForTest().active());
+        service.inbound.add(ResumeExchange.applied(service.lastOfType(CoopMessages.Type.SESSION_RESUME_ACCEPT),
+                "guest-player",pump.sessionStateForBridge().peerRegistry().peerSessionId("guest-player")));
+        pump.advance(0f);
 
         assertFalse(pump.reconnectCoordinatorForTest().active(), "the resume was accepted");
         assertEquals(List.of("guest-player"), service.requeuedFor);
@@ -8841,8 +8999,13 @@ class CoopNetPumpTest {
         assertTrue(pump.reconnectCoordinatorForTest().guestReconnecting());
 
         service.connected = true;
-        service.inbound.add(CoopMessages.sessionResumeAccept("session-a", 9L, now.get())
-                .withSenderId("host-player"));
+        var offer = CoopMessages.sessionResumeAccept("session-a", 9L, now.get())
+                .withSenderId("host-player");
+        service.inbound.add(ResumeExchange.phase(offer,"PROPOSE"));
+        pump.advance(0f);
+        assertTrue(pump.reconnectCoordinatorForTest().active());
+        assertEquals("APPLIED",CoopMessages.payload(service.lastOfType(CoopMessages.Type.SESSION_RESUME_REQUEST)).requiredString("resumeStep"));
+        service.inbound.add(ResumeExchange.phase(offer,"COMPLETE"));
         pump.advance(0f);
 
         assertFalse(pump.reconnectCoordinatorForTest().active());
@@ -8952,6 +9115,10 @@ class CoopNetPumpTest {
         now.addAndGet(4_000L);
         service.inbound.add(coop.testing.TestSessions.sessionResumeRequest(pump.sessionStateForBridge(), "session-a", 9L, now.get(),
                 "guest-player").withSenderId("guest-player"));
+        pump.advance(0f);
+        assertTrue(pump.reconnectCoordinatorForTest().active());
+        service.inbound.add(ResumeExchange.applied(service.lastOfType(CoopMessages.Type.SESSION_RESUME_ACCEPT),
+                "guest-player",pump.sessionStateForBridge().peerRegistry().peerSessionId("guest-player")));
         pump.advance(0f);
 
         assertFalse(pump.reconnectCoordinatorForTest().active());
@@ -9215,7 +9382,12 @@ class CoopNetPumpTest {
         service.connectionGeneration++;
         now.addAndGet(2_000L);
         pump.advance(0f);
-        service.inbound.add(CoopMessages.sessionResumeAccept("session-a", 9L, now.get()));
+        var offer = CoopMessages.sessionResumeAccept("session-a", 9L, now.get());
+        service.inbound.add(ResumeExchange.phase(offer,"PROPOSE"));
+        pump.advance(0f);
+        assertTrue(pump.reconnectCoordinatorForTest().active());
+        assertEquals("APPLIED",CoopMessages.payload(service.lastOfType(CoopMessages.Type.SESSION_RESUME_REQUEST)).requiredString("resumeStep"));
+        service.inbound.add(ResumeExchange.phase(offer,"COMPLETE"));
         pump.advance(0f);
 
         assertFalse(pump.reconnectCoordinatorForTest().active(), "the resume landed");

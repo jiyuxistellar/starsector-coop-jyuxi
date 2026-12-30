@@ -366,7 +366,9 @@ public final class CoopMessages {
          */
         ALLY_BATTLE_RESULT,
         HYPERSPACE_WEATHER,
-        COLONY_GOVERNANCE, SAVE_CUT_REQUEST, SAVE_CUT_REPLY
+        COLONY_GOVERNANCE, SAVE_CUT_REQUEST, SAVE_CUT_REPLY,
+        /** Opt-in room only. Lease-bound TCP combat control, discarded across disconnect. */
+        REMOTE_CONTROL
     }
 
     /**
@@ -439,7 +441,7 @@ public final class CoopMessages {
                  MARKET_OPEN, MARKET_SNAPSHOT, COLONY_INCOME, EXPEDITION_WARNING,
                  INTERACTION_CLAIM, INTERACTION_ACCEPT, INTERACTION_REJECT, INTERACTION_RELEASE,
                  ABILITY_ACTIVATE, DIALOG_BEGIN,
-                 STATION_STATE, ENCOUNTER_CONTINUATION, DEPLOYMENT_POOL, DELEGATED_BATTLE, REWARD_POOL, BATTLE_BEGIN, BATTLE_TRANSITION, BATTLE_ENTRY, BATTLE_STATUS, COMBAT_INPUT, COMBAT_AUTHORITY_FRAME,
+                 STATION_STATE, ENCOUNTER_CONTINUATION, DEPLOYMENT_POOL, DELEGATED_BATTLE, REWARD_POOL, BATTLE_BEGIN, BATTLE_TRANSITION, BATTLE_ENTRY, REMOTE_CONTROL, BATTLE_STATUS, COMBAT_INPUT, COMBAT_AUTHORITY_FRAME,
                  FLEET_COMMAND_REQUEST, FLEET_COMMAND_RESULT, BATTLE_INVITE_REQUEST, BATTLE_INVITE_DECLINE, COMBAT_ENTITY_ACK, COMBAT_ENTITY_REQUEST, COMBAT_SYNC, COMBAT_PAUSE, COMBAT_VIDEO_CONTROL, COMBAT_VIDEO_FRAME,
                  BATTLE_END, BATTLE_RESULT, ENGAGE_GUEST,
                  SAVE_CHECKPOINT, SAVE_CHECKPOINT_RESULT, SAVE_CUT_REQUEST, SAVE_CUT_REPLY, RESPAWN_PLAYER, STALL_NOTICE,
@@ -696,7 +698,7 @@ public final class CoopMessages {
                                                String playerId) {
         String session = requireText(sessionId, "sessionId");
         return new Message(Type.SESSION_RESUME_REQUEST, session, seq, sentAtMillis,
-                "{\"rosterFlow\":\"2\",\"sessionId\":\"" + escapeJson(session) + "\","
+                "{\"resumeConfirm\":\"1\",\"rosterFlow\":\"2\",\"sessionId\":\"" + escapeJson(session) + "\","
                         + "\"playerId\":\"" + escapeJson(requireText(playerId, "playerId")) + "\"}");
     }
 
@@ -706,6 +708,17 @@ public final class CoopMessages {
         String body=message.payloadJson();
         return new Message(message.type(),message.sessionId(),message.seq(),message.sentAtMillis(),body.substring(0,body.length()-1)+",\"peerSessionId\":\""+escapeJson(requireText(lease,"peerSessionId"))+"\"}",message.senderId());
     }
+    /** Same two connection-scoped envelopes. A proposal is never a completed grant. */
+    static Message resumeStep(Message m,String phase,String ticket,String candidate) {
+        if (m.type()!=Type.SESSION_RESUME_REQUEST && m.type()!=Type.SESSION_RESUME_ACCEPT)
+            throw new IllegalArgumentException("not a resume control");
+        String body=m.payloadJson();
+        String capability=m.type()==Type.SESSION_RESUME_ACCEPT?",\"resumeConfirm\":\"1\"":"";
+        return new Message(m.type(),m.sessionId(),m.seq(),m.sentAtMillis(),
+                body.substring(0,body.length()-1)+capability+",\"resumeStep\":\""+escapeJson(phase)
+                +"\",\"grantId\":\""+escapeJson(ticket)+"\",\"installed\":\""+escapeJson(candidate)+"\"}",m.senderId());
+    }
+
     public static Message sessionResumeAccept(String sessionId, long seq, long sentAtMillis) {
         String session = requireText(sessionId, "sessionId");
         return new Message(Type.SESSION_RESUME_ACCEPT, session, seq, sentAtMillis,
@@ -823,13 +836,18 @@ public final class CoopMessages {
     }
 
     // The authoritative debit and pursuit journals cannot be mixed with pre-epoch peers.
-    public static final String ROOM_PROTOCOL_MAJOR = "1";
+    public static final String ROOM_PROTOCOL_MAJOR = "2";
 
     public static Message handshakeManifest(long seq, long sentAtMillis, CoopHandshakeManifest manifest,
                                              boolean ironMode) {
+        return handshakeManifest(seq, sentAtMillis, manifest, ironMode, ROOM_PROTOCOL_MAJOR);
+    }
+
+    static Message handshakeManifest(long seq, long sentAtMillis, CoopHandshakeManifest manifest,
+                                     boolean ironMode, String protocol) {
         Objects.requireNonNull(manifest, "manifest");
         return new Message(Type.HANDSHAKE_MANIFEST, null, seq, sentAtMillis,
-                "{\"protocolMajor\":\"" + ROOM_PROTOCOL_MAJOR + "\",\"manifestJson\":\"" + escapeJson(manifest.toJson()) + "\","
+                "{\"protocolMajor\":\"" + escapeJson(protocol) + "\",\"manifestJson\":\"" + escapeJson(manifest.toJson()) + "\","
                         + "\"ironMode\":\"" + ironMode + "\"}");
     }
 
@@ -840,13 +858,65 @@ public final class CoopMessages {
     }
 
     public static Message handshakeResultAccept(long seq, long sentAtMillis, String sessionId, String peerSessionId) {
+        return handshakeResultAccept(seq, sentAtMillis, sessionId, peerSessionId, ROOM_PROTOCOL_MAJOR);
+    }
+
+    static Message handshakeResultAccept(long seq, long sentAtMillis, String sessionId, String peerSessionId,
+                                         String protocol) {
         String acceptedSessionId = requireText(sessionId, "sessionId");
         String acceptedPeerSessionId = requireText(peerSessionId, "peerSessionId");
         return new Message(Type.HANDSHAKE_RESULT, acceptedSessionId, seq, sentAtMillis,
-                "{\"protocolMajor\":\"" + ROOM_PROTOCOL_MAJOR + "\",\"accepted\":\"true\","
+                "{\"protocolMajor\":\"" + escapeJson(protocol) + "\",\"accepted\":\"true\","
                         + "\"sessionId\":\"" + escapeJson(acceptedSessionId) + "\","
                         + "\"peerSessionId\":\"" + escapeJson(acceptedPeerSessionId) + "\","
                         + "\"diff\":\"\"}");
+    }
+
+    private static final int REMOTE_CONTROL_BYTES = 32 * 1024;
+    private static String remoteControlBody(String body) {
+        if (body == null || body.length() > REMOTE_CONTROL_BYTES
+                || body.getBytes(StandardCharsets.UTF_8).length > REMOTE_CONTROL_BYTES)
+            throw new IllegalArgumentException("remote control payload size");
+        if (CoopJson.parseObject(body).isEmpty()) throw new IllegalArgumentException("empty remote control payload");
+        return body;
+    }
+
+    /** Transport envelope only. The battle route still validates the sender, scene, lease and decision. */
+    public static Message remoteControl(String session, long seq, long now, String body) {
+        return new Message(Type.REMOTE_CONTROL, requireText(session, "sessionId"), seq, now, remoteControlBody(body));
+    }
+
+    public static String parseRemoteControl(Message m) {
+        if (m.type() != Type.REMOTE_CONTROL) throw new IllegalArgumentException("not remote control");
+        requireText(m.sessionId(), "sessionId");
+        return remoteControlBody(m.payloadJson());
+    }
+
+    // Additional evidence only for the opted-in room. Keep legacy control frames byte-for-byte.
+    static Message withRemoteBattleLease(Message m, String originalLease) {
+        return withRemoteBattleLease(m, originalLease, false);
+    }
+
+    private static String remoteLeaseKey(boolean control) {
+        return control ? "remoteControlV2" : "remotePrepareV1";
+    }
+
+    static boolean confirmsRemoteLease(Message m, String expected, boolean control) {
+        var p = payload(m);
+        // A v1 desk has no explicit deployment receipt. It must not be negotiated as v2.
+        return expected != null && !expected.isBlank() && !p.raw().containsKey("remoteControlV1")
+                && !p.raw().containsKey(remoteLeaseKey(!control))
+                && expected.equals(p.optionalString(remoteLeaseKey(control), ""));
+    }
+
+    static Message withRemoteBattleLease(Message m, String originalLease, boolean control) {
+        if (m.type() != Type.SEED_LOCK_ACK && m.type() != Type.SESSION_RESUME_REQUEST
+                && !(control && m.type() == Type.SEED_LOCK_REJECT)
+                && m.type() != Type.SESSION_RESUME_ACCEPT) throw new IllegalArgumentException("not a preparation control message");
+        String json = m.payloadJson();
+        return new Message(m.type(), m.sessionId(), m.seq(), m.sentAtMillis(),
+                json.substring(0, json.length() - 1) + ",\"" + remoteLeaseKey(control) + "\":\""
+                        + escapeJson(requireText(originalLease, "originalLease")) + "\"}", m.senderId());
     }
 
     public static Message handshakeResultReject(long seq, long sentAtMillis, String diff) {
@@ -2660,7 +2730,7 @@ public final class CoopMessages {
                                                String playerId, String proof) {
         String session = requireText(sessionId, "sessionId");
         return new Message(Type.SESSION_RESUME_REQUEST, session, seq, sentAtMillis,
-                "{\"rosterFlow\":\"2\",\"sessionId\":\"" + escapeJson(session) + "\","
+                "{\"resumeConfirm\":\"1\",\"rosterFlow\":\"2\",\"sessionId\":\"" + escapeJson(session) + "\","
                         + "\"playerId\":\"" + escapeJson(requireText(playerId, "playerId")) + "\","
                         + "\"proof\":\"" + escapeJson(proof == null ? "" : proof) + "\"}");
     }

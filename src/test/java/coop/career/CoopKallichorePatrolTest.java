@@ -99,6 +99,47 @@ class CoopKallichorePatrolTest {
         assertFalse(plan.localPatrol().getCondition().conditionsMet());
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"owner","priorCallback","foreignMarker","duplicate"})
+    void kaReturnTriggerBindsTheCarrierAndRefusesObsoleteAssignments(String event){
+        var f=new Fixture();var a=fleet(f.hyper,500,true);var b=fleet(f.hyper,200,true);
+        var plan=CoopKallichorePatrol.plan(f.sector,f.mission,"A");assertNotNull(plan);plan.bind("A");
+        f.global.set("$gaKA_ref",f.mission);
+        f.mission.setCurrentStage(GAKallichore.Stage.RETURN_TO_ACADEMY,null,null);
+        CoopGuestMirrorHandle.publish("A",a);CoopGuestMirrorHandle.publish("B",b);
+        assertEquals(GAKallichore.Stage.RETURN_TO_ACADEMY,f.mission.getCurrentStage());
+        assertTrue(f.delayed.getCondition().conditionsMet());
+        var ctx=new MissionTrigger.TriggerActionContext(f.mission);
+        var mem=ApiProxies.memory(new HashMap<>());mem.set("$gaKA_patrol",true);
+        var assigned=new ArrayList<CampaignFleetAPI>();var ai=proxy(CampaignFleetAIAPI.class,Map.of());
+        ctx.fleet=controlled(CampaignFleetAPI.class,(m,args)->switch(m){
+            case "getId"->"ka1";case "getAI"->ai;case "isAlive"->true;case "getMemoryWithoutUpdate"->mem;
+            case "addAssignmentAtStart"->{assertEquals(FleetAssignment.INTERCEPT,args[0]);assigned.add((CampaignFleetAPI)args[1]);yield null;}
+            case "getCurrentAssignment"->assigned.isEmpty()?null:proxy(com.fs.starfarer.api.campaign.ai.FleetAssignmentDataAPI.class,
+                    Map.of("getAssignment",FleetAssignment.INTERCEPT,"getTarget",assigned.get(0)));
+            default->null;
+        });
+        var old=f.delayed.getActions().get(2);
+        if(event.equals("priorCallback")){
+            CoopKallichorePatrol.follow(f.mission,"B");
+            assertEquals("B",CoopKallichorePatrol.boundRunner(f.mission));
+            old.doAction(ctx);
+            assertTrue(assigned.isEmpty());assertNull(mem.get(CoopKallichorePatrol.OWNER));
+        }
+        if(event.equals("foreignMarker")){
+            mem.set(CoopKallichorePatrol.OWNER,"B");
+            old.doAction(ctx);assertEquals("B",mem.get(CoopKallichorePatrol.OWNER));assertTrue(assigned.isEmpty());return;
+        }
+        f.delayed.getActions().get(0).doAction(ctx);assertSame(f.hyper,ctx.containingLocation);
+        f.delayed.getActions().get(2).doAction(ctx);
+        if(event.equals("duplicate"))old.doAction(ctx);
+        f.mission.makeImportant(ctx.fleet,null,GAKallichore.Stage.RETURN_TO_ACADEMY);
+        assertSame(ctx.fleet,CoopKallichorePatrol.originalPursuit(f.sector,"ka1"));
+        assertEquals(1,assigned.size());assertSame(event.equals("priorCallback")?b:a,assigned.get(0));
+        assertTrue(CoopKallichorePatrol.canFollow(ctx.fleet,assigned.get(0)));
+        assertFalse(CoopKallichorePatrol.canFollow(ctx.fleet,f.host));
+    }
+
     @Test
     void nativeInterceptActionAssignsOnlyTheRegisteredGuestFleetAndKeepsAutoDespawn() {
         var f = new Fixture();

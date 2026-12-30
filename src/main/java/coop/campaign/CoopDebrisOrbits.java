@@ -27,7 +27,11 @@ final class CoopDebrisOrbits {
                 || plugin.getParams() == null
                 || plugin.getParams().source != DebrisFieldTerrainPlugin.DebrisFieldSource.GEN) return null;
         var focus = token.getOrbit().getFocus();
-        if (!(focus instanceof PlanetAPI || focus instanceof JumpPointAPI) || focus.getContainingLocation() != location
+        // RC8 also generates debris in a circular orbit around the system's
+        // LocationToken. Match the actual centre object, never a nearby token.
+        boolean center=focus!=null && !(focus instanceof PlanetAPI || focus instanceof JumpPointAPI)
+                && location instanceof StarSystemAPI system && system.getCenter()==focus;
+        if (!(focus instanceof PlanetAPI || focus instanceof JumpPointAPI || center) || focus.getContainingLocation() != location
                 || focus.getId() == null || focus.getId().isBlank() || token.getId() == null
                 || token.getId().isBlank()) return null;
         float radius = token.getCircularOrbitRadius(), period = token.getCircularOrbitPeriod();
@@ -37,7 +41,7 @@ final class CoopDebrisOrbits {
         var memory = token.getMemoryWithoutUpdate();
         if (memory == null || !memory.contains(MemFlags.SALVAGE_SEED)) return null;
         long seed = memory.getLong(MemFlags.SALVAGE_SEED);
-        String key = PREFIX + CoopChecksum.sha256Text((focus instanceof JumpPointAPI ? "jump/" : "")+token.getId()+"\n"+seed+"\n"+Float.toHexString(width));
+        String key = PREFIX + CoopChecksum.sha256Text((center ? "center/" : focus instanceof JumpPointAPI ? "jump/" : "")+token.getId()+"\n"+seed+"\n"+Float.toHexString(width));
         return new Field(token,new OrbitEntry(key,focus.getId(),radius,period,angle));
     }
 

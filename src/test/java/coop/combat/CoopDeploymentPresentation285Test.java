@@ -48,6 +48,21 @@ class CoopDeploymentPresentation285Test {
         set(bridge,"sharedBattleTransition",t);set(bridge,"localBattleActive",false);set(bridge,"sawCombatFrame",false);set(bridge,"localBattleSharesTransition",false);
         CoopCombatAuthorityExit281Test.match(bridge);return t;
     }
+    @Test void threeSeatsCannotSpendFromDisplayedBudgetBeforeCommit() throws Exception {
+        try (var p=new CoopCombatPause280Test.Party(3)) {
+            for(var actor:p.players) {
+                var b=p.bridges.get(actor);var view=new View();view.nativeScene.local(p.room.saved);
+                var round=starting(b,actor,p.room.h.id(),Set.of(p.room.a.id(),p.room.b.id()),p.battle,true);
+                b.prepareCombatScene(view.engine);
+                var input=new AtomicBoolean();
+                b.captureCombatInputEvents(view.engine,List.of(strictKey(false,input)));
+                assertTrue(input.get(),"uncommitted input "+actor.id());
+                assertFalse(round.acceptedActions().containsKey(CoopBattleTransition.Action.COMMIT));
+                assertTrue(((CoopSharedDeploymentRuntime)get(b,"deploymentRuntime")).pool.snapshot().isEmpty());
+                assertFalse((boolean)get(b,"localBattleActive"));
+            }
+        }
+    }
     @TestFactory Collection<DynamicTest> everyThreeAndFourPlayerSeatGetsCounterBeforeFirstAdvance(){
         var cases=new ArrayList<DynamicTest>();
         for(int count:List.of(3,4))for(int seat=0;seat<count;seat++)for(boolean ready:List.of(false,true)){

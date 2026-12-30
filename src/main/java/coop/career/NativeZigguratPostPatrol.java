@@ -4,6 +4,7 @@ import com.fs.starfarer.api.EveryFrameScript;
 import com.fs.starfarer.api.Global;
 import com.fs.starfarer.api.campaign.CampaignEventListener.FleetDespawnReason;
 import com.fs.starfarer.api.campaign.CampaignFleetAPI;
+import com.fs.starfarer.api.campaign.FleetAssignment;
 import com.fs.starfarer.api.campaign.FactionAPI.ShipPickMode;
 import com.fs.starfarer.api.campaign.SectorAPI;
 import com.fs.starfarer.api.campaign.SectorEntityToken;
@@ -175,6 +176,11 @@ final class NativeZigguratPostPatrol extends DelayedFleetEncounter {
         accept(null, null);
     }
 
+    boolean acceptsOrder(TriggerAction order, String player) {
+        return owner.equals(player) && actor() != null && getTriggers().stream().anyMatch(trigger ->
+                trigger.getCondition() == checker && trigger.getActions().contains(order));
+    }
+
     private CampaignFleetAPI actor() {
         var fleet = CoopKallichorePatrol.mirror(owner);
         return fleet != null && fleet.isAlive() && !fleet.isDespawning()
@@ -189,11 +195,14 @@ final class NativeZigguratPostPatrol extends DelayedFleetEncounter {
         var faction = fleet.getFaction();
         if (memory == null || faction == null || !(memory.get(OWNER) instanceof String owner) || owner.isBlank()
                 || !(memory.get(MEMBER) instanceof String member) || member.isBlank()) return null;
+        Branch matched = null;
         for (var branch : Branch.values()) {
-            if (branch.faction.equals(faction.getId()) && memory.getBoolean(branch.flag)
-                    && (member + "." + branch.name()).equals(memory.get(SCHEDULE))) return branch;
+            if (!memory.getBoolean(branch.flag)) continue;
+            if (matched != null || !branch.faction.equals(faction.getId())
+                    || !(member + "." + branch.name()).equals(memory.get(SCHEDULE))) return null;
+            matched = branch;
         }
-        return null;
+        return matched;
     }
 
     static void bindCleanup(CampaignFleetAPI patrol) {
@@ -273,13 +282,15 @@ final class NativeZigguratPostPatrol extends DelayedFleetEncounter {
         }
 
         @Override public void doCheck() {
-            if (conditionsMet || isInTimeout() || daysInSystem <= daysBeforeInSystem) return;
-            var fleet = actor();
-            if (fleet == null || fleet.getStarSystem() != lastSystemPlayerWasIn || fleet.getContainingLocation() != lastSystemPlayerWasIn
-                    || fleet.getBattle() != null || fleet.isInHyperspaceTransition()
-                    || escaped(fleet) || !nativeCore(Global.getSector(), lastSystemPlayerWasIn, fleet, branch)) return;
-            typePicked = EncounterType.FROM_SOMEWHERE_IN_SYSTEM;
-            conditionsMet = true;
+            conditionsMet = !isInTimeout() && daysInSystem > daysBeforeInSystem && eligible(actor());
+            if (conditionsMet) typePicked = EncounterType.FROM_SOMEWHERE_IN_SYSTEM;
+        }
+
+        boolean eligible(CampaignFleetAPI fleet) {
+            return fleet != null && lastSystemPlayerWasIn != null && fleet.getStarSystem() == lastSystemPlayerWasIn
+                    && fleet.getContainingLocation() == lastSystemPlayerWasIn && fleet.getBattle() == null
+                    && !fleet.isInHyperspaceTransition() && !escaped(fleet)
+                    && nativeCore(Global.getSector(), lastSystemPlayerWasIn, fleet, branch);
         }
     }
 
@@ -294,14 +305,54 @@ final class NativeZigguratPostPatrol extends DelayedFleetEncounter {
         return false;
     }
 
+    private static final class DeferredPlacement extends IllegalStateException {
+        DeferredPlacement(String reason) { super(reason); }
+    }
+
+    // RC8 removes a trigger after its last action. Leave the same trigger pending on an invalidated
+    // encounter. In particular, never run its global end flag after a rejected placement.
+    @Override protected void runTriggers() {
+        try {
+            super.runTriggers();
+        } catch (DeferredPlacement changed) {
+            Global.getLogger(NativeZigguratPostPatrol.class).warn("Post-recovery patrol deferred " + schedule, changed);
+        }
+    }
+
     private final class GuestPlace implements TriggerAction {
         @Override public void doAction(TriggerActionContext context) {
             var actor = actor();
-            if (actor == null || actor.getStarSystem() == null || context.fleet == null || context.fleet.getCommander() == null) {
-                throw new IllegalStateException("Missing native Ziggurat patrol, commander or actor");
+            var patrol = context.fleet;
+            if (context.mission != NativeZigguratPostPatrol.this || !(checker instanceof GuestSpawnChecker check)
+                    || !check.eligible(actor) || patrol == null || patrol.getCommander() == null
+                    || patrol.getFaction() == null || !branch.faction.equals(patrol.getFaction().getId())) {
+                throw new DeferredPlacement("Missing or changed Ziggurat patrol, commander, mission or actor");
+            }
+            var memory = patrol.getMemoryWithoutUpdate();
+            var ai = patrol.getAI();
+            if (ai == null || memory == null || !owner.equals(memory.get(OWNER))
+                    || memory.get(MEMBER) != null && !member.equals(memory.get(MEMBER))
+                    || memory.get(SCHEDULE) != null && !schedule.equals(memory.get(SCHEDULE))) {
+                throw new DeferredPlacement("Missing AI or conflicting patrol assignment");
+            }
+            for (var other : Branch.values()) {
+                if (other != branch && memory.getBoolean(other.flag)) throw new DeferredPlacement("Conflicting patrol branch");
             }
             var system = actor.getStarSystem();
-            var patrol = context.fleet;
+            boolean placed = false;
+            for (var existing : system.getFleets()) {
+                if (existing == patrol) placed = true;
+                else if (patrol.getId() != null && patrol.getId().equals(existing.getId()))
+                    throw new DeferredPlacement("Ambiguous Ziggurat patrol id");
+            }
+            if (placed) {
+                if (member.equals(memory.get(MEMBER)) && schedule.equals(memory.get(SCHEDULE))) return;
+                throw new DeferredPlacement("Unrelated fleet already in system");
+            }
+            var current = patrol.getCurrentAssignment();
+            if (current == null || current.getAssignment() != FleetAssignment.INTERCEPT || current.getTarget() != actor) {
+                throw new DeferredPlacement("Intercept no longer targets the recovered ship carrier");
+            }
             var possibleOrigins = new WeightedRandomPicker<MarketAPI>(genRandom);
             for (var market : Global.getSector().getEconomy().getMarkets(system)) {
                 if (market.getPrimaryEntity() == null || market.getFaction() == null) continue;
@@ -312,12 +363,8 @@ final class NativeZigguratPostPatrol extends DelayedFleetEncounter {
             Vector2f position = origin == null ? Misc.getPointAtRadius(actor.getLocation(), 3000f)
                     : pickLocationWithinArc(genRandom, actor, Misc.getAngleInDegrees(actor.getLocation(), origin.getPrimaryEntity().getLocation()),
                             30f, 3000f, 3000f, 3000f);
-            var memory = patrol.getMemoryWithoutUpdate();
-            memory.set(OWNER, owner);
             memory.set(MEMBER, member);
             memory.set(SCHEDULE, schedule);
-            var ai = patrol.getAI();
-            if (ai == null) throw new IllegalStateException("Missing native Ziggurat patrol AI");
             var host = Global.getSector().getPlayerFleet();
             if (host != null && host != actor) ai.doNotAttack(host, INTERCEPT_DAYS);
             for (var observer : CoopGuestMirrorHandle.allCurrent().values()) {

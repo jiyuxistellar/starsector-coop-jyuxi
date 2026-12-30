@@ -201,6 +201,11 @@ public final class CoopReconnectCoordinator {
         return !active()?"":coop.compat.CoopNexCommandLedger.json(java.util.List.of(
                 java.util.Objects.toString(peerPlayerId,""),graceStartedAtMillis,graceEndsAtMillis));
     }
+    // A manually extended waiting dialog cannot mint a longer admission grant.
+    long admissionDeadline() {
+        return active()?Math.min(graceEndsAtMillis,graceStartedAtMillis+graceMillis):Long.MIN_VALUE;
+    }
+
     public long remainingMillis(long nowMillis) {
         if (state == State.IDLE) {
             return 0L;

@@ -11,7 +11,7 @@ final class CoopCombatSyncServer implements AutoCloseable {
  private static final class Peer {
   final CoopCombatPeerSyncState state;final CoopCombatEntityStream.Sender.Cursor cursor=new CoopCombatEntityStream.Sender.Cursor();
   final ArrayDeque<String> pending=new ArrayDeque<>();final ArrayDeque<Integer> sampleSizes=new ArrayDeque<>();int pendingBytes;long pendingAt;
-  boolean privateStream,returnNormal,baselinePending,awaitingBaseline;long nextHello,nextEvents,nextDiagnostic,baselineTick,baselineEvent,serialFloor;long transferProgressAt,nextRecoveryCauseLog;int transferIndex,baselineEntities;CoopCombatBaselineTransfer.Prepared transfer;
+  boolean privateStream,returnNormal,baselinePending,awaitingBaseline;long nextHello,nextEvents,nextDiagnostic,baselineTick,baselineSimulation,baselineEvent,serialFloor;long transferProgressAt,nextRecoveryCauseLog;int transferIndex,baselineEntities;CoopCombatBaselineTransfer.Prepared transfer;
   long retryHeldAt=-1,retryHeldCaptureTick=-1;
   Peer(CoopCombatPeerSyncState state){this.state=state;}
  }
@@ -154,7 +154,7 @@ final class CoopCombatSyncServer implements AutoCloseable {
    if(now>=p.nextRecoveryCauseLog){p.nextRecoveryCauseLog=now+2000;String detail="Coop sync recovery opened player="+p.state.player+" battle="+battle+" observedAtMillis="+now+" combatRole=authority authorityPlayer="+authority+" base="+p.state.baselineVersion+" trigger="+p.state.recoveryTrigger;coop.util.CoopLog.info(getClass(),detail);coop.util.CoopPerformanceDiagnostics.battleDetail(coop.util.CoopPerformanceDiagnostics.DetailKind.RECOVERY,detail);}}
   p.pending.clear();p.sampleSizes.clear();p.pendingBytes=0;p.privateStream=true;p.returnNormal=normal;send(p,"HELLO",new CoopCombatSyncJson().put("version",1).put("tick",latest.authorityTick()).put("simulation",latest.simulationMillis()));
   if(pendingHold)send(p,"HELD",new CoopCombatSyncJson().put("reason",p.state.failure));
-  try{var snapshot=source.baseline(p.cursor,port.recovery(now),now,events.tombstones());p.baselineEntities=snapshot.entities();p.baselineTick=snapshot.tick();p.serialFloor=snapshot.serial();p.baselineEvent=events.sequence();p.transfer=CoopCombatBaselineTransfer.pack(snapshot.batches());p.transferIndex=-1;p.transferProgressAt=now;}
+  try{var snapshot=source.baseline(p.cursor,port.recovery(now),now,events.tombstones());p.baselineEntities=snapshot.entities();p.baselineTick=snapshot.tick();p.baselineSimulation=snapshot.simulation();p.serialFloor=snapshot.serial();p.baselineEvent=events.sequence();p.transfer=CoopCombatBaselineTransfer.pack(snapshot.batches());p.transferIndex=-1;p.transferProgressAt=now;}
   catch(RuntimeException|LinkageError ex){p.state.failure="baseline preparation: "+ex.getClass().getSimpleName()+": "+Objects.toString(ex.getMessage(),"");coop.util.CoopLog.warn(getClass(),"Coop baseline preparation failed player="+p.state.player+" battle="+battle,ex);p.state.mode=CoopCombatPeerSyncState.Mode.REDUCED;p.state.lag=2000;p.transfer=null;}
  }
  /** A missing definition is a targeted dependency repair, not a whole-scene restart. */
@@ -181,7 +181,20 @@ final class CoopCombatSyncServer implements AutoCloseable {
    if(data.opt("base")!=null&&data.getLong("base")!=p.state.baselineVersion)return;
    request(message.senderId(),now,data.opt("reason") instanceof String reason?reason:"");
   }
-  else if(action.equals("ACK")&&data.getString("token").equals(p.state.recoveryToken)&&data.getLong("base")==p.state.baselineVersion&&p.transfer!=null&&p.transferIndex>p.transfer.parts().size()&&p.state.mode==CoopCombatPeerSyncState.Mode.RECOVERING){p.state.committed(p.state.recoveryToken,p.baselineEvent,p.returnNormal,now);p.awaitingBaseline=false;p.transfer=null;}
+  else if(action.equals("ACK")&&data.getString("token").equals(p.state.recoveryToken)&&data.getLong("base")==p.state.baselineVersion&&p.transfer!=null&&p.transferIndex>p.transfer.parts().size()&&p.state.mode==CoopCombatPeerSyncState.Mode.RECOVERING){
+   // Client ACK is emitted from applied(), after the complete baseline
+   // has been installed. Pin the real transfer cut, not the latest frame.
+   p.state.committed(p.state.recoveryToken,p.baselineEvent,p.returnNormal,now);
+   if(p.baselineTick>=p.state.appliedTick){
+    p.state.appliedTick=p.baselineTick;
+    p.state.receivedTick=Math.max(p.state.receivedTick,p.baselineTick);
+    p.state.appliedSim=p.baselineSimulation;
+    p.state.lag=latest==null?0:Math.max(0,latest.simulationMillis()-p.baselineSimulation);
+    p.state.queueAge=0;p.state.queueDepth=0;p.state.queueBytes=0;
+    p.state.lastReport=now;
+   }
+   p.awaitingBaseline=false;p.transfer=null;
+  }
  }
  @Override public void close(){compressor.end();peers.clear();}
 }

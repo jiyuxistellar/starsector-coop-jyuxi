@@ -22,6 +22,35 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * than on "TITLE" would end the co-op session the first time either player got into a fight.
  */
 class CoopSessionLeaveWatchdogTest {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+    void n17RetiredPollCannotAnnounceTheOldSeatAfterLateTitleSample(boolean replaced)throws Exception {
+        var prev=com.fs.starfarer.api.Global.getSettings();
+        var waits=new java.util.concurrent.CountDownLatch(1);var release=new java.util.concurrent.CountDownLatch(1);
+        var first=new java.util.concurrent.atomic.AtomicReference<Thread>();
+        var calls=new CopyOnWriteArrayList<String>();
+        var old=new CoopSessionLeaveWatchdog(v->calls.add("old/"+v));
+        var fresh=new CoopSessionLeaveWatchdog(v->calls.add("fresh/"+v));
+        var type=com.fs.starfarer.api.SettingsAPI.class;
+        try{
+            com.fs.starfarer.api.Global.setSettings(type.cast(java.lang.reflect.Proxy.newProxyInstance(type.getClassLoader(),
+                new Class<?>[]{type},(p,m,a)->{
+                    if(!m.getName().equals("getCurrentState"))return null;
+                    if(!first.compareAndSet(null,Thread.currentThread()))return GameState.COMBAT;
+                    waits.countDown();
+                    while(release.getCount()>0)try{
+                        if(!release.await(5,java.util.concurrent.TimeUnit.SECONDS))return null;
+                    }catch(InterruptedException alreadyReading){Thread.interrupted();}
+                    return GameState.TITLE;
+                })));
+            old.start();assertTrue(waits.await(3,java.util.concurrent.TimeUnit.SECONDS));
+            if(!replaced)old.stop();
+            fresh.start();release.countDown();first.get().join(3000);
+            assertFalse(first.get().isAlive());assertTrue(calls.isEmpty(),calls.toString());
+            assertFalse(old.fired());assertFalse(fresh.fired());
+        }finally{release.countDown();old.stop();fresh.stop();com.fs.starfarer.api.Global.setSettings(prev);}
+    }
+
 
     @Test
     void theTitleScreenFiresExactlyOnce() {

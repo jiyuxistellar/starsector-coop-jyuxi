@@ -15,6 +15,7 @@ final class CoopDatagramInbox {
         boolean routeDelegated(String player, CoopMessages.Datagram datagram, long now);
         void combatInput(String player, CoopMessages.Datagram datagram);
         void authorityFrame(String player, CoopMessages.Datagram datagram);
+        boolean receivesCampaignAuthority(String player);
         void fleetTick(String player, CoopMessages.DatagramSection section);
         void relayedFleetTick(String senderToken, CoopMessages.DatagramSection section);
         void fleetMotion(CoopMessages.DatagramSection section, List<CoopNpcFleetMotion> motion);
@@ -109,6 +110,14 @@ final class CoopDatagramInbox {
             var sections = datagram.sections();
             if (!sections.isEmpty()) {
                 link.noteInboundDatagram(datagram.senderId(), sections.get(sections.size() - 1).epoch(), clock.getAsLong());
+            }
+            // A guest controlling H's battle stays in campaign. Combat chunks share
+            // a tick, so route the whole packet through the combat assembler, whose
+            // own scene/tick/chunk checks must run before any campaign watermark.
+            if (datagram.type() == CoopMessages.Type.COMBAT_AUTHORITY_FRAME
+                    && port.receivesCampaignAuthority(player)) {
+                port.authorityFrame(player, datagram);
+                return;
             }
             applyFreshSections(player, datagram);
         } catch (RuntimeException | LinkageError failure) {

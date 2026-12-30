@@ -145,6 +145,102 @@ class NativeZigguratPostPatrolTest {
         assertEquals(FleetTypes.PATROL_LARGE, diktatRecipe.params.fleetType);
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"first","offCore","changedOwner","missingHull","again","wrongBranch","wrongContext","beforeOrder","changedMember","changedSchedule","collision","lostCore","lostHull","wrongFaction","wrongTarget","lostOrder"})
+    void pzFirstDiktatUsesItsOwnReleasedHullAndCoreAtPlacement(String reason){
+        CoopGuestMirrorHandle.publish("A",f.guest);
+        NativeZigguratPostPatrol.schedule(f.sector,"A","recovered-zig");
+        var patrol=f.patrol(1);var recipe=nativeRecipe(patrol);
+        assertEquals(Factions.LIONS_GUARD,recipe.params.factionId);assertEquals(FleetTypes.PATROL_LARGE,recipe.params.fleetType);
+        var trigger=patrol.getTriggers().get(0);
+        var check=assertInstanceOf(DelayedFleetEncounter.CanSpawnFleetConditionChecker.class,trigger.getCondition());
+        f.recoveredHullPresent=false;check.advance(30f);assertFalse(check.conditionsMet());
+        f.recoveredHullPresent=true;check.advance(30f);assertTrue(check.conditionsMet());
+        var context=new MissionTrigger.TriggerActionContext(patrol);
+        f.patrolFaction=f.diktat;context.fleet=f.generated;
+        f.nativeFleetMemory.set("$gaPZ_diktat",true);
+        var assign=trigger.getActions().stream().filter(CoopKallichorePatrol.GuestIntercept.class::isInstance).findFirst().orElseThrow();
+        var place=trigger.getActions().stream().filter(a->a.getClass().getName().endsWith("$GuestPlace")).findFirst().orElseThrow();
+        if(reason.equals("lostCore")||reason.equals("lostHull")){
+            f.nearCore=!reason.equals("lostCore");f.recoveredHullPresent=!reason.equals("lostHull");
+            assertFalse(check.conditionsMet());
+            f.nearCore=true;f.recoveredHullPresent=true;assertTrue(check.conditionsMet());return;
+        }
+        if(reason.equals("beforeOrder")){
+            f.nativeFleetMemory.set(NativeZigguratPostPatrol.OWNER,"B");
+            assign.doAction(context);
+            assertEquals("B",f.nativeFleetMemory.get(NativeZigguratPostPatrol.OWNER));
+            assertNull(f.interceptTarget);return;
+        }
+        assign.doAction(context);assertSame(f.guest,f.interceptTarget);
+        switch(reason){
+            case "offCore"->f.nearCore=false;
+            case "changedMember"->f.nativeFleetMemory.set(NativeZigguratPostPatrol.MEMBER,"another-zig");
+            case "changedSchedule"->f.nativeFleetMemory.set(NativeZigguratPostPatrol.SCHEDULE,"another-zig.DIKTAT");
+            case "collision"->f.hostFleets.add(proxy(CampaignFleetAPI.class,(m,a)->"getId".equals(m)?"stock-patrol":null));
+            case "wrongFaction"->f.patrolFaction=f.hegemony;
+            case "wrongTarget"->f.interceptTarget=f.host;
+            case "lostOrder"->f.interceptTarget=null;
+            case "changedOwner"->f.nativeFleetMemory.set(NativeZigguratPostPatrol.OWNER,"B");
+            case "missingHull"->f.recoveredHullPresent=false;
+            case "wrongBranch"->{f.nativeFleetMemory.unset("$gaPZ_diktat");f.nativeFleetMemory.set("$gaPZ_diktatSecond",true);}
+            case "wrongContext"->{
+                var other=new MissionTrigger.TriggerActionContext(f.patrol(0));other.fleet=f.generated;
+                assertThrows(IllegalStateException.class,()->place.doAction(other));assertTrue(f.spawned.isEmpty());return;
+            }
+        }
+        if(!reason.equals("first")&&!reason.equals("again")){
+            assertThrows(IllegalStateException.class,()->place.doAction(context));assertTrue(f.spawned.isEmpty());
+            if(reason.equals("changedSchedule"))assertEquals("another-zig.DIKTAT",f.nativeFleetMemory.get(NativeZigguratPostPatrol.SCHEDULE));
+            else assertNull(f.nativeFleetMemory.get(NativeZigguratPostPatrol.SCHEDULE));
+            if(reason.equals("changedOwner"))assertEquals("B",f.nativeFleetMemory.get(NativeZigguratPostPatrol.OWNER));
+            return;
+        }
+        place.doAction(context);
+        if(reason.equals("again")){f.hostFleets.add(f.generated);place.doAction(context);}
+        assertEquals(List.of(f.generated),f.spawned);
+        assertEquals(NativeZigguratPostPatrol.Branch.DIKTAT,NativeZigguratPostPatrol.branch(f.generated));
+        assertEquals("recovered-zig.DIKTAT",f.nativeFleetMemory.get(NativeZigguratPostPatrol.SCHEDULE));
+        assertEquals("A",f.nativeFleetMemory.get(NativeZigguratPostPatrol.OWNER));
+        assertTrue(CoopKallichorePatrol.canFollow(f.generated,f.guest));
+        assertFalse(CoopKallichorePatrol.canFollow(f.generated,f.host));
+    }
+
+    @Test
+    void pzNativeTriggerKeepsAnInterruptedFirstDiktatAndConsumesItOnlyAfterPlacement(){
+        CoopGuestMirrorHandle.publish("A",f.guest);
+        NativeZigguratPostPatrol.schedule(f.sector,"A","recovered-zig");
+        var mission=f.patrol(1);
+        var trigger=mission.getTriggers().get(0);
+        var actions=trigger.getActions();
+        var order=actions.stream().filter(CoopKallichorePatrol.GuestIntercept.class::isInstance).findFirst().orElseThrow();
+        var place=actions.stream().filter(a->a.getClass().getName().endsWith("$GuestPlace")).findFirst().orElseThrow();
+        var committed=new ArrayList<CampaignFleetAPI>();
+        // Stand in only for fleet construction and the terminal notification. Run RC8's iterator.
+        actions.clear();
+        actions.add(c->{c.fleet=f.generated;f.nativeFleetMemory.set("$gaPZ_diktat",true);});
+        actions.add(order);
+        actions.add(place);
+        actions.add(c->committed.add(c.fleet));
+        f.patrolFaction=f.diktat;
+        mission.setCurrentStage(DelayedFleetEncounter.Stage.SPAWN_FLEET,null,null);
+        var check=assertInstanceOf(DelayedFleetEncounter.CanSpawnFleetConditionChecker.class,trigger.getCondition());
+        check.advance(30f);
+        f.commanderPresent=false;
+        mission.runTriggers();
+        assertTrue(mission.getTriggers().contains(trigger));
+        assertTrue(committed.isEmpty());assertTrue(f.spawned.isEmpty());
+        assertNull(f.nativeFleetMemory.get(NativeZigguratPostPatrol.SCHEDULE));
+        f.commanderPresent=true;
+        mission.runTriggers();mission.runTriggers();
+        assertFalse(mission.getTriggers().contains(trigger));
+        assertEquals(List.of(f.generated),committed);assertEquals(committed,f.spawned);
+        assertEquals(NativeZigguratPostPatrol.Branch.DIKTAT,NativeZigguratPostPatrol.branch(f.generated));
+        f.nativeFleetMemory.set("$gaPZ_diktatSecond",true);
+        assertNull(NativeZigguratPostPatrol.branch(f.generated));
+        assertTrue(f.cards("A",f.guest).isEmpty());
+    }
+
     @Test
     void onlyRecoveredGuestAccumulatesRequiredDwellAndTakesTheNativeIntercept() {
         CoopGuestMirrorHandle.publish("A", f.guest);

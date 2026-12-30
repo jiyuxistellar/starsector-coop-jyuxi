@@ -352,7 +352,7 @@ public final class CoopFleetSnapshotFactory {
         float cr = captureCr(member);
         float hullFraction = readFloat(() -> member.getStatus().getHullFraction(), 1f);
 
-        return new CoopFleetSnapshot.Member(
+        var captured = new CoopFleetSnapshot.Member(
                 member.getId(),
                 hullId,
                 variantId,
@@ -370,6 +370,8 @@ public final class CoopFleetSnapshotFactory {
                 withOfficers ? captureCaptainLevel(captain) : 0,
                 withOfficers ? capturePersonality(captain) : "",
                 withOfficers ? captureSkills(captain) : "", withOfficers ? CoopShipLoadout.capture(variant) : "");
+        if(coop.presence.Flight.on())coop.presence.Flight.hull(captured.fleetMemberId(),member,cr,hullFraction,captured.combatLoadout(),hullId);
+        return captured;
     }
 
     /** The captain's character level, or 0 when there is no captain or it cannot be read. */
@@ -681,8 +683,11 @@ public final class CoopFleetSnapshotFactory {
      * answer is {@link CoopFleetSnapshot#CR_UNKNOWN}, not a fabricated number.
      */
     static float captureCr(FleetMemberAPI member) {
-        return resolveCr(readOptionalFloat(() -> member.getRepairTracker().getCR()),
-                readOptionalFloat(() -> member.getRepairTracker().getBaseCR()));
+        var effective=readOptionalFloat(() -> member.getRepairTracker().getCR());
+        var base=readOptionalFloat(() -> member.getRepairTracker().getBaseCR());
+        float selected=resolveCr(effective,base);
+        if(coop.presence.Flight.on()) coop.presence.Flight.readiness(member,base,effective,selected);
+        return selected;
     }
 
     /**

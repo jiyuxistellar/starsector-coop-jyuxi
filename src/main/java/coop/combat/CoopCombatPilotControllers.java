@@ -21,6 +21,16 @@ final class CoopCombatPilotControllers {
     private final Function<String, ShipAPI> targetLookup;
     private final long staleAfterMillis;
     private boolean closed;
+    private final Map<String,String> pilotLeases=new LinkedHashMap<>();
+
+    void discardSelection(String id){activePilots.values().removeIf(id::equals);}
+    void retainLeases(Map<String,String> ready) {
+        if(closed)return;
+        ready.forEach((owner,lease)->{
+            String previous=pilotLeases.get(owner);
+            if(previous!=null&&!previous.equals(lease))releaseOwner(owner);
+        });
+    }
 
     CoopCombatPilotControllers(Function<String, ShipAPI> targetLookup, long staleAfterMillis) {
         this.targetLookup = targetLookup;
@@ -36,6 +46,7 @@ final class CoopCombatPilotControllers {
 
     void accepted(CoopCombatInputCommand command) {
         if (closed) return;
+        pilotLeases.put(command.playerId(),command.peerSessionId());
         String old = command.deploymentOnly() ? activePilots.remove(command.playerId())
                 : activePilots.put(command.playerId(), command.controlledEntityId());
         if (old == null || old.equals(command.controlledEntityId())) return;
@@ -119,7 +130,7 @@ final class CoopCombatPilotControllers {
 
     void releaseOwner(String player) {
         if (closed) return;
-        activePilots.remove(player);
+        activePilots.remove(player);pilotLeases.remove(player);
         for (var it=combatPilotAis.entrySet().iterator();it.hasNext();) {
             var entry=it.next();
             if (!CoopBattleEntityId.belongsToPlayer(entry.getKey(),player)) continue;
@@ -129,7 +140,7 @@ final class CoopCombatPilotControllers {
     }
 
     void clearPlayers() {
-        if (!closed) activePilots.clear();
+        if (!closed) {activePilots.clear();pilotLeases.clear();}
     }
 
     void restore() {
@@ -157,7 +168,7 @@ final class CoopCombatPilotControllers {
         if (closed) return;
         closed = true;
         combatPilotAis.clear();
-        activePilots.clear();
+        activePilots.clear();pilotLeases.clear();
     }
 
     private void applyInput(CombatEngineAPI engine, CoopCombatAuthorityModel authority, ShipAPI ship,
@@ -173,7 +184,9 @@ final class CoopCombatPilotControllers {
             ship.setShipTarget(null);
         }
         pilot.setInput(input);
-        if (!engine.isPaused()) {
+        // Reliable edges for a newer manual snapshot can beat its datagram.
+        // They must neither execute on automatic control nor be drained by it.
+        if (!input.autopilot() && !engine.isPaused()) {
             pilot.setDiscreteActions(authority.drainFreshActions(input.controlledEntityId(), nowMillis, staleAfterMillis));
         }
     }

@@ -50,6 +50,7 @@ class DebrisDeviceTcpTest {
         var xml=temp.resolve("after-claims.xml");
         Files.writeString(xml,DebrisVisitColdTest.codec().toXML(data));
         CoopGuestSnapshotStore.clear();
+        for(int pass=0;pass<2;pass++) {
         var after=(Map<String,Object>)DebrisVisitColdTest.codec().fromXML(Files.readString(xml));
         var journal=new DebrisHostJournal(after,op.campaign(),op.branch());
         assertEquals(COMMITTED,journal.inspect(op));
@@ -61,6 +62,8 @@ class DebrisDeviceTcpTest {
             probe.restore(checked);
             assertTrue(probe.cards().isEmpty());
             assertEquals(owner.hold.goods,probe.hold.goods);
+        }
+        CoopGuestSnapshotStore.clear();
         }
         System.out.println("B16 DEVICE terminalXML="+coop.handshake.CoopChecksum.sha256Text(Files.readString(xml))+
                 " owners="+(twoOwners?2:1)+" pending=0");
@@ -88,6 +91,11 @@ class DebrisDeviceTcpTest {
         var preview=receiver.cards().stream().filter(o->"fleetArchive:received".equals(o.id())).findFirst()
                 .orElseThrow(()->new AssertionError(receiver.notice()));
         receiver.request(preview,preview.choices().stream().filter(o->"ARCHIVE_APPLY".equals(o.id())).findFirst().orElseThrow());
+    }
+
+    @ParameterizedTest @CsvSource({"2,2,true,false","3,2,true,false","3,2,false,true","3,2,true,true"})
+    void postedBeforeAckMissingProofOrLaterHandoff(int seats,int stage,boolean missing,boolean handoff) throws Exception {
+        coldFirstOrder(seats,stage,missing,handoff);
     }
 
     @ParameterizedTest @CsvSource({"2,0,false,false","2,1,false,false","2,2,false,false","2,1,true,false",

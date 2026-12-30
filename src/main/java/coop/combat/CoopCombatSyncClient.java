@@ -142,6 +142,10 @@ if(transfer!=null&&now-lastControl>15000){holding=requestNeeded=true;failure="ba
  synchronized void overloaded(String reason){if(closed)return;states.clear();queueBytes=0;holding=requestNeeded=true;failure=reason;}
  String epoch(){return epoch;}
  synchronized boolean retiredEpoch(String value){return retiredEpochs.contains(value);}
+ synchronized void suspendPilot(String owner,String leaseId,String round){
+  important.values().removeIf(c->round.equals(c.battleId())&&owner.equals(c.playerId())
+          &&leaseId.equals(c.peerSessionId())&&!c.deploymentOnly());
+ }
  synchronized void discardPausedInput(){important.clear();nativeDeployment.clear();}
  boolean holding(){return holding;}String failure(){return failure;}
  @Override public synchronized void close(){if(closed)return;closed=true;states.clear();controls.clear();completed.set(null);if(asynchronous)CoopCombatWorkPool.release();}

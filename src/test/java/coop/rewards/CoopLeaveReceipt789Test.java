@@ -30,13 +30,21 @@ class CoopLeaveReceipt789Test {
     private static void replay(OptionId first,OptionId next,boolean unusedB) throws Exception {
         replay(first,next,unusedB,true);
     }
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={true,false})
+    void soloChildLootDismissedAfterOptionMustCreditOnlyDeployedParentOnce(boolean inline) throws Exception {
+        replay(OptionId.CONTINUE_LOOT,null,true,true,inline);
+    }
     private static void replay(OptionId first,OptionId next,boolean unusedB,boolean bound) throws Exception {
+        replay(first,next,unusedB,bound,null);
+    }
+    private static void replay(OptionId first,OptionId next,boolean unusedB,boolean bound,Boolean dismissInline) throws Exception {
         try (var p=new CoopD11BKExperienceTest.Game(3)) {
             p.host.use();
             var service=p.host.rewards;
             var battle=Coop274RecoverySettlementTest.battle();
             var parent=Set.of(p.host.id(),p.a.id(),p.b.id());
-            var child=Set.of(p.host.id(),p.a.id());
+            var child=dismissInline==null ? Set.of(p.host.id(),p.a.id()) : Set.of(p.host.id());
             service.bindRecoveryEncounter(battle,"parent",parent,"");
             if (unusedB) assertTrue(service.markUnusedSeat(battle,"parent",p.b.id()));
             service.nativeLosses(battle,List.of(CoopRoundCustody033Test.enemy("first-casualty")));
@@ -55,7 +63,16 @@ class CoopLeaveReceipt789Test {
             var plugin=api(InteractionDialogPlugin.class,(name,args)->name.equals("getContext")?context:null);
             var choices=new HashSet<OptionId>();
             var panel=api(OptionPanelAPI.class,(name,args)->name.equals("hasOption")&&choices.contains(args[0]));
-            var dialog=api(InteractionDialogAPI.class,(name,args)->name.equals("getOptionPanel")?panel:null);
+            var captured=new java.util.concurrent.atomic.AtomicReference<CoreInteractionListener>();
+            var visual=api(VisualPanelAPI.class,(name,args)->{
+                if(name.equals("showLoot")) {
+                    captured.set((CoreInteractionListener)args[args.length-1]);
+                    if(Boolean.TRUE.equals(dismissInline))captured.get().coreUIDismissed();
+                }
+                return null;
+            });
+            var dialog=api(InteractionDialogAPI.class,(name,args)->name.equals("getOptionPanel")?panel:
+                    name.equals("getVisualPanel")?visual:null);
             var type=Class.forName("coop.compat.CoopNativeRewardHooks");
             // The normal RC8 dialog caches the wrapper during init. Late installation
             // uses a separate direct cargo transfer, tested in CoopD11AMLateRewardTest.
@@ -73,8 +90,22 @@ class CoopLeaveReceipt789Test {
             }
             var terminal=next==null?first:next;
             hook.invoke(null,plugin,dialog,service,child,terminal,"",(Runnable)()->{
-                choices.clear();p.xp(p.host).xp+=80384;
+                choices.clear();
+                if(dismissInline==null)p.xp(p.host).xp+=80384;
+                else ((InteractionDialogAPI)cached).getVisualPanel().showLoot("Salvaged",null,true,
+                        ()->p.xp(p.host).xp+=80384);
             });
+            if (dismissInline!=null) {
+                assertNotNull(captured.get());
+                if(!dismissInline) {
+                    assertEquals(0,p.xp(p.host).xp);
+                    p.xp(p.host).xp+=100; // unrelated gain while picker visible
+                    captured.get().coreUIDismissed();
+                    p.xp(p.host).xp-=100;
+                }
+                captured.get().coreUIDismissed(); // repeated UI signal must not duplicate native or remote XP
+                assertEquals(80384,p.xp(p.host).xp);
+            }
             if (terminal==OptionId.CONTINUE_LOOT)
                 hook.invoke(null,plugin,dialog,service,child,OptionId.LEAVE,"",(Runnable)()->{});
             java.lang.ref.Reference.reachabilityFence(cached);

@@ -29,7 +29,36 @@ final class CoopCombatParticipantDeployer {
     private final Set<String> deployedRemoteEntityIds = new HashSet<>();
     private final Map<String, Long> remoteDeployRetryAt = new LinkedHashMap<>();
     private final Map<String, String> remoteDeploymentRequests = new LinkedHashMap<>();
+    private final Map<String,String> requestLeases=new LinkedHashMap<>();
     private boolean closed;
+
+    void bindLease(String player,String lease) {
+        if(closed)return;
+        var old=requestLeases.put(player,lease);
+        if(old!=null&&!old.equals(lease))remoteDeploymentRequests.values().removeIf(player::equals);
+    }
+
+    boolean pendingFor(String id,String player,String lease) {
+        return pendingFor(id,player) && lease.equals(requestLeases.getOrDefault(player,lease));
+    }
+
+
+    interface PlacementAudit {
+        void observe(String key,String route,FleetMemberAPI resolved,ShipAPI ship);
+    }
+    private PlacementAudit audit;
+    private int traced;
+    void placementAudit(PlacementAudit observer) { traced=0; audit=observer; }
+    boolean observingPlacement() { return audit!=null; }
+    // No ship yet. Do not spend the successful-placement audit budget on attempts.
+    private void previewInput(String key,String stage,FleetMemberAPI member) {
+        if (audit!=null && traced<96) try { audit.observe(key,stage,member,null); }
+        catch (RuntimeException | LinkageError ignored) { }
+    }
+    private void tracePlacement(String key,String route,FleetMemberAPI resolved,ShipAPI ship) {
+        if (audit!=null && traced++<96) try { audit.observe(key,route,resolved,ship); }
+        catch (RuntimeException | LinkageError ignored) { }
+    }
 
     CoopCombatParticipantDeployer(Function<String, FleetMemberAPI> memberResolver) {
         this.memberResolver = memberResolver;
@@ -57,11 +86,14 @@ final class CoopCombatParticipantDeployer {
     }
 
     void retainPlayers(Set<String> players) {
-        if (!closed) remoteDeploymentRequests.entrySet().removeIf(e -> !players.contains(e.getValue()));
+        if (!closed) {
+            remoteDeploymentRequests.entrySet().removeIf(e -> !players.contains(e.getValue()));
+            requestLeases.keySet().retainAll(players);
+        }
     }
 
     void clearRequests() {
-        if (!closed) remoteDeploymentRequests.clear();
+        if (!closed) {remoteDeploymentRequests.clear();requestLeases.clear();}
     }
 
     /** The caller has already authenticated the session, battle, player and connection lease. */
@@ -123,6 +155,7 @@ final class CoopCombatParticipantDeployer {
 
     /** Authority-stream reset does not erase an open native entry scene or pending manifest. */
     void resetAuthorityState() {
+        traced=0;
         if (closed) return;
         deployedRemoteEntityIds.clear();
         remoteDeployRetryAt.clear();
@@ -131,7 +164,7 @@ final class CoopCombatParticipantDeployer {
     void resetInputState() {
         if (closed) return;
         deploymentSlots.clear();
-        remoteDeploymentRequests.clear();
+        remoteDeploymentRequests.clear();requestLeases.clear();
     }
 
     /** Reference cleanup only; native listeners and engines are released separately by their owner. */
@@ -139,7 +172,7 @@ final class CoopCombatParticipantDeployer {
         if (closed) return;
         closed = true;
         deploymentSlots.clear();
-        remoteDeploymentRequests.clear();
+        remoteDeploymentRequests.clear();requestLeases.clear();
         deployedRemoteEntityIds.clear();
         remoteDeployRetryAt.clear();
     }
@@ -150,13 +183,16 @@ final class CoopCombatParticipantDeployer {
         if (member == null) return Result.NO_SHIP;
         CombatFleetManagerAPI manager = engine.getFleetManager(0);
         // Preserve the input path's reserve-before-placement behavior, including failed placement.
+        previewInput(entityId,"input-resolved",member);
         ensureReserve(manager, member);
         float radius = placementRadius(member);
         Vector2f at = CoopCombatSpawnPlacement.entry(engine, radius, deploymentSlots);
         if (at == null) return Result.NO_SAFE_SLOT;
+        previewInput(entityId,"input-pre-spawn",member);
         ShipAPI ship = spawn(engine, manager, member, at);
         if (ship == null) return Result.NO_SHIP;
         rememberPlacement(entityId, ship, radius);
+        tracePlacement(entityId,"input",member,ship);
         return new Result(ship, false);
     }
 
@@ -167,13 +203,17 @@ final class CoopCombatParticipantDeployer {
         CombatFleetManagerAPI manager = engine.getFleetManager(0);
         // A native deployment already in play is reused in place, without zeroing its velocity.
         ShipAPI ship = manager.getShipFor(member);
-        if (ship == null || !engine.isEntityInPlay(ship)) {
+        boolean reuse = ship != null && engine.isEntityInPlay(ship);
+        if (!reuse) {
             Vector2f at = CoopCombatSpawnPlacement.entry(engine, placementRadius(member), deploymentSlots);
             if (at == null) return null;
             ensureReserve(manager, member);
             ship = spawn(engine, manager, member, at);
         }
-        if (ship != null) rememberPlacement(entityId, ship, Math.max(300f, ship.getCollisionRadius()));
+        if (ship != null) {
+            rememberPlacement(entityId, ship, Math.max(300f, ship.getCollisionRadius()));
+            tracePlacement(entityId,reuse?"reuse":"manifest",member,ship);
+        }
         return ship;
     }
 

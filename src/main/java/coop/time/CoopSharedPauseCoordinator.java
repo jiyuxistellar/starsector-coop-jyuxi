@@ -60,7 +60,9 @@ public final class CoopSharedPauseCoordinator {
     private boolean hostPauseIntent;
     // UI auto-pause is transient and must never become a sticky manual host pause.
     private boolean hostScreenPauseIntent;
-    public synchronized void setHostScreenPauseIntent(boolean paused) { hostScreenPauseIntent = paused; }
+    public synchronized void setHostScreenPauseIntent(boolean paused) { boolean before=hostScreenPauseIntent;
+        hostScreenPauseIntent = paused;
+        if(before!=hostScreenPauseIntent)pauseTransition("HOST_SCREEN",before,hostScreenPauseIntent); }
     public synchronized boolean hostScreenPauseIntent() { return hostScreenPauseIntent; }
     private final Map<String, GuestIntentState> guestIntents = new LinkedHashMap<>();
     private boolean eitherInCombat;
@@ -69,6 +71,7 @@ public final class CoopSharedPauseCoordinator {
     public synchronized void setGuestsInCombat(java.util.Set<String> players) {
         for(String player:players)if(!guestsInCombat.contains(player)){
             GuestIntentState intent=guestIntents.get(normalizePlayerId(player));
+            if(intent!=null&&coop.presence.Flight.on())coop.presence.Flight.log("PAUSE","GUEST_RELEASE","WRITE","INFO","IN_COMBAT","","",player,"","held",intent.keyPauseIntent,"layer",intent.screenPauseIntent,"after",false);
             if(intent!=null){intent.screenPauseIntent=false;intent.keyPauseIntent=false;}
         }
         guestsInCombat=java.util.Set.copyOf(players);
@@ -106,7 +109,9 @@ public final class CoopSharedPauseCoordinator {
      * through {@link #onHostPauseKey()}.
      */
     public synchronized void setHostPauseIntent(boolean paused) {
+        boolean before=hostPauseIntent;
         hostPauseIntent = paused;
+        if(before!=hostPauseIntent)pauseTransition("HOST_MANUAL",before,hostPauseIntent);
     }
 
     /**
@@ -118,13 +123,23 @@ public final class CoopSharedPauseCoordinator {
      *   guest's casual pause but cannot interrupt a guest reading a menu.</li>
      * </ul>
      */
+    private void pauseTransition(String point,boolean before,boolean after){
+        if(coop.presence.Flight.on())coop.presence.Flight.log("PAUSE",point,"WRITE","INFO",after?"ACQUIRED":"RELEASED","","","","",
+                "scopeId",coop.presence.Flight.ref(this),"before",before,"after",after,"held",hostPauseIntent,"layer",hostScreenPauseIntent,
+                "reconnect",reconnectHold,"entered",eitherInCombat,"controlHeld",encounterHandoffHold,
+                "remaining","UNTIL_EVALUATED");
+    }
+
     public synchronized void onHostPauseKey() {
+        boolean before=hostPauseIntent;
+        coop.presence.Flight.log("INPUT","HOST_PAUSE_ACTION","CALLBACK","INFO","BOUND_ACTION","","","","","observed",observedPaused,"manual",hostPauseIntent,"screen",hostScreenPauseIntent);
         if (observedPaused) {
             hostPauseIntent = false;
             clearGuestKeyIntents();
         } else {
             hostPauseIntent = true;
         }
+        if(before!=hostPauseIntent)pauseTransition("HOST_MANUAL",before,hostPauseIntent);
     }
 
     public synchronized boolean hostPauseIntent() {
@@ -170,6 +185,7 @@ public final class CoopSharedPauseCoordinator {
         }
         intent.appliedSeq = seq;
         intent.keyPauseIntent = paused && !guestsInCombat.contains(normalizePlayerId(playerId));
+        coop.presence.Flight.log("PAUSE","GUEST_MANUAL","WRITE","OK","COORDINATOR","","",playerId,"","scopeId",coop.presence.Flight.ref(intent),"seq",seq,"asked",paused,"after",intent.keyPauseIntent,"screen",intent.screenPauseIntent);
         return true;
     }
 
@@ -185,6 +201,7 @@ public final class CoopSharedPauseCoordinator {
         }
         intent.appliedSeq = seq;
         intent.screenPauseIntent = paused && !guestsInCombat.contains(normalizePlayerId(playerId));
+        coop.presence.Flight.log("PAUSE","GUEST_SCREEN","WRITE","OK","COORDINATOR","","",playerId,"","scopeId",coop.presence.Flight.ref(intent),"seq",seq,"asked",paused,"after",intent.screenPauseIntent,"keyHeld",intent.keyPauseIntent);
         if (intent.screenPauseIntent && matchesEncounterHandoff(playerId)) {
             encounterHandoffScreenObserved = true;
         }
@@ -262,6 +279,7 @@ public final class CoopSharedPauseCoordinator {
     public synchronized void forceClearGuestKeyPauseIntent(String playerId) {
         GuestIntentState intent = guestIntents.get(normalizePlayerId(playerId));
         if (intent != null) {
+            if(intent.keyPauseIntent&&coop.presence.Flight.on())coop.presence.Flight.log("PAUSE","GUEST_RELEASE","WRITE","INFO","MANUAL_CLEAR","","","","","scopeId",coop.presence.Flight.ref(intent),"layer",intent.screenPauseIntent,"after",false);
             intent.keyPauseIntent = false;
         }
     }
@@ -271,7 +289,9 @@ public final class CoopSharedPauseCoordinator {
         String player = normalizePlayerId(playerId);
         boolean releasedHold = player.equals(encounterHandoffPlayer);
         if (releasedHold) clearEncounterHandoffHold();
-        return guestIntents.remove(player) != null || releasedHold;
+        GuestIntentState removed=guestIntents.remove(player);
+        if(removed!=null)coop.presence.Flight.log("PAUSE","GUEST_RELEASE","WRITE","INFO","REMOVED","","",player,"","held",removed.keyPauseIntent,"layer",removed.screenPauseIntent,"after",false);
+        return removed!=null || releasedHold;
     }
 
     private GuestIntentState guestIntentFor(String playerId) {
@@ -280,6 +300,7 @@ public final class CoopSharedPauseCoordinator {
 
     private void clearGuestKeyIntents() {
         for (GuestIntentState intent : guestIntents.values()) {
+            if(intent.keyPauseIntent&&coop.presence.Flight.on())coop.presence.Flight.log("PAUSE","GUEST_RELEASE","WRITE","INFO","MANUAL_CLEAR","","","","","scopeId",coop.presence.Flight.ref(intent),"layer",intent.screenPauseIntent,"after",false);
             intent.keyPauseIntent = false;
         }
     }
@@ -293,7 +314,9 @@ public final class CoopSharedPauseCoordinator {
 
     /** Phase 14 hook: combat start/end. */
     public synchronized void setEitherInCombat(boolean inCombat) {
+        boolean before=eitherInCombat;
         eitherInCombat = inCombat;
+        if(before!=eitherInCombat)pauseTransition("COMBAT_HOLD",before,eitherInCombat);
     }
 
     public synchronized boolean eitherInCombat() {
@@ -307,7 +330,9 @@ public final class CoopSharedPauseCoordinator {
      * holder wording. Cleared when the window closes, whichever way it closes.
      */
     public synchronized void setReconnectHold(boolean held) {
+        boolean before=reconnectHold;
         reconnectHold = held;
+        if(before!=reconnectHold)pauseTransition("RECONNECT_HOLD",before,reconnectHold);
     }
 
     public synchronized boolean reconnectHold() {
@@ -337,6 +362,7 @@ public final class CoopSharedPauseCoordinator {
         boolean capturedExternalPause = campaignWasPaused && !previouslyEffectivelyPaused;
         if (capturedExternalPause) {
             hostPauseIntent = true;
+            pauseTransition("EXTERNAL_CAPTURE",false,true);
         }
         return capturedExternalPause;
     }
@@ -358,6 +384,7 @@ public final class CoopSharedPauseCoordinator {
                     ? guestScreenPauseIntent() : guestScreenPauseIntent(encounterHandoffPlayer);
         }
         encounterHandoffHold = true;
+        coop.presence.Flight.log("PAUSE","ENCOUNTER_HELD","WRITE","INFO","ENCOUNTER","","",encounterHandoffPlayer,"","acquired",true,"screen",encounterHandoffScreenObserved);
     }
 
     private boolean matchesEncounterHandoff(String player) {
@@ -410,6 +437,7 @@ public final class CoopSharedPauseCoordinator {
     }
 
     private void clearEncounterHandoffHold() {
+        if(encounterHandoffHold)coop.presence.Flight.log("PAUSE","ENCOUNTER_RELEASE","WRITE","INFO","ENCOUNTER","","",encounterHandoffPlayer,"","screen",encounterHandoffScreenObserved,"observed",encounterHandoffBattleObserved);
         encounterHandoffHold = false;
         encounterHandoffPlayer = "";
         encounterHandoffScreenObserved = false;
@@ -419,8 +447,20 @@ public final class CoopSharedPauseCoordinator {
 
     /** The host-authoritative effective pause: the OR of all intents. */
     public synchronized boolean effectivePaused() {
-        return hostPauseIntent || hostScreenPauseIntent || guestKeyPauseIntent() || guestScreenPauseIntent() || eitherInCombat
-                || reconnectHold || encounterHandoffHold;
+        String first;boolean effective;
+        if((effective=hostPauseIntent))first="HOST_MANUAL";
+        else if((effective=hostScreenPauseIntent))first="HOST_SCREEN";
+        else if((effective=guestKeyPauseIntent()))first="GUEST_MANUAL";
+        else if((effective=guestScreenPauseIntent()))first="GUEST_SCREEN";
+        else if((effective=eitherInCombat))first="COMBAT";
+        else if((effective=reconnectHold))first="RECONNECT";
+        else if((effective=encounterHandoffHold))first="ENCOUNTER";
+        else first="NONE";
+        if(coop.presence.Flight.on())coop.presence.Flight.log("PAUSE","PAUSE_EFFECTIVE","CHANGE","INFO",first,"","","","",
+                "scopeId",coop.presence.Flight.ref(this),"actual",effective,"paused",effective,"holder",first,"held",hostPauseIntent,"layer",hostScreenPauseIntent,
+                "overlap",hostPauseIntent&&hostScreenPauseIntent,"entered",eitherInCombat,
+                "reconnect",reconnectHold,"controlHeld",encounterHandoffHold,"shortCircuit",effective);
+        return effective;
     }
 
     /* ===================== Guest side ===================== */
@@ -432,6 +472,7 @@ public final class CoopSharedPauseCoordinator {
      */
     public synchronized void recordGuestPauseKeyPress() {
         pendingGuestKeyPress = true;
+        coop.presence.Flight.log("INPUT","GUEST_PAUSE_ACTION","CALLBACK","INFO","BOUND_ACTION","","","","");
     }
 
     /** Pump: consume a pending guest pause-key press (true once per press). */
@@ -454,7 +495,9 @@ public final class CoopSharedPauseCoordinator {
         if (open == guestScreenLevel) {
             return false;
         }
+        boolean before=guestScreenLevel;
         guestScreenLevel = open;
+        if(before!=guestScreenLevel)pauseTransition("LOCAL_GUEST_SCREEN",before,guestScreenLevel);
         return true;
     }
 
@@ -464,7 +507,9 @@ public final class CoopSharedPauseCoordinator {
 
     /** Record the pause state this client currently observes on its own clock. */
     public synchronized void setObservedPaused(boolean paused) {
+        boolean before=observedPaused;
         observedPaused = paused;
+        if(before!=observedPaused)pauseTransition("CLOCK_OBSERVED",before,observedPaused);
     }
 
     public synchronized boolean observedPaused() {

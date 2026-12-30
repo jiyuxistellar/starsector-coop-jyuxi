@@ -78,7 +78,9 @@ final class CoopEncounterSideView {
             action.run();
         }finally{
             for(int i=patches.size()-1;i>=0;i--)patches.get(i).restore();
-            if(context.getBattle()==presentation)context.setBattle(previous);
+            var ending=context.getBattle();
+            coop.rewards.CoopReturnAudit.ending(context,ending);
+            if(ending==presentation)context.setBattle(previous);
             // Native winningPath exposes $battle to defeat rules. Never retain this
             // temporary proxy in a fleet memory entry after the UI callback.
             if(presentation!=original)for(CampaignFleetAPI fleet:affected) {

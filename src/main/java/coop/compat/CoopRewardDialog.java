@@ -56,12 +56,34 @@ class CoopRewardDialog implements com.fs.starfarer.api.campaign.InteractionDialo
    return ()->{try{if(callback!=null)callback.coreUIDismissed();}finally{afterLoot.run();}};
   }
   var current=scope;String permit=current.rewards().currentCapturePermit();var guard=CoopRewardUiGuard.open(real);
-  return ()->{try{current.rewards().inBattle(permit,callback::coreUIDismissed);}finally{guard.run();}};
+  var consumed=new java.util.concurrent.atomic.AtomicBoolean();
+  return ()->{
+   if(!consumed.compareAndSet(false,true))return;
+   // Inline dismissal is already measured by the surrounding option hook.
+   var delayed=scope==current?null:current.delayedXP();
+   try{
+    if(delayed!=null)try{delayed.accept(0);}
+    catch(RuntimeException|LinkageError stale){CoopNativeRewardHooks.failed(real,stale);return;}
+    long before=delayed==null?-1:CoopNativeRewardHooks.characterXP();
+    try{if(callback!=null)current.rewards().inBattle(permit,callback::coreUIDismissed);}
+    finally{
+     if(delayed!=null)try{
+      long after=CoopNativeRewardHooks.characterXP();
+      if(before<0||after<before)throw new IllegalStateException("Uncertain XP on native loot dismissal");
+      delayed.accept(after-before);
+     }catch(RuntimeException|LinkageError uncertain){CoopNativeRewardHooks.failed(real,uncertain);}
+    }
+   }finally{guard.run();}
+  };
  }
  private com.fs.starfarer.api.campaign.FleetMemberPickerListener shipCallback(com.fs.starfarer.api.campaign.FleetMemberPickerListener callback){
   if(!solo())return callback;var current=scope;String permit=current.rewards().currentCapturePermit();var guard=CoopRewardUiGuard.open(real);
   return new com.fs.starfarer.api.campaign.FleetMemberPickerListener(){
+   // The picker owns one terminal edge. A duplicate choice or a late cancellation
+   // cannot replay the native transfer, even after it has closed the reward UI.
+   private final java.util.concurrent.atomic.AtomicBoolean consumed=new java.util.concurrent.atomic.AtomicBoolean();
    public void pickedFleetMembers(java.util.List<com.fs.starfarer.api.fleet.FleetMemberAPI> ships){
+    if(!consumed.compareAndSet(false,true))return;
     try{
      var shown = real.getPlugin();
      var plugin = shown instanceof CoopFleetInteractionDialogWrapper wrapper ? wrapper.nativeDelegate() : shown;
@@ -74,7 +96,7 @@ class CoopRewardDialog implements com.fs.starfarer.api.campaign.InteractionDialo
      });
     }finally{guard.run();}
    }
-   public void cancelledFleetMemberPicking(){try{current.rewards().inBattle(permit,callback::cancelledFleetMemberPicking);}finally{guard.run();}}
+   public void cancelledFleetMemberPicking(){if(!consumed.compareAndSet(false,true))return;try{current.rewards().inBattle(permit,callback::cancelledFleetMemberPicking);}finally{guard.run();}}
   };
  }
  @Override public void setTextWidth(float a0){real.setTextWidth(a0);}

@@ -81,6 +81,7 @@ public class CoopBattleStatusCombatPlugin extends BaseEveryFrameCombatPlugin {
             preCoreCaptured = false;
             if (!captured) bridge.captureCombatInputEvents(target, events);
             bridge.onCombatFrame(target, System.currentTimeMillis());
+        if(coop.presence.Flight.on())coop.presence.Flight.log("BATTLE","FRAME_ENTERED","CHANGE","INFO","ORIGINAL_CALLBACK","","","","","engine",coop.presence.Flight.ref(target));
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopBattleStatusCombatPlugin.class, "Coop combat status frame failed", ex);
         }

@@ -81,6 +81,55 @@ class CoopWorldSetupSockets302Test {
             for(var c:clients)c.close();server.close();
         }
     }
+    private static java.util.Set<String> sockets() throws Exception {
+        var all=new java.util.HashSet<String>();
+        var directory=java.nio.file.Path.of("/proc/self/fd");
+        if(!java.nio.file.Files.isDirectory(directory))return all;
+        try(var files=java.nio.file.Files.list(directory)){
+            for(var file:files.toList()){
+                try{
+                    String entry=java.nio.file.Files.readSymbolicLink(file).toString();
+                    if(entry.startsWith("socket:["))all.add(entry);
+                }catch(java.nio.file.NoSuchFileException alreadyClosed){ /* simultaneous close */ }
+            }
+        }
+        return all;
+    }
+
+    @ParameterizedTest @ValueSource(strings={"tcp","udp"})
+    void occupiedLocalPortDoesNotLeakOrPoisonTheNextRoom(String protocol) throws Exception {
+        var server=new CoopNetService(()->1000L,2);
+        boolean tcp=protocol.equals("tcp");
+        try {
+            server.startHost(0);server.shutdown();
+            try(java.nio.channels.NetworkChannel reserved=tcp?ServerSocketChannel.open():java.nio.channels.DatagramChannel.open()){
+                reserved.setOption(java.net.StandardSocketOptions.SO_REUSEADDR,false);
+                reserved.bind(new InetSocketAddress(0));
+                int port=((InetSocketAddress)reserved.getLocalAddress()).getPort();
+                var before=sockets();
+                for(int i=0;i<5;i++){
+                    if(tcp){
+                        var failure=assertThrows(IllegalStateException.class,()->server.startHost(port));
+                        assertInstanceOf(java.net.BindException.class,failure.getCause());
+                        assertFalse(server.isConnected());
+                    }else{
+                        server.startHost(port);
+                        try(var peer=new Client(port)){assertTrue(peer.channel.isConnected());}
+                    }
+                    server.shutdown();
+                }
+                var after=sockets();after.removeAll(before);
+                System.out.println("BIND_LIFECYCLE "+protocol+" attempts=5 newDescriptors="+after.size());
+                assertTrue(after.isEmpty(),()->"orphaned sockets after five shutdowns="+after.size());
+            }
+            server.startHost(0);
+            assertEquals(CoopConnectionRole.HOST,server.role());
+            try(var peer=new Client(server.localTcpPortForTest())){
+                assertTrue(peer.channel.isConnected());
+            }
+        }finally{server.shutdown();}
+    }
+
     private static final class Host implements AutoCloseable {
         final AtomicLong time=new AtomicLong(1000);
         final CoopNetService service;
@@ -88,11 +137,10 @@ class CoopWorldSetupSockets302Test {
         final List<CoopMessages.Message> ordinary=new ArrayList<>();
         final int port;
         Host(int capacity) throws Exception {
-            try(var reservation=ServerSocketChannel.open()) {
-                reservation.bind(new InetSocketAddress("127.0.0.1",0));
-                port=((InetSocketAddress)reservation.getLocalAddress()).getPort();
-            }
-            service=new CoopNetService(time::get,capacity);service.startHost(port);
+            service=new CoopNetService(time::get,capacity);
+            service.startHost(0);
+            port=service.localTcpPortForTest();
+            assertTrue(port>0);
             service.setWorldSetupExchange(new CoopWorldSetupExchange(TICKET,PAYLOAD));
         }
         Client open() throws Exception {var c=new Client(port);clients.add(c);return c;}

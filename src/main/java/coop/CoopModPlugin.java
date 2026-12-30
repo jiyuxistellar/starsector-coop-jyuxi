@@ -53,6 +53,28 @@ public class CoopModPlugin extends BaseModPlugin {
     private final CoopSaveVeto veto = new CoopSaveVeto();
     private final CoopSavePublication publication = new CoopSavePublication();
 
+    public static void observeLocalInstall() {
+        if(coop.presence.Flight.on()){
+            coop.presence.Flight.loaded(CoopModPlugin.class,"MAIN");
+            coop.presence.Flight.loaded(coop.presence.Flight.class,"FORKS");
+            try {
+                var settings=Global.getSettings();
+                if(settings==null){
+                    coop.presence.Flight.log("SESSION","RUNTIME_UNAVAILABLE","READ","UNKNOWN","NO_SETTINGS","","","","");
+                    return;
+                }
+                coop.presence.Flight.log("SESSION","RUNTIME_CONFIG","READ","INFO","EFFECTIVE","","","","","rc8","0.98a-RC8".equals(settings.getGameVersion()),"remote",Boolean.getBoolean("coop.remoteBattleControl"),"prepare",Boolean.getBoolean("coop.remoteBattlePrepare"));
+                var manager=settings.getModManager();
+                for(String id:java.util.List.of("coop","coop_v2_single01","nexerelin","lw_lazylib","MagicLib")){
+                    boolean enabled=manager.isModEnabled(id);
+                    String version=enabled?manager.getModSpec(id).getVersion():"";
+                    String expected=switch(id){case "coop"->"0.3.3"; case "coop_v2_single01"->"0.1.0";case "nexerelin"->"0.12.2d";case "lw_lazylib"->"3.0.0";default->"1.5.6";};
+                    coop.presence.Flight.log("SESSION","MOD_EFFECTIVE","READ",!enabled?"SKIP":expected.equals(version)?"OK":"HOLD",id.toUpperCase(java.util.Locale.ROOT),"","","","","enabled",enabled,"expectedVersion",expected.equals(version),"version",coop.presence.Flight.hash("version",version));
+                }
+            }catch(RuntimeException|LinkageError ex){coop.presence.Flight.caught("RUNTIME_READ","UNAVAILABLE",ex);}
+        }
+    }
+
     @Override
     public void onApplicationLoad() throws Exception {
         super.onApplicationLoad();
@@ -87,7 +109,7 @@ public class CoopModPlugin extends BaseModPlugin {
         java.util.Map<String, String> overrides;
         try {
             overrides = coop.config.CoopOptionsStore.system().launcherOverrides();
-        } catch (RuntimeException | LinkageError ex) {
+        } catch (RuntimeException | LinkageError ex) {coop.presence.Flight.caught("CATCH_MOD_PLUGIN","EXISTING_HANDLER",ex);
             CoopLog.warn(CoopModPlugin.class, "Coop could not read the launcher overrides", ex);
             return;
         }
@@ -152,7 +174,7 @@ public class CoopModPlugin extends BaseModPlugin {
                             + key + " from " + coop.config.CoopOptionsStore.COMMON_PATH
                             + ": it is a one-time gesture, so it will not apply to a later launch");
                 }
-            } catch (RuntimeException | LinkageError ex) {
+            } catch (RuntimeException | LinkageError ex) {coop.presence.Flight.caught("CATCH_MOD_PLUGIN","EXISTING_HANDLER",ex);
                 CoopLog.warn(CoopModPlugin.class, "Coop could not clear the one-shot consent flag "
                         + key + " from " + coop.config.CoopOptionsStore.COMMON_PATH
                         + "; it would apply again on the next launch", ex);
@@ -181,7 +203,7 @@ public class CoopModPlugin extends BaseModPlugin {
             com.fs.starfarer.api.ModSpecAPI spec =
                     Global.getSettings().getModManager().getModSpec(COOP_MOD_ID);
             modGameVersion = spec == null ? "" : spec.getGameVersion();
-        } catch (RuntimeException | LinkageError ex) {
+        } catch (RuntimeException | LinkageError ex) {coop.presence.Flight.caught("CATCH_MOD_PLUGIN","EXISTING_HANDLER",ex);
             CoopLog.warn(CoopModPlugin.class,
                     "Coop could not read the game version to compare against the mod's", ex);
         }
@@ -222,7 +244,7 @@ public class CoopModPlugin extends BaseModPlugin {
         try {
             return Boolean.parseBoolean(
                     System.getProperty(CoopOptionsRegistry.ALLOW_GAME_VERSION_MISMATCH));
-        } catch (RuntimeException | LinkageError ex) {
+        } catch (RuntimeException | LinkageError ex) {coop.presence.Flight.caught("CATCH_MOD_PLUGIN","EXISTING_HANDLER",ex);
             return false;
         }
     }
@@ -288,7 +310,7 @@ public class CoopModPlugin extends BaseModPlugin {
                     "Coop reseeded the forked Misc.random from the settings-file seed (the"
                             + " [COOP-FORK] probe line above was logged before the seed existed, so"
                             + " it reads coopSession=false on this path)");
-        } catch (RuntimeException | LinkageError ex) {
+        } catch (RuntimeException | LinkageError ex) {coop.presence.Flight.caught("CATCH_MOD_PLUGIN","EXISTING_HANDLER",ex);
             CoopLog.warn(CoopModPlugin.class,
                     "Coop could not reseed the forked Misc.random, so gen-time RNG stays unseeded"
                             + " on this client; is coop-forks.jar on the JVM classpath?", ex);
@@ -311,11 +333,13 @@ public class CoopModPlugin extends BaseModPlugin {
 
     @Override
     public void onNewGameAfterEconomyLoad() {
+        if(Boolean.getBoolean("coop.cutAudit"))coop.career.DebrisTransmitter.observe(Global.getSector(),"ECONOMY");
         if (homeworldRandom == null) homeworldRandom = coop.seed.CoopHomeworldRandom.begin();
     }
 
     @Override
     public void onNewGameAfterTimePass() {
+        if(Boolean.getBoolean("coop.cutAudit"))coop.career.DebrisTransmitter.observe(Global.getSector(),"TIME_PASS");
         if (homeworldRandom == null) return;
         try {
             coop.campaign.CoopGeneratedHomeSites.finishNewHomeworld(Global.getSector());
@@ -334,10 +358,13 @@ public class CoopModPlugin extends BaseModPlugin {
 
     @Override
     public void onGameLoad(boolean newGame) {
+        coop.presence.Flight.log("SESSION","CAMPAIGN","CALLBACK","INFO",newGame?"NEW_GAME":"LOAD","","","","");
+        if(Boolean.getBoolean("coop.cutAudit"))coop.career.DebrisTransmitter.observe(Global.getSector(),"LOAD");
         finishHomeworldRandom();
         veto.clear();
         if (publication.active()) publication.complete(null, false, () -> {});
-        roomReadBlocked=!newGame && !CoopNetPump.verifySavedRoom(Global.getSector().getPersistentData());
+        roomReadBlocked=!newGame && (!coop.presence.Flight.resume(coop.rewards.CoopCrGuard.canResume(Global.getSector().getPersistentData())) || !CoopNetPump.verifySavedRoom(Global.getSector().getPersistentData()));
+        coop.presence.Flight.log("SAVE","LOAD_GUARD","CHECK",roomReadBlocked?"HOLD":"OK",newGame?"NEW_GAME":roomReadBlocked?"ROOM_CLOSED":"CHECK_PASSED","","","","","load",!newGame);
         coop.career.CareerMissionAdapters.register(Global.getSettings());
         coop.colony.CoopColonyCapacity.apply(Global.getSector(), 1);
         if (!newGame) coop.colony.CoopColonyConditions.recoverLoadedMarkets(Global.getSector());
@@ -349,7 +376,7 @@ public class CoopModPlugin extends BaseModPlugin {
         beginGameSession();
         try {
             CoopNexerelinCompat.logRuntimeStatus(Global.getSettings().getModManager());
-        } catch (RuntimeException | LinkageError ex) {
+        } catch (RuntimeException | LinkageError ex) {coop.presence.Flight.caught("CATCH_MOD_PLUGIN","EXISTING_HANDLER",ex);
             CoopLog.warn(CoopModPlugin.class, "Coop could not inspect optional Nexerelin compatibility", ex);
         }
         finishPreviousGameRuntime();
@@ -370,7 +397,7 @@ public class CoopModPlugin extends BaseModPlugin {
             try {
                 var ui=Global.getSector().getCampaignUI();
                 if (ui!=null) ui.addMessage(warning);
-            } catch (RuntimeException | LinkageError ex) {
+            } catch (RuntimeException | LinkageError ex) {coop.presence.Flight.caught("CATCH_MOD_PLUGIN","EXISTING_HANDLER",ex);
                 CoopLog.warn(CoopModPlugin.class,"Unable to display save verification failure",ex);
             }
             return;
@@ -481,7 +508,7 @@ public class CoopModPlugin extends BaseModPlugin {
                         + "; it is off until the player turns it on");
             }
             return changed;
-        } catch (RuntimeException | LinkageError ex) {
+        } catch (RuntimeException | LinkageError ex) {coop.presence.Flight.caught("CATCH_MOD_PLUGIN","EXISTING_HANDLER",ex);
             CoopLog.warn(CoopModPlugin.class, "Coop could not add the ally toggle to the player fleet;"
                     + " this fleet will never be pulled into the partner's battles", ex);
             return false;
@@ -549,7 +576,7 @@ public class CoopModPlugin extends BaseModPlugin {
                 return;
             }
             CoopCampaignNotice.install(Global.getSector(), notice.message());
-        } catch (RuntimeException | LinkageError ex) {
+        } catch (RuntimeException | LinkageError ex) {coop.presence.Flight.caught("CATCH_MOD_PLUGIN","EXISTING_HANDLER",ex);
             CoopLog.warn(CoopModPlugin.class,
                     "Coop could not check this game against the invite's campaign id", ex);
         }
@@ -660,6 +687,7 @@ public class CoopModPlugin extends BaseModPlugin {
 
     @Override
     public void onNewGameAfterProcGen() {
+        if(Boolean.getBoolean("coop.cutAudit"))coop.career.DebrisTransmitter.observe(Global.getSector(),"GENERATED");
         CoopSeedSync.storeCurrentSectorFingerprint();
         // Sector size and star age have no getter on a generated sector, so the pair the new-game
         // dialog pinned is written down here or lost. Nothing pending means nothing recorded.
@@ -698,11 +726,12 @@ public class CoopModPlugin extends BaseModPlugin {
      */
     @Override
     public void beforeGameSave() {
+        coop.presence.Flight.log("SAVE","NATIVE_CALLBACK","CALLBACK","INFO","BEFOREGAMESAVE","","","","");
         var sector = Global.getSector();
         try {
             coop.save.CoopNativeWrite.begin(sector);
             prepareSave(sector);
-        } catch (RuntimeException refused) {
+        } catch (RuntimeException refused) {coop.presence.Flight.caught("CATCH_MOD_PLUGIN","EXISTING_HANDLER",refused);
             if (sector == null) throw refused;
             coop.save.CoopNativeWrite.fail();
             veto.arm(sector.getPersistentData(), refused);
@@ -760,6 +789,7 @@ public class CoopModPlugin extends BaseModPlugin {
 
     @Override
     public void onGameSaveFailed() {
+        coop.presence.Flight.log("SAVE","NATIVE_CALLBACK","CALLBACK","FAIL","ONGAMESAVEFAILED","","","","");
         coop.save.CoopNativeWrite.fail();
         veto.clear();
         if (publication.active()) publication.complete(Global.getSector(), false, () -> {});
@@ -769,6 +799,7 @@ public class CoopModPlugin extends BaseModPlugin {
 
     @Override
     public void afterGameSave() {
+        coop.presence.Flight.log("SAVE","NATIVE_CALLBACK","CALLBACK","OK","AFTERGAMESAVE","","","","");
         if (veto.clear()) {
             coop.save.CoopNativeWrite.fail();
             CoopLog.warn(CoopModPlugin.class, "Unexpected success after a rejected save. Suppressing checkpoint.");

@@ -152,6 +152,47 @@ class NexBattleMilestonesTest {
         @Override public void awardMilestone(String id) { awards.add(id); }
     }
 
+    @Test void expiredZeroSeatCannotConsumeTheHostsFirstBattleEvenOnReplay() throws Exception {
+        var sector=Global.getSector();
+        var settings=Global.getSettings();
+        var definitions=new JSONObject();
+        var configured=new LinkedHashSet<>(REWARDS);
+        configured.addAll(List.of("firstColony","colonySize5","survey100","maxRep","firstRaid","agentLevel5","agentAction15"));
+        for(String id:configured)definitions.put(id,new JSONObject().put("name",id).put("desc",id).put("points",1));
+        var config=new JSONObject().put("milestones",definitions);
+        Global.setSettings(proxy(SettingsAPI.class,(m,a)->"getMergedJSONForMod".equals(m)?config:null));
+        try {
+            var data=new HashMap<String,Object>();
+            var r=CoopEncounterRounds.seal(data,"d14","","H","H",Set.of("H","A"),List.of("target"));
+            NexBattleMilestones.snapshot(data,r,id->enemy("target",List.of(member("frigate","wolf",false,false,false))));
+            NexBattleMilestones.participation(data,r.id(),Set.of("H"));
+            CoopEncounterRounds.confirmCasualties(data,r.id(),"H","target",123L,Set.of("frigate"));
+            CoopEncounterRounds.settleCasualtyReturn(data,r.id(),"H","target");
+            NexBattleMilestones.settle(data,r.id(),"H",true);
+            var transfers=new CareerTransfers(data,"room");
+            assertTrue(transfers.pending("A").isEmpty());
+            var first=transfers.pending("H").stream().filter(x->x.item().equals("firstBattle")).toList();
+            assertEquals(1,first.size());
+            var tracker=new Tracker();
+            var memory=ApiProxies.memory(new HashMap<>(Map.of(MilestoneTracker.MEMORY_KEY,tracker)));
+            var fleet=proxy(CampaignFleetAPI.class,(m,a)->null);
+            Global.setSector(proxy(SectorAPI.class,(m,a)->switch(m){
+                case "getMemoryWithoutUpdate"->memory;
+                case "getPlayerFleet"->fleet;
+                default->null;
+            }));
+            assertEquals("REFUSED",transfers.apply("A",first.get(0),fleet));
+            assertTrue(tracker.awards.isEmpty());
+            for(int attempt=0;attempt<2;attempt++){
+                NexBattleMilestones.settle(data,r.id(),"H",true);
+                var reload=new CareerTransfers(data,"room");
+                assertTrue(reload.pending("A").isEmpty());
+                assertEquals("APPLIED",reload.apply("H",first.get(0),fleet));
+                assertEquals(List.of("firstBattle"),tracker.awards);
+            }
+        }finally{Global.setSector(sector);Global.setSettings(settings);}
+    }
+
     @Test void zeroDeploymentKeepsNoFirstBattleEvenAfterFourReloads(){
         var data=new HashMap<String,Object>();
         var r=CoopEncounterRounds.seal(data,"d07","","A","A",Set.of("A","B"),List.of("target"));

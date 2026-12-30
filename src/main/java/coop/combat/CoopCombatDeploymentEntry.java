@@ -20,7 +20,7 @@ final class CoopCombatDeploymentEntry implements FleetMemberDeploymentListener,A
     private final Set<String> enteredMembers=new HashSet<>();
     private final List<CoopCombatSpawnPlacement.Reserved> slots;
     private FleetMemberAPI explicitMember;
-    private boolean closed;
+    private boolean closed, detached;
     private final boolean initialObservation;
     private boolean nativeBodyObserved;
 
@@ -184,10 +184,19 @@ final class CoopCombatDeploymentEntry implements FleetMemberDeploymentListener,A
     }
     private boolean remember(ShipAPI ship){
         if(ship==null || ship.getOwner()==0 || seen.size()>=2048)nativeBodyObserved=true;
-        if(ship==null||seen.size()>=2048||!seen.add(ship))return false;
+        if(ship==null||seen.size()>=2048)return false;
+        if(!seen.add(ship)){
+            if(coop.presence.Flight.on())coop.presence.Flight.log("BATTLE","DEPLOY_BODY","CHANGE","SKIP","SAME_BODY","","","","","engine",coop.presence.Flight.ref(engine),"body",coop.presence.Flight.ref(ship));
+            return false;
+        }
         if(ship.getOwner()==0&&!ship.isFighter()&&!ship.isDrone()&&!ship.isShuttlePod()
                 &&!ship.isStationModule()&&ship.getParentStation()==null&&ship.getFleetMember()!=null){
-            String id=ship.getFleetMember().getId();if(id!=null&&!id.isBlank())enteredMembers.add(id);
+            var original=ship.getFleetMember();String id=original.getId();
+            if(id!=null&&!id.isBlank()){
+                boolean first=enteredMembers.add(id);
+                if(coop.presence.Flight.on())coop.presence.Flight.log("BATTLE","DEPLOY_ENTRY","WRITE","INFO",first?"FIRST_BODY":"NEW_BODY","","","",id,
+                        "engine",coop.presence.Flight.ref(engine),"body",coop.presence.Flight.ref(ship),"member",coop.presence.Flight.ref(original),"entered",true);
+            }
         }
         return true;
     }
@@ -217,6 +226,7 @@ final class CoopCombatDeploymentEntry implements FleetMemberDeploymentListener,A
                 var selected=ui.getCurrentlySelectedInFleetDeploymentDialog();
                 if(selected!=null)for(var member:selected)if(member==deployed.getMember()){manual=true;break;}
             }
+            if(coop.presence.Flight.on())coop.presence.Flight.log("BATTLE","DEPLOY_CALLBACK","READ","INFO",manual?"NATIVE_SELECTED":"NO_MANUAL_WITNESS","","","","","engine",coop.presence.Flight.ref(engine),"body",coop.presence.Flight.ref(ship));
             if(manual||remoteMember.test(ship))place(ship);
         }catch(RuntimeException|LinkageError ex){coop.util.CoopLog.warn(getClass(),"Coop native deployment entry unavailable",ex);}
     }
@@ -238,9 +248,25 @@ final class CoopCombatDeploymentEntry implements FleetMemberDeploymentListener,A
         var prior=entry.explicitMember;entry.explicitMember=member;
         try{var ship=spawn.get();if(entry.remember(ship))entry.reserve(ship);return ship;}finally{entry.explicitMember=prior;}
     }
-    @Override public void close(){if(closed)return;closed=true;
-        var listeners=engine.getListenerManager();if(listeners!=null)listeners.removeListener(this);
+    // A normal return from removeListener alone does not attest teardown.
+    boolean detachedFromEngine(){
+        var listeners=engine.getListenerManager();
+        var data=engine.getCustomData();
+        if((listeners!=null && listeners.hasListener(this)) || (data!=null && data.get(KEY)==this))
+            detached=false;
+        return detached;
+    }
+    @Override public void close(){
+        if(detached)return;
+        // Disable placement immediately. If unregistering was interrupted,
+        // read back the native registration before retrying this same entry.
+        boolean retry=closed;
+        closed=true;
+        var listeners=engine.getListenerManager();
+        if(listeners!=null && (!retry || listeners.hasListener(this)))listeners.removeListener(this);
         var data=engine.getCustomData();if(data!=null&&data.get(KEY)==this)data.remove(KEY);
+        if(coop.presence.Flight.on())coop.presence.Flight.log("BATTLE","DEPLOY_UNLOAD","BEFORE","INFO","CLEAR_ENGINE","","","","","engine",coop.presence.Flight.ref(engine),"count",enteredMembers.size());
         seen.clear();enteredMembers.clear();slots.clear();explicitMember=null;
+        detached=true;
     }
 }

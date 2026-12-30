@@ -94,8 +94,11 @@ public final class CareerAssetCheckpoint {
     }
 
     static void revised(Map<String,Object> book) {
-        book.put("revision",Math.addExact(((Number)book.get("revision")).longValue(),1));
+        long priorRevision=((Number)book.get("revision")).longValue();
+        long revisedTo=Math.addExact(priorRevision,1);
+        book.put("revision",revisedTo);
         book.put("checkpoint",UUID.randomUUID().toString());
+        if(coop.presence.Flight.on())coop.presence.Flight.log("CAREER","ASSET_REVISION","WRITE","INFO","BOOK_CHANGED","","","","","scopeId",coop.presence.Flight.ref(book),"versionBefore",priorRevision,"versionAfter",revisedTo,"sideEffect","BOOK_WRITE");
     }
 
     static String receipt(Map<String,Object> save,CareerTransfers.Effect effect) {
@@ -138,24 +141,31 @@ public final class CareerAssetCheckpoint {
         var book=book(save,effect.player());
         String hash=effectHash(effect);
         String raw=records(book).get(effect.id());
+        if(coop.presence.Flight.on())coop.presence.Flight.log("CAREER","ASSET_APPLY","READ","INFO",raw==null?"NEW":"EXISTING",effect.id(),"",effect.player(),"","scopeId",coop.presence.Flight.ref(book),"prior",raw!=null,"amount",effect.quantity(),"basis",coop.presence.Flight.hash("kind",effect.kind()),"sourceVersion",coop.presence.Flight.hash("effect",hash));
         if (raw!=null) {
             var row=CoopJson.parseObject(raw);
-            if (!hash.equals(row.get("hash"))) return "REVIEW";
-            if (!"RETRY".equals(row.get("state"))) return (String)row.get("state");
+            if (!hash.equals(row.get("hash"))) {coop.presence.Flight.log("CAREER","ASSET_MATCH","CHECK","HOLD","CONTENT_CONFLICT",effect.id(),"",effect.player(),"");return "REVIEW";}
+            if (!"RETRY".equals(row.get("state"))) {
+                String cached=(String)row.get("state");
+                coop.presence.Flight.log("CAREER","ASSET_MATCH","READ","SKIP","EXISTING",effect.id(),"",effect.player(),"","dedup",true,"outcome",coop.presence.Flight.outcome(cached),"sideEffect","NO_REAPPLY","rebuildable","BOOK_RECORD");
+                return cached;
+            }
+            coop.presence.Flight.log("CAREER","ASSET_MATCH","READ","INFO","RETRY",effect.id(),"",effect.player(),"");
             legacy=null;
         }
         boolean wormhole=CareerWormholeAnchors.KIND.equals(effect.kind());
         if (legacy!=null && !wormhole) {
             var old=CoopJson.parseObject(legacy);
-            if (!hash.equals(old.get("hash"))) return "REVIEW";
+            if (!hash.equals(old.get("hash"))) {coop.presence.Flight.log("CAREER","ASSET_LEGACY","CHECK","HOLD","LEGACY_HASH",effect.id(),"",effect.player(),"");return "REVIEW";}
             if ("APPLIED".equals(old.get("state"))) {
                 if (NativePlanetkillerOwnership.recoveredAward(effect)
-                        && !ownership.hasAwardSeal(effect.player(),effect.id())) return "REVIEW";
+                        && !ownership.hasAwardSeal(effect.player(),effect.id())) {coop.presence.Flight.log("CAREER","ASSET_LEGACY","CHECK","HOLD","AWARD_SEAL",effect.id(),"",effect.player(),"");return "REVIEW";}
+                coop.presence.Flight.log("CAREER","ASSET_LEGACY","READ","INFO","PRIOR_APPLIED",effect.id(),"",effect.player(),"","sideEffect","NO_REAPPLY");
                 return record(book,effect,"APPLIED",Map.of("legacy",1));
             }
             boolean resumable = (HypershuntRepairs.KIT.equals(effect.kind()) || DwellerSpecimenTransfers.EFFECT.equals(effect.kind()))
                     && "APPLYING".equals(old.get("state"));
-            if (!"REFUSED".equals(old.get("state")) && !resumable) return "REVIEW";
+            if (!"REFUSED".equals(old.get("state")) && !resumable) {coop.presence.Flight.log("CAREER","ASSET_LEGACY","CHECK","HOLD","UNRESOLVED_LEGACY",effect.id(),"",effect.player(),"");return "REVIEW";}
         }
         if (fleet==null || fleet.getCargo()==null || fleet.getBattle()!=null || WRITING.get()!=null
                 || !affectsWallet(effect) && fleet.getFleetData()==null)
@@ -224,9 +234,10 @@ public final class CareerAssetCheckpoint {
             mutate.run();
             returned=true;
         } catch (RuntimeException | LinkageError interrupted) {
-            // Verify the live state in this same invocation, before allowing a new write.
+            coop.presence.Flight.caught("ASSET_MUTATE_EXCEPTION","READBACK",interrupted);
         }
         float actual=readBack(read);
+        coop.presence.Flight.log("CAREER","ASSET_WRITE","READBACK",Float.isFinite(actual)?"INFO":"UNKNOWN",returned?"RETURNED":"THREW",effect.id(),"",effect.player(),"","before",before,"expected",after,"actual",actual,"unit","CREDITS".equals(effect.kind())?"credits":"count","effectKnown",Float.isFinite(actual));
         if (!Float.isFinite(actual)) {
             return record(book,effect,"REVIEW",Map.of("reason","原生写入后的数量无法回读"));
         }
@@ -234,8 +245,9 @@ public final class CareerAssetCheckpoint {
         if (Float.compare(actual,before)==0) return retry(book,effect,"本次未写入");
         if (!returned && Float.compare(actual,after)==0) {
             try { rollback.accept(before); }
-            catch (RuntimeException | LinkageError interrupted) { /* Keep the observed result for review. */ }
+            catch (RuntimeException | LinkageError interrupted) { coop.presence.Flight.caught("ROLLBACK_EXCEPTION","READBACK",interrupted); }
             actual=readBack(read);
+            coop.presence.Flight.log("CAREER","ASSET_ROLLBACK","READBACK","INFO","OBSERVED",effect.id(),"",effect.player(),"","expected",before,"actual",actual);
             if (!Float.isFinite(actual)) {
                 return record(book,effect,"REVIEW",Map.of("reason","原生回滚后的数量无法回读"));
             }
@@ -292,6 +304,7 @@ public final class CareerAssetCheckpoint {
         BigDecimal total=amount(book.get("carry")).add(earned);
         float target=walletTarget(before,total.subtract(heldTotal(book)));
         BigDecimal paid=exact(target).subtract(exact(before));
+        coop.presence.Flight.log("CAREER","CREDIT_PLAN","BEFORE","INFO","WALLET_TARGET",effect.id(),"",effect.player(),"","before",before,"expected",target,"unit","credits");
         Runnable deposit=()->{
             float delta=paid.floatValue();
             if ("CREDITS".equals(effect.kind()) && before+delta==target) wallet.add(delta);
@@ -305,6 +318,7 @@ public final class CareerAssetCheckpoint {
             record(book,effect,"REVIEW",Map.of("reason","原悬赏付款尚未确认"));
             try {deposit.run();}catch(RuntimeException|LinkageError interrupted){ /* synchronous readback */ }
             float actual=readBack(wallet::get);
+            coop.presence.Flight.log("CAREER","ASSET_WRITE","READBACK","INFO","BOUNTY",effect.id(),"",effect.player(),"","before",before,"expected",target,"actual",actual,"unit","credits");
             if(actual==before) {
                 record(book,effect,"RETRY",Map.of("reason","原悬赏付款尚未写入"));
                 return "PENDING";
@@ -540,6 +554,7 @@ public final class CareerAssetCheckpoint {
 
     static String retry(Map<String,Object> book,CareerTransfers.Effect effect,String reason) {
         record(book,effect,"RETRY",Map.of("reason",reason));
+        coop.presence.Flight.log("CAREER","ASSET_RETURN","RETURN","HOLD","RETRY_REVIEW",effect.id(),"",effect.player(),"","status","RETRY","outcome","REVIEW");
         return "REVIEW";
     }
 
@@ -550,6 +565,7 @@ public final class CareerAssetCheckpoint {
         row.put("effect",effect.wire());
         records(book).put(effect.id(),json(row));
         revised(book);
+        if(coop.presence.Flight.on())coop.presence.Flight.log("CAREER","ASSET_RECORD","WRITE","INFO","MEMORY_ONLY",effect.id(),"",effect.player(),"","scopeId",coop.presence.Flight.ref(book),"status",coop.presence.Flight.outcome(state),"sideEffect","RECEIPT_CHANGED","rebuildable","BOOK_ENTRY");
         return state;
     }
 
@@ -560,8 +576,19 @@ public final class CareerAssetCheckpoint {
     }
 
     public static Map<String,Object> portable(SectorAPI sector,String owner) {
+        requireStable();
+        return copyAssets(sector,owner);
+    }
+
+    /** A B16 writer must check for unrelated changes made by a native callback.
+     * Never expose a partially written checkpoint to a reader or a save. */
+    public static boolean matchesDebrisAssets(SectorAPI sector,String owner,String expected) {
+        return expected.equals(DebrisReturnLedger.assets(copyAssets(sector,owner)));
+    }
+
+    private static Map<String,Object> copyAssets(SectorAPI sector,String owner) {
         var save=sector.getPersistentData();
-        var copy=portableLedger(sector,owner);
+        var copy=copyLedger(sector,owner);
         var artifact=NativePlanetkillerOwnership.portable(save,owner,sector.getPlayerFleet());
         if (!artifact.isEmpty()) copy.put("planetkiller",artifact);
         var agreements=NativeExecutorTruce.portable(save,owner);
@@ -581,6 +608,10 @@ public final class CareerAssetCheckpoint {
 
     public static Map<String,Object> portableLedger(SectorAPI sector,String owner) {
         requireStable();
+        return copyLedger(sector,owner);
+    }
+
+    private static Map<String,Object> copyLedger(SectorAPI sector,String owner) {
         var save=sector.getPersistentData();
         var source=save.containsKey(key(owner))?book(save,owner):emptyBook(owner);
         var copy=new LinkedHashMap<>(source);

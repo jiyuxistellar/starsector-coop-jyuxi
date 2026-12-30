@@ -8,6 +8,7 @@ import java.util.function.Function;
 final class CoopCombatParticipantJournal {
     private final Set<String> conflicts=new HashSet<>();
     private final Map<String,ShipAPI> ships=new LinkedHashMap<>();
+    ShipAPI recorded(String key){return conflicts.contains(key)?null:ships.get(key);}
     boolean has(String entity){return ships.containsKey(entity);}
     boolean witnessed(String entity, ShipAPI ship) { return ships.get(entity) == ship; }
 
@@ -22,6 +23,7 @@ final class CoopCombatParticipantJournal {
             String id=mapper.apply(ship);if(id==null || id.isBlank())continue;
             CoopBattleEntityId.fromWireKey(id);
             var previous=ships.get(id);
+        if(coop.presence.Flight.on() && previous!=ship)coop.presence.Flight.log("BATTLE","TACTICAL_BODY","READ","INFO",previous==null?"FIRST":"REPLACED",id,"","","","old",coop.presence.Flight.ref(previous),"body",coop.presence.Flight.ref(ship));
             if(previous==ship)continue;
             if(previous!=null) {
                 // RC8 may keep a second wrapper after flagship disposal. Do not
@@ -36,6 +38,7 @@ final class CoopCombatParticipantJournal {
             }else if(ships.size()>=256)throw new IllegalStateException("participant journal capacity");
             if(firstObservation!=null)firstObservation.accept(id,ship);
             ships.put(id,ship);
+        if(coop.presence.Flight.on())coop.presence.Flight.log("BATTLE","TACTICAL_ENTRY","WRITE","OK","DEPLOYED",id,"","","","body",coop.presence.Flight.ref(ship));
         }
     }
     List<CoopAllyBattleOutcome> finish() {
@@ -52,6 +55,7 @@ final class CoopCombatParticipantJournal {
             if(ship.isHulk() || ship.getHitpoints()<=0f)losses.get(id.playerId()).add(member);
             else {
                 float max=ship.getMaxHitpoints();float hp=ship.getHitpoints();float cr=ship.getCurrentCR();
+        coop.presence.Flight.log("CR","TACTICAL_END","READ","INFO","SURVIVOR",entry.getKey(),"",id.playerId(),member,"hp",hp,"max",max,"tactical",cr);
                 if(!Float.isFinite(max) || max<=0 || !Float.isFinite(hp) || !Float.isFinite(cr))
                     throw new IllegalStateException("unreadable authority participant result");
                 survivors.get(id.playerId()).add(new CoopAllyBattleOutcome.Survivor(member,hp/max,cr));

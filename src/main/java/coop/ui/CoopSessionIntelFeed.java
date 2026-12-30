@@ -105,12 +105,13 @@ public final class CoopSessionIntelFeed {
 
     /** Publishes this feed as the one the intel entry reads. A null argument uninstalls. */
     public static void install(CoopSessionIntelFeed feed) {
+        if(active!=null&&active!=feed)CoopLocalDiagnostics.sessionClosed();
         active = feed;
     }
 
     /** Session teardown: the intel entry goes back to hiding itself. */
     public static void uninstall() {
-        active = null;
+        install(null);
     }
 
     /** The installed feed, or null when there is none. */
@@ -138,6 +139,7 @@ public final class CoopSessionIntelFeed {
 
     /** Role, session wording and partner name. Safe to call every frame; nothing accumulates. */
     public synchronized void publishSession(CoopConnectionRole role, String state, String partner) {
+        if(active==this && this.localRole!=CoopConnectionRole.NONE && role!=this.localRole)CoopLocalDiagnostics.sessionClosed();
         if (role != null && role != CoopConnectionRole.NONE) {
             this.sessionEnded = false;
         }
@@ -297,6 +299,7 @@ public final class CoopSessionIntelFeed {
 
     /** Full wipe, including the event log. */
     public synchronized void reset() {
+        if(active==this)CoopLocalDiagnostics.sessionClosed();
         endSession();
         events.clear();
         bridgeEvents.clear();

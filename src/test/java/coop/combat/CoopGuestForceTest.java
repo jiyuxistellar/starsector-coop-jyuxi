@@ -9,6 +9,52 @@ import static coop.net.CoopMessages.BattleTransitionAction.*;
 import static org.junit.jupiter.api.Assertions.*;
 import static coop.combat.CoopPursuitOrders.*;
 class CoopGuestForceTest {
+    @ParameterizedTest @ValueSource(strings={"dropBegin","changedLease","dropCalling","dropFinish","lostSlot","changedReceipt","mutatedWallet","shortRaw"})
+    void nativeDebitAndDispatchNeedTheOriginalReadableSeatAtEachBoundary(String cut) {
+        class Store extends LinkedHashMap<String,String> {
+            int writes;
+            public String put(String k,String v){
+                int n=++writes;
+                if(n==1&&cut.equals("dropBegin")||n==3&&cut.equals("dropCalling")||n==4&&cut.equals("dropFinish"))return get(k);
+                return super.put(k,v);
+            }
+        }
+        var data=new HashMap<String,Object>();var rows=new Store();data.put("coop.career.guestForceReceipts.v1",rows);
+        var s=new CoopGuestForce.Scope("session","round","actor","lease","enemy","permit");
+        var live=new AtomicBoolean(true);
+        var op=new CoopGuestForce(data,s,live::get,tag->{
+            if(cut.equals("changedLease"))live.set(false);
+            return tag.get("forceStage").equals("BEFORE")?new ForceImage("r","p",3,"Cargo","pre"):new ForceImage("u","r",2,"Cargo","post");
+        });
+        if(cut.equals("shortRaw")){
+            rows.put("round","broken");assertThrows(IllegalStateException.class,()->op.confirmed());assertFalse(op.allowed());return;
+        }
+        var id=op.before();
+        if(cut.equals("dropBegin")||cut.equals("changedLease")){assertEquals("",id);return;}
+        assertFalse(id.isEmpty());var original=rows.get("round");op.after(id);assertEquals(id,op.confirmed());
+        var wallet=new TreeMap<>(Map.of("storyPoints","2","credits","70"));var called=new AtomicInteger();
+        assertFalse(op.dispatch("child",wallet,()->wallet,()->{
+            called.incrementAndGet();
+            if(cut.equals("lostSlot"))rows.clear();
+            if(cut.equals("changedReceipt"))rows.put("round",original);
+            if(cut.equals("mutatedWallet"))wallet.put("credits","68");
+        }));
+        assertEquals(cut.equals("dropCalling")?0:1,called.get());
+        if(cut.equals("lostSlot"))assertTrue(rows.isEmpty());
+        if(cut.equals("changedReceipt"))assertEquals(original,rows.get("round"));
+        if(!cut.equals("dropCalling"))assertFalse(op.dispatch("child",wallet,()->wallet,()->fail("duplicate")));
+    }
+
+    @Test void aPaidRequestCannotBecomeAnotherOptionWhileWaiting() {
+        try(var r=new CoopDelegatedBattleCoordinatorTest.Rig(3)){
+            String p=r.invite();CoopD11BQPursuitTest.close(r,p);var id=UUID.randomUUID().toString();
+            assertTrue(r.a.co.requestPursuit("npc",()->{},id));
+            assertTrue(r.a.co.requestPursuit("npc",()->fail("rechosen"),id));
+            assertFalse(r.a.co.requestPursuit("npc",()->fail("replacement"),UUID.randomUUID().toString()));
+            assertFalse(r.a.co.requestPursuit("npc"));
+        }
+    }
+
     @ParameterizedTest @ValueSource(strings={"exact","late","noDispatch","otherLease","otherActor","wrongChild","repeat","dropPost","otherSpend","over","reorder","wrongOp","lostNotice","lostBoth","forgedBinding","staleChild","dispatchFault"})
     void rc8ClientPaysBeforeChildAuthorityCommit(String mode) throws Exception {
         try(var r=new CoopDelegatedBattleCoordinatorTest.Rig(3)) {

@@ -61,7 +61,7 @@ public final class CoopColonyRecovery implements AutoCloseable {
     private final Map<String,String> guestProposed=new HashMap<>();
     // A rejected LEGACY request is evidence of the local baseline. Never promote
     // it to a colony, stock receipt or permission to overwrite subsequent edits.
-    private record FacilityWitness(String connection, Object target, Snapshot host) {}
+    private record FacilityWitness(String connection, Object target, Snapshot host, long revision) {}
     private final Map<String,FacilityWitness> facilityWitnesses=new HashMap<>();
     private final Map<String,Pending> pending=new LinkedHashMap<>();
     private final Map<String, DeferredStorageState> deferredStorageStates = new LinkedHashMap<>();
@@ -200,6 +200,52 @@ public final class CoopColonyRecovery implements AutoCloseable {
         if (host() || !sync()) return false;
         pendingManagementEdits().put(editId, edit);
         return true;
+    }
+
+    /** A paid native facility flag is independent of the legacy storage conflict.
+     * No stock, queue, administrator, owner, AI core or equipment can move on this path.
+     * It neither adopts a colony revision nor changes a personal story point balance. */
+    public long witnessedImprovementRevision(String planet,CoopColonyManagement.Edit edit) {
+        if (!sync() || host() || edit==null || edit.before()==null
+                || !session.localPlayerId().equals(edit.after().actingPlayerId())
+                || !improvementOnly(edit.before(),edit.after()) || hasOutboxPlanet(planet)
+                || pending.containsKey(planet) || quarantine().containsKey(planet)
+                || guestProposed.containsKey(planet) || !pendingManagementEdits().isEmpty()) return -1;
+        var market=edit.after().marketId();
+        var w=facilityWitnesses.get(planet);
+        if (w==null || w.revision()<=0 || saved(planet)!=null
+                || !STORAGE_AUTHORITY_CONFLICT.equals(blockedStorage().get(market))
+                || !legacyIntents().containsKey(planet) || w.target()==null
+                || w.target()!=world.targetIdentity(planet,market) || w.connection().isBlank()
+                || !w.connection().equals(peerEpoch(session.remotePlayerId()))
+                || world.inspect(planet,market)!=Target.COLONY || world.storageIsolatedDuringDock(market)
+                || !world.storageEmpty(planet,market) || !edit.before().sameStateAs(w.host().management())) return -1;
+        var live=world.colonies(session.localPlayerId()).stream().filter(s->planet.equals(s.event().planetId())).toList();
+        if(live.size()!=1 || !edit.after().sameStateAs(live.get(0).management())) return -1;
+        var e=live.get(0).event();var a=w.host().event();
+        if (!a.marketId().equals(market) || !market.equals(e.marketId()) || !a.planetId().equals(planet)
+                || !a.factionId().equals(e.factionId()) || !a.name().equals(e.name()) || a.size()!=e.size()
+                || !e.queue().isEmpty() || !a.queue().isEmpty()) return -1;
+        return w.revision();
+    }
+
+    public static boolean improvementOnly(CoopColonyManagement.State before,CoopColonyManagement.State after) {
+        if(before==null || after==null || !before.queue().isEmpty() || !after.queue().isEmpty()) return false;
+        var ids=new HashSet<String>();
+        var rows=new ArrayList<CoopColonyManagement.IndustryState>();
+        int count=0;
+        for(var row:before.industries()) {
+            if(!ids.add(row.industryId()))return false;
+            if("commerce".equals(row.industryId()) && !row.improved()
+                    && row.buildState()==CoopColonyManagement.BuildState.NONE){
+                rows.add(new CoopColonyManagement.IndustryState(row.industryId(),row.aiCoreId(),true,
+                        row.buildState(),row.upgradeId(),row.specialItemId(),row.specialItemData()));
+                count++;
+            } else rows.add(row);
+        }
+        return count==1 && new CoopColonyManagement.State("check",before.marketId(),before.actingPlayerId(),
+                before.freePort(),before.immigrationClosed(),before.immigrationIncentives(),
+                before.useStockpilesForShortages(),rows,before.queue()).sameStateAs(after);
     }
 
     public enum FacilityPlan { HOLD, COMMERCE, COMMERCE_AND_MAJORITY }
@@ -567,7 +613,7 @@ public final class CoopColonyRecovery implements AutoCloseable {
                             && e.revision()>0 && snapshot.event().kind()==CoopColonySync.Kind.FOUNDED
                             && snapshot.management()!=null && world.storageEmpty(planet,market)) {
                         facilityWitnesses.put(planet,new FacilityWitness(peerEpoch(sender),
-                                world.targetIdentity(planet,market),snapshot));
+                                world.targetIdentity(planet,market),snapshot,e.revision()));
                     }
                     world.notice("对方副本信息与主机殖民记录冲突，尚未自动合并。");return true;
                 }

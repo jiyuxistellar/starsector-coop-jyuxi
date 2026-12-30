@@ -211,6 +211,30 @@ class CoopBattleWipeExit122Test {
         }
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"LOSS","DISENGAGED"})
+    void f21BothActualEscapeesAreNotDestroyedAndDoNotDecideTheCampaign(String result)throws Exception{
+        try(var party=new CoopCombatPause280Test.Party(2)){
+            var scene=new Scene(party.players);var bridge=party.host();
+            bind(bridge,party.room.h,scene);
+            PUBLISH.invoke(bridge,scene.api,10L);
+            assertEquals(2,scene.friendly.size());
+            scene.friendly.forEach(h->h.withdraw(true));
+            scene.over=true;scene.winner=1;
+            assertEquals(2,scene.api.getFleetManager(0).getRetreatedCopy().size());
+            assertTrue(scene.api.getFleetManager(0).getDestroyedCopy().isEmpty());
+            PUBLISH.invoke(bridge,scene.api,1000L);
+            assertEquals(CoopBattleTransition.Phase.ACTIVE,transition(bridge).phase());
+            assertTrue(scene.ends.isEmpty());
+            bridge.onPlayerEngagement(result);bridge.onBattleOccurred(false);
+            var pending=CoopBattleBridge.class.getDeclaredField("pendingOutcome");pending.setAccessible(true);
+            assertEquals(result,pending.get(bridge));END.invoke(bridge,pending.get(bridge));
+            assertEquals(result,transition(bridge).outcome());
+            assertEquals(2,scene.api.getFleetManager(0).getRetreatedCopy().size());
+            assertTrue(scene.api.getFleetManager(0).getDestroyedCopy().isEmpty());
+        }
+    }
+
     @Test void nativePlayerWinnerOnRetreatCannotPreemptCampaignDisengaged() throws Exception {
         try (var party = new CoopCombatPause280Test.DelegatedParty(2)) {
             var a = party.room.a;

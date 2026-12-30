@@ -56,6 +56,7 @@ class FourSeatRosterResumeTest {
             var request = CoopMessages.withResumePeerLease(CoopMessages.sessionResumeRequest(
                     session, 98, 1200, returning).withSenderId(returning), oldLease);
             CoopRecoveryEquivalence311Test.invoke(room.pump, "handleSessionResumeRequest", request);
+            assertEquals(oldLease,room.lease(returning));room.apply(returning);
             assertNotEquals(oldLease, room.lease(returning));
             assertNull(registry.rosterCacheFor(returning).current());
             var restored = new HashMap<String, CoopFleetRoster>();

@@ -16,6 +16,12 @@ import static org.junit.jupiter.api.Assertions.*;
 class CoopCombatInputFlow306Test {
     static final class Net extends CoopNetService {
         final Set<String> connected = new HashSet<>();
+        final Map<String,Long> attached = new HashMap<>(), confirmed = new HashMap<>();
+        @Override public long peerConnectionGeneration(String id) { return attached.getOrDefault(id,0L); }
+        @Override public boolean isPeerConnectionProven(long generation,String id) {
+            return connected.contains(id) && generation==peerConnectionGeneration(id)
+                    && Objects.equals(confirmed.get(id),generation);
+        }
         public CoopConnectionRole role() { return CoopConnectionRole.HOST; }
         public boolean isConnected() { return true; }
         public boolean isPeerConnected(String player) { return connected.contains(player); }
@@ -27,6 +33,7 @@ class CoopCombatInputFlow306Test {
         final List<ShipCommand> commands = new ArrayList<>();
         int nativeAdvances;
         boolean alive = true, hulk, ally;
+        String unpiloted="";
         final ShipAIPlugin nativeAI = api(ShipAIPlugin.class, (m, a) -> {
             if (m.equals("advance")) nativeAdvances++;
             return null;
@@ -38,6 +45,7 @@ class CoopCombatInputFlow306Test {
             case "getFleetMemberId" -> id;
             case "isAlive" -> alive;
             case "isHulk" -> hulk;
+            case "isFighter","isDrone","isShuttlePod","isStationModule" -> m.equals(unpiloted);
             case "getLocation" -> location;
             case "getVelocity", "getMouseTarget" -> velocity;
             case "getCollisionRadius" -> 50f;
@@ -99,6 +107,9 @@ class CoopCombatInputFlow306Test {
                 session.hostAcceptHandshakeForPeer(player);
                 session.peerRegistry().recordSeedLock(player, 1, "seed", "fingerprint");
                 net.connected.add(player);
+                net.attached.put(player,n+1L);
+                if(session.peerRegistry().find(player).orElseThrow().handshakeValidated())
+                    net.confirmed.put(player,n+1L);
             }
             session.recordSeedLock(1, "seed", "fingerprint");
             bridge = new CoopBattleBridge(net, session, () -> 100L, new CoopSharedPauseCoordinator());
@@ -168,6 +179,31 @@ class CoopCombatInputFlow306Test {
         return cases;
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"isFighter","isDrone","isShuttlePod","isStationModule","dead"})
+    void n18NonPilotsCannotInheritAnOriginalHullCommand(String kind)throws Exception{
+        try(var r=new Rig(1)){
+            var a=r.add(r.id("p0","a"));
+            r.queue(r.input("p0","a",1,1),100);r.frame(100);r.advance();
+            assertTrue(a.commands.contains(ShipCommand.ACCELERATE));a.commands.clear();
+            a.unpiloted=kind;a.alive=!kind.equals("dead");
+            r.queue(r.input("p0","a",2,-1),110);r.frame(110);r.advance();
+            assertTrue(a.commands.isEmpty());assertSame(a.nativeAI,a.ai);
+            var escort=r.add(r.id("p0","escort"));
+            r.queue(r.input("p0","escort",3,-1),120);r.frame(120);r.advance();
+            assertTrue(escort.commands.contains(ShipCommand.ACCELERATE_BACKWARDS));
+        }
+    }
+
+    @Test void n21DetachedUnitBetweenSelectionAndAiAdvanceNeverFires(){
+        var a=new Hull("Azimuth");var pilot=new CoopCombatPilotShipAI(a.ship,a.nativeAI);
+        var cmd=new CoopCombatInputCommand("s","b","p0","lease",1,100,
+                new CoopBattleEntityId("p0","Azimuth").wireKey(),1,0,1,0,-1,true,false,"");
+        pilot.setInput(cmd);a.unpiloted="isShuttlePod";pilot.advance(.1f);
+        assertTrue(a.commands.isEmpty());a.unpiloted="";pilot.advance(.1f);
+        assertTrue(a.commands.isEmpty(),"no replay after temporary reassignment");
+    }
+
     @Test void duplicateStableIdentityRestoresBothShipsAndCannotSteerEither() throws Exception {
         try (var r = new Rig(1)) {
             var first = r.add(r.id("p0", "a")); r.queue(r.input("p0", "a", 1, 1), 100); r.frame(100);
@@ -198,6 +234,140 @@ class CoopCombatInputFlow306Test {
             r.queue(r.input("p0", "a", 3, 1), 1200);
             r.session.peerRegistry().markHandshakeValidated("p0", "session"); r.frame(1200);
             assertTrue(r.spawned.isEmpty()); assertTrue(r.reserves.isEmpty());
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"same","old","futureShip","reverseTime","wrongOwner","duplicateShip","replacedLease"})
+    void staleIntentCannotSpendADeploymentOrMoveAnAmbiguousShip(String cut)throws Exception{
+        try(var r=new Rig(2)){
+            var a=r.add(r.id("p0","a"));r.member(r.id("p0","escort"));r.member(r.id("p0","extra"));
+            var pilot=r.input("p0","a",9,1);
+            r.queue(pilot,100);r.frame(100);r.advance();assertTrue(a.commands.contains(ShipCommand.ACCELERATE));a.commands.clear();
+            String lease=pilot.peerSessionId();
+            if(cut.equals("replacedLease")){
+                r.member(r.id("p0","reserve"));
+                r.queue(r.input("p0","a",10,-1).withDeployment(List.of("escort","extra","reserve")),101);r.frame(101);
+                assertEquals(2,r.spawned.size());r.session.peerRegistry().markHandshakeValidated("p0","session");
+                r.frame(110);assertEquals(2,r.spawned.size(),"unissued manifest entries belong to the first lease");
+                assertSame(a.nativeAI,a.ai);r.queue(r.input("p0","a",1,-1).withDeployment(List.of("reserve")),111);
+                r.frame(111);r.advance();assertEquals(3,r.spawned.size());assertTrue(a.commands.contains(ShipCommand.ACCELERATE_BACKWARDS));return;
+            }
+            if(cut.equals("duplicateShip")){
+                var twin=r.add(r.id("p0","a"));
+                r.queue(r.input("p0","a",10,-1),105);r.frame(105);r.advance();assertTrue(a.commands.isEmpty());
+                r.ships.remove(twin.ship);r.frame(110);r.advance();assertTrue(a.commands.isEmpty(),"never resume a command from ambiguous ownership");
+                r.queue(r.input("p0","a",10,-1),111);r.frame(111);r.advance();assertTrue(a.commands.isEmpty(),"duplicate of the ambiguous packet");
+                r.queue(r.input("p0","a",11,-1),112);r.frame(112);r.advance();assertTrue(a.commands.contains(ShipCommand.ACCELERATE_BACKWARDS));return;
+            }
+            var cmd=new CoopCombatInputCommand("session","battle","p0",lease,
+                cut.equals("same")?9:cut.equals("reverseTime")||cut.equals("wrongOwner")?10:8,cut.equals("reverseTime")?99:101,
+                r.id(cut.equals("wrongOwner")?"p1":"p0",cut.equals("futureShip")?"extra":"a"),-1,0,0,0,-1,false,false,"")
+                .withDeployment(List.of("escort"));
+            r.queue(CoopCombatInputCommand.decodeBody(cmd.encodeBody()),105);r.frame(105);
+            assertTrue(r.spawned.isEmpty(),"a rejected command cannot request or deploy any member");
+            r.queue(r.input("p0","a",11,-1).withDeployment(List.of("escort")),110);r.frame(110);r.advance();
+            assertEquals(List.of(r.id("p0","escort")),r.spawned);assertTrue(a.commands.contains(ShipCommand.ACCELERATE_BACKWARDS));
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints={2,3})
+    void g16MovementAfterRotationRunsOnlyOnTheOriginalHullAndReturnsItsOwnFrame(int seats)throws Exception{
+        try(var p=new CoopCombatPause280Test.Party(seats)){
+            var r=p.room;var host=p.host();var guest=p.bridges.get(r.a);
+            var session=r.h.session.sessionId();var id=r.a.id();var entity=new CoopBattleEntityId(id,"m1").wireKey();
+            String oldLease=r.a.session.peerSessionId();
+            String lease=CoopMultiplayerLifecycle285Test.renew(r,r.a);assertNotEquals(lease,oldLease);
+            CoopCombatPause280Test.resumed(guest);
+            var ctrl=(CoopCombatPilotInputCollector)CoopDelegatedBattleCoordinatorTest.get(guest,"combatInputCollector");
+            var local=new Hull("m1");var remote=new Hull("m1");var other=new Hull("m1");
+            var ships=seats==3?List.of(remote.ship,other.ship):List.of(remote.ship);
+            var engine=api(CombatEngineAPI.class,(m,a)->switch(m){
+                case "getShips"->ships;case "isEntityInPlay"->ships.contains(a[0]);
+                case "getMissiles","getProjectiles","getBeams"->List.of();default->null;
+            });
+            String second=new CoopBattleEntityId(r.b.id(),"m1").wireKey();
+            host.setCombatEntityMapper(ship->ship==remote.ship?entity:ship==other.ship?second:null);
+            var send=CoopBattleBridge.class.getDeclaredMethod("sendLocalCombatInput",CombatEngineAPI.class,long.class,String.class);
+            send.setAccessible(true);var apply=CoopBattleBridge.class.getDeclaredMethod("applyQueuedCombatInputs",CombatEngineAPI.class,long.class,String.class);
+            apply.setAccessible(true);
+            var capture=new CoopCombatAuthorityCapture();
+            for(int i=0;i<3;i++){
+                long now=3000+100*i;boolean automatic=i==1;
+                try(var stage=new CoopD11CJReservedFlagshipTest.NativePilot(local.ship,!automatic)){
+                    var input=api(com.fs.starfarer.api.input.InputEventAPI.class,(m,a)->switch(m){
+                        case "isControlDownEvent"->"SHIP_TURN_RIGHT".equals(a[0])||"SHIP_ACCELERATE".equals(a[0]);
+                        default->null;
+                    });
+                    ctrl.capture(List.of(input));ctrl.afterNativeUi(stage.engine);
+                    assertEquals(automatic,ctrl.autopilot());r.a.net.udp.clear();
+                    send.invoke(guest,stage.engine,now,p.battle);
+                }
+                assertEquals(1,r.a.net.udp.size());var wire=CoopMessages.parseDatagram(r.a.net.udp.get(0).data());
+                var commands=wire.sections().stream().map(t->CoopCombatInputCommand.decodeBody(t.body())).toList();
+                var last=commands.stream().max(java.util.Comparator.comparingLong(CoopCombatInputCommand::inputSequence)).orElseThrow();
+                assertEquals(lease,last.peerSessionId());assertEquals(entity,last.controlledEntityId());
+                assertEquals(automatic,last.autopilot());assertEquals(1f,last.turn());
+                var old=new CoopCombatInputCommand(session,p.battle,id,oldLease,700+i,now,entity,-1,0,-1,0,-1,false,false,"");
+                host.enqueueCombatInput(id,CoopCombatInputCommand.decodeBody(old.encodeBody()),now);
+                var queue=(Deque<?>)CoopDelegatedBattleCoordinatorTest.get(host,"queuedCombatInputs");assertTrue(queue.isEmpty());
+                for(int j=0;j<2;j++)for(var cmd:commands)host.enqueueCombatInput(id,cmd,now);
+                assertFalse(queue.isEmpty());apply.invoke(host,engine,now,p.battle);
+                assertEquals(i+1,((Number)CoopDelegatedBattleCoordinatorTest.get(host,"acceptedPilotPackets")).intValue());
+                remote.commands.clear();remote.ai.advance(.1f);assertEquals(i==0?0:1,remote.nativeAdvances);
+                assertEquals(!automatic,remote.commands.contains(ShipCommand.TURN_RIGHT));
+                assertFalse(remote.commands.contains(ShipCommand.TURN_LEFT));
+                assertTrue(other.commands.isEmpty());assertSame(other.nativeAI,other.ai);
+                // The engine fixture advances one coordinate only after an actual authority giveCommand.
+                if(remote.commands.contains(ShipCommand.ACCELERATE))remote.location.x+=12;
+                var snap=capture.capture(engine,session,p.battle,r.h.id(),i+1,ship->ship==remote.ship?entity:second);
+                var echo=CoopCombatAuthorityFrame.decodeBody(snap.encodeBody());
+                var data=echo.entities().stream().filter(e->entity.equals(e.entityId())).findFirst().orElseThrow();
+                assertEquals(id,data.ownerPlayerId());assertEquals(i<2?12f:24f,data.x());
+                System.out.println("G16 owner=A tick="+echo.authorityTick()+" seq="+last.inputSequence()+" automatic="+automatic+" aiTicks="+remote.nativeAdvances+" x="+data.x());
+            }
+            var retire=CoopBattleBridge.class.getDeclaredMethod("retireLocalBattleScene");
+            retire.setAccessible(true);retire.invoke(host);assertSame(remote.nativeAI,remote.ai);
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints={2,3})
+    void hostedDeploymentReportAfterAllPilotDatagramsLostAdmitsOnlyLiveMembers(int seats)throws Exception {
+        try(var p=new CoopCombatPause280Test.Party(seats);var env=new Rig(1)){
+            var r=p.room;var host=p.host();var guest=p.bridges.get(r.a);var sid=r.h.session.sessionId();
+            String owner=r.a.id(),lease=r.a.session.peerSessionId(),entity=new CoopBattleEntityId(owner,"5b58").wireKey();
+            env.member(entity);host.setRemoteCombatMemberResolver(env.members::get);host.setCombatEntityMapper(env.identities::get);
+            var publish=CoopBattleBridge.class.getDeclaredMethod("sendAuthorityStateFrame",CombatEngineAPI.class,long.class,String.class);
+            publish.setAccessible(true);publish.invoke(host,env.engine,1000L,p.battle);
+            var server=(CoopCombatSyncServer)CoopDelegatedBattleCoordinatorTest.get(host,"syncServer");assertNotNull(server);
+            var epoch=server.epoch;assertTrue(server.readyForInput(owner,lease));
+            var reports=new ArrayList<CoopCombatSyncJson>();
+            try(var replica=new CoopCombatSyncClient(sid,p.battle,r.h.id(),owner,lease,reports::add,false)){
+                CoopDelegatedBattleCoordinatorTest.set(guest,"syncClient",replica);
+                CoopCombatPause280Test.hello(guest,epoch,true);guest.handle(CoopCombatPause280Test.state(guest,epoch,0,false));
+                var snap=new CoopCombatAuthorityFrame(sid,p.battle,r.h.id(),1,5,List.of(),List.of(),List.of());
+                replica.applied(new CoopCombatSyncClient.Publication(snap,1001,1,Map.of(),Map.of(),List.of(),false,"",0,0,""),10,1001);
+                try(var stage=new CoopD11CJReservedFlagshipTest.NativePilot(new Hull("5b58").ship,true)){
+                    var send=CoopBattleBridge.class.getDeclaredMethod("sendLocalCombatInput",CombatEngineAPI.class,long.class,String.class);
+                    send.setAccessible(true);send.invoke(guest,stage.engine,1002L,p.battle);
+                }
+                assertFalse(r.a.net.udp.isEmpty());r.a.net.udp.clear();replica.tick(1003);
+                var report=reports.stream().filter(t->"REPORT".equals(t.getString("action"))).findFirst().orElseThrow();
+                assertEquals(List.of("5b58"),CoopDeploymentReport.page(report,0));
+                var message=new CoopMessages.Message(CoopMessages.Type.COMBAT_SYNC,sid,32,1004,report.toString(),owner);
+                var wrong=new CoopCombatSyncJson(report.toString()).put("lease","stale");
+                server.handle(new CoopMessages.Message(message.type(),sid,31,1004,wrong.toString(),owner),1004);
+                var pending=(Map<?,?>)CoopDelegatedBattleCoordinatorTest.get(host,"remoteDeploymentRequests");
+                assertTrue(pending.isEmpty());
+                server.handle(message,1005);server.handle(message,1006);assertEquals(Map.of(entity,owner),pending);
+                var apply=CoopBattleBridge.class.getDeclaredMethod("applyQueuedCombatInputs",CombatEngineAPI.class,long.class,String.class);
+                apply.setAccessible(true);apply.invoke(host,env.engine,1007L,p.battle);apply.invoke(host,env.engine,1010L,p.battle);
+                assertEquals(List.of(entity),env.spawned);
+                assertEquals(0,((Number)CoopDelegatedBattleCoordinatorTest.get(host,"acceptedPilotPackets")).intValue());
+                assertSame(env.hulls.get(0).nativeAI,env.hulls.get(0).ai);
+            }
         }
     }
 

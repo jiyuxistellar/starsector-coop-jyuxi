@@ -206,12 +206,23 @@ class CoopDelegatedGrace11Test {
         assertEquals(0,r.h.settled);
         assertTrue(r.h.co.conflictsWithDelegation("npc",Set.of()),
                 "N15 H direct re-entry cannot skip an unresolved delegated target");
-        assertFalse(r.h.co.conflictsWithDelegation("unrelated",Set.of(r.b.id())));
+        assertTrue(r.h.co.conflictsWithDelegation("unrelated",Set.of(r.b.id())));
+        assertFalse(r.h.co.conflictsWithDelegation("unrelated",Set.of("not-committed")));
         renew(r,r.a);
         assertTrue(r.h.co.conflictsWithDelegation("npc",Set.of(r.a.id())));
         assertThrows(IllegalArgumentException.class,()->r.loss(first));
         assertEquals(0,r.h.settled);
         assertEquals(1,releases.get());
+    }
+    @Test void settledFaultFreeRosterMayLeaveForAnotherTarget() {
+        closeFirst();
+        drop(r.a,true,1001);
+        tick(3001);
+        assertEquals(1,releases.get());
+        assertEquals(1,r.h.settled);
+        assertFalse(r.h.co.conflictsWithDelegation("unrelated",Set.of(r.b.id())));
+        renew(r,r.a);
+        assertTrue(r.h.co.offer("other",r.b.id(),3,"enemy","Corvus"));
     }
     @Test void activeAuthorityExpiryCannotInventAResultOrPromoteReplica() {
         drop(r.a,true,1001);

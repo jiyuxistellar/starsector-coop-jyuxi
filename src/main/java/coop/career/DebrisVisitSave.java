@@ -69,7 +69,7 @@ public final class DebrisVisitSave {
                 }
                 var obs=CareerBoard.table(save,"debrisVisitSaves");
                 var terrain=pins(save).get(key);
-                if (obs.containsKey(key)) continue;
+                require(!obs.containsKey(key));
                 var t=identity(save,key,row);
                 require(terrain!=null && terrain==locate(sector,t));
                 String nonce=UUID.randomUUID().toString();
@@ -78,9 +78,13 @@ public final class DebrisVisitSave {
                 memory.set(marker(key),nonce);
                 require(nonce.equals(memory.get(marker(key))));
                 obs.put(key,witness);
+                require(save.get(OBS)==obs && witness.equals(obs.get(key)));
                 pins(save).remove(key);
+                require(!pins(save).containsKey(key));
             } catch (RuntimeException | LinkageError ex) {
-                coop.util.CoopLog.warn(DebrisVisitSave.class,"B16 cannot attest to saved terrain. Retaining order "+key,ex);
+                // The normal save veto restores earlier pins. Never publish a live
+                // terrain reference in place of its authenticated cold witness.
+                throw new IllegalStateException("B16 cannot attest to saved terrain. Retaining order "+key,ex);
             }
         }
     }
@@ -140,7 +144,9 @@ public final class DebrisVisitSave {
                 var table=pins(save);
                 require(!table.containsKey(id) || table.get(id)==terrain);
                 table.put(id,terrain);
+                require(save.get(PINS)==table && table.get(id)==terrain);
                 obs.remove(id);
+                require(!obs.containsKey(id));
                 memory.unset(marker(id));
             } catch (RuntimeException | LinkageError mismatch) {
                 // Keep the exact save observation. No reset, fallback by id, debit, refund or second roll.

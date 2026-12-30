@@ -111,7 +111,7 @@ public final class CoopSessionLeaveWatchdog {
         }
         running = true;
         // Before the thread starts, so the loop's own "am I still current?" check reads true.
-        current = this;
+        synchronized (CoopSessionLeaveWatchdog.class) { current = this; }
         registerShutdownHook();
         Thread worker = new Thread(this::pollUntilStopped, "coop-session-leave-watchdog");
         // Daemon: a watchdog must never be the reason a JVM stays up, and the shutdown hook is the
@@ -138,8 +138,8 @@ public final class CoopSessionLeaveWatchdog {
             return;
         }
         running = false;
-        if (current == this) {
-            current = null;
+        synchronized (CoopSessionLeaveWatchdog.class) {
+            if (current == this) current = null;
         }
         Thread worker = thread;
         thread = null;
@@ -156,7 +156,17 @@ public final class CoopSessionLeaveWatchdog {
 
     private void pollUntilStopped() {
         while (running && current == this) {
-            if (observe(currentStateOrNull())) {
+            GameState sample=currentStateOrNull();
+            // Global may have blocked while teardown retired this seat. Claim
+            // under the same ownership lock, never hold it across a network write.
+            boolean leave;
+            synchronized (this) {
+                synchronized (CoopSessionLeaveWatchdog.class) {
+                    if (!running || current != this || thread != Thread.currentThread()) return;
+                    leave=observe(sample);
+                }
+            }
+            if (leave) {
                 fire(CoopMessages.LEAVE_REASON_MENU);
                 return;
             }
@@ -221,11 +231,11 @@ public final class CoopSessionLeaveWatchdog {
     }
 
     private synchronized boolean claimForExit() {
-        if (fired) {
-            return false;
+        synchronized (CoopSessionLeaveWatchdog.class) {
+            if (fired || current != this || !running) return false;
+            fired = true;
+            return true;
         }
-        fired = true;
-        return true;
     }
 
     /**

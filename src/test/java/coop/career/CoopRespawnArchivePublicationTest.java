@@ -35,7 +35,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import static coop.testing.ApiProxies.proxy;
 import static org.junit.jupiter.api.Assertions.*;
 
-class CoopRespawnArchivePublicationTest {
+public class CoopRespawnArchivePublicationTest {
     private static final String SEED = "e13-campaign-seed";
     private static final String CAMPAIGN = "e13-native-wipe";
     private final SectorAPI originalSector = Global.getSector();
@@ -188,6 +188,87 @@ class CoopRespawnArchivePublicationTest {
             assertEquals(1, banners.size());
             assertTrue(banners.get(0).contains("Guest A"));
         }
+    }
+
+    /** Production loss delivery removes the last ship. Only the engine's subsequent fleet swap
+     * is an API stimulus. This does not attempt to create a native shuttle or dismiss a dialog. */
+    public static void afterRetreat(coop.net.CoopNetService net, CoopSessionState session,
+            CoopMessages.Message state, String ledger, java.util.function.Supplier<List<CoopMessages.Message>> sent,
+            java.nio.file.Path dir) throws Exception {
+        var oldSettings=Global.getSettings();var oldSector=Global.getSector();var oldFactory=Global.getFactory();
+        String seat=session.localPlayerId();
+        var room=new HashMap<String,Object>();
+        var clock=new AtomicLong(111000);
+        try{
+            CareerAssetCheckpointTest.installArchiveEngine();
+            var army=new CareerAssetCheckpointTest.Assets(seat,50000);
+            var shuttle=new CareerAssetCheckpointTest.Assets(seat,40000);
+            setShip(army,"lost");
+            setShip(shuttle,"lost"); // re-used identifier, different asset
+            assertNotSame(army.flagship,shuttle.flagship);
+            var current=new AtomicReference<>(fleet(army,"loss-system","Loss system"));
+            var local=sector(army.save,current);
+            Global.setSector(local);
+            try(var pump=new CoopNetPump(net,session,clock::get)){
+                var field=CoopNetPump.class.getDeclaredField("battleBridge");field.setAccessible(true);
+                var bridge=(coop.combat.CoopBattleBridge)field.get(pump);
+                invoke(pump,"tickRespawnNotifier");
+                invoke(pump,"maybeSendGuestSnapshot");
+                var before=snapshots(sent.get());
+                assertEquals(1,before.size());
+                assertEquals(50000d,before.get(0).getCredits());
+                assertEquals(List.of("lost"),before.get(0).getShips().stream().map(CoopGuestSnapshot.Ship::getFleetMemberId).toList());
+                assertTrue(CoopGuestSnapshotStore.rememberComplete(room,before.get(0)));
+                bridge.handle(state);
+                assertTrue(army.ships.isEmpty());
+                assertEquals(true,army.save.get("coop.appliedSharedLoss:"+ledger));
+                assertEquals(50000f,army.cargo.getCredits().get());
+                invoke(pump,"tickRespawnNotifier");
+                assertTrue(sent.get().stream().noneMatch(m->m.type()==CoopMessages.Type.RESPAWN_PLAYER));
+                current.set(fleet(shuttle,"naraka","Naraka"));
+                clock.incrementAndGet();
+                invoke(pump,"tickRespawnNotifier");
+                invoke(pump,"maybeSendGuestSnapshot");
+                bridge.handle(state);
+                invoke(pump,"tickRespawnNotifier");
+                var after=snapshots(sent.get());
+                assertEquals(2,after.size());
+                var next=after.get(1);
+                assertEquals("naraka",next.getLocationId());
+                assertEquals(40000d,next.getCredits());
+                assertEquals(List.of("lost"),next.getShips().stream().map(CoopGuestSnapshot.Ship::getFleetMemberId).toList());
+                assertFalse(next.getFleetImage().isEmpty());
+                assertTrue(CoopGuestSnapshotStore.rememberComplete(room,next));
+                assertFalse(CoopGuestSnapshotStore.rememberComplete(room,before.get(0)));
+                assertEquals("naraka",CoopGuestSnapshotStore.lastComplete(room,seat).getLocationId());
+                assertSame(shuttle.flagship,shuttle.ships.get(0));
+            }
+            var memory=Map.of("coop.appliedSharedLoss:"+ledger,army.save.get("coop.appliedSharedLoss:"+ledger),
+                    "coop.confirmedHullLoss:"+ledger,army.save.get("coop.confirmedHullLoss:"+ledger));
+            var disk=coop.net.CoopExpiredLossReceive.readBack(memory,dir.resolve("wipe.xml"));
+            Global.setSector(sector(disk,current));
+            try(var reload=new CoopNetPump(net,session,clock::get)){
+                var field=CoopNetPump.class.getDeclaredField("battleBridge");field.setAccessible(true);
+                var bridge=(coop.combat.CoopBattleBridge)field.get(reload);
+                invoke(reload,"tickRespawnNotifier");
+                bridge.handle(state);
+                assertEquals(1,shuttle.ships.size());
+                assertSame(shuttle.flagship,shuttle.ships.get(0));
+                assertEquals(40000f,shuttle.cargo.getCredits().get());
+                var notices=sent.get().stream().filter(m->m.type()==CoopMessages.Type.RESPAWN_PLAYER).toList();
+                assertEquals(1,notices.size());
+                assertEquals("Naraka",CoopMessages.payload(notices.get(0)).requiredString("destinationName"));
+                assertEquals(seat,CoopMessages.payload(notices.get(0)).requiredString("playerId"));
+                System.out.println("F32 original fleet 1->0, injected same-id replacement after loss, notice=1, archive=naraka, cold receipt replay intact");
+            }
+        }finally{
+            Global.setSettings(oldSettings);Global.setSector(oldSector);Global.setFactory(oldFactory);
+        }
+    }
+
+    private static List<CoopGuestSnapshot> snapshots(List<CoopMessages.Message> messages){
+        return messages.stream().filter(m->m.type()==CoopMessages.Type.GUEST_SNAPSHOT)
+                .map(m->CoopGuestSnapshot.decodeBody(CoopMessages.payload(m).requiredString("body"))).toList();
     }
 
     private static void setShip(CareerAssetCheckpointTest.Assets owner, String id) {

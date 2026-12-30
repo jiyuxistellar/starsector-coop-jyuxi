@@ -1,7 +1,10 @@
 package coop.combat;
 
 import com.fs.starfarer.api.Global;
-import com.fs.starfarer.api.campaign.SectorAPI;
+import com.fs.starfarer.api.campaign.*;
+import com.fs.starfarer.api.combat.EngagementResultAPI;
+import com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId;
+import static coop.combat.CoopInvitationLifecycle293Test.call;
 import coop.career.CoopEncounterRounds;
 import coop.fleet.CoopFleetSnapshot;
 import coop.net.*;
@@ -19,7 +22,7 @@ import static org.junit.jupiter.api.Assertions.*;
 /** Guest → host dispatch, host-issued authorization, native effects counted at the reconciler boundary. */
 class CoopWorldEvidenceTest {
     static class Authority extends End implements CoopBattleResultReconciler.AuthoritativeFleets {
-        boolean withdrawing;
+        boolean withdrawing,losingFleet;
         Observation held;
         public Observation pinned(String id,String encounter){return held;}
         public void releaseTargets(String encounter){held=null;}
@@ -101,7 +104,7 @@ class CoopWorldEvidenceTest {
         public boolean exists(String target){return !target.equals(unavailable);}
         public boolean despawn(String id){assertTrue(Set.of("npc","wing","escort").contains(id));changes.add(id);writes++;return !fail && !(secondFails && writes==2);}
         public boolean applySurvivingRoster(String id,List<CoopFleetSnapshot.Member> survivors){
-            assertTrue(pair || withdrawing);assertEquals(withdrawing?"npc":"wing",id);
+            assertTrue(pair || withdrawing || losingFleet);assertEquals(withdrawing || losingFleet?"npc":"wing",id);
             assertEquals(List.of("survivor"),survivors.stream().map(CoopFleetSnapshot.Member::fleetMemberId).toList());
             changes.add(id);writes++;return true;
         }
@@ -128,6 +131,15 @@ class CoopWorldEvidenceTest {
             r.deliver(r.h,r.a);
             battle=r.a.binding.battleId();
             r.action(battle,r.a,START);r.action(battle,r.a,COMMIT);
+        } else if(test.getTags().contains("captureF47")){
+            assertTrue(r.h.co.offer("npc",r.a.id(),1,"enemy","Corvus"));
+            oldPending=f47Wire(r,r.a,"PENDING");oldInvite=f47Wire(r,r.b,"INVITE");
+            battle=CoopMessages.payload(oldPending).requiredString("battle");
+            assertEquals(battle,CoopMessages.payload(oldInvite).requiredString("battle"));
+            r.deliver(r.h,r.a);r.deliver(r.h,r.b);
+            r.b.co.decide(battle,true);r.deliver(r.b,r.h);
+            oldConfig=f47Wire(r,r.a,"CONFIG");
+            r.deliver(r.h,r.a);r.deliver(r.h,r.b);r.active(battle);
         } else {battle=r.invite();r.active(battle);}
         assertEquals("GRANTED",read(data,battle).get("state"));
         report=make("WIN",4,"npc");
@@ -147,6 +159,261 @@ class CoopWorldEvidenceTest {
         assertEquals(0,h.settled);assertEquals(0,h.dispositions);
         assertFalse(CoopDelegatedBattleCoordinator.settledTargetWin(data,battle,r.a.id(),"npc"));
     }
+    @ParameterizedTest @ValueSource(strings={"WIN","LOSS"})
+    void terminalDecisionCanFileBeforeDialogClosesButCannotPayBeforeHostReview(String outcome){
+        h.losingFleet=outcome.equals("LOSS");
+        r.action(battle,r.a,RETURN_BEGIN,outcome);r.loss(battle);r.action(battle,r.b,RETURN_READY);
+        r.action(battle,r.a,RETURN_COMMIT);
+        r.h.net.wire.clear();r.a.net.wire.clear();
+        var leave=com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.CONTINUE_LEAVE;
+        var chase=com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.PURSUE;
+        var ship=new CoopFleetSnapshot.Member("survivor","wolf","wolf_Assault","","",.5f,1f);
+        var survivor=new CoopBattleResult.SurvivingFleet("npc",List.of(ship),true);
+        var res=outcome.equals("WIN")?new CoopBattleResult(battle,r.a.id(),outcome,3,List.of("npc"),List.of())
+                :new CoopBattleResult(battle,r.a.id(),outcome,3,List.of(),List.of(survivor));
+        assertFalse(CoopBattleBridge.terminalChoice(chase,res,battle,r.a.id(),outcome,List.of("npc")));
+        assertFalse(CoopBattleBridge.terminalChoice(leave,res,battle,r.b.id(),outcome,List.of("npc")));
+        assertFalse(CoopBattleBridge.terminalChoice(leave,res,battle,r.a.id(),outcome,List.of("npc","wing")));
+        assertFalse(CoopBattleBridge.terminalChoice(leave,res,"older",r.a.id(),outcome,List.of("npc")));
+        assertTrue(CoopBattleBridge.terminalChoice(leave,res,battle,r.a.id(),outcome,List.of("npc")));
+        report=CoopMessages.battleResult(r.h.session.sessionId(),863026,r.now.get(),battle,r.a.id(),outcome,3,
+                res.encodeBody()).withSenderId(r.a.id());
+        var queue=new java.util.LinkedHashMap<String,Object>();
+        CoopDelegatedReceipt.await(queue,report,r.a.id());
+        assertTrue(CoopDelegatedReceipt.queued(queue,report.sessionId(),res));
+        assertFalse(CoopDelegatedReceipt.queued(queue,"old",res));
+        assertFalse(CoopDelegatedReceipt.queued(queue,report.sessionId(),
+                new CoopBattleResult(battle,r.a.id(),outcome,4,res.destroyedFleetIds(),res.survivingFleets())));
+        CoopDelegatedReceipt.table(queue,CoopDelegatedReceipt.WAIT).put(battle,"other");
+        assertFalse(CoopDelegatedReceipt.queued(queue,report.sessionId(),res));
+        prepare();
+        assertEquals(0,h.settled);
+        assertTrue(r.h.co.admitWorldEvidence(report,true));
+        assertTrue(r.h.co.admitWorldEvidence(report,true));
+        assertEquals(DONE,read(data,battle).get("state"));
+        assertEquals("RELEASED",read(data,battle).get("awards"));
+        assertEquals(1,h.writes);assertEquals(1,h.settled);
+        r.h.net.wire.clear();retry(5000);ack();
+        assertEquals(1,h.writes);assertEquals(1,h.settled);
+    }
+
+    @ParameterizedTest @ValueSource(booleans={true,false})
+    void originalGuestTerminalClickStagesExactlyOneWitnessBeforeLoot(boolean won) throws Exception {
+        terminalWithReconnect(won,"direct");
+    }
+    @ParameterizedTest @ValueSource(strings={"noEvidence","missingWrite","ackLost","claimIntentDrop","claimBodyDrop"})
+    void terminalVictoryWithParentReplicaGoneAndTwoColdReviewCuts(String cut)throws Exception{
+        terminalWithReconnect(true,cut);
+    }
+    @ParameterizedTest @ValueSource(strings={"lostPrepare","delayedPrepare"})
+    void isolatedFirstReceipt(String cut) throws Exception {terminalWithReconnect(true,cut);}
+    private void terminalWithReconnect(boolean won,String cut)throws Exception {
+        String outcome=won?"WIN":"LOSS";
+        h.losingFleet=!won;
+        r.action(battle,r.a,RETURN_BEGIN,outcome);r.loss(battle);r.action(battle,r.b,RETURN_READY);
+        r.action(battle,r.a,RETURN_COMMIT);
+        var first=r.h.net.wire.stream().filter(w->w.to().equals(r.a.id()) &&
+                w.m().type()==CoopMessages.Type.REWARD_POOL).map(Wire::m).toList();
+        assertFalse(first.isEmpty());
+        r.h.net.wire.clear();r.a.net.wire.clear();
+        String id=r.a.id(),sid=r.a.session.sessionId(),target="npc";
+        var permit=r.a.co.binding().permit();
+        var transition=new CoopBattleTransition(sid,"st1."+battle,battle,id,r.b.id(),1);
+        var actor=CoopBattleTransition.Action.class;
+        for(String key:List.of("OFFER","ACCEPT","START","SCENE_READY","COMMIT","RETURN_BEGIN","RETURN_READY","RETURN_COMMIT")){
+            var action=Enum.valueOf(actor,key);
+            var from=Set.of("ACCEPT","SCENE_READY","RETURN_READY").contains(key)?r.b.id():id;
+            assertTrue(transition.apply(action,from,key.equals("RETURN_BEGIN")?outcome:"",r.now.incrementAndGet()),key);
+        }
+        var prior=Global.getSettings();
+        Global.setSettings(coop.testing.ApiProxies.whiteSettings());
+        try(var bridge=new CoopBattleBridge(r.a.net,r.a.session,r.now::get,new coop.time.CoopSharedPauseCoordinator())){
+            var ship=coop.rewards.CoopSharedRewardServiceTest.ship();
+            var twin=coop.rewards.CoopSharedRewardServiceTest.ship();
+            var memory=coop.testing.ApiProxies.memory(new HashMap<>());
+            memory.set(coop.fleet.CoopMirrorTags.NPC_MIRROR_TAG,target);
+            var roster=api(FleetDataAPI.class,(m,a)->m.equals("getMembersListCopy")?List.of(ship):null);
+            var enemy=api(CampaignFleetAPI.class,(m,a)->switch(m){
+                case "getFleetData"->roster;
+                case "getMemoryWithoutUpdate"->memory;
+                case "isAlive"->true;
+                default->null;
+            });
+            var combat=api(BattleAPI.class,(m,a)->switch(m){
+                case "getNonPlayerSideSnapshot" -> List.of(enemy);
+                case "getSourceFleet" -> a[0]==ship?enemy:null;
+                default -> null;
+            });
+            var ctx=api(FleetEncounterContextPlugin.class,(m,a)->m.equals("getBattle")?combat:null);
+            var plugin=api(InteractionDialogPlugin.class,(m,a)->m.equals("getContext")?ctx:null);
+            var dialog=api(InteractionDialogAPI.class,(m,a)->switch(m){
+                case "getPlugin" -> plugin;
+                case "getInteractionTarget" -> enemy;
+                default -> null;
+            });
+            var ui=api(CampaignUIAPI.class,(m,a)->m.equals("getCurrentInteractionDialog")?dialog:null);
+
+            Global.setSector(api(SectorAPI.class,(m,a)->switch(m){
+                case "getPersistentData" -> guest;
+                case "getCampaignUI" -> ui;
+                case "getPlayerFleet" -> enemy;
+                default -> null;
+            }));
+            var svc=new coop.rewards.CoopSharedRewardService(r.a.net,r.a.session);
+            first.forEach(svc::handle);
+            set(bridge,"delegated",r.a.co);set(bridge,"sharedBattleTransition",transition);
+            set(bridge,"rewards",svc);
+            bridge.setNpcMemberResolver((t,f,member)->target.equals(t)&&f==enemy&&ship.getId().equals(member)?"survivor":"");
+            var pending=Class.forName(CoopBattleBridge.class.getName()+"$PendingResult").getDeclaredConstructors()[0];
+            pending.setAccessible(true);
+            set(bridge,"pendingResult",pending.newInstance(battle,outcome,List.of(target),1L));
+            if(cut.startsWith("claim")){
+                guest.put(cut.equals("claimIntentDrop")?CoopDelegatedReceipt.WAIT:CoopDelegatedReceipt.OUTBOX,
+                        new LinkedHashMap<String,String>(){
+                            boolean first=true;
+                            public String putIfAbsent(String k,String v){if(first){first=false;return null;}return super.putIfAbsent(k,v);}
+                        });
+            }
+            var received=new ArrayList<CoopBattleResult>();
+            bridge.setBattleResultSink(x->{
+                received.add(x);
+                report=CoopMessages.battleResult(sid,645,r.now.get(),battle,id,x.outcome(),x.engagingFleetSize(),
+                        x.encodeBody()).withSenderId(id);
+                if(cut.startsWith("claim")){
+                    assertThrows(IllegalStateException.class,()->bridge.rememberDelegatedReport(report));
+                }else r.a.co.rememberReport(report);
+            });
+            var losses=new ArrayList<com.fs.starfarer.api.fleet.FleetMemberAPI>();
+            var side=api(EngagementResultForFleetAPI.class,(m,a)->switch(m){
+                case "getDestroyed" -> losses;
+                case "getDisabled" -> List.of();
+                case "getFleet" -> enemy;
+                default -> null;
+            });
+            var result=api(EngagementResultAPI.class,(m,a)->switch(m){
+                case "getBattle" -> combat;
+                case "didPlayerWin" -> won;
+                case "getLoserResult","getWinnerResult" -> side;
+                default -> null;
+            });
+            var sig=new Class<?>[]{InteractionDialogAPI.class,BattleAPI.class,EngagementResultAPI.class,
+                    CoopDelegatedBattleCoordinator.Binding.class,SectorAPI.class};
+            losses.add(twin);
+            call(bridge,"witnessTerminalReport",sig,dialog,combat,result,r.a.co.binding(),Global.getSector());
+            assertNull(get(bridge,"terminalReport"),"unbound casualty");
+            if("noEvidence".equals(cut)){
+                assertTrue(bridge.blockSharedGuestSettlementOption(dialog,OptionId.CONTINUE_LOOT));
+                assertTrue(received.isEmpty());assertEquals(0,h.writes);assertEquals(0,h.settled);
+                assertTrue(CoopDelegatedReceipt.table(guest,CoopDelegatedReceipt.WAIT).isEmpty());
+            }
+            losses.clear();
+            if(won)losses.add(ship);
+            call(bridge,"witnessTerminalReport",sig,dialog,combat,result,r.a.co.binding(),Global.getSector());
+            assertNotNull(get(bridge,"terminalReport"),"original roster");
+            var saved=get(bridge,"terminalReport");
+            var stale=api(EngagementResultAPI.class,(m,a)->m.equals("getBattle")?api(BattleAPI.class,(n,b)->null):null);
+            call(bridge,"witnessTerminalReport",sig,dialog,combat,stale,r.a.co.binding(),Global.getSector());
+            assertSame(saved,get(bridge,"terminalReport"),"foreign callback erased original witness");
+            assertEquals(permit,bridge.rewardPermit(dialog));
+            var choice=won?OptionId.CONTINUE_LOOT:OptionId.CONTINUE_LEAVE;
+            assertTrue(bridge.blockSharedGuestSettlementOption(dialog,choice));
+            if(cut.startsWith("claim")){
+                assertEquals(1,received.size());assertEquals(0,h.writes);
+                assertFalse(CoopDelegatedReceipt.queued(guest,sid,received.get(0)));
+                call(bridge,"onSessionEnded",new Class<?>[]{SectorAPI.class},Global.getSector());
+                assertTrue(CoopDelegatedReceipt.queued(guest,sid,received.get(0)));
+                assertNull(r.a.co.binding());assertEquals(0,h.writes);
+                host();renew(r,r.a);CoopMultiplayerLifecycle285Test.health(r,3000);
+                retry(r.now.get()+4500);retry(r.now.get()+9000);ack();
+                verifyTwoWorldGenerations();
+                assertEquals(1,h.writes);assertEquals(1,h.settled);assertEquals(1,received.size());return;
+            }
+            assertEquals(1,received.size(),"world report missing");
+            assertTrue(bridge.blockSharedGuestSettlementOption(dialog,choice));
+            assertTrue(bridge.blockSharedGuestSettlementOption(dialog,OptionId.PURSUE));
+            assertEquals(1,received.size());
+            assertEquals(0,h.writes);
+            host();
+            if(cut.endsWith("Prepare")){
+                var delayed=r.a.net.wire.stream().map(Wire::m)
+                    .filter(m->m.type()==CoopMessages.Type.DELEGATED_BATTLE &&
+                       "WORLD_PREPARE".equals(CoopMessages.payload(m).requiredString("action"))).findFirst().orElseThrow();
+                r.a.net.wire.clear();
+                r.b.co.localClosed();r.a.co.localClosed();
+                assertEquals(0,h.writes);
+                use(guest);r.a.co.queryWorldReceipts(4000);host();
+                var old=r.a.net.wire.get(0).m();
+                assertEquals(report.payloadJson(),CoopMessages.payload(old).requiredString("report"));
+                try(var pump=new CoopNetPump(r.h.net,r.h.session,r.now::get)){
+                    var live=(CoopBattleBridge)get(pump,"battleBridge");
+                    set(live,"delegated",r.h.co);
+                    assertEquals("",r.h.co.saveProof(r.a.id(),"before-first"));
+                    assertThrows(IllegalStateException.class,pump::preflightRoomSave);
+                    assertEquals("DELEGATED",live.saveHold("",""));
+                    renew(r,r.a);CoopMultiplayerLifecycle285Test.health(r,3000);r.h.co.handle(old);
+                    if(cut.equals("delayedPrepare"))r.h.co.handle(delayed);
+                    assertEquals(0,h.writes);assertEquals(0,h.settled);
+                    retry(9000);
+                    assertEquals(1,h.writes);assertEquals(1,h.settled);
+                    assertFalse(r.h.co.needsOriginalScene());
+                    pump.preflightRoomSave();
+                }
+                r.h.net.wire.clear();
+                cold();retry(14000);ack();retry(19000);
+                assertEquals(1,h.writes);assertEquals(1,h.settled);assertEquals(1,received.size());
+                assertEquals(CoopDelegatedReceipt.signature(report),read(data,battle).get("digest"));
+                assertEquals("RELEASED",read(data,battle).get("awards"));
+                assertTrue(CoopDelegatedReceipt.table(guest,CoopDelegatedReceipt.WAIT).isEmpty());
+                assertEquals(1,CoopDelegatedReceipt.table(guest,CoopDelegatedReceipt.GOT).size());
+                verifyTwoWorldGenerations();
+                return;
+            }
+            r.deliver(r.a,r.h);
+            if(cut.equals("missingWrite")||cut.equals("ackLost")){
+                r.b.co.localClosed();r.a.co.localClosed();
+                if(cut.equals("ackLost")){
+                    assertTrue(r.h.co.admitWorldEvidence(report,true));
+                    assertEquals(1,h.writes);r.h.net.wire.clear();
+                }
+                use(guest);r.a.co.queryWorldReceipts(4000);host();
+                var staleRequest=r.a.net.wire.get(0).m();
+                int writes=h.writes;
+                cold();
+                r.h.co.handle(staleRequest);
+                var other=new org.json.JSONObject(staleRequest.payloadJson()).put("lease",r.b.session.peerSessionId());
+                r.h.co.handle(new CoopMessages.Message(staleRequest.type(),sid,330,99,other.toString(),r.b.id()));
+                assertEquals(writes,h.writes);
+                retry(9000);assertEquals(1,h.writes);
+                r.h.net.wire.clear();
+                cold();retry(14000);ack();retry(19000);
+                assertEquals(1,h.writes);assertEquals(1,h.settled);assertEquals(1,received.size());
+                assertEquals(CoopDelegatedReceipt.signature(report),read(data,battle).get("digest"));
+                assertEquals("RELEASED",read(data,battle).get("awards"));
+                assertTrue(CoopDelegatedReceipt.table(guest,CoopDelegatedReceipt.WAIT).isEmpty());
+                assertEquals(1,CoopDelegatedReceipt.table(guest,CoopDelegatedReceipt.GOT).size());
+                return;
+            }
+            assertTrue(r.h.co.admitWorldEvidence(report,true));
+            assertTrue(r.h.co.admitWorldEvidence(report,true));
+            var ready=r.h.net.wire.stream().filter(w->w.to().equals(id) &&
+                    w.m().type()==CoopMessages.Type.REWARD_POOL).map(Wire::m).toList();
+            assertFalse(ready.isEmpty());
+            ack();
+            use(guest);
+            assertTrue(bridge.blockSharedGuestSettlementOption(dialog,choice),"missing settlement permit");
+            ready.forEach(svc::handle);
+            assertFalse(bridge.blockSharedGuestSettlementOption(dialog,choice),"original callback can resume");
+            first.forEach(svc::handle);
+            assertFalse(bridge.blockSharedGuestSettlementOption(dialog,choice),"a stale pre-settlement offer cannot undo the receipt");
+            ready.forEach(svc::handle);
+            assertTrue(bridge.blockSharedGuestSettlementOption(dialog,OptionId.PURSUE));
+            assertEquals(1,received.size());
+            host();
+            assertEquals(1,h.writes);
+            assertEquals(1,h.settled);
+        }finally{Global.setSettings(prior);}
+    }
+
     void prepare(){
         use(guest);r.a.co.rememberReport(report);host();
         r.deliver(r.a,r.h);
@@ -475,6 +742,104 @@ class CoopWorldEvidenceTest {
         assertEquals(DONE,read(data,battle).get("state"));
         System.out.println("SPECIAL EDIT gap="+gap+" applied="+h.changes+" permits=1");
     }
+    @ParameterizedTest @ValueSource(strings={"primary","wing","temporary"})
+    void f04KnownForeignVersionCannotTurnIntoAnUnstartedOriginalOnNextRead(String cut) {
+        boolean wing=cut.equals("wing");
+        if(wing)convoy();else returned();
+        prepare();
+        assertNotNull(begin(data,battle,r.a.id(),CoopDelegatedReceipt.signature(report),h.version));
+        if(wing){h.unavailable="wing";retry(4000);h.unavailable="";assertEquals(List.of("npc"),h.changes);}
+        h.changedWing=wing;
+        if(!wing) h.version=cut.equals("temporary")?"":"replacement";
+        cold();retry(8000);assertEquals(0,h.settled);
+        h.changedWing=false;h.version="roster-v1";cold();retry(12000);
+        if(cut.equals("temporary")){ack();assertEquals(1,h.writes);assertEquals(1,h.settled);}
+        else{
+            assertEquals(wing?1:0,h.writes);assertEquals(0,h.settled);
+            assertTrue(blocked(data,wing?"wing":"npc"));assertFalse(CoopDelegatedReceipt.has(data,battle));
+        }
+    }
+    @ParameterizedTest @ValueSource(strings={"single","absent","convoy","changed","unknown","lostAck"})
+    void f45BeforeFirstEditKeepsTheOriginalOrderAcrossLeaseAndColdRead(String cut) {
+        boolean multiple="convoy".equals(cut);
+        if(multiple)convoy();else returned();
+        prepare();
+        var msg=begin(data,battle,r.a.id(),CoopDelegatedReceipt.signature(report),h.version);
+        assertNotNull(msg);
+        assertTrue(blocked(data,"npc"));assertEquals(0,h.writes);
+        assertFalse(CoopDelegatedReceipt.has(data,battle));
+        if(cut.equals("unknown")) {
+            // Pre-upgrade APPLYING never proves that the writer has not been entered.
+            var legacy=read(data,battle);legacy.keySet().removeIf(k->k.startsWith("edit"));
+            String raw=coop.compat.CoopNexCommandLedger.json(legacy);
+            CoopDelegatedReceipt.table(data,KEY).put(battle,coop.handshake.CoopChecksum.sha256Text(raw)+raw);
+        }
+        cold();
+        if(cut.equals("changed")) h.version="different";
+        if(cut.equals("absent")) h.unavailable="npc";
+        retry(4100);
+        if(cut.equals("changed")||cut.equals("unknown")||cut.equals("absent")){
+            assertEquals(0,h.writes);assertEquals(0,h.settled);assertTrue(blocked(data,"npc"));
+            if(!cut.equals("absent"))return;
+            h.unavailable="";retry(6300);assertEquals(0,h.writes);retry(7600);
+        }
+        assertEquals(multiple?3:1,h.writes);assertEquals(1,h.settled);
+        if(cut.equals("lostAck"))r.h.net.wire.clear();
+        cold();retry(11600);ack();cold();retry(16000);
+        assertEquals(DONE,read(data,battle).get("state"));assertFalse(blocked(data,"npc"));
+        verifyTwoWorldGenerations();
+        assertEquals(multiple?3:1,h.writes);assertEquals(1,h.settled);assertEquals(1,h.dispositions);
+    }
+    @ParameterizedTest @ValueSource(strings={"APPLYING","CALLING","WRITTEN","nativeDone","APPLIED",
+            "TARGET_CHANGED","always-CALLING","always-WRITTEN","always-APPLIED","SETTLING","SETTLED","RELEASED"})
+    void f45NeverMutateWithoutADurableEditFenceOrUnlockBeforeDone(String cut) {
+        returned();prepare();
+        String digest=CoopDelegatedReceipt.signature(report);
+        boolean persistent=cut.startsWith("always-");
+        String stage=cut.replace("always-","");
+        boolean conflict="TARGET_CHANGED".equals(stage);
+        int[] drops={0};
+        var rows=CoopDelegatedReceipt.table(data,KEY);
+        if(conflict) assertNotNull(begin(data,battle,r.a.id(),digest,h.version));
+        var fault=new LinkedHashMap<String,String>(rows){
+            @Override public String put(String id,String value){
+                var row=CoopJson.parseObject(value.substring(64));
+                boolean hit=stage.equals(row.get("state")) || stage.equals(row.get("edit/npc"))
+                        || "SETTLING".equals(stage) && "CALLING".equals(row.get("step/settlement"))
+                        || "SETTLED".equals(stage) && "RETURNED".equals(row.get("step/settlement"))
+                        || "RELEASED".equals(stage) && "RELEASED".equals(row.get("awards"))
+                        || "nativeDone".equals(stage)&&row.containsKey("nativeDone");
+                if(battle.equals(id)&&hit&&(persistent||drops[0]==0)){
+                    drops[0]++;return get(id);
+                }
+                return super.put(id,value);
+            }
+        };
+        data.put(KEY,fault);
+        if(conflict) h.version="replacement";
+        retry(4100);
+        assertTrue(drops[0]>0);
+        if(persistent){
+            assertEquals("CALLING".equals(stage)?0:1,h.writes);
+            assertTrue(blocked(data,"npc"));assertEquals(0,h.settled);
+        }
+        if (cut.equals("always-APPLIED")) {
+            assertTrue(CoopDelegatedReceipt.has(data,battle));
+            r.h.net.wire.clear();
+            assertTrue(r.h.co.admitWorldEvidence(report,true));
+            assertTrue(r.h.net.wire.isEmpty(),"a seal alone is not a ready world receipt");
+        }
+        data.put(KEY,new LinkedHashMap<>(fault));h.version="roster-v1";
+        cold();retry(8100);cold();retry(12500);
+        if(conflict || cut.equals("always-WRITTEN")){
+            assertEquals(conflict?0:1,h.writes);assertEquals(0,h.settled);assertTrue(blocked(data,"npc"));
+            assertEquals(conflict?"TARGET_CHANGED":"CALLING",read(data,battle).get("edit/npc"));
+            return;
+        }
+        ack();assertEquals(1,h.writes);assertEquals(1,h.settled);assertEquals(1,h.dispositions);
+        assertEquals(DONE,read(data,battle).get("state"));assertFalse(blocked(data,"npc"));
+        assertEquals("RELEASED",read(data,battle).get("awards"));
+    }
     @Test void finalEditBeforeBatchMarkerNeedsNoSecondWriter() {
         convoy();prepare();
         var m=begin(data,battle,r.a.id(),CoopDelegatedReceipt.signature(report),h.version);
@@ -608,6 +973,59 @@ class CoopWorldEvidenceTest {
         assertTrue(r.h.co.relayControl(new CoopMessages.Message(commit.type(),commit.sessionId(),10,1,payload,r.a.id())));
         assertEquals("RETURNED",read(data,battle).get("state"));
         r.h.net.wire.clear();r.a.net.wire.clear();
+    }
+    private void verifyTwoWorldGenerations() {
+        for(int n=0;n<2;n++){
+            host();
+            Object previous=data.get("coop.room.saveCut.v1");
+            try(var pump=new CoopNetPump(r.h.net,r.h.session,r.now::get)){
+                pump.preflightRoomSave();pump.captureRoomSave(Global.getSector());pump.finishRoomSave(true);
+            }
+            assertNotEquals(previous,data.get("coop.room.saveCut.v1"));cold();use(guest);
+            assertTrue(CoopNetPump.verifySavedRoom(data));host();
+            assertNotNull(CoopWorldEvidence.sealedResult(data,battle,read(data,battle)));
+            assertEquals("RELEASED",read(data,battle).get("awards"));
+        }
+    }
+    @ParameterizedTest @ValueSource(strings={"allWithdraw","paused","uplink","closed"})
+    void archiveCutRecoversOnlyAfterARealReturnAndAnAuthenticatedReview(String condition){
+        String old=r.a.session.peerSessionId();
+        if(condition.equals("allWithdraw")){
+            h.withdrawing=true;zeroReplicaReturn("DISENGAGED");
+            var hull = new CoopFleetSnapshot.Member("survivor","wolf","wolf_Assault","","",.5f,1f);
+            var res=new CoopBattleResult(battle,r.a.id(),"DISENGAGED",3,List.of(),
+                    List.of(new CoopBattleResult.SurvivingFleet("npc",List.of(hull),true)));
+            report=CoopMessages.battleResult(r.h.session.sessionId(),1649,r.now.get(),battle,r.a.id(),
+                    res.outcome(),3,res.encodeBody()).withSenderId(r.a.id());
+        }else returned();
+        r.a.co.localClosed();use(guest);r.a.co.rememberReport(report);host();
+        if(h.withdrawing){
+            r.deliver(r.a,r.h);r.h.co.admitWorldEvidence(report,true);
+            assertEquals(DONE,read(data,battle).get("state"));assertEquals(1,h.writes);
+            assertFalse(r.h.net.wire.isEmpty());r.h.net.wire.clear();
+        }else{
+            r.a.net.wire.clear();
+            if(!condition.equals("closed")){
+                r.now.addAndGet(72000);r.h.co.tick(null);assertTrue(r.h.net.connected.contains(r.a.id()));
+                assertEquals(0,h.writes);assertFalse(CoopDelegatedReceipt.has(data,battle));
+            }
+            if(!condition.equals("paused")){
+                r.h.net.connected.remove(r.a.id());r.h.session.peerRegistry().markReconnecting(r.a.id());
+                // The transport edge can fall inside the 1s host health throttle. An
+                // unsubmitted terminal has an OFFLINE pursuit hold, not an edit index.
+                r.h.co.observeDrop(r.h.session.sessionId(),r.a.id(),old,r.now.get()+60000);
+                r.now.addAndGet(1);r.h.co.tick(null);
+                r.now.addAndGet(61000);r.h.co.tick(null);
+                assertTrue(CoopPursuitOrders.blocked(data,"npc"));
+                assertEquals("RETURNED",read(data,battle).get("state"));
+                assertEquals(0,h.settled);
+            }
+        }
+        if(!condition.equals("paused"))assertNotEquals(old,renew(r,r.a));
+        r.h.co.tick(null);retry(r.now.get()+4500);retry(r.now.get()+9000);ack();
+        verifyTwoWorldGenerations();
+        assertEquals(1,h.settled);assertEquals(1,h.writes);
+        if(h.withdrawing){assertEquals(0,h.milestones);assertEquals(0,h.bounties);}
     }
     @Test void fullWithdrawalFromOriginalPilotSettlesOnceAndDoesNotCreateVictory() {
         h.withdrawing=true;
@@ -1016,6 +1434,296 @@ class CoopWorldEvidenceTest {
         assertEquals(expected,roster.keySet());
         assertEquals("74cf",roster.get(r.a.id()));
     }
+    @ParameterizedTest @ValueSource(strings={"done","wrong-payload","wrong-key","poison","foreign-seat","wrong-room"})
+    void originalResultQueryNeverLosesEvidenceOrCorruptsASibling(String fault) {
+        returned();
+        report=make("WIN",4,"npc");
+        String actor=r.a.id(),hash=CoopDelegatedReceipt.signature(report),sid=report.sessionId();
+        use(guest);
+        if(fault.equals("foreign-seat")||fault.equals("wrong-room")){
+            var wrong=new CoopMessages.Message(report.type(),fault.equals("wrong-room")?"other":sid,42,0,
+                    report.payloadJson(),fault.equals("foreign-seat")?r.b.id():actor);
+            r.a.co.rememberReport(wrong);
+            assertFalse(guest.containsKey(CoopDelegatedReceipt.WAIT));
+            assertTrue(r.a.net.wire.isEmpty());
+            return;
+        }
+        if(fault.equals("poison"))CoopDelegatedReceipt.table(guest,CoopDelegatedReceipt.WAIT).put("sibling","{");
+        r.a.co.rememberReport(report);r.a.net.wire.clear();
+        var pending=CoopDelegatedReceipt.table(guest,CoopDelegatedReceipt.WAIT);
+        var sent=CoopDelegatedReceipt.table(guest,CoopDelegatedReceipt.OUTBOX);
+        switch(fault){
+            case "done" -> {
+                CoopDelegatedReceipt.received(guest,actor,battle,hash);
+                assertThrows(IllegalStateException.class,()->CoopDelegatedReceipt.await(guest,make("LOSS",2,"npc"),actor));
+                assertTrue(pending.isEmpty());assertTrue(sent.isEmpty());
+            }
+            case "wrong-payload" -> {
+                String copy=coop.compat.CoopNexCommandLedger.json(List.of(sid,pending.get(battle),"4",make("LOSS",4,"npc").payloadJson()));
+                sent.put(battle,copy);
+                var body=new HashMap<String,String>();
+                CoopDelegatedReceipt.attach(guest,actor,battle,hash,sid,body);
+                assertFalse(body.containsKey("report"));
+                CoopDelegatedReceipt.received(guest,actor,battle,hash);
+                assertEquals(copy,sent.get(battle));assertTrue(pending.containsKey(battle));
+                assertThrows(IllegalStateException.class,()->CoopDelegatedReceipt.await(guest,report,actor));
+            }
+            case "wrong-key" -> {
+                pending.put("foreign",pending.remove(battle));
+                r.a.co.queryWorldReceipts(4100);
+                assertTrue(r.a.net.wire.isEmpty());assertTrue(pending.containsKey("foreign"));
+            }
+            case "poison" -> {
+                assertDoesNotThrow(()->retry(4100));
+                assertEquals(1,h.writes);ackForSibling(pending);
+            }
+        }
+    }
+    void ackForSibling(Map<String,String> pending) {
+        use(guest);r.deliver(r.h,r.a);host();
+        assertEquals(Map.of("sibling","{"),pending);
+        assertTrue(CoopDelegatedReceipt.table(guest,CoopDelegatedReceipt.GOT).containsKey(battle));
+    }
+    @ParameterizedTest @ValueSource(strings={"before","pending","committed","cold","duplicate"})
+    void f47LostStageReplaysOnlyOriginalChild(String cut) {
+        String parent=battle;
+        zeroReplicaReturn("WIN");r.a.co.localClosed();r.b.co.localClosed();
+        assertTrue(r.a.co.requestPursuit());r.deliver(r.a,r.h);CoopMultiplayerLifecycle285Test.health(r,1001);
+        battle=r.a.co.binding().battleId();
+        assertNotEquals(parent,battle);r.action(battle,r.a,START);r.action(battle,r.a,COMMIT);
+        report=make("WIN",3,"npc");pilotReturn(false);r.a.co.localClosed();
+        use(guest);r.a.co.rememberReport(report);host();
+        if(!cut.equals("before"))r.deliver(r.a,r.h);
+        if(cut.equals("committed")||cut.equals("cold")||cut.equals("duplicate")){
+            assertTrue(r.h.co.admitWorldEvidence(report,true));r.h.net.wire.clear();
+        }
+        if(cut.equals("cold"))cold();
+        if(cut.equals("duplicate"))assertTrue(r.h.co.admitWorldEvidence(report,true));
+        retry(5000);ack();retry(9500);
+        assertEquals(1,h.writes);assertEquals(2,h.settled);
+        assertDeployment(parent,Set.of(r.a.id()));assertDeployment(battle,Set.of(r.a.id()));
+        assertTrue(CoopDelegatedReceipt.table(guest,CoopDelegatedReceipt.OUTBOX).isEmpty());
+    }
+
+    @ParameterizedTest @ValueSource(strings={"same","renewed","wrong","missing","lost-kill","wrong-kill","old-lease"})
+    void f47ParentSurvivalLostAckAfterChildCommit(String cut) throws Exception {
+        String parent=battle;
+        boolean casualty=cut.endsWith("-kill");
+        if(casualty)r.a.co.reportTargetDefeat(parent,"npc",false,Set.of("fallen"));
+        else r.a.co.reportUnchangedSurvivor(parent,Set.of("survivor"));
+        if(!cut.equals("missing"))r.deliver(r.a,r.h);
+        r.h.net.wire.clear();r.a.net.wire.clear();
+        zeroReplicaReturn("WIN");r.a.co.localClosed();r.b.co.localClosed();
+        assertTrue(r.a.co.requestPursuit());r.deliver(r.a,r.h);CoopMultiplayerLifecycle285Test.health(r,1001);
+        battle=r.a.co.binding().battleId();assertNotEquals(parent,battle);
+        r.action(battle,r.a,START);r.action(battle,r.a,COMMIT);
+        report=make("WIN",3,"npc");pilotReturn(false);r.a.co.localClosed();
+        prepare();assertTrue(r.h.co.admitWorldEvidence(report,true));ack();
+        if(cut.equals("renewed")||cut.equals("lost-kill"))renew(r,r.a);
+        String ca="ca",pa=r.h.co.saveProof(r.a.id(),ca);
+        assertEquals(128,pa.length());
+        use(guest);assertTrue(r.a.co.needsOriginalScene(ca,pa),"parent waiting for receipt");
+        r.h.net.wire.clear();r.a.net.wire.clear();
+        if(cut.equals("wrong-kill")){
+            var prior=((Map<?,?>)get(r.a.co,"pendingDefeats")).get(parent);
+            var ctor=prior.getClass().getDeclaredConstructors()[0];ctor.setAccessible(true);
+            call(r.a.co,"sendDefeat",new Class<?>[]{String.class,prior.getClass()},parent,
+                    ctor.newInstance("npc",false,Set.of("foreign"),""));
+        } else if(cut.equals("wrong"))call(r.a.co,"sendSurvivor",new Class<?>[]{String.class,Set.class},parent,Set.of("foreign"));
+        else call(r.a.co,"replayDefeats",new Class<?>[]{long.class},25000L);
+        if(cut.equals("old-lease"))renew(r,r.a);
+        host();r.deliver(r.a,r.h);
+        use(guest);r.deliver(r.h,r.a);
+        assertEquals(cut.startsWith("wrong")||cut.equals("missing")||cut.equals("old-lease"),r.a.co.needsOriginalScene(ca,pa),cut);
+        host();assertEquals(1,h.writes);assertEquals(2,h.settled);
+        assertDeployment(parent,Set.of(r.a.id()));assertDeployment(battle,Set.of(r.a.id()));
+    }
+
+    private CoopMessages.Message oldPending,oldInvite,oldConfig;
+    private static CoopMessages.Message f47Wire(Rig game,End to,String action){
+        return game.h.net.wire.stream().filter(w->to.id().equals(w.to())).map(Wire::m)
+                .filter(msg->msg.type()==CoopMessages.Type.DELEGATED_BATTLE
+                        && action.equals(CoopMessages.payload(msg).requiredString("action"))).findFirst().orElseThrow();
+    }
+
+    @Tag("captureF47")
+    @ParameterizedTest @ValueSource(strings={"pending","invite","both","renewed","config"})
+    void f47OldOfferCannotHoldReturnedSeatsOrReinstallAnArchivedParent(String mode) throws Exception {
+        String parent=battle;
+        f47SettleParentAndChild();
+        assertNotEquals(parent,battle);
+        if(mode.equals("renewed")){renew(r,r.a);renew(r,r.b);}
+        String pa=r.h.co.saveProof(r.a.id(),"later-a"),pb=r.h.co.saveProof(r.b.id(),"later-b");
+        assertEquals(128,pa.length());assertEquals(128,pb.length());
+        use(guest);
+        assertFalse(r.a.co.needsOriginalScene("later-a",pa));
+        assertFalse(r.b.co.needsOriginalScene("later-b",pb));
+        for(int i=0;i<2;i++){
+            if(!mode.equals("invite"))r.a.co.handle(oldPending);
+            if(!mode.equals("pending"))r.b.co.handle(oldInvite);
+        }
+        if(mode.equals("config"))
+            assertThrows(IllegalArgumentException.class,()->r.a.co.handle(oldConfig),"old config cannot arm a closed parent");
+        assertAll(
+            ()->assertEquals("",get(r.a.co,"waiting")),
+            ()->assertNull(get(r.b.co,"invitation")),
+            ()->assertFalse(r.a.co.needsOriginalScene("later-a",pa)),
+            ()->assertFalse(r.b.co.needsOriginalScene("later-b",pb)),
+            ()->assertTrue(r.b.co.needsOriginalScene("later-b",pa)),
+            ()->assertEquals(battle,r.a.co.binding().battleId()),
+            ()->assertEquals(parent,r.b.co.binding().battleId()));
+        host();assertEquals(1,h.writes);assertEquals(2,h.settled);
+        assertDeployment(parent,Set.of(r.a.id()));assertDeployment(battle,Set.of(r.a.id()));
+    }
+
+    @ParameterizedTest @ValueSource(strings={"fault","decline","late"})
+    void f47OldOfferCannotReplaceTheFirstInvitationOfTheNextEncounter(String end) throws Exception {
+        try(var game=new Rig(3)){
+            assertTrue(game.h.co.offer("first",game.a.id(),37,"enemy","Corvus"));
+            var pending=f47Wire(game,game.a,"PENDING");var invitation=f47Wire(game,game.b,"INVITE");
+            var prior=CoopMessages.payload(pending).requiredString("battle");
+            if(!end.equals("late")){game.deliver(game.h,game.a);game.deliver(game.h,game.b);}
+            else game.h.net.wire.clear();
+            if(end.equals("decline")){
+                game.b.co.decide(prior,false);game.deliver(game.b,game.h);
+            } else assertTrue(game.h.co.cancelInvitationRequest(game.a.id(),"first",37));
+            game.deliver(game.h,game.a);game.deliver(game.h,game.b);
+            game.a.co.handle(pending);game.b.co.handle(invitation);
+            assertEquals("",get(game.a.co,"waiting"));assertNull(get(game.b.co,"invitation"));
+            assertTrue(game.h.co.offer("second",game.a.id(),38,"enemy","Corvus"));
+            var second=CoopMessages.payload(f47Wire(game,game.a,"PENDING")).requiredString("battle");
+            assertNotEquals(prior,second);
+            game.deliver(game.h,game.a);game.deliver(game.h,game.b);
+            game.a.co.handle(pending);game.b.co.handle(invitation);
+            assertEquals(second,get(game.a.co,"waiting"));
+            game.b.co.decide(second,true);game.deliver(game.b,game.h);
+            game.deliver(game.h,game.a);game.deliver(game.h,game.b);
+            assertEquals(second,game.a.co.binding().battleId());
+            assertEquals(second,game.b.co.binding().battleId());
+            game.active(second);
+        }
+    }
+
+    @Test void f47DiagnosticCutNeverManufacturesAReceiptAndTheOriginalSurvivesRejection(){
+        String prop="coop.cutAudit",previous=System.getProperty(prop);
+        System.setProperty(prop,"true");
+        try{
+            String parent=battle;
+            assertEquals("",r.h.co.saveProof(r.b.id(),"pending"));
+            f47SettleParentAndChild();
+            var child=battle;
+            String ca="D3/A",cb="D3/B";
+            String a=r.h.co.saveProof(r.a.id(),ca),b=r.h.co.saveProof(r.b.id(),cb);
+            assertEquals(128,a.length());assertEquals(128,b.length());
+            @SuppressWarnings("unchecked") var ledger=(Map<String,Object>)data.get("coop.delegatedBattleJournal.v1");
+            var before=new LinkedHashMap<>(ledger);
+            for(var field:List.of(child+":settlement",child+":committedParent",parent+":settlement")){
+                var entry=ledger.remove(field);assertNotNull(entry);
+                assertEquals("",r.h.co.saveProof(r.b.id(),cb));
+                if(field.equals(child+":settlement"))assertEquals("",r.h.co.saveProof(r.a.id(),ca));
+                ledger.put(field,entry);
+                assertEquals(b,r.h.co.saveProof(r.b.id(),cb));
+                assertEquals(a,r.h.co.saveProof(r.a.id(),ca));
+            }
+            assertEquals(before,ledger);
+            assertEquals(1,h.writes);assertEquals(2,h.settled);
+        }finally{if(previous==null)System.clearProperty(prop);else System.setProperty(prop,previous);}
+    }
+
+    @Test void f47ZeroDeploymentParentSeatAndChildWriterCanAnswerOnlyAfterBothReturns() {
+        f47SettleParentAndChild();
+    }
+    private void f47SettleParentAndChild() {
+        String parent=battle;
+        zeroReplicaReturn("WIN");
+        r.a.co.localClosed();r.b.co.localClosed();
+        assertTrue(r.a.co.requestPursuit());
+        r.deliver(r.a,r.h);
+        CoopMultiplayerLifecycle285Test.health(r,1001);
+        battle=r.a.co.binding().battleId();
+        assertNotEquals(parent,battle);
+        assertEquals(Set.of(r.a.id()),r.a.co.binding().players());
+        r.action(battle,r.a,START);
+        r.action(battle,r.a,COMMIT);
+        String ca="f47/child",cb="f47/parent";
+        assertEquals("",r.h.co.saveProof(r.b.id(),cb));
+        report=make("WIN",3,"npc");
+        pilotReturn(false);
+        r.a.co.localClosed();
+        prepare();
+        assertEquals("",r.h.co.saveProof(r.b.id(),cb));
+        assertTrue(r.h.co.admitWorldEvidence(report,true));
+        String pa=r.h.co.saveProof(r.a.id(),ca),pb=r.h.co.saveProof(r.b.id(),cb);
+        assertEquals(128,pa.length(),"child writer");
+        assertEquals(128,pb.length(),"zero deployment parent");
+        use(guest);
+        assertTrue(r.a.co.needsOriginalScene(ca,pa),"lost receipt");
+        ack();
+        use(guest);
+        assertFalse(r.a.co.needsOriginalScene(ca,pa),"child writer acknowledged");
+        assertFalse(r.b.co.needsOriginalScene(cb,pb),"parent returned");
+        assertTrue(r.b.co.needsOriginalScene(cb,pa));
+        assertTrue(r.a.co.needsOriginalScene(ca,pb));
+        assertTrue(r.b.co.needsOriginalScene("old",pb));
+        host();
+        assertEquals(1,h.writes);assertEquals(2,h.settled);
+        assertDeployment(parent,Set.of(r.a.id()));
+        assertDeployment(battle,Set.of(r.a.id()));
+        assertEquals(pb,r.h.co.saveProof(r.b.id(),cb));
+    }
+
+    @ParameterizedTest @ValueSource(strings={"Bfirst","opFirst","lossNotice","dropPre","dropAfter","dropPair"})
+    void f49PaidMenuThroughTwoCompleteRoundsAndTwoWorldRestores(String cut) throws Exception {
+        String parent=battle;
+        pilotReturn(true);r.a.co.localClosed();r.b.co.localClosed();
+        var session=r.h.session.sessionId();var actor=r.a.id();var lease=r.a.session.peerSessionId();
+        var scope=CoopGuestForce.scope(session,r.a.binding);
+        var points=new java.util.concurrent.atomic.AtomicInteger(1);
+        var archive=new coop.career.ForceArchiveFixture(actor,points);
+        var frames=new ArrayList<coop.save.CoopGuestFleetImage.ForceImage>();
+        var op=new CoopGuestForce(guest,scope,()->true,t->{
+            var fr=archive.frame(session,10+frames.size());frames.add(fr);return fr;
+        });
+        coop.compat.CoopForceSourceTest.debit(points,op);
+        String id=op.confirmed();assertFalse(id.isEmpty());assertEquals(0,points.get());
+        boolean lost=cut.startsWith("drop");
+        if(!lost||cut.equals("dropAfter"))assertTrue(r.h.co.observeForce(actor,lease,parent,scope.binding(),id,"BEFORE",frames.get(0),10));
+        if(!lost||cut.equals("dropPre"))assertEquals(!lost,r.h.co.observeForce(actor,lease,parent,scope.binding(),id,"AFTER",frames.get(1),11));
+        assertTrue(r.a.co.requestPursuit("npc",()->{},id));r.deliver(r.a,r.h);
+        if(lost){
+            assertTrue(CoopPursuitOrders.read(data,"npc",parent).isEmpty());assertEquals(0,points.get());
+            r.a.retry=(original,charge)->{
+                assertEquals(parent,original);assertEquals(id,charge);
+                assertTrue(r.h.co.observeForce(actor,lease,parent,scope.binding(),id,"BEFORE",frames.get(0),30));
+                assertTrue(r.h.co.observeForce(actor,lease,parent,scope.binding(),id,"AFTER",frames.get(1),31));
+            };
+            r.now.addAndGet(1001);r.a.co.tick(null);r.deliver(r.a,r.h);
+        }
+        CoopMultiplayerLifecycle285Test.health(r,lost?2200:1001);
+        battle=r.a.co.binding().battleId();assertNotEquals(parent,battle);
+        r.action(battle,r.b,ACCEPT);r.action(battle,r.a,START);
+        if(!cut.equals("opFirst"))r.action(battle,r.b,SCENE_READY);
+        var wallet=Map.of("storyPoints","0","credits","180");int[] calls={0};
+        assertTrue(op.dispatch(battle,wallet,()->wallet,()->calls[0]++));
+        r.a.co.notifyForceDispatch(id);
+        if(cut.equals("lossNotice"))r.a.net.wire.clear();else r.deliver(r.a,r.h);
+        if(cut.equals("opFirst"))r.action(battle,r.b,SCENE_READY);
+        var msg=CoopMessages.battleTransition(session,20,r.now.get(),"st1."+battle,battle,
+                COMMIT,"","enemy","Corvus","npc").withSenderId(actor);
+        var commit=op.attach(msg,parent,"npc",actor,lease);
+        assertNotSame(msg,commit);assertTrue(r.h.co.relayControl(commit));assertTrue(r.h.co.relayControl(commit));
+        assertEquals("ENTERED",CoopPursuitOrders.read(data,"npc",parent).get("phase"));
+        report=make("WIN",3,"npc");pilotReturn(true);
+        prepare();cold();retry(4500);cold();retry(8900);ack();
+        assertEquals(1,h.writes);assertEquals(2,h.settled);assertEquals(2,h.dispositions);
+        assertFalse(blocked(data,"npc"));
+        for(var round:List.of(parent,battle)) {
+            assertDeployment(round,Set.of(actor,r.b.id()));assertEquals("RELEASED",read(data,round).get("awards"));
+        }
+        assertFalse(op.dispatch(battle,wallet,()->wallet,()->calls[0]++));assertEquals(1,calls[0]);
+        assertEquals(0,points.get());assertEquals("",op.before());assertEquals(2,frames.size());
+        assertTrue(CoopPursuitOrders.verifyGuest(data,CoopPursuitOrders.read(data,"npc",parent)));
+    }
     @ParameterizedTest @ValueSource(booleans={false,true})
     void f25f26PursuitStartsWithDeployedSeatsAndReleasesOnlyTheirTwoPermitsAfterCold(boolean bDeployed) {
         String parent=battle;
@@ -1040,6 +1748,273 @@ class CoopWorldEvidenceTest {
         for (String id:List.of(parent,battle)) {
             assertDeployment(id,eligible);
             assertEquals("RELEASED",read(data,id).get("awards"));
+        }
+    }
+    @ParameterizedTest @ValueSource(strings={"intent","raw"})
+    void f47WorldPrepareRequiresAnOriginalJournalReadback(String cut) {
+        returned();
+        var actor=r.a.id();
+        var first=make("WIN",4,"npc");
+        use(guest);
+        var dropping=new LinkedHashMap<String,String>(){
+            boolean rejected;
+            @Override public String putIfAbsent(String k,String v){
+                if(!rejected){rejected=true;return null;}
+                return super.putIfAbsent(k,v);
+            }
+        };
+        guest.put(cut.equals("intent")?CoopDelegatedReceipt.WAIT:CoopDelegatedReceipt.OUTBOX,dropping);
+        assertThrows(IllegalStateException.class,()->r.a.co.rememberReport(first));
+        assertTrue(r.a.net.wire.isEmpty(),"a failed write must not reach H");
+        assertFalse(CoopDelegatedReceipt.queued(guest,first.sessionId(),CoopWorldEvidence.result(first)));
+        r.a.co.rememberReport(first);
+        assertTrue(CoopDelegatedReceipt.queued(guest,first.sessionId(),CoopWorldEvidence.result(first)));
+        assertThrows(IllegalStateException.class,()->r.a.co.rememberReport(make("LOSS",3,"npc")));
+        host();r.deliver(r.a,r.h);assertTrue(r.h.co.admitWorldEvidence(first,true));ack();
+        assertEquals(1,h.writes);assertEquals(1,h.settled);
+        assertTrue(CoopDelegatedReceipt.table(guest,CoopDelegatedReceipt.WAIT).isEmpty());
+        assertTrue(CoopDelegatedReceipt.table(guest,CoopDelegatedReceipt.OUTBOX).isEmpty());
+    }
+
+    @ParameterizedTest @ValueSource(strings={"normal","silent","before","queued","readGap","renewed","different","sector","wrongBinding","earlyAck","replaceOffer","replaceClick","replaceFallback","replaceInbound","gapId","gapTag","gapRow","gapLocation","gapAlive","failedIntentDrop","failedRawDrop","failedRawReplaced","failedTwice"})
+    @SuppressWarnings("unchecked")
+    void f47BridgeSoleChildReturnsBeforeDurableDispatch(String cut) throws Exception {
+        String parent=battle;
+        zeroReplicaReturn("WIN");r.a.co.localClosed();r.b.co.localClosed();
+        assertTrue(r.a.co.requestPursuit());r.deliver(r.a,r.h);CoopMultiplayerLifecycle285Test.health(r,1001);
+        battle=r.a.co.binding().battleId();assertNotEquals(parent,battle);
+        assertEquals(Set.of(r.a.id()),r.a.co.binding().players());
+        r.action(battle,r.a,START);r.action(battle,r.a,COMMIT);
+        String sid=r.a.session.sessionId(),actor=r.a.id();
+        var model=new CoopBattleTransition(sid,"st1."+battle,battle,actor,List.of(),1L);
+        for(String key:List.of("OFFER","START","COMMIT"))
+            assertTrue(model.apply(CoopBattleTransition.Action.valueOf(key),actor,"",r.now.incrementAndGet()),key);
+        var prior=Global.getSettings();
+        Global.setSettings(coop.testing.ApiProxies.whiteSettings());
+        try(var bridge=new CoopBattleBridge(r.a.net,r.a.session,r.now::get,new coop.time.CoopSharedPauseCoordinator())){
+            var cover=new java.util.concurrent.atomic.AtomicBoolean(true);
+            var gap=new java.util.concurrent.atomic.AtomicBoolean("readGap".equals(cut)||cut.startsWith("gap"));
+            var unreadable=api(CampaignFleetAPI.class,(m,a)->{
+                if(m.equals("getId")){
+                    if(cut.equals("gapId")) throw new IllegalStateException("fleet id not loaded");
+                    return cut.equals("gapAlive")?"npc":"local-mirror";
+                }
+                if(m.equals("getMemoryWithoutUpdate") && cut.equals("gapTag"))
+                    throw new IllegalStateException("mirror identity not loaded");
+                if(m.equals("isAlive") && cut.equals("gapAlive")) throw new IllegalStateException("liveness not loaded");
+                if(m.equals("getFleetData"))return api(FleetDataAPI.class,(k,v)->k.equals("getMembersListCopy")?List.of():null);
+                return null;
+            });
+            var partial=api(LocationAPI.class,(m,a)->m.equals("getFleets")
+                    ?java.util.Collections.singletonList(cut.equals("gapRow")?null:unreadable):null);
+            var ui=api(CampaignUIAPI.class,(m,a)->m.equals("isShowingDialog")?cover.get():null);
+            var ships=new ArrayList<com.fs.starfarer.api.fleet.FleetMemberAPI>();
+            ships.add(coop.rewards.CoopSharedRewardServiceTest.ship());
+            var roster=api(FleetDataAPI.class,(m,a)->m.equals("getMembersListCopy")?List.copyOf(ships):null);
+            var player=api(CampaignFleetAPI.class,(m,a)->m.equals("getFleetData")?roster:null);
+            var sector=api(SectorAPI.class,(m,a)->switch(m){
+                case "getPersistentData" -> guest;
+                case "getPlayerFleet" -> player;
+                case "getCampaignUI" -> ui;
+                case "getAllLocations" -> !gap.get()?List.of():cut.equals("readGap")?null:
+                        java.util.Collections.singletonList(cut.equals("gapLocation")?null:partial);
+                default -> null;
+            });
+            Global.setSector(sector);
+            var linked=call(bridge,"delegation",new Class<?>[]{});
+            var realHooks=(CoopDelegatedBattleCoordinator.Hooks)get(linked,"hooks");
+            set(bridge,"delegated",r.a.co);set(bridge,"sharedBattleTransition",model);
+            set(bridge,"localBattleId",battle);set(bridge,"localBattleActive",true);set(bridge,"localBattleSharesTransition",true);
+            set(bridge,"pilotRound",battle);set(bridge,"pilotMember","a361");
+            ((List<String>)get(bridge,"localBattleNpcFleetIds")).add("npc");
+            ((List<String>)get(bridge,"sharedTransitionNpcFleetIds")).add("npc");
+            if(cut.startsWith("failed")) {
+                var refusal=new LinkedHashMap<String,String>(){
+                    int misses=cut.equals("failedTwice")?2:1;
+                    @Override public String putIfAbsent(String k,String v){
+                        if(misses-->0)return null;
+                        return super.putIfAbsent(k,v);
+                    }
+                };
+                guest.put(cut.equals("failedIntentDrop")?CoopDelegatedReceipt.WAIT:CoopDelegatedReceipt.OUTBOX,refusal);
+            }
+            var seen=new ArrayList<CoopBattleResult>();
+            bridge.setBattleResultSink(x->{
+                seen.add(x);
+                if(seen.size()==1){
+                    if(cut.equals("before"))throw new IllegalStateException("injected before registration");
+                    if(cut.startsWith("replace")||Set.of("silent","renewed","different","wrongBinding").contains(cut))return;
+                }
+                report=CoopMessages.battleResult(sid,645,r.now.get(),battle,actor,x.outcome(),x.engagingFleetSize(),
+                        x.encodeBody()).withSenderId(actor);
+                bridge.rememberDelegatedReport(report);
+                if(cut.equals("earlyAck")&&seen.size()==1){
+                    host();r.deliver(r.a,r.h);
+                    assertTrue(r.h.co.admitWorldEvidence(report,true));
+                    ack();Global.setSector(sector);
+                }
+                if(cut.equals("queued")&&seen.size()==1)throw new IllegalStateException("injected after registration");
+            });
+            r.a.net.wire.clear();
+            call(bridge,"endLocalBattle",new Class<?>[]{String.class},"WIN");
+            assertEquals(CoopBattleTransition.Phase.CLOSED,model.phase());
+            var transitions=r.a.net.wire.stream().map(Wire::m).filter(m->m.type()==CoopMessages.Type.BATTLE_TRANSITION).toList();
+            assertEquals(2,transitions.size());
+            assertTrue(r.a.net.wire.stream().anyMatch(w->w.m().type()==CoopMessages.Type.BATTLE_END));
+            host();
+            for(var m:transitions)assertTrue(r.h.co.relayControl(m));
+            if(cut.startsWith("failed"))r.a.net.wire.clear(); // End and both return transitions have already been observed.
+            assertEquals("RETURNED",read(data,battle).get("state"));
+            assertEquals("",r.h.co.saveProof(r.a.id(),"cut-a"));
+            assertEquals("",r.h.co.saveProof(r.b.id(),"cut-b"));
+            Global.setSector(sector);
+            var sig=new Class<?>[]{SectorAPI.class,long.class};
+            call(bridge,"drivePendingResult",sig,sector,r.now.incrementAndGet());
+            assertTrue(seen.isEmpty());
+            cover.set(false);
+            if(cut.equals("sector")){
+                call(bridge,"drivePendingResult",sig,null,r.now.addAndGet(90000));
+                assertTrue(seen.isEmpty());
+            }else{
+                try{call(bridge,"drivePendingResult",sig,sector,r.now.incrementAndGet());}
+                catch(Exception ex){
+                    Throwable t=ex;while(t.getCause()!=null)t=t.getCause();
+                    if(!("injected before registration".equals(t.getMessage())||"injected after registration".equals(t.getMessage())))throw ex;
+                }
+            }
+            if(cut.startsWith("failed")){
+                assertEquals(1,seen.size());assertTrue(r.a.net.wire.isEmpty());
+                assertFalse(CoopDelegatedReceipt.queued(guest,sid,seen.get(0)));
+                assertEquals(0,h.writes);
+                var copy=new LinkedHashMap<String,Object>();
+                if(cut.equals("failedRawReplaced")){
+                    var other=api(SectorAPI.class,(m,a)->m.equals("getPersistentData")?copy:null);
+                    Global.setSector(other);
+                    call(bridge,"onSessionEnded",new Class<?>[]{SectorAPI.class},other);
+                    assertTrue(copy.isEmpty());assertFalse(CoopDelegatedReceipt.queued(guest,sid,seen.get(0)));return;
+                }
+                call(bridge,"onSessionEnded",new Class<?>[]{SectorAPI.class},sector);
+                assertNull(r.a.co.binding());assertEquals(0,h.writes);
+                if(cut.equals("failedTwice")){
+                    assertTrue(bridge.needsOriginalSceneForSave());
+                    bridge.tickCampaign(sector,false,r.now.addAndGet(2500));
+                }
+                assertTrue(CoopDelegatedReceipt.queued(guest,sid,seen.get(0)));
+                assertFalse(bridge.needsOriginalSceneForSave());
+                assertTrue(r.a.net.wire.isEmpty());
+                host();renew(r,r.a);CoopMultiplayerLifecycle285Test.health(r,3000);
+                retry(r.now.get()+4500);retry(r.now.get()+9000);ack();
+                assertEquals(1,h.writes);assertEquals(2,h.settled);
+                assertEquals(1,seen.size());verifyTwoWorldGenerations();return;
+            }
+            if(gap.get())assertTrue(seen.isEmpty(),"incomplete target image must not reach sender");
+            gap.set(false);
+            if(cut.equals("renewed")){
+                renew(r,r.a);
+                host();CoopMultiplayerLifecycle285Test.health(r,3000);Global.setSector(sector);
+            }
+            if(cut.startsWith("replace")){
+                r.a.co.localClosed(); // tactical return is done, the result is not durable
+                assertEquals("DELEGATED",bridge.saveHold("",""));
+                var memory=coop.testing.ApiProxies.memory(new HashMap<>());
+                memory.set(coop.fleet.CoopMirrorTags.NPC_MIRROR_TAG,"unrelated");
+                var enemy=api(CampaignFleetAPI.class,(m,a)->m.equals("getMemoryWithoutUpdate")?memory:null);
+                var click=api(InteractionDialogAPI.class,(m,a)->m.equals("getInteractionTarget")?enemy:null);
+                if(cut.equals("replaceOffer")){
+                    var offer=new CoopMessages.BattleTransitionData("other","other-battle",OFFER,"fresh","other","system","unrelated");
+                    var next=new CoopBattleInvitation(offer,r.h.id(),actor,r.h.id(),"",List.of("unrelated"));
+                    call(bridge,"receiveSharedTransitionOffer",new Class<?>[]{CoopBattleInvitation.class,String.class},next,"direct");
+                    assertSame(model,get(bridge,"sharedBattleTransition"),"a new offer must not retire the original writer");
+                }else if(cut.equals("replaceInbound")){
+                    assertTrue(realHooks.busy(),"PENDING and INVITE must see the unfinished writer");
+                }else if(cut.equals("replaceClick")){
+                    assertFalse(bridge.onGuestFleetEngageSelected(click,"engage",OptionId.ENGAGE,"native"));
+                    assertNotNull(r.a.co.binding());assertEquals(battle,r.a.co.binding().battleId());
+                }else{
+                    assertTrue(bridge.shouldBlockStaleGuestEngage(click,OptionId.ENGAGE));
+                    assertFalse(bridge.shouldBlockStaleGuestEngage(click,OptionId.LEAVE));
+                }
+                assertTrue(r.a.net.wire.stream().noneMatch(w->w.m().type()==CoopMessages.Type.BATTLE_INVITE_REQUEST));
+            }
+            if(cut.equals("different"))r.a.session.reset();
+            if(cut.equals("wrongBinding"))set(bridge,"delegated",r.b.co);
+            if(!seen.isEmpty())ships.clear(); // a retry must preserve the original immutable image
+            for(int i=0;i<3;i++)call(bridge,"drivePendingResult",sig,sector,r.now.addAndGet(5000));
+            if(cut.equals("different")||cut.equals("wrongBinding")){
+                assertEquals(1,seen.size());
+                assertFalse(guest.containsKey(CoopDelegatedReceipt.OUTBOX));assertEquals(0,h.writes);return;
+            }
+            assertEquals(cut.startsWith("replace")||Set.of("silent","before","renewed").contains(cut)?2:1,seen.size(),"dispatches");
+            assertEquals(1,seen.get(0).engagingFleetSize());assertEquals(seen.get(0),seen.get(seen.size()-1));
+            if(cut.equals("earlyAck")){
+                assertNull(get(bridge,"pendingResult"));
+                assertTrue(CoopDelegatedReceipt.table(guest,CoopDelegatedReceipt.OUTBOX).isEmpty());
+            } else assertTrue(CoopDelegatedReceipt.queued(guest,sid,seen.get(0)));
+            assertEquals(List.of("npc"),seen.get(0).destroyedFleetIds());
+            assertEquals(cut.equals("earlyAck")?1:0,h.writes);
+            host();r.deliver(r.a,r.h);
+            assertTrue(r.h.co.admitWorldEvidence(report,true));
+            assertTrue(r.h.co.admitWorldEvidence(report,true));
+            ack();
+            assertEquals(1,h.writes);assertEquals(2,h.settled);
+            assertEquals(128,r.h.co.saveProof(r.a.id(),"cut-a").length());
+            assertEquals(128,r.h.co.saveProof(r.b.id(),"cut-b").length());
+            assertDeployment(parent,Set.of(r.a.id()));
+            var childPermit=(String)read(data,battle).get("permit");
+            var childRaw=((Map<?,?>)data.get("coop.rewardBattlePermits.v1")).get(childPermit);
+            assertEquals(Map.of(actor,"a361"),CoopJson.parseObject(new org.json.JSONObject((String)childRaw).getString("deploymentShips")));
+            if(cut.startsWith("replace")){
+                Global.setSector(sector);
+                assertFalse(realHooks.busy(),"a verified original must release ordinary invitations");
+                var offer=new CoopMessages.BattleTransitionData("later","later-battle",OFFER,"fresh","other","system","unrelated");
+                var next=new CoopBattleInvitation(offer,r.h.id(),actor,r.h.id(),"",List.of("unrelated"));
+                call(bridge,"receiveSharedTransitionOffer",new Class<?>[]{CoopBattleInvitation.class,String.class},next,"direct");
+                assertEquals("later-battle",((CoopBattleTransition)get(bridge,"sharedBattleTransition")).battleId());
+            }
+        }finally{Global.setSettings(prior);}
+    }
+    @Test void f47ParentOnlyAndChildReceiptsAcrossRealCutFailureRetryAndTwoArchives(){
+        String parent=battle;
+        f47SettleParentAndChild();
+        var pa=r.h.co.saveProof(r.a.id(),"cutA");
+        var pb=r.h.co.saveProof(r.b.id(),"cutB");
+        assertNotEquals(pa,pb);assertEquals(128,pa.length());assertEquals(128,pb.length());
+        var parentRecord=new LinkedHashMap<>(read(data,parent));
+        var childRecord=new LinkedHashMap<>(read(data,battle));
+        var xml=new com.thoughtworks.xstream.XStream(new com.thoughtworks.xstream.io.xml.DomDriver());
+        for(int i=0;i<2;i++){
+            host();
+            String prior=xml.toXML(data);
+            try(var pump=new CoopNetPump(r.h.net,r.h.session,r.now::get)){
+                pump.preflightRoomSave();
+                pump.captureRoomSave(Global.getSector());
+                assertNotEquals(prior,xml.toXML(data));
+                pump.finishRoomSave(false);
+                assertEquals(prior,xml.toXML(data));
+                pump.captureRoomSave(Global.getSector());
+                pump.finishRoomSave(true);
+            }
+            cold();
+            use(guest);
+            assertTrue(CoopNetPump.verifySavedRoom(data));
+            @SuppressWarnings("unchecked") var m=(Map<String,Object>)data.get("coop.delegatedBattleJournal.v1");
+            for(String field:List.of(parent+":settlement",battle+":settlement",battle+":committedParent")){
+                var value=m.remove(field);assertNotNull(value);
+                assertFalse(CoopNetPump.verifySavedRoom(data),field);
+                m.put(field,value);assertTrue(CoopNetPump.verifySavedRoom(data));
+            }
+            host();
+            // Fresh coordinators cannot manufacture an in-memory deployment binding.
+            assertEquals("",r.h.co.saveProof(r.a.id(),"cutA"));assertEquals("",r.h.co.saveProof(r.b.id(),"cutB"));
+            assertFalse(r.h.co.needsOriginalScene());
+            assertEquals(parentRecord,read(data,parent));assertEquals(childRecord,read(data,battle));
+            assertNotNull(CoopWorldEvidence.sealedResult(data,battle,read(data,battle)));
+            assertEquals("RELEASED",read(data,parent).get("awards"));
+            assertEquals("RELEASED",read(data,battle).get("awards"));
+            use(guest);
+            assertTrue(r.a.co.needsOriginalScene("newA",pa));assertTrue(r.b.co.needsOriginalScene("newB",pb));
+            assertEquals(1,CoopDelegatedReceipt.table(guest,CoopDelegatedReceipt.GOT).size());
+            assertEquals(1,h.writes);assertEquals(2,h.settled);
         }
     }
 }

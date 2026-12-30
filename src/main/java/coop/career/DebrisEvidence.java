@@ -39,15 +39,26 @@ final class DebrisEvidence {
 
     static void retain(Map<String,Object> save,String id,String raw) {
         var previous = CareerBoard.table(save,"debrisResultCopies").putIfAbsent(id,raw);
-        if (previous != null && !previous.equals(raw)) throw new IllegalStateException("B16 backup conflict");
+        if (previous != null && !previous.equals(raw) || !raw.equals(value(save,COPIES,id)))
+            throw new IllegalStateException("B16 backup conflict or missing readback");
     }
 
-    static void replace(Map<String,Object> save,String id,String raw) {
-        var table = CareerBoard.table(save,"debrisNativeResults");
-        var old = table.get(id);
-        if (old != null && !raw.equals(old))
-            CareerBoard.table(save,"debrisRejectedResults").putIfAbsent(id+"."+digest(old),old);
-        table.put(id,raw);
+    static boolean replace(Map<String,Object> save,String id,String raw) {
+        try {
+            var table = CareerBoard.table(save,"debrisNativeResults");
+            var old = table.get(id);
+            if (old != null && !raw.equals(old)) {
+                var key=id+"."+digest(old);
+                CareerBoard.table(save,"debrisRejectedResults").putIfAbsent(key,old);
+                if (!old.equals(value(save,"coop.career.debrisRejectedResults.v1",key))) return false;
+            }
+            table.put(id,raw);
+        } catch (RuntimeException interrupted) {
+            // An interrupted put may have written the exact sealed result. Only
+            // a direct read of that result can report success to the host.
+            coop.util.CoopLog.warn(DebrisEvidence.class,"B16 evidence replacement interrupted "+id,interrupted);
+        }
+        return raw.equals(value(save,RESULTS,id));
     }
 
     private static String value(Map<String,Object> save,String table,String id) {
@@ -137,7 +148,7 @@ final class DebrisEvidence {
         String id = offered.target();
         if (!authorized || !RESTORE.equals(choice) || !offered.choices().contains(RESTORE)
                 || !offered.equals(inspect(save,id,host))) return "操作或凭据已变化，请房主重新核对";
-        replace(save,id,value(save,COPIES,id));
+        if (!replace(save,id,value(save,COPIES,id))) return "未能核实原始凭据写入，请保留房主备份并重试。";
         return "已补回原始凭据，仍需按原单核对货舱。没有重新抽取、发货或退款。";
     }
 }

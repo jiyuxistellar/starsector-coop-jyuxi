@@ -81,7 +81,7 @@ public final class CoopNativeOptionConfirmation {
         return name.equals(PC_PANEL + "$o") || name.equals(MAC_PANEL + "$o");
     }
 
-    private static boolean nativePanel(OptionPanelAPI panel) {
+    static boolean nativePanel(OptionPanelAPI panel) {
         String name = panel.getClass().getName();
         return name.equals(PC_PANEL) || name.equals(MAC_PANEL);
     }

@@ -44,6 +44,7 @@ import coop.net.CoopNetService;
 import coop.session.CoopSessionState;
 import coop.time.CoopSharedPauseCoordinator;
 import coop.util.CoopLog;
+import coop.util.CoopCutTrace;
 import coop.util.CoopDebug;
 import org.lwjgl.util.vector.Vector2f;
 
@@ -196,6 +197,7 @@ public final class CoopBattleBridge implements AutoCloseable {
     private static volatile CoopBattleBridge activeBridge;
     /** Permanent owner disposal; an ordinary transport drop is deliberately not a close. */
     private volatile boolean closed;
+    private final coop.rewards.CoopCrObservation crObservation;
 
     private final CoopNetService service;
     private final CoopSessionState session;
@@ -232,6 +234,30 @@ public final class CoopBattleBridge implements AutoCloseable {
     private final List<String> localBattleNpcFleetIds = new ArrayList<>();
     /** The finished battle whose campaign result is waiting for the encounter dialog to close. */
     private PendingResult pendingResult;
+    // A transport callback returning normally does not prove that the original
+    // guest result was journaled. Keep one immutable observation through retries.
+    private static final class OriginalReturn {
+        final String session, host, actor, round, target, permit;
+        final SectorAPI sector;
+        CoopBattleResult proof;
+        long retryAt;
+        String submittedFact;
+        boolean prepared, warned;
+
+        boolean recorded(Map<String,Object> data) {
+            if(proof==null)return false;
+            if(CoopDelegatedReceipt.queued(data,session,proof))return true;
+            // A synchronous receipt consumes WAIT and OUTBOX. Accept the exact
+            // authenticated fact, never a bare battle ID or a different cut.
+            return submittedFact!=null && data.get(CoopDelegatedReceipt.GOT) instanceof Map<?,?> done
+                    && submittedFact.equals(done.get(round));
+        }
+        OriginalReturn(String session,String host,CoopDelegatedBattleCoordinator.Binding binding,SectorAPI sector) {
+            this.session=session;this.host=host;this.sector=sector;
+            actor=binding.authority();round=binding.battleId();target=binding.target();permit=binding.permit();
+        }
+    }
+    private OriginalReturn originalReturn;
     /** Last {@link #notifyBattleConcluded} re-fire while the post-battle dialog held the result. */
     private long lastFreezeRefreshMillis;
 
@@ -407,12 +433,12 @@ public final class CoopBattleBridge implements AutoCloseable {
         if(sharedBattleTransition==null||!isBattleAuthority())return false;
         var member=CoopBattleEntityId.fromWireKey(id);
         if(!sharedBattleTransition.isParticipant(member.playerId()))return false;
-        if(participantDeployer.pendingFor(id,member.playerId()))return true;
-        var peer=readyFleetCommandPeer(member.playerId());if(peer==null)return false;
+        var peer=readyFleetCommandPeer(member.playerId());if(peer==null||peer.peerSessionId()==null)return false;
+        if(participantDeployer.pendingFor(id,member.playerId(),peer.peerSessionId()))return true;
         // Reliable support messages are drained before queued pilot/deployment inputs. An
         // already authenticated ordinary admission must not become top-entry reinforcement.
         for(var item:queuedCombatInputs){var command=item.command();
-            if(!member.playerId().equals(item.authenticatedPlayerId())
+            if(!currentPilot(item)||!member.playerId().equals(item.authenticatedPlayerId())
                     ||!session.sessionId().equals(command.sessionId())
                     ||!sharedBattleTransition.battleId().equals(command.battleId())
                     ||!Objects.equals(peer.peerSessionId(),command.peerSessionId()))continue;
@@ -426,6 +452,7 @@ public final class CoopBattleBridge implements AutoCloseable {
                 ||sharedBattleTransition.phase()==CoopBattleTransition.Phase.CLOSED||sharedBattleTransition.phase()==CoopBattleTransition.Phase.ABORTED){if(deploymentRuntime!=null)deploymentRuntime.clear();return;}
         var players=new LinkedHashSet<>(sharedBattleTransition.acceptedParticipantPlayerIds());players.add(sharedBattleTransition.authorityPlayerId());
         if(players.size()<2||!players.contains(session.localPlayerId()))return;
+        if (sharedBattleTransition.phase().entryPending()) return;
         deploymentRuntime().tick(engine,sharedBattleTransition.battleId(),isBattleAuthority(),sharedBattleTransition.authorityPlayerId(),players,ship->combatEntityMapper.entityIdForRemoteOwner(ship),remoteCombatMemberResolver,now);
     }
     public void prepareDeploymentUi(CombatEngineAPI engine){
@@ -446,7 +473,7 @@ public final class CoopBattleBridge implements AutoCloseable {
     /** Called before vanilla's first victory-banner pass, including the deployment screen. */
     public void prepareCombatScene(CombatEngineAPI engine){
         if(closed)return;
-        if(maintainCancelledDelegatedScene(engine))return;
+        if(maintainCancelledDelegatedScene(engine) || awaitOriginalEngine(engine))return;
         maintainReplicaVictoryHold(engine);
         prepareDeploymentEntry(engine,true);
         prepareDeploymentUi(engine);
@@ -454,9 +481,29 @@ public final class CoopBattleBridge implements AutoCloseable {
     private CoopCombatDeploymentEntry deploymentEntry;
     private CombatEngineAPI deploymentEntryEngine;private BattleAPI deploymentEntryNativeBattle;
     private String deploymentEntrySession="",deploymentEntryBattle="",deploymentEntryOwner="";
-    private void clearDeploymentEntry(){
-        var entry=deploymentEntry;deploymentEntry=null;deploymentEntryEngine=null;deploymentEntryNativeBattle=null;
+    // A replica FID can precede the local fleet's battle pointer. Keep the original
+    // object identities only: target ids, location and a later FID cannot reconstruct them.
+    private record DelayedReplicaBattle(CampaignFleetAPI fleet,InteractionDialogAPI dialog,BattleAPI battle,
+                                        CampaignFleetAPI player,CampaignFleetAPI enemy) {}
+    private DelayedReplicaBattle delayedReplicaBattle;
+    private DelayedReplicaBattle replicaWitness(CombatEngineAPI engine,CampaignFleetAPI fleet,InteractionDialogAPI dialog) {
+        if(fleet==null || dialog==null || engine!=Global.getCombatEngine() || !isCampaignBattle(engine))return null;
+        var battle=dialogBattle(dialog);
+        var context=engine.getContext();
+        if(battle==null || battle.isDone() || context==null)return null;
+        var player=context.getPlayerFleet();var enemy=context.getOtherFleet();
+        if(player==null || enemy==null || player==enemy || player!=battle.getPlayerCombined()
+                || enemy!=battle.getNonPlayerCombined())return null;
+        return new DelayedReplicaBattle(fleet,dialog,battle,player,enemy);
+    }
+    private void forgetDeploymentEntry(){
+        delayedReplicaBattle=null;
+        deploymentEntry=null;deploymentEntryEngine=null;deploymentEntryNativeBattle=null;
         deploymentEntrySession=deploymentEntryBattle=deploymentEntryOwner="";
+    }
+    private void clearDeploymentEntry(){
+        var entry=deploymentEntry;
+        forgetDeploymentEntry();
         if(entry!=null)try{entry.close();}catch(RuntimeException|LinkageError ex){
             CoopLog.warn(CoopBattleBridge.class,"Coop deployment entry listener cleanup failed",ex);
         }
@@ -495,9 +542,55 @@ public final class CoopBattleBridge implements AutoCloseable {
             return true;
         }catch(IllegalArgumentException ex){return false;}
     }
+    private boolean hostPreparingPursuit() {
+        var tx=hostedTransfer;
+        var round=sharedBattleTransition;
+        return tx!=null && round!=null && round.phase().admittingNativeScene()
+                && tx.session.equals(round.sessionId()) && tx.child.equals(round.battleId())
+                && service.role()==CoopConnectionRole.HOST;
+    }
+
+    // F38: START may reach RC8 after the last socket has gone away. Record the
+    // native identity for cancellation independently of network permission. This
+    // must neither install a deployment listener nor grant a pilot or a budget.
+    private void bindPendingPursuit(CombatEngineAPI engine) {
+        if (engine==null || !hostPreparingPursuit() || controlMode() && !sealedDispatch()) return;
+        var tx=hostedTransfer;
+        if (deploymentEntryEngine!=null && tx.child.equals(deploymentEntryBattle)
+                && tx.session.equals(deploymentEntrySession)
+                && (deploymentEntryEngine!=engine || deploymentEntryNativeBattle!=null)) return;
+        if (session.sessionId()!=null && (!tx.session.equals(session.sessionId())
+                || !sharedBattleTransition.authorityPlayerId().equals(session.localPlayerId()))) return;
+        if (!isCampaignBattle(engine) || Global.getCombatEngine()!=engine) return;
+        var sector=safeCurrentSector();
+        var fleet=sector==null?null:sector.getPlayerFleet();
+        var battle=tx.parentBattle();
+        var context=engine.getContext();
+        if (fleet==null || battle==null || context==null
+                || coop.compat.CoopEncounterBattleIdentity.original(fleet.getBattle())!=battle) return;
+        var player=context.getPlayerFleet();
+        var enemy=context.getOtherFleet();
+        if (player==null || enemy==null || (player!=fleet && player!=battle.getPlayerCombined()
+                && player!=battle.getCombinedFor(fleet))) return;
+        // Stock RC8 passes the combined sides to BattleCreationContext. Their
+        // synthetic fleet IDs need not equal the campaign encounter target.
+        if (enemy!=battle.getNonPlayerCombined()
+                && (coop.compat.CoopEncounterBattleIdentity.original(enemy.getBattle())!=battle
+                    || !opponentCoopFleetIds(engine,true).contains(tx.target))) return;
+        if (deploymentEntryEngine!=engine) clearDeploymentEntry();
+        deploymentEntryEngine=engine;
+        deploymentEntryNativeBattle=battle;
+        deploymentEntryOwner=sharedBattleTransition.authorityPlayerId();
+        deploymentEntrySession=tx.session;
+        deploymentEntryBattle=tx.child;
+        CoopLog.info(getClass(),"Coop bound pending pursuit before commit round="+tx.child+" parent="+tx.parent);
+    }
+
     private void prepareDeploymentEntry(CombatEngineAPI engine,boolean initialScene){
         if(engine==null||!isCampaignBattle(engine)||sharedBattleTransition==null||!isSessionActive()
                 ||!service.isConnected())return;
+        // A live socket cannot attach a different engine to the pending pursuit.
+        if (hostPreparingPursuit() && engine!=deploymentEntryEngine) return;
         // The same battle cannot transfer its native entry listener to another engine.
         if(deploymentEntry!=null&&deploymentEntrySession.equals(session.sessionId())
                 &&deploymentEntryBattle.equals(sharedBattleTransition.battleId()))return;
@@ -507,6 +600,15 @@ public final class CoopBattleBridge implements AutoCloseable {
         clearDeploymentEntry();deploymentEntryOwner=session.localPlayerId();deploymentEntryEngine=engine;deploymentEntrySession=session.sessionId();deploymentEntryBattle=sharedBattleTransition.battleId();
         if(!deploymentEntryAuthorized(engine)){deploymentEntryEngine=null;return;}
         var sector=Global.getSector();var fleet=sector==null?null:sector.getPlayerFleet();deploymentEntryNativeBattle=fleet==null?null:coop.compat.CoopEncounterBattleIdentity.original(fleet.getBattle());
+        if(deploymentEntryNativeBattle==null && fleet!=null && service.role()==CoopConnectionRole.GUEST
+                && !deploymentEntryOwner.equals(sharedBattleTransition.authorityPlayerId())) {
+            try {
+                var ui=sector.getCampaignUI();
+                if(ui!=null)delayedReplicaBattle=replicaWitness(engine,fleet,ui.getCurrentInteractionDialog());
+            } catch (RuntimeException | LinkageError unavailable) {
+                CoopLog.warn(getClass(),"Could not bind the initial replica FID; keep native exit fenced",unavailable);
+            }
+        }
         deploymentEntry=new CoopCombatDeploymentEntry(engine,()->deploymentEntryAuthorized(engine),
                 this::localDeploymentMember,this::remoteDeploymentMember,initialScene,participantDeployer.entryReservations());
     }
@@ -584,27 +686,545 @@ public final class CoopBattleBridge implements AutoCloseable {
     private long acceptedHostEntryDeadline,nextAcceptedHostEntryDiagnostic;
     private CombatEngineAPI reconnectAuthorityEngine;
     private String pursuitParent="";
+    // Experiment restricted to H-carried rounds. A desk lives in CAMPAIGN even when
+    // the host is in combat. It never allocates a local battle id or earns income.
+    private CoopRemoteControlRound controls;
+    interface PilotEnvironment {
+        Map<String,Integer> roster(String id);
+        int budget();
+        CoopRemoteDesk open(String sid,String battle,String authority,String player,String lease,
+                            Map<String,Integer> costs,int budget);
+    }
+    private final PilotEnvironment runtimePilots=new PilotEnvironment() {
+        public Map<String,Integer> roster(String id){return remotePilotRoster(id);}
+        public int budget(){return remotePilotBudget();}
+        public CoopRemoteDesk open(String sid,String battle,String authority,String player,String lease,
+                                   Map<String,Integer> members,int budget){
+            return makeRemoteDesk(sid,battle,authority,player,lease,members,budget);
+        }
+    };
+    private PilotEnvironment pilots=runtimePilots;
+    private boolean controlMode(){
+        if (!session.remoteControlEnabled() || sharedBattleTransition==null || delegatedDispatch) return false;
+        var host=service.role()==CoopConnectionRole.HOST?session.localPlayerId():session.remotePlayerId();
+        return sharedBattleTransition.authorityPlayerId().equals(host)
+                && (delegated==null || delegated.binding()==null);
+    }
+    private boolean controlling(){return controls!=null && controls.owns(sharedBattleTransition);}
+    private boolean sealedDispatch(){return controls!=null && controls.bound(sharedBattleTransition);}
+    private Map<String,Integer> remoteOriginalRoster(String player){
+        var seat=controlling()?controls.seats.get(player):null;
+        return seat==null?Map.of():seat.costs;
+    }
+    private boolean remotePilotLinked() {
+        var c=controls;
+        return !closed && !localBattleActive && controlling() && !c.host && !c.fault && !c.localExpired && isSessionActive()
+                && c.live(session,service,c.seats.get(session.localPlayerId()));
+    }
+    private boolean remotePilotActive(){
+        return remotePilotLinked() && controls.entered && controls.desk!=null
+                && controls.round.phase()==CoopBattleTransition.Phase.ACTIVE
+                && controls.seats.get(session.localPlayerId()).accepted && controls.desk.valid();
+    }
+    private CoopRemoteControlView remotePilotView(){
+        return controlling() && controls.desk instanceof CoopRemoteControlView view ? view:null;
+    }
+    private boolean remotePilotSeat(String id,String lease){
+        if(!controlling() || !controls.host || !controls.entered || controls.fault
+                || participation==null || !participation.stillHere(controls.round,id,lease))return false;
+        var p=controls.seats.get(id);
+        return p!=null && p.ready && !p.reopen && p.accepted && lease.equals(p.lease) && controls.live(session,service,p);
+    }
+    private boolean sendPilot(String to,String action,String data){
+        if(!controlling() || !action.startsWith("PILOT_"))return false;
+        var c=controls;
+        var p=c.seats.get(c.host?to:session.localPlayerId());
+        if (p==null || !(c.host?remotePilotSeat(to,p.lease):remotePilotActive()&&to.equals(c.round.authorityPlayerId())))return false;
+        return c.send(session,service,p,action,data,clock.getAsLong());
+    }
+    private void dropDesk(CoopRemoteControlRound c,boolean retire){
+        if(c==null)return;
+        if(retire)c.retired=true;
+        if(c.host)return;
+        if(c.desk!=null) {
+            var seat=c.seats.get(session.localPlayerId());
+            if(seat!=null && c.desk instanceof CoopRemoteControlView view)
+                seat.inputFloor=Math.max(seat.inputFloor,view.lastSequence());
+            c.detach();
+            remotePilotTeardown();
+        }
+    }
+    private boolean releaseOriginalDesk(CoopRemoteControlRound c) {
+        dropDesk(c,false);
+        return !localBattleActive && c.release!=null && c.release.release();
+    }
+    private void expireRemoteLocal(){
+        var c=controls;
+        if(c==null || c.host || c.round!=sharedBattleTransition || c.retired)return;
+        dropDesk(c,true);
+        retireContact(c.release);
+        // No vanilla engagement was ever invoked. Do not run the native cleanup,
+        // publish a result, settle a ticket or close another battle's dialog.
+        if(c.round.phase().entryPending())abortSharedTransition("remote seat left before the authority decision");
+        if(c.entered && c.round.phase()==CoopBattleTransition.Phase.ACTIVE) {
+            if(!localBattleActive)restoreSharedJoinAnchor();
+            battleEntryPreparation=null;
+            battleEntryState.clearNativeApproval();
+            clearAcceptedHostEntry();
+            stagedPursuit=null; inheritedPursuitEntry=""; initiatorGuestTarget="";
+            consentGrantedTransitionId="";
+            // Session teardown, not a fabricated RETURN_COMMIT, discards the local transition.
+        }
+    }
+    private boolean canStageRemoteSeats(java.util.Collection<String> ids){
+        if(!CoopRemotePursuitAdmission.capable(session,ids))return false;
+        return !session.remoteControlEnabled() || ids.stream().allMatch(id->
+                service.isPeerConnected(id) && !pilots.roster(id).isEmpty());
+    }
+    private boolean remoteEligible(){
+        var t=sharedBattleTransition;
+        return controlMode() && service.role()==CoopConnectionRole.HOST && !t.participantPlayerIds().isEmpty()
+                && t.participantPlayerIds().size()<=2 && t.participantPlayerIds().stream()
+                .allMatch(x->session.remoteControlAgreed(x)&&service.isPeerConnected(x));
+    }
+    private boolean prepareRemoteHost(CoopBattleEntryPreparation entry){
+        var t=sharedBattleTransition;
+        if(!remoteEligible() || entry==null || !entry.belongsTo(t) || !entry.allGuestsReady()
+                || !session.armRemoteControlRecovery())return false;
+        if(controlling())return controls.host && !controls.fault;
+        String order=hostedTransfer==null?"initial":coop.handshake.CoopChecksum.sha256Text(hostedTransfer.operation);
+        var c=new CoopRemoteControlRound(t,true,pilots.budget(),order);
+        c.sector=safeCurrentSector();c.dialog=battleEntryState.offer().dialog();
+        c.target=battleEntryState.offer().target();
+        if(entry.hostContact==null && !CoopRemoteCampaignRelease.engineAvailable()){
+            var original=checkedContact(safeCurrentSector(),battleEntryState.offer().dialog(),"HOST_ENGINE_BLOCK");
+            if(original==null || !original.clockWitness() || !checkedOperation(original,"HOST_ENGINE_BLOCK"))return false;
+            entry.hostContact=original;
+        }
+        if(!CoopRemoteCampaignRelease.foreground(safeCurrentSector(),battleEntryState.offer().dialog())
+                || (entry.hostContact!=null ? !checkedOperation(entry.hostContact,"HOST_PREPARE") : !CoopRemoteCampaignRelease.engineAvailable()))return false;
+        c.release=entry.hostContact;
+        if(!(c.sector instanceof SectorAPI originalSector) || c.dialog==null || originalSector.getCampaignUI()==null
+                || originalSector.getCampaignUI().getCurrentInteractionDialog()!=c.dialog
+                || !t.battleId().equals(battleEntryState.offer().battle()))return false;
+        for(String id:c.original) {
+            var p=new CoopRemoteControlRound.Seat(id,pilots.roster(id),entry.remoteSnapshot(id));
+            c.bind(session,service,p);
+            if(!c.live(session,service,p))return false;
+        }
+        controls=c;
+        return true;
+    }
+    private void sendRemoteDecision(CoopRemoteControlRound c,CoopRemoteControlRound.Seat p,long now){
+        if(!c.round.isParticipant(p.id) || !c.live(session,service,p))return;
+        if(c.entered && (c.round.phase()!=CoopBattleTransition.Phase.ACTIVE || participation==null
+                || !participation.canAttach(c.round,p.id,p.lease,now)))return;
+        if(p.reopen && !c.entered)return;
+        if(!p.ready || p.reopen){
+            c.send(session,service,p,"PREPARE","",now);
+            CoopCutTrace.change("DESK_PREPARE",c.round.battleId(),()->"attempted="+CoopCutTrace.tag(p.id));
+        }
+        else if(c.entered && !p.accepted && participation!=null
+                && participation.canAttach(c.round,p.id,p.lease,now))c.send(session,service,p,"ACTIVE","",now);
+    }
+    private void pollRemoteHost(long now,boolean force){
+        var c=controls;
+        if(!controlling() || !c.host || c.fault || !c.round.sessionId().equals(session.sessionId()))return;
+        if(!force && now<c.next)return;
+        c.next=now+750;
+        for(var p:c.seats.values()) {
+            if(p.expired){
+                notifyExpiredDesk(c,p,now);
+                continue;
+            }
+            if(!c.round.isParticipant(p.id))continue;
+            if(!c.live(session,service,p)) {
+                if(!c.dispatched) {
+                    abortSharedTransition("remote control unavailable before dispatch");
+                    return;
+                }
+                var lease=CoopRemoteControlRound.lease(session,p.id,true);
+                if(!c.entered || participation==null || !participation.canAttach(c.round,p.id,lease,now)
+                        || !session.remoteControlAgreed(p.id) || p.lease.equals(lease))continue;
+                c.bind(session,service,p);
+            }
+            sendRemoteDecision(c,p,now);
+        }
+    }
+    /** Last reversible point: synchronous CONTINUE, after allies and the genuine
+     * choice/fee receipt. Do not expose the original option to RC8 twice. */
+    private boolean reserveRemoteEngine(InteractionDialogAPI dialog){
+        if(!controlMode() || !sharedTransitionActive())return true;
+        if(!isBattleAuthority() || !controlling() || !controls.host || controls.dispatched)return false;
+        var c=controls;var t=c.round;var now=clock.getAsLong();
+        var sector=safeCurrentSector();
+        if(!CoopRemoteCampaignRelease.foreground(sector,dialog)
+                || (c.release!=null ? !checkedOperation(c.release,"HOST_DISPATCH") : !CoopRemoteCampaignRelease.engineAvailable()))return false;
+        if(t.phase()!=CoopBattleTransition.Phase.STARTING || t.isTimedOut(now) || c.sector!=sector
+                || dialog==null || c.dialog!=dialog || sector.getCampaignUI().getCurrentInteractionDialog()!=dialog
+                || battleEntryState.offer().dialog()!=dialog || !t.battleId().equals(battleEntryState.offer().battle())
+                || !c.complete(session,service) || hostedSetConflicts())return false;
+        for(var p:c.seats.values())if(!p.costs.equals(pilots.roster(p.id)))return false;
+        observeNativeDispatch(dialog);
+        if(nativeDispatch==null || nativeDispatch.round()!=t || nativeDispatch.original().dialog!=dialog
+                || nativeDispatch.wrapper().hasRequestedNativeBattleEntry())return false;
+        if(hostedTransfer!=null && !hostedTransfer.reserveRemote(session,service::isPeerConnected,t,now))return false;
+        c.dispatched=true;
+        stagedContact=null;
+        return true;
+    }
+    private boolean startRemoteDesk(CoopMessages.Message message,Map<String,Object> f,String id) {
+        var t=sharedBattleTransition;
+        var c=controls;
+        if(c!=null && c.round==t && (c.retired || c.localExpired))return false;
+        boolean first=!controlling();
+        if(!CoopRemoteControlRound.MODE.equals(f.get("mode")))return false;
+        var sector=safeCurrentSector();
+        var dialog=sector==null || sector.getCampaignUI()==null?null:sector.getCampaignUI().getCurrentInteractionDialog();
+        if(pendingContact!=null || !CoopRemoteCampaignRelease.foreground(sector,dialog) || localBattleActive || !t.isParticipant(id) || !session.remoteControlAgreed(message.senderId()))return false;
+        if(first) {
+            if(t.phase()!=CoopBattleTransition.Phase.ACCEPTED || !acceptPreparedBattleStart()
+                    || !t.acceptedParticipantPlayerIds().contains(id))return false;
+            int budget=Integer.parseInt((String)f.get("budget"));
+            c=new CoopRemoteControlRound(t,false,budget,(String)f.get("order"));
+            c.sector=sector;c.dialog=dialog;
+            c.release=battleEntryPreparation.contact;
+            if(c.release==null || !checkedOperation(c.release,"DESK_START"))return false;
+        }
+        if(!c.addresses(f,id) || c.host || c.sector!=sector || c.dialog!=dialog
+                || t.phase().returnPending() || c.fault || !checkedOperation(c.release,"DESK_START"))return false;
+        var previous=c.seats.get(id);
+        boolean sameLink=previous!=null && c.live(session,service,previous);
+        if(sameLink && (!previous.proof.equals(f.get("proof")) || message.seq()<=previous.inbound))return false;
+        if(sameLink && c.desk!=null)return true;
+        var seat=new CoopRemoteControlRound.Seat(id,first?pilots.roster(id):previous.costs,
+                first?battleEntryPreparation.remoteSnapshot(id):previous.snapshot);
+        var fresh=new CoopRemoteControlRound(t,false,c.budget,c.order);
+        fresh.bind(session,service,seat);
+        if(!seat.proof.equals(f.get("proof")) || !fresh.live(session,service,seat))return false;
+        seat.inbound=message.seq();
+        if(sameLink)seat.inputFloor=previous.inputFloor;
+        if(!checkedOperation(c.release,"DESK_START") || c.round!=sharedBattleTransition
+                || first && !acceptPreparedBattleStart())return false;
+        if(!first)dropDesk(c,false);
+        if(first && !t.apply(CoopBattleTransition.Action.START,t.authorityPlayerId(),"campaign desk",clock.getAsLong()))return false;
+        controls=c;c.seats.put(id,seat);
+        stagedContact=null;
+        battleEntryPreparation=null;
+        initiatorGuestTarget="";
+        c.desk=pilots.open(t.sessionId(),t.battleId(),t.authorityPlayerId(),id,seat.lease,seat.costs,c.budget);
+        if(c.desk instanceof CoopRemoteControlView view)view.resumeAfter(seat.inputFloor);
+        if(c.desk==null || !checkedOperation(c.release,"DESK_START") || !c.desk.open(sector)) {
+            c.send(session,service,seat,"WITHDRAW","",clock.getAsLong());
+            dropDesk(c,false);
+            return false;
+        }
+        c.next=0;
+        return true;
+    }
+    private void remoteCampaign(long now,boolean sessionActive){
+        var retiring=pendingContact;
+        if(retiring!=null && retiring.release() && pendingContact==retiring){
+            pendingContact=null;
+            if(!localBattleActive && !sharedTransitionActive())restoreSharedJoinAnchor();
+        }
+        var c=controls;
+        if(c==null)return;
+        // An interrupted transport cannot retire a dispatched H scene. Campaign
+        // cleanup owns its release after native result capture or explicit isolation.
+        if(!sessionActive && c.host && c.entered && c.round==sharedBattleTransition
+                && c.sector==safeCurrentSector() && committedScene!=null
+                && isCommittedAuthorityScene(committedScene.engine()))return;
+        if(c.round!=sharedBattleTransition || c.round.phase().terminal() || !sessionActive
+                || !c.round.sessionId().equals(session.sessionId())){
+            if(!c.host && !c.retired && !sessionActive)retireContact(c.release);
+            dropDesk(c,true);return;
+        }
+        if(c.retired)return;
+        if(c.host){pollRemoteHost(now,false);return;}
+        if(c.round.phase().returnPending()){
+            if(c.round.phase()==CoopBattleTransition.Phase.RETURNING && releaseOriginalDesk(c))
+                sendReturnReady("original encounter release observed");
+            return;
+        }
+        var p=c.seats.get(session.localPlayerId());
+        if(!remotePilotLinked()){
+            // Even a fully cut uplink cannot keep our input listener on the screen.
+            dropDesk(c,false);return;
+        }
+        if(c.desk==null){
+            if(now>=c.next){c.next=now+750;c.send(session,service,p,"WITHDRAW","",now);}
+            return;
+        }
+        if(!CoopRemoteCampaignRelease.unobscured(safeCurrentSector()))return;
+        if(!c.desk.valid() || !c.release.valid()){
+            c.send(session,service,p,"WITHDRAW","",now);
+            dropDesk(c,false);
+            return;
+        }
+        if(p.accepted && c.entered){remoteInputTick(now);return;}
+        if(!c.desk.ready() || now<c.next)return;
+        if(!c.entered && !p.costs.equals(pilots.roster(p.id))){
+            c.send(session,service,p,"WITHDRAW","",now);
+            dropDesk(c,false);return;
+        }
+        c.next=now+750;
+        if(c.send(session,service,p,"DESK_READY","",now))p.ready=true;
+    }
+    private void receiveRemoteControl(CoopMessages.Message message) {
+        if(closed || !isSessionActive() || !service.isConnected()
+                || !session.sessionId().equals(message.sessionId()) || !session.remoteControlAgreed(message.senderId()))return;
+        var t=sharedBattleTransition;
+        var host=service.role()==CoopConnectionRole.HOST;
+        if(host && remoteRevocations.containsKey(message.senderId())){
+            // The original ABORT may have been lost on a still-open connection.
+            // Answer only the exact revoked child. Never touch the new transition.
+            var revoked=remoteRevocations.get(message.senderId());
+            try {
+                var fields=CoopRemoteControlRound.body(message);
+                if(revoked.battleId().equals(fields.get("battle"))
+                        && revoked.transitionId().equals(fields.get("transition"))){
+                    if(CoopRemoteControlRound.MODE.equals(fields.get("mode"))
+                            && message.senderId().equals(fields.get("seat"))
+                            && ("DESK_READY".equals(fields.get("action")) || "WITHDRAW".equals(fields.get("action"))))
+                        replayRevocation(message.senderId());
+                    return;
+                }
+            } catch(RuntimeException invalid){return;}
+        }
+        if(!controlMode() || !sharedTransitionActive())return;
+        String id=host?message.senderId():session.localPlayerId();
+        if(!host && !t.authorityPlayerId().equals(message.senderId()) || !t.isParticipant(id))return;
+        try {
+            var f=CoopRemoteControlRound.body(message);
+            String action=(String)f.get("action");
+            if(action==null || !t.battleId().equals(f.get("battle")) || !t.transitionId().equals(f.get("transition")))return;
+            if("PREPARE".equals(action) && !host) {
+                if(startRemoteDesk(message,f,id))remoteCampaign(clock.getAsLong(),true);
+                return;
+            }
+            var c=controls;
+            if(!controlling() || c.host!=host || !c.addresses(f,id) || c.fault)return;
+            var p=c.seats.get(id);
+            if(!host && "SEAT_EXPIRED".equals(action)){
+                if(!localBattleActive && c.expirePresentation(session,service,p,f)){
+                    dropDesk(c,false);
+                    retireContact(c.release);
+                }
+                return;
+            }
+            if(c.localExpired || !c.live(session,service,p) || !p.proof.equals(f.get("proof")))return;
+            long now=clock.getAsLong();
+            if(action.startsWith("PILOT_")){
+                if(message.seq()<=p.inbound)return;
+                if(!host && "PILOT_OBJECTIVES".equals(action)){
+                    if(message.seq()<=p.markerFloor)return;
+                    p.markerFloor=message.seq();
+                }
+                boolean olderPage=!host && "PILOT_ACK".equals(action) && message.seq()<=p.ackFloor;
+                if(host && ("PILOT_FINISH".equals(action)||"PILOT_INITIAL".equals(action)
+                        ||"PILOT_SUPPORT".equals(action)||"PILOT_DEPLOY".equals(action))){
+                    if(message.seq()<=p.deploymentFloor)return;
+                    p.deploymentFloor=message.seq();
+                }
+                if((host?remotePilotSeat(id,p.lease):remotePilotActive()) && f.get("data") instanceof String data)
+                    receivePilot(message.senderId(),action,data,message.seq(),olderPage);
+                return;
+            }
+            if(host) {
+                if("WITHDRAW".equals(action)){
+                    if(!p.advanceDesk(message.seq()))return;
+                    if(!c.dispatched)abortSharedTransition("remote desk detached");
+                    else {
+                        p.detached(c.entered);
+                        c.startAvailable=false;
+                        long grace=CoopHostPursuitWindow.configured();
+                        long until=now>Long.MAX_VALUE-grace?Long.MAX_VALUE:now+grace;
+                        if(c.entered && participation!=null)participation.deskLost(t,id,p.lease,until);
+                        else p.deskUntil=Math.min(p.deskUntil,until);
+                        combatPilots.releaseOwner(id);
+                        queuedCombatInputs.removeIf(i->id.equals(i.authenticatedPlayerId()));
+                    }
+                    return;
+                }
+                if("DESK_READY".equals(action)){
+                    if(p.reopen && !c.entered)return;
+                    if(!p.advanceDesk(message.seq())){
+                        if(message.seq()==p.inbound && !p.reopen && p.ready && !p.accepted)
+                            sendRemoteDecision(c,p,now);
+                        return;
+                    }
+                    if(!c.dispatched && (t.isTimedOut(now) || !p.costs.equals(pilots.roster(id)))){
+                        abortSharedTransition("remote fleet or admission expired");return;
+                    }
+                    if(!c.entered || participation!=null && participation.canAttach(t,id,p.lease,now)){
+                        p.reopen=false;
+                        p.ready=true;
+                        traceEntry("DESK_READY",id);
+                        sendRemoteDecision(c,p,now);
+                    }
+                }else if("ACTIVE_ACK".equals(action) && c.entered && p.ready && !p.reopen
+                        && p.advanceDesk(message.seq())
+                        && participation!=null && participation.confirmAttach(t,id,p.lease,now)){
+                    p.accepted=true;
+                    c.dropped.remove(id);
+                    p.deskUntil=Long.MAX_VALUE;
+                }
+            }else if("ACTIVE".equals(action) && p.ready && c.desk!=null && c.desk.valid() && c.desk.ready()){
+                if(!p.advanceDesk(message.seq())){
+                    if(p.accepted && c.entered && p.inbound==message.seq())
+                        c.send(session,service,p,"ACTIVE_ACK","",now);
+                    return;
+                }
+                if(!c.entered && !t.commitRemote(c,t.authorityPlayerId(),now,()->true))return;
+                if(t.phase()!=CoopBattleTransition.Phase.ACTIVE)return;
+                if(!p.accepted && !c.desk.commit())return;
+                p.accepted=true;
+                c.send(session,service,p,"ACTIVE_ACK","",now);
+            }
+        } catch(RuntimeException|LinkageError invalid){
+            CoopLog.warn(getClass(),"Remote desk did not acquire control: "+invalid.getClass().getSimpleName());
+        }
+    }
+    private boolean commitControlEngine(long now){
+        var c=controls;
+        if(!sealedDispatch() || !localBattleActive || !sawCombatFrame || c.sector!=safeCurrentSector()
+                || !c.round.battleId().equals(localBattleId) || !c.round.sessionId().equals(session.sessionId())
+                || fleetCommandEngine==null || fleetCommandEngine!=Global.getCombatEngine()
+                || !isCampaignBattle(fleetCommandEngine) || fleetCommandEngine.isCombatOver()
+                || !matchesSharedTransitionScene() || hostedSetConflicts())return false;
+        var tx=hostedTransfer;
+        if (tx!=null && !currentHostedFrame(tx,c.round))return false;
+        if (tx==null && (!"initial".equals(c.order) || !originalControlFrame(c,fleetCommandEngine)))return false;
+        if(!c.round.commitRemote(c,session.localPlayerId(),now,()->tx==null||tx.transferRemote(c,now)))return false;
+        hostedTransfer=null;
+        localBattleSharesTransition=true;
+        rememberCommittedScene(fleetCommandEngine,session.localPlayerId());
+        if(delegated!=null)delegated.cancelCompeting(c.round.battleId(),c.round.committedParticipantPlayerIds());
+        for(var p:c.seats.values()){
+            var deadline=c.dropped.get(p.id);
+            if(deadline!=null)participation.lost(c.round.sessionId(),p.id,p.lease,deadline);
+            if(p.deskUntil!=Long.MAX_VALUE)participation.deskLost(c.round,p.id,p.lease,p.deskUntil);
+        }
+        upgradeSharedReplicaNotices();
+        rememberSharedCampaignBattle();
+        pollRemoteHost(now,true);
+        return true;
+    }
+    // H can lose the last link between calling CONTINUE and RC8 publishing its
+    // engine. Authenticate the original dispatch independently of any connected
+    // input listener. Never attach another target/engine to a pending receipt.
+    private boolean originalControlFrame(CoopRemoteControlRound c,CombatEngineAPI engine){
+        var dispatch=nativeDispatch;
+        var sector=safeCurrentSector();
+        if(dispatch==null || dispatch.round()!=c.round || sector==null || sector!=c.sector
+                || engine==null || engine!=Global.getCombatEngine() || !isCampaignBattle(engine)
+                || dispatch.original().dialog!=c.dialog || !dispatch.wrapper().hasRequestedNativeBattleEntry())return false;
+        var context=engine.getContext();
+        var original=dispatch.original();
+        var player=sector.getPlayerFleet();
+        if(context==null || player==null || player!=original.fleet)return false;
+        var battle=coop.compat.CoopEncounterBattleIdentity.original(player.getBattle());
+        if(battle==null || battle.isDone() || original.nativeBattle!=null && original.nativeBattle!=battle
+                || original.targetAtDispatch!=null && original.targetAtDispatch!=battle
+                || c.engine!=null && c.engine!=engine
+                || deploymentEntryEngine!=null && c.round.battleId().equals(deploymentEntryBattle)
+                    && (engine!=deploymentEntryEngine || deploymentEntryNativeBattle!=null && battle!=deploymentEntryNativeBattle))
+            return false;
+        var own=context.getPlayerFleet();
+        var other=context.getOtherFleet();
+        if(own==null || other==null || (own!=player && own!=battle.getPlayerCombined() && own!=battle.getCombinedFor(player))
+                || (other!=original.originalTarget && other!=battle.getNonPlayerCombined())
+                || !opponentCoopFleetIds(engine,true).contains(c.target)
+                || !normalizeContext(CoopBattleEngineReadings.currentLocationName()).equals(normalizeContext(sharedTransitionLocationName)))
+            return false;
+        c.engine=engine;
+        return true;
+    }
+    private boolean waitingForNativeDispatch(){
+        return !localBattleActive && controlMode() && sharedBattleTransition.phase().entryPending() && !sealedDispatch();
+    }
+    private final java.util.List<java.lang.ref.WeakReference<CombatEngineAPI>> earlyEngines=new ArrayList<>();
+    private boolean unpublishedEngine(CombatEngineAPI engine){
+        if(engine==null || localBattleActive || sealedDispatch())return false;
+        earlyEngines.removeIf(ref->ref.get()==null);
+        for(var prior:earlyEngines)if(prior.get()==engine)return true;
+        if(!waitingForNativeDispatch())return false;
+        earlyEngines.add(new java.lang.ref.WeakReference<>(engine));
+        traceEntry("ENGINE_BEFORE_DISPATCH","");
+        return true;
+    }
+    private boolean awaitOriginalEngine(CombatEngineAPI engine){
+        if(!sealedDispatch())return unpublishedEngine(engine) || waitingForNativeDispatch();
+        if(hostedTransfer!=null)return deploymentEntryEngine!=engine;
+        return !originalControlFrame(controls,engine);
+    }
+
     private CoopHostedTransfer hostedTransfer;
     private CoopHostedParticipation participation;
 
     // Runs even when the last guest has dropped, before terminal and stream-hold shortcuts.
+    private boolean unresolvedRemote(CombatEngineAPI engine){
+        var a=remoteControlAuthority;
+        return a!=null && a.owns(sharedBattleTransition,engine) && a.unresolved();
+    }
+
+    private void readRemoteBeforeDecision(CombatEngineAPI engine,long now){
+        if(!controlling() || !controls.host || !controls.entered || !isCommittedAuthorityScene(engine)
+                || controls.sector!=safeCurrentSector() || controls.round.phase()!=CoopBattleTransition.Phase.ACTIVE)return;
+        var a=remoteControlAuthority;
+        if(a!=null && a.owns(controls.round,engine) && a.unresolved() && deploymentRuntime!=null
+                && a.observe(deploymentRuntime,combatEntityMapper::entityIdForRemoteOwner))
+            observeRemoteLaunch(engine,now);
+        if(!sharedCombatInputReady() || !controls.round.battleId().equals(recoveryRound) || pilotMember.isEmpty()){
+            bindAuthorityRecoveryRound();
+            try { observeNativePilot(engine,controls.round.battleId()); }
+            catch(RuntimeException|LinkageError ex){
+                // The final read below must still validate the pilot. This sample
+                // cannot defer expiry of a disconnected guest's input lease.
+                CoopLog.warn(getClass(),"Original pilot read pending",ex);
+            }
+        }
+    }
+    private void notifyExpiredDesk(CoopRemoteControlRound c,CoopRemoteControlRound.Seat seat,long now){
+        try { c.repeatExpiry(session,service,seat,now); }
+        catch(RuntimeException | LinkageError failure){
+            CoopLog.warn(getClass(),"Seat expiry notice pending for "+seat.id,failure);
+        }
+    }
     private void finishExpiredSeats(CombatEngineAPI engine,long now) {
+        try { readRemoteBeforeDecision(engine,now); }
+        finally { expireObservedSeats(engine,now); }
+    }
+
+    private void expireObservedSeats(CombatEngineAPI engine,long now) {
         var current=participation;
         if (current==null || !current.owns(sharedBattleTransition) || !current.pending()
                 || !isCommittedAuthorityScene(engine)) return;
         try {
             var ships=engine.getShips();
             if (ships==null) current.unreadable();
-            else for (var ship:ships) if (ship!=null) current.observed(combatEntityMapper.entityIdForRemoteOwner(ship));
-            participantDeployer.recordPresence(current);
+            else if (remoteHostMode()) {
+                if (!captureFinalDeployments(engine,now)) current.unreadable();
+            } else for (var ship:ships) if (ship!=null) current.observed(participationEntity(engine,ship));
+            if(!remoteHostMode())participantDeployer.recordPresence(current);
         } catch (RuntimeException|LinkageError failure) { current.unreadable(); }
         var t=sharedBattleTransition;
-        for (var expired:current.tick(session,service::isPeerConnected,now).entrySet()) {
+        for (var expired:current.tick(session,service::isPeerConnected,now,
+                id->unresolvedRemote(engine) && remoteControlAuthority.pendingFor(id)).entrySet()) {
             String player=expired.getKey();
             boolean unused=expired.getValue();
             if (unused && rewards!=null && recoveryBattle!=null && recoveryRound.equals(t.battleId()))
                 unused=rewards.markUnusedSeat(recoveryBattle,t.battleId(),player);
             if (!t.expireActiveParticipant(player,now,unused)) continue;
+            if(controlling() && controls.host && controls.entered){
+                var seat=controls.seats.get(player);
+                if(seat!=null){
+                    seat.expired=true;
+                    seat.accepted=false;
+                    notifyExpiredDesk(controls,seat,now);
+                }
+            }
             if (service.role()==CoopConnectionRole.HOST) continuation().retireDecision(t.battleId(),player);
             queuedCombatInputs.removeIf(i->player.equals(i.authenticatedPlayerId()));
             participantDeployer.retainPlayers(t.participantPlayerIds());
@@ -651,7 +1271,151 @@ public final class CoopBattleBridge implements AutoCloseable {
     private String soloChild="",soloMember="",soloReadyLease="";
     private boolean soloWaiting,soloDispatched,soloVictory;
     private long soloRetryAt,soloUntil,soloProbeAt;
+    private CoopFreeSoloChoice freeOffer,freeChoice;
+    private InteractionDialogAPI freeDialog;
+    private CoopFleetInteractionDialogWrapper.PursueMenu freeWitness;
+    private String freeReadyLease="", freeLastLease="";
+    private long freeRetryAt;
+    private boolean freeWaiting,freeStopped,freeContinued;
+    private boolean ordinarySolo(InteractionDialogAPI dialog) {
+        return service.role()==CoopConnectionRole.GUEST && soloOrigin!=null && soloBattle!=null
+                && dialog!=null && dialogBattle(dialog)==soloBattle
+                && (delegated==null || !delegated.authority()) && !ownsSharedCampaignBattle(soloBattle)
+                && (restoredPursuitAttempt==null || restoredPursuitAttempt.dialog()!=dialog);
+    }
+    private boolean freeMenu(InteractionDialogAPI dialog) {
+        var option=com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.PURSUE;
+        var sector=Global.getSector();
+        return CoopFreeSoloChoice.enabled() && freeOffer!=null && freeOffer.matches(soloOrigin)
+                && (freeChoice==null || freeWitness!=null && freeWitness.revision().equals(freeChoice.menu())
+                    && freeWitness.current(dialog))
+                && ordinarySolo(dialog) && originalSolo(dialog) && !soloDispatched && !soloWaiting
+                && !pendingOriginalSubmission() && sector!=null && sector.getCampaignUI()!=null
+                && sector.getCampaignUI().getCurrentInteractionDialog()==dialog
+                && !CoopGuestForce.exists(sector.getPersistentData(),soloOrigin.round())
+                && (soloCharge==null || soloCharge.probe().isEmpty())
+                && rewardService().permitPlayers(soloOrigin.permit()).equals(Set.of(soloOrigin.owner()))
+                && !soloMember.isBlank() && dialog.getOptionPanel()!=null && dialog.getOptionPanel().hasOption(option)
+                && coop.compat.CoopNativeOptionConfirmation.canRelay(dialog.getOptionPanel(),option)
+                && dialog.getPlugin() instanceof CoopFleetInteractionDialogWrapper wrapper
+                && wrapper.supportsOrdinaryRestoredPursuit() && wrapper.canRelayContinuationOption(option);
+    }
+    private boolean selectFree(InteractionDialogAPI dialog) {
+        if (freeStopped || !freeMenu(dialog)) {
+            queueBanner("联机：本次普通追击尚未获原战授权，可继续原胜利结算。");
+            return false;
+        }
+        if (freeChoice==null) {
+            var child=CoopBattleIdentity.createId(session.sessionId(),session.localPlayerId(),service.nextSeq());
+            freeWitness=((CoopFleetInteractionDialogWrapper)dialog.getPlugin()).captureFreePursue();
+            if(freeWitness==null)return false;
+            freeChoice=freeOffer.choose(soloMember,child,freeWitness.revision());
+            freeDialog=dialog;
+        }
+        if (freeDialog!=dialog || freeWaiting) return false;
+        freeWaiting=true;
+        sendFree("SELECT");
+        return true;
+    }
+    private void sendFree(String action) {
+        freeRetryAt=clock.getAsLong()+1_500;
+        freeLastLease=session.peerSessionId();
+        if ("SELECT".equals(action)) {
+            if (freeWitness==null || !freeWitness.current(freeDialog)) { freeStopped=true;return; }
+            service.send(freeChoice.menuOffer(session.sessionId(),freeLastLease,service.nextSeq(),clock.getAsLong()));
+        }
+        service.send(freeChoice.wire(session.sessionId(),action,freeLastLease,service.nextSeq(),clock.getAsLong()));
+        service.flushOutbound();
+    }
+    private CoopFleetInteractionDialogWrapper.DeferredEngageState freeGate(InteractionDialogAPI dialog) {
+        if (!freeWaiting || freeStopped || soloDispatched || !CoopFreeSoloChoice.enabled()
+                || freeDialog!=dialog || clock.getAsLong()>=soloUntil || soloBattle!=dialogBattle(dialog)) {
+            freeWaiting=false;
+            return CoopFleetInteractionDialogWrapper.DeferredEngageState.CANCELLED;
+        }
+        if (!liveGuestEngageLink() || session.peerSessionId()==null || session.peerSessionId().isBlank())
+            return CoopFleetInteractionDialogWrapper.DeferredEngageState.WAITING;
+        if(!freeMenu(dialog)) {
+            freeWaiting=false;
+            return CoopFleetInteractionDialogWrapper.DeferredEngageState.CANCELLED;
+        }
+        if(freeReadyLease.equals(session.peerSessionId()))
+            return CoopFleetInteractionDialogWrapper.DeferredEngageState.READY;
+        if(!Objects.equals(freeLastLease,session.peerSessionId()) || clock.getAsLong()>=freeRetryAt)sendFree("QUERY");
+        return CoopFleetInteractionDialogWrapper.DeferredEngageState.WAITING;
+    }
+    private void answerFree(CoopMessages.Message message,CoopMessages.Payload payload) {
+        if(!CoopFreeSoloChoice.enabled())return;
+        var action=payload.requiredString("action");
+        if(service.role()==CoopConnectionRole.HOST) {
+            if(message.type()!=CoopMessages.Type.BATTLE_INVITE_REQUEST
+                    || !Set.of("SELECT","QUERY","OFFER").contains(action))return;
+            var peer=readyFleetCommandPeer(message.senderId());
+            if(peer==null)return;
+            var ticket=CoopFreeSoloChoice.read(payload,peer.peerSessionId());
+            var origin=soloReturns.origin(ticket.parent());
+            if(origin==null && "QUERY".equals(action) && ticket.owner().equals(message.senderId())) {
+                String history=CoopFreeSoloLedger.history(CoopPursuitOrders.data(),ticket,message.senderId());
+                service.sendToPeerIfConnected(message.senderId(),ticket.wire(message.sessionId(),history,
+                        peer.peerSessionId(),service.nextSeq(),clock.getAsLong()));
+                service.flushOutbound();
+                return;
+            }
+            if(!ticket.valid(origin) || !origin.owner().equals(message.senderId())
+                    || !origin.session().equals(message.sessionId()))return;
+            if("OFFER".equals(action)) {
+                soloReturns.menu(ticket,message.senderId(),freeVersion(origin),clock.getAsLong());
+                return;
+            }
+            String reply=soloReturns.decide(ticket,message.senderId(),"QUERY".equals(action),
+                    freeVersion(origin),CoopPursuitOrders.data(),clock.getAsLong(),session.localPlayerId(),peer.peerSessionId(),message.seq());
+            service.sendToPeerIfConnected(message.senderId(),ticket.wire(message.sessionId(),reply,
+                    peer.peerSessionId(),service.nextSeq(),clock.getAsLong()));
+            service.flushOutbound();
+            return;
+        }
+        if(message.type()!=CoopMessages.Type.BATTLE_INVITE_DECLINE || soloOrigin==null)return;
+        var ticket=CoopFreeSoloChoice.read(payload,session.peerSessionId());
+        if(!ticket.matches(soloOrigin))return;
+        if("OFFER".equals(action)) {
+            if(freeOffer==null && ticket.equals(CoopFreeSoloChoice.offer(soloOrigin,ticket.version())))freeOffer=ticket;
+            return;
+        }
+        if(!(freeWaiting || soloDispatched) || !ticket.equals(freeChoice) || freeStopped || !freeReadyLease.isEmpty()
+                && freeReadyLease.equals(session.peerSessionId()))return;
+        switch(action) {
+            case "SELECTED" -> freeReadyLease=session.peerSessionId();
+            case "MISSING" -> { if(freeMenu(freeDialog))sendFree("SELECT"); }
+            case "WAIT_WIN" -> { /* QUERY retries the same receipt after the host witnesses WIN. */ }
+            case "DENIED", "CONFLICT", "EXPIRED", "ENTERED" -> {
+                freeStopped=true;
+                queueBanner("联机：原单未获新的追击授权，请保留本次战果并核对原战。");
+            }
+        }
+    }
+    private String freeVersion(CoopGuestForce.Scope origin) {
+        if(origin==null || !CoopFreeSoloChoice.enabled() || !origin.session().equals(session.sessionId())
+                || rewards==null || !rewards.verifiedBattlePermit(origin.permit(),"",origin.target(),origin.owner(),
+                   Set.of(origin.owner()),true))return "";
+        String target=origin.target();
+        var sector=Global.getSector();
+        if(sector==null || sector.getPersistentData()==null || !(sector.getPersistentData().get("coop.campaignId") instanceof String campaign)
+                || campaign.isBlank() || session.seedString()==null || !session.seedString().equals(sector.getPersistentData().get("coop.seedString"))
+                || target.startsWith(coop.campaign.CoopExplorationDefenders.PREFIX)
+                || holdsDiktatHandoverTarget(target) || coop.career.NativeKallichorePatrolChoice.holds(sector,target)
+                || coop.career.NativeZigguratPatrolChoice.holds(sector,target)
+                || CoopEncounterTargetHolds.restored(sector,target,null)
+                || CoopWorldEvidence.blocked(sector.getPersistentData(),target)
+                || CoopGuestForce.unresolvedSolo(sector.getPersistentData(),target)
+                || delegated!=null && (delegated.engaged(origin.owner()) || !delegated.otherEncounterOwner(target,origin.owner()).isEmpty())
+                || encounterTargetHolds.heldByAnother(soloStockHold(origin.permit(),target),target)
+                && encounterTargetHolds.heldByAnother("solo-stock:"+origin.permit(),target))return "";
+        var fleet=lookUpBattleFleet(sector,target).fleet();
+        return liveMobilePursuitFleet(fleet)?CoopWorldEvidence.version(fleet):"";
+    }
     private void clearSoloChoice(){
+        freeChoice=freeOffer=null;freeDialog=null;freeWitness=null;
+        freeReadyLease=freeLastLease="";freeWaiting=freeStopped=freeContinued=false;freeRetryAt=0;
         soloOrigin=null;soloBattle=null;soloDialog=null;soloCharge=null;
         soloMember=soloChild=soloReadyLease="";soloWaiting=soloDispatched=soloVictory=false;soloProbeAt=soloUntil=0;
     }
@@ -748,6 +1512,8 @@ public final class CoopBattleBridge implements AutoCloseable {
     }
     private String lastForceDecision="";
     private boolean originalGuestForce(InteractionDialogAPI dialog,CoopGuestForce.Scope scope) {
+        if (session.reversibleRemoteBattleEnabled() && !session.reversibleRemoteBattleAgreed(session.remotePlayerId()))
+            return false;
         String reason=forceEligibility(dialog,scope);
         String key=scope.round()+"/"+reason;
         if(!key.equals(lastForceDecision)){
@@ -775,15 +1541,27 @@ public final class CoopBattleBridge implements AutoCloseable {
         return guestForce!=null && dialog==forceScene && !guestForce.confirmed().isEmpty()
                 && originalGuestForce(dialog,guestForce.scope);
     }
+    private static coop.compat.CoopStoryConfirmation.Observer deniedForceChoice() {
+        return new coop.compat.CoopStoryConfirmation.Observer() {
+            public boolean allowed(){return false;}
+            public String before(){return "";}
+            public void after(String operation){}
+        };
+    }
     public coop.compat.CoopStoryConfirmation.Observer observeForceChoice(InteractionDialogAPI dialog) {
+        if (service.role()==CoopConnectionRole.GUEST && session.reversibleRemoteBattleEnabled()
+                && !session.reversibleRemoteBattleAgreed(session.remotePlayerId())
+                && (soloOrigin!=null && dialogBattle(dialog)==soloBattle || guestPursuit.hasReturn()
+                    && guestPursuit.matchesEncounter(dialog,dialogBattle(dialog)))) return deniedForceChoice();
         if(service.role()==CoopConnectionRole.GUEST && soloOrigin!=null && dialogBattle(dialog)==soloBattle) {
             // The native dialog can be rebuilt inside backFromEngagement, one frame before BATTLE_END.
             if(localBattleActive && soloUntil==0)return null;
             if(soloCharge==null) {
                 soloDialog=dialog;
                 soloChild=CoopBattleIdentity.createId(session.sessionId(),session.localPlayerId(),service.nextSeq());
-                soloCharge=new CoopGuestForce(CoopPursuitOrders.data(),soloOrigin,
-                        ()->forceCapture!=null&&soloDialog==dialog&&originalSolo(dialog)
+                soloCharge=CoopGuestForce.inCampaign(soloOrigin,
+                        ()->forceCapture!=null&&soloDialog==dialog&&originalSolo(dialog)&&freeChoice==null
+                                && (!session.reversibleRemoteBattleEnabled() || session.reversibleRemoteBattleAgreed(session.remotePlayerId()))
                                 &&soloOrigin.lease().equals(session.peerSessionId())&&clock.getAsLong()+2500<soloUntil,this::soloFrame);
                 soloCharge.requirePreparation();
             }
@@ -802,15 +1580,11 @@ public final class CoopBattleBridge implements AutoCloseable {
                         && guestForce.scope.round().equals(delegated.parentBattle())) return guestForce;
                 if (guestForce==null || !scope.equals(guestForce.scope) || forceScene!=dialog) {
                     forceScene=dialog;
-                    guestForce=new CoopGuestForce(CoopPursuitOrders.data(),scope,()->originalGuestForce(dialog,scope),forceCapture);
+                    guestForce=CoopGuestForce.inCampaign(scope,()->originalGuestForce(dialog,scope),forceCapture);
                 }
                 return guestForce;
             }
-            return new coop.compat.CoopStoryConfirmation.Observer() {
-                public boolean allowed(){return false;}
-                public String before(){return "";}
-                public void after(String operation){}
-            };
+            return deniedForceChoice();
         }
         if (!paidRound(dialog)) return null;
         var source=sharedBattleTransition;
@@ -825,6 +1599,7 @@ public final class CoopBattleBridge implements AutoCloseable {
                         && !fleet.isStationMode() && !ownsHostPatrol(dialog,fleet)
                         && session.localPlayerId().equals(encounterInitiatorOrLocal(encounterInitiator(dialog)))
                         && !previousPursuitGuests(dialog).isEmpty()
+                        && canStageRemoteSeats(previousPursuitGuests(dialog))
                         && !CoopPursuitOrders.chosen(CoopPursuitOrders.data(),source.battleId());
             }
             public String before() {
@@ -833,13 +1608,15 @@ public final class CoopBattleBridge implements AutoCloseable {
                 if (wallet==null || Integer.parseInt(wallet.get("storyPoints"))<1) return "";
                 String child=CoopBattleIdentity.createId(source.sessionId(),session.localPlayerId(),service.nextSeq());
                 long now=clock.getAsLong();
+                var eligible=previousPursuitGuests(dialog);
+                if (!canStageRemoteSeats(eligible) || eligible.isEmpty() || unresolvedPursuitSeats(eligible,session.localPlayerId())) return "";
                 order=new CoopHostedTransfer(session,source,child,preEngageFleetId((CampaignFleetAPI)expected),
-                        session.localPlayerId(),previousPursuitGuests(dialog),"RC8_FORCE|"+source.transitionId(),
+                        session.localPlayerId(),eligible,"RC8_FORCE|"+source.transitionId(),
                         now,CoopHostPursuitWindow.configured());
                 String op=CoopPursuitOrders.beforeForce(CoopPursuitOrders.data(),order,order.owner,now,wallet);
                 if (op.isBlank()) return "";
                 hostedTransfer=order;
-                if(rewards!=null) order.stageParent(rewards,dialogBattle(dialog));
+                order.stageParent(rewards,dialogBattle(dialog));
                 CoopLog.info(CoopBattleBridge.class,"Coop force registered parent="+order.parent+" target="+order.target
                         +" child="+order.child+" beforeSP="+wallet.get("storyPoints"));
                 return op;
@@ -880,24 +1657,46 @@ public final class CoopBattleBridge implements AutoCloseable {
             if (paidRound(dialog)) return false;
             original.run();return true;
         }
-        var scene=sharedBattleTransition;
         var tx=hostedTransfer;
-        if (scene==null || !tx.child.equals(scene.battleId()) || scene.phase()!=CoopBattleTransition.Phase.STARTING
-                || !forceReceipt(dialog)) return false;
+        if (!originalHostDispatch(tx,dialog) || !forceReceipt(dialog)) return false;
         return CoopPursuitOrders.dispatch(CoopPursuitOrders.data(),tx,session.localPlayerId(),clock.getAsLong(),
                 CoopBattleBridge::pursuitWallet,original);
     }
+    // Both guest engines may have acknowledged before H advances the held callback.
+    // SCENE_READY still awaits H's own original frame. It cannot replace that frame.
+    private boolean originalHostDispatch(CoopHostedTransfer tx,InteractionDialogAPI dialog) {
+        var scene=sharedBattleTransition;
+        var offer=battleEntryState.offer();
+        var sector=safeCurrentSector();
+        var ui=sector==null?null:sector.getCampaignUI();
+        return ui!=null && dialog==ui.getCurrentInteractionDialog()
+                && scene!=null && scene.phase().admittingNativeScene() && tx.session.equals(session.sessionId())
+                && hostMayDispatch(tx,scene)
+                && !scene.isTimedOut(clock.getAsLong()) && tx.child.equals(scene.battleId())
+                && tx.child.equals(offer.battle()) && dialog!=null && dialog==offer.dialog()
+                && tx.parentBattle()!=null && tx.parentBattle()==dialogBattle(dialog) && !tx.parentBattle().isDone();
+    }
+
+    private static boolean currentPursuitOption(InteractionDialogAPI dialog) {
+        var panel=dialog.getOptionPanel();
+        var option=com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.PURSUE;
+        return panel!=null && panel.hasOption(option) && coop.compat.CoopNativeOptionConfirmation.canRelay(panel,option);
+    }
+
     public boolean dispatchPursuit(InteractionDialogAPI dialog,Runnable original) {
+        if ((freeDialog!=null && freeDialog==dialog) || ordinarySolo(dialog)) {
+            if (freeGate(dialog)!=CoopFleetInteractionDialogWrapper.DeferredEngageState.READY)return false;
+            freeWaiting=false;soloDispatched=true;soloChild=freeChoice.child();
+            original.run();
+            return true;
+        }
         if (service.role()!=CoopConnectionRole.HOST || hostedTransfer==null) {
             original.run();
             return true;
         }
         var tx=hostedTransfer;
-        var scene=sharedBattleTransition;
-        if (scene==null || forceReceipt(dialog) || !tx.child.equals(scene.battleId()) || !tx.session.equals(session.sessionId())
-                || scene.phase()!=CoopBattleTransition.Phase.STARTING || dialog==null
-                || !coop.compat.CoopNativeOptionConfirmation.canRelay(dialog.getOptionPanel(),
-                    com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.PURSUE)
+        if (!originalHostDispatch(tx,dialog) || forceReceipt(dialog)) return false;
+        if (!currentPursuitOption(dialog)
                 || !(hostEngageTarget(dialog,true) instanceof CampaignFleetAPI fleet)
                 || !tx.target.equals(preEngageFleetId(fleet))) {
             tx.cancel(tx.session,tx.child,"NATIVE_OPTION_CHANGED");
@@ -908,23 +1707,54 @@ public final class CoopBattleBridge implements AutoCloseable {
     }
     public void verifyHostedSave(Map<String,Object> data, long now) {
         if (service.role()!=CoopConnectionRole.HOST || session.sessionId()==null) return;
+        soloReturns.verifySelections(data);
         CoopPursuitOrders.reconcileExpiredHost(data,session.sessionId(),now,hostedTransfer==null ? null : hostedTransfer.child);
         if (delegated != null) delegated.retryCancelledEntriesForSave(now);
     }
 
+    private boolean hostMayDispatch(CoopHostedTransfer tx,CoopBattleTransition scene) {
+        if(controlMode())return controlling() && controls.round==scene && !controls.dispatched
+                && controls.complete(session,service);
+        return tx.staged==null || tx.staged.ownerPresent(session,scene)
+                && service.isPeerConnected(tx.owner) && CoopRemotePursuitAdmission.capable(session,scene.participantPlayerIds());
+    }
+
     private boolean checkHostedTransfer(long now) {
+        if(sealedDispatch())return true;
         var pending=hostedTransfer;
         if (pending==null) return true;
-        var status=pending.status(session,service::isPeerConnected,now);
+        var round=sharedBattleTransition;
+        if (round!=null && pending.child.equals(round.battleId()) && pending.session.equals(round.sessionId())
+                && round.phase()==CoopBattleTransition.Phase.ABORTED) {
+            if (pending.session.equals(session.sessionId())) {
+                try {
+                    if (!pending.finishRevocation()) return false;
+                    if (hostedTransfer==pending && pending.pendingParent!=null)
+                        keepUndispatchedParent(pending,pending.pendingParent);
+                    if (hostedTransfer==pending) hostedTransfer=null;
+                } catch (RuntimeException | LinkageError failure) {
+                    CoopLog.warn(getClass(),"Retrying revoked pursuit receipts for "+pending.child,failure);
+                }
+            }
+            return false;
+        }
+        boolean expired=round!=null && pending.child.equals(round.battleId())
+                && round.phase().admittingNativeScene() && round.isTimedOut(now);
+        var status=expired ? CoopHostedTransfer.Status.EXPIRED : pending.status(session,service::isPeerConnected,now);
         if (status==CoopHostedTransfer.Status.READY && pending.withdrawExpired(sharedBattleTransition,now)) {
             if (sharedBattleTransition.phase()==CoopBattleTransition.Phase.ACCEPTED)
                 releaseAcceptedParticipants(session.localPlayerId());
             else if (sharedBattleTransition.phase()==CoopBattleTransition.Phase.SCENE_READY)
                 tryCommitHostSharedTransitionWhenReady("remaining pursuit scenes ready");
         }
+        if (status==CoopHostedTransfer.Status.READY && pending==hostedTransfer && pending.staged!=null
+                && round!=null && pending.child.equals(round.battleId()) && round.phase()==CoopBattleTransition.Phase.STARTING
+                && !pending.staged.current(session,round,pending.owner)) releaseNativeSeats(null);
         if (status==CoopHostedTransfer.Status.EXPIRED) {
             if (sharedBattleTransition!=null && pending.child.equals(sharedBattleTransition.battleId()))
                 abortSharedTransition("pursuit preparation expired");
+            if (hostedTransfer==pending && round!=null && pending.child.equals(round.battleId())
+                    && round.phase()==CoopBattleTransition.Phase.ABORTED) return false;
             pending.cancel(session.sessionId(),pending.child,"PREPARATION_EXPIRED");
             hostedTransfer=null;
             queueBanner("追击准备已结束。原目标待核，首轮战果保留。请保留最后有效存档。");
@@ -936,9 +1766,13 @@ public final class CoopBattleBridge implements AutoCloseable {
     private LongSupplier battleEntrySampleClock;
     private CoopBattleEntryPreparation battleEntryPreparation;
     private String inheritedPursuitEntry="";
+    // dispatchInheritedPursuitEntry consumes the one-shot callback before READY.
+    // Keep identity only (never the callback) until this exact transition is retired.
+    private CoopBattleTransition stagedPursuit;
     private final Map<BattleAPI,String> encounterInitiators=new IdentityHashMap<>();
     private final Map<InteractionDialogAPI,String> encounterDialogInitiators=new IdentityHashMap<>();
     private final CoopReturnedGuestPursuit guestPursuit = new CoopReturnedGuestPursuit();
+    private BattleAPI witnessedNativeReturnBattle;
     private InteractionDialogAPI witnessedNativeReturnDialog;private String witnessedNativeReturnScene="";
     private final Map<InteractionDialogAPI,Set<String>> encounterDialogPlayers=new IdentityHashMap<>();
     // Reward eligibility is sealed separately from pre-battle invitation/menu ownership.
@@ -992,10 +1826,11 @@ public final class CoopBattleBridge implements AutoCloseable {
         var enemies=battle.getNonPlayerSide();
         if(!same && enemies!=null)for(var enemy:enemies)if(enemy!=null && sharedTransitionNpcFleetIds.contains(preEngageFleetId(enemy))){same=true;break;}
         if(!same)return;
-        var players = round.rewardPlayers();
+        var players=sealedRoster(battle,round.id());
+        if(players==null)players=round.rewardPlayers();
         rememberEncounterDialog(dialog,sharedEncounterInitiator,players);encounterInitiators.put(battle,sharedEncounterInitiator);
         rememberRewardParticipants(dialog,players);
-        if(!ownsSharedCampaignBattle(battle)){if(sharedCampaignBattles.size()>=64)sharedCampaignBattles.removeFirst();sharedCampaignBattles.addLast(battle);}
+        if(!ownsSharedCampaignBattle(battle)){if(sharedCampaignBattles.size()>=64)settledGuestBattles.remove(sharedCampaignBattles.removeFirst());sharedCampaignBattles.addLast(battle);}
         CoopLog.info(CoopBattleBridge.class,"Coop rebound returned encounter menu initiator="+sharedEncounterInitiator+" participants="+players.size());
     }
     private void rememberEncounterDialog(InteractionDialogAPI dialog,String owner,Set<String> players){
@@ -1034,6 +1869,12 @@ public final class CoopBattleBridge implements AutoCloseable {
         if(refresh)lastStationRefresh=now;
     }
     private boolean stationReturnOwnsGuestDisplay(String market) {
+        if(pendingContact!=null && pendingContact.ownsStation(market))return true;
+        var c=controls;
+        if(c!=null && !c.host && !c.retired && c.release!=null && c.release.ownsStation(market))return true;
+        var entry=battleEntryPreparation;
+        if(sharedBattleTransition!=null && entry!=null && entry.contact!=null && entry.belongsTo(sharedBattleTransition)
+                && entry.contact.ownsStation(market))return true;
         var round = guestStationRound;
         return round != null && market.equals(round.station.market().getId())
                 && (localBattleActive || pendingResult != null && pendingResult.battleId().equals(round.round)
@@ -1047,6 +1888,16 @@ public final class CoopBattleBridge implements AutoCloseable {
             continuation=new CoopEncounterContinuation(service,session,id->pendingEncounterInitiator=id,d->ownsSharedCampaignBattle(dialogBattle(d)));
             continuation.hostClock(clock,CoopHostPursuitWindow.configured());
             continuation.settlementRound(this::confirmedContinuationSettlement);
+            continuation.lossRound(this::returnedLossWithReserve);
+            continuation.initialScope(()->controlMode()?sharedBattleTransition.battleId():"",
+                    (round,id)->!session.remoteControlEnabled() || delegatedDispatch || delegated!=null && delegated.binding()!=null
+                    || controlMode() && sharedBattleTransition.phase()==CoopBattleTransition.Phase.ACCEPTED
+                    && sharedBattleTransition.battleId().equals(round)
+                    && battleEntryPreparation!=null && battleEntryPreparation.belongsTo(sharedBattleTransition)
+                    && battleEntryPreparation.locallyReady() && session.remoteControlAgreed(session.remotePlayerId())
+                    && session.localPlayerId().equals(sharedEncounterInitiator)
+                    && sharedBattleTransition.transitionId().equals(consentGrantedTransitionId)
+                    && !id.isBlank() && id.equals(initiatorGuestTarget) && sharedTransitionNpcFleetIds.contains(id));
         }
         return continuation;
     }
@@ -1151,7 +2002,18 @@ public final class CoopBattleBridge implements AutoCloseable {
             accepted.add(sharedBattleTransition.authorityPlayerId());players.retainAll(accepted);
         }
         players.remove(session.localPlayerId());
+        // A completed parent's rights outlive its roster. Only a released
+        // non-owner may leave the next round. RECONNECTING retains its lease.
+        String owner=encounterInitiatorOrLocal(encounterInitiator(dialog));
+        long now=clock.getAsLong();
+        players.removeIf(id -> !id.equals(owner) && session.peerRegistry().find(id).isEmpty()
+                && (continuation==null || !continuation.reservedBeforeChoice(id,now)));
         return players;
+    }
+
+    private boolean unresolvedPursuitSeats(Set<String> inherited,String owner) {
+        return !owner.equals(session.localPlayerId()) && !inherited.contains(owner)
+                || inherited.stream().anyMatch(id->session.peerRegistry().find(id).isEmpty());
     }
 
     private Set<String> pursuitGuests(InteractionDialogAPI dialog) {
@@ -1176,6 +2038,7 @@ public final class CoopBattleBridge implements AutoCloseable {
         return false;
     }
     public boolean selectInitiatorEngage(InteractionDialogAPI dialog,Object option) {
+        if (alreadyReportedTerminal(option)) return true;
         if (guestPursuit.expired() && guestPursuit.blocks(dialog, dialogBattle(dialog), option)) return true;
         return continuation != null && continuation.selectInitial(dialog, option);
     }
@@ -1236,6 +2099,7 @@ public final class CoopBattleBridge implements AutoCloseable {
     }
     /** A failed resume closes only the old guest authority's actual post-victory pursuit menu. */
     public void expireGuestPursuit() {
+        expireRemoteLocal();
         String round = guestPursuit.expire();
         if (round.isEmpty()) return;
         // A retired dialog can throw while the engine swaps back to the campaign. The round
@@ -1270,6 +2134,7 @@ public final class CoopBattleBridge implements AutoCloseable {
         var gate=activePlugin instanceof CoopFleetInteractionDialogWrapper wrapper?wrapper:activePlugin instanceof CoopStationMarketDialog station?station.continuationGate():null;
         if(gate!=null&&!gate.ownsNativeDialog())return;
         if(continueApprovedNativeEntry(dialog, gate))return;
+        if(earlyLossReturn!=null && dialog==earlyLossReturn.dialog())checkEarlyLossContext(dialog);
         rememberReturnedEncounter(dialog);
         // The native FID may be reattached before FORCE_ENGAGE is added. Check each
         // presentation against the actual winning round, including a later panel rebuild.
@@ -1286,7 +2151,14 @@ public final class CoopBattleBridge implements AutoCloseable {
                 && sharedBattleTransition.phase()==CoopBattleTransition.Phase.CLOSED
                 && ("LOSS".equals(sharedBattleTransition.outcome())||"DISENGAGED".equals(sharedBattleTransition.outcome()))
                 && sharedBattleTransition.committedParticipantPlayerIds().contains(nativeOwner)
-                && continuation().releaseDefeat(dialog))return;
+                && continuation().releaseExpiredReturn(dialog,sharedBattleTransition.battleId(),nativeOwner))return;
+        if(returned && !localBattleActive && !nativeOwner.isBlank() && hostedTransfer==null
+                && sharedBattleTransition!=null && sharedBattleTransition.returnedVictory()
+                && sharedBattleTransition.phase()==CoopBattleTransition.Phase.CLOSED
+                && sharedBattleTransition.committedParticipantPlayerIds().contains(nativeOwner)
+                && continuation().retired(sharedBattleTransition.battleId(),nativeOwner)
+                && !CoopPursuitOrders.chosen(CoopPursuitOrders.data(),sharedBattleTransition.battleId())
+                && continuation().releaseExpiredVictory(dialog,sharedBattleTransition.battleId(),nativeOwner))return;
         if(gate!=null && gate.settlementOnly()) {gate.restrictToSettlement();return;}
         // Observe the actual returned native menu before stale initial-entry gates.
         // This adds the guest copy without rebuilding the host menu or its native context.
@@ -1319,6 +2191,63 @@ public final class CoopBattleBridge implements AutoCloseable {
         }
         // AUTORESOLVE_PURSUE may already be on this page. No native scene has returned yet.
         return true;
+    }
+
+    // RC8 may finish the native callback before the campaign has decided the outcome.
+    // Keep this separate from the witness used for victory, settlement and fleet wipe.
+    private record EarlyLossReturn(CoopBattleTransition round, InteractionDialogAPI dialog,
+                                   BattleAPI battle, CoopFleetInteractionDialogWrapper wrapper,
+                                   String initiator, long lifetime) {}
+    private EarlyLossReturn earlyLossReturn;
+
+    private void observeEarlyLossReturn(InteractionDialogAPI dialog, BattleAPI battle, EngagementResultAPI result) {
+        var round=sharedBattleTransition;
+        if(round==null || round.phase()!=CoopBattleTransition.Phase.ACTIVE)return;
+        earlyLossReturn=null;
+        if(!localBattleActive || !localBattleSharesTransition || !round.battleId().equals(localBattleId)
+                || !isSessionActive() || !round.sessionId().equals(session.sessionId())
+                || !round.authorityPlayerId().equals(session.localPlayerId()) || !isBattleAuthority()
+                || dialog==null || battle==null || !ownsSharedCampaignBattle(battle)
+                || !(dialog.getPlugin() instanceof CoopFleetInteractionDialogWrapper wrapper)
+                || !wrapper.ownsNativeDialog() || result.didPlayerWin() || result.getLoserResult()==null
+                || result.getBattle()==null || coop.compat.CoopEncounterBattleIdentity.original(result.getBattle())!=battle
+                || !round.committedParticipantPlayerIds().contains(sharedEncounterInitiator)
+                || !sharedEncounterInitiator.equals(remoteNativeMenuOwner(dialog)))return;
+        var sector=Global.getSector();
+        var ui=sector==null?null:sector.getCampaignUI();
+        if(ui!=null && ui.getCurrentInteractionDialog()==dialog)
+            earlyLossReturn=new EarlyLossReturn(round,dialog,battle,wrapper,sharedEncounterInitiator,session.lifecycleEpoch());
+    }
+
+    private void checkEarlyLossContext(InteractionDialogAPI dialog) {
+        var early=earlyLossReturn;
+        if(early!=null && (early.round()!=sharedBattleTransition || early.dialog()!=dialog
+                || early.lifetime()!=session.lifecycleEpoch() || early.wrapper()!=dialog.getPlugin()
+                || early.battle()!=dialogBattle(dialog) || !ownsSharedCampaignBattle(early.battle())
+                || !early.initiator().equals(sharedEncounterInitiator) || !early.round().isParticipant(early.initiator())
+                || !early.round().battleId().equals(localBattleId)
+                || early.round().phase().returnPending() && !"LOSS".equals(early.round().outcome())))
+            earlyLossReturn=null;
+    }
+
+    private boolean witnessedLossReturn(InteractionDialogAPI dialog, CoopBattleTransition round) {
+        if(dialog==witnessedNativeReturnDialog && witnessedNativeReturnBattle!=null
+                && witnessedNativeReturnBattle==dialogBattle(dialog) && round.battleId().equals(witnessedNativeReturnScene))return true;
+        checkEarlyLossContext(dialog);
+        return earlyLossReturn!=null && earlyLossReturn.wrapper().ownsNativeDialog();
+    }
+
+    private String returnedLossWithReserve(InteractionDialogAPI dialog) {
+        var round = sharedBattleTransition;
+        if (dialog == null || localBattleActive || round == null || round.phase() != CoopBattleTransition.Phase.CLOSED
+                || !"LOSS".equals(round.outcome()) || !session.localPlayerId().equals(round.authorityPlayerId())
+                || !witnessedLossReturn(dialog,round)
+                || !round.battleId().equals(nativeSharedReturnScene(dialog))
+                || sharedEncounterInitiator.isBlank() || !sharedEncounterInitiator.equals(remoteNativeMenuOwner(dialog))
+                || !round.committedParticipantPlayerIds().contains(sharedEncounterInitiator)) return "";
+        var fleet = Global.getSector().getPlayerFleet();
+        return fleet != null && fleet.isValidPlayerFleet() && fleet.getFleetData() != null
+                && !fleet.getFleetData().getCombatReadyMembersListCopy().isEmpty() ? round.battleId() : "";
     }
 
     private boolean finishWipedHostDefeat(InteractionDialogAPI dialog,String initiator){
@@ -1363,10 +2292,18 @@ public final class CoopBattleBridge implements AutoCloseable {
         final Object context;
         CombatEngineAPI engine;
         BattleAPI nativeBattle;
-        boolean submitted;
+        boolean submitted, submitting;
+        boolean exitUiFault, terminalObserved;
+        boolean nativeEntryRequested, publishedEngine, privateInitPause;
+        CampaignFleetAPI originalTarget;
+        BattleAPI targetAtDispatch;
         boolean returned;
         boolean cleaned;
         boolean authorityExpired,linkEnded,parentSettlement;
+        String transition, lease;
+        long lifetime;
+        boolean returning, callbackSeen, released, dismissed, endQueued, cleanupFault;
+        boolean leaveRequested, finishRequested, dismissRequested;
         final CoopCancelledCombatExit nativeExit = new CoopCancelledCombatExit();
         long retryEndAt;
         String nativeLocalBattleId = "";
@@ -1387,9 +2324,22 @@ public final class CoopBattleBridge implements AutoCloseable {
             return session.equals(sessionId) && battle.equals(battleId);
         }
 
+        boolean ownsLocal(String id) {
+            return battle.equals(id) || !nativeLocalBattleId.isEmpty() && nativeLocalBattleId.equals(id);
+        }
+
         boolean hasNativeScene() {
             return engine != null || nativeBattle != null;
         }
+    }
+
+    private CancelledDelegatedScene bindCancelledScene(String sid,String battle,String player,CombatEngineAPI engine,
+                                                        BattleAPI nativeBattle,CampaignFleetAPI fleet,InteractionDialogAPI dialog) {
+        var c=new CancelledDelegatedScene(sid,battle,player,engine,nativeBattle,fleet,dialog);
+        c.transition=sharedBattleTransition.transitionId();
+        c.lifetime=session.lifecycleEpoch();
+        c.lease=session.peerSessionId();
+        return c;
     }
 
     private CancelledDelegatedScene cancelledDelegatedScene;
@@ -1468,10 +2418,23 @@ public final class CoopBattleBridge implements AutoCloseable {
             originalDialog = dialog;
             if (nativeBattle == null) nativeBattle = dialogBattle(dialog);
         }
-        return new CancelledDelegatedScene(session.sessionId(), binding.battleId(), player, engine, nativeBattle, fleet, originalDialog);
+        return bindCancelledScene(session.sessionId(), binding.battleId(), player, engine, nativeBattle, fleet, originalDialog);
+    }
+
+    private void retainUncommittedReplicaId(CancelledDelegatedScene scene) {
+        // B publishes a distinct local BEGIN before its SCENE_READY. Pin the
+        // exact original now, before ABORT clears localBattleSharesTransition.
+        if (localBattleActive && localBattleSharesTransition && sawCombatFrame
+                && sharedBattleTransition!=null && scene.matches(sharedBattleTransition.sessionId(),sharedBattleTransition.battleId())
+                && !sharedBattleTransition.authorityPlayerId().equals(scene.player)
+                && scene.matches(deploymentEntrySession,deploymentEntryBattle)
+                && scene.player.equals(deploymentEntryOwner) && scene.engine!=null && scene.engine==deploymentEntryEngine
+                && CoopBattleIdentity.belongsTo(localBattleId,scene.session,scene.player))
+            scene.nativeLocalBattleId=localBattleId;
     }
 
     private void recordDepartingScene(CancelledDelegatedScene scene, CoopDelegatedExit cause, boolean committed) {
+        if (!committed) retainUncommittedReplicaId(scene);
         scene.authorityExpired = cause == CoopDelegatedExit.AUTHORITY_EXPIRED;
         if (scene.authorityExpired && committed && localBattleActive && localBattleSharesTransition
                 && CoopBattleIdentity.belongsTo(localBattleId, scene.session, scene.player)) {
@@ -1482,13 +2445,21 @@ public final class CoopBattleBridge implements AutoCloseable {
         cancelledDelegatedScene = scene;
         pendingNativeSeal = null;
         pendingResult = null;
+        originalReturn = null;
         pendingOutcome = "";
+    }
+
+    // RC8 may complete the battle in leave() itself. A retry after an
+    // interrupted finish must observe native state before making another call.
+    private static void releaseNeutral(BattleAPI battle, CampaignFleetAPI fleet) {
+        if (battle.isDone()) return;
+        if (fleet!=null && battle.isInvolved(fleet)) battle.leave(fleet,false);
+        if (!battle.isDone()) battle.finish(BattleAPI.BattleSide.NO_JOIN,false);
     }
 
     private void closeDelegatedInvitation(CancelledDelegatedScene scene) {
         if (scene.nativeBattle != null) {
-            if (scene.nativeBattle.isInvolved(scene.fleet)) scene.nativeBattle.leave(scene.fleet, false);
-            scene.nativeBattle.finish(BattleAPI.BattleSide.NO_JOIN, false);
+            releaseNeutral(scene.nativeBattle,scene.fleet);
             cancelledNativeBattles.add(scene.nativeBattle);
         }
         cancelPendingSharedEngage();
@@ -1507,10 +2478,70 @@ public final class CoopBattleBridge implements AutoCloseable {
         }
     }
 
-    private void releaseCancelledCombatInputs() {
+    private synchronized void releaseCancelledCombatInputs() {
+        var cut=cancelledDelegatedScene;
+        if(cut!=null && !cut.returned && pendingFleetCommand!=null
+                && cut.matches(pendingFleetCommand.sessionId(),pendingFleetCommand.battleId())
+                && cut.player.equals(pendingFleetCommand.playerId()))retirePendingFleetCommand();
         queuedCombatInputs.clear();
         participantDeployer.clearRequests();
         combatInputCollector.releaseControls();
+    }
+    // One local witness for the RC8 handoff. This cannot grant START or
+    // authorize an option. The wrapper must also have set its dispatch flag.
+    private record NativeDispatch(CoopBattleTransition round,CoopFleetInteractionDialogWrapper wrapper,
+                                  CancelledDelegatedScene original) {}
+    private NativeDispatch nativeDispatch;
+    public void observeNativeDispatch(InteractionDialogAPI dialog) {
+        if(sealedDispatch())return;
+        var round=sharedBattleTransition;
+        if(round==null || !round.phase().admittingNativeScene() || !round.sessionId().equals(session.sessionId())
+                || !round.acceptedActions().containsKey(CoopBattleTransition.Action.START)
+                || !(round.authorityPlayerId().equals(session.localPlayerId()) || round.isParticipant(session.localPlayerId()))) return;
+        var wrapper=battleEntryWrapper(dialog);
+        var sector=safeCurrentSector();
+        var fleet=sector==null?null:sector.getPlayerFleet();
+        if (wrapper==null || fleet==null || !(CoopStationFleetIdentity.encounterTarget(dialog) instanceof CampaignFleetAPI target)
+                || !(sharedTransitionNpcFleetIds.contains(preEngageFleetId(target))
+                    || sharedTransitionNpcFleetIds.contains(CoopBattleEngineReadings.mirrorCoopFleetId(target)))) return;
+        var original=bindCancelledScene(round.sessionId(),round.battleId(),session.localPlayerId(),null,
+                dialogBattle(dialog),fleet,dialog);
+        original.originalTarget=target;
+        original.targetAtDispatch=coop.compat.CoopEncounterBattleIdentity.original(target.getBattle());
+        nativeDispatch=new NativeDispatch(round,wrapper,original);
+    }
+
+    // Never turn cached target text or a previously observed frame into a
+    // new READY. A temporarily unpublished engine may reappear on the same seat.
+    private boolean currentDispatchedReplica(boolean commit) {
+        var witness=nativeDispatch;
+        if(witness==null || witness.round()!=sharedBattleTransition || !witness.wrapper().hasRequestedNativeBattleEntry()
+                || witness.round()!=stagedPursuit) return true;
+        var original=witness.original();
+        try {
+            var engine=deploymentEntryEngine;
+            var sector=safeCurrentSector();
+            if(engine==null || engine!=Global.getCombatEngine() || !deploymentEntryAuthorized(engine)
+                    || (commit || authorityReplicaEngine!=null) && engine!=authorityReplicaEngine || engine.isCombatOver()
+                    || !original.player.equals(deploymentEntryOwner) || original.lifetime!=session.lifecycleEpoch()
+                    || sector==null || original.fleet!=sector.getPlayerFleet() || !matchesSharedTransitionScene()
+                    || !normalizeContext(sharedTransitionLocationName).equals(normalizeContext(
+                            CoopBattleEngineReadings.fleetLocationName(original.fleet)))) return false;
+            var context=engine.getContext();
+            var battle=original.nativeBattle;
+            var current=coop.compat.CoopEncounterBattleIdentity.original(original.fleet.getBattle());
+            if(context==null || battle==null || battle.isDone() || current!=null && current!=battle
+                    || deploymentEntryNativeBattle!=null && deploymentEntryNativeBattle!=battle) return false;
+            var player=context.getPlayerFleet();
+            var enemy=context.getOtherFleet();
+            return player!=null && enemy!=null && player!=enemy
+                    && (player==original.fleet || player==battle.getPlayerCombined() || player==battle.getCombinedFor(original.fleet))
+                    && (enemy==original.originalTarget || enemy==battle.getNonPlayerCombined())
+                    && opponentCoopFleetIds(engine,false).stream().anyMatch(sharedTransitionNpcFleetIds::contains);
+        } catch (RuntimeException | LinkageError unavailable) {
+            CoopLog.debug(getClass(),"Waiting for the original pursuit replica before READY/COMMIT");
+            return false;
+        }
     }
     private void captureCancelledUncommittedSharedScene(){
         var transition=sharedBattleTransition;
@@ -1527,30 +2558,82 @@ public final class CoopBattleBridge implements AutoCloseable {
         var sector=Global.getSector();var fleet=sector==null?null:sector.getPlayerFleet();
         var ui=sector==null?null:sector.getCampaignUI();var current=ui==null?null:ui.getCurrentInteractionDialog();
         InteractionDialogAPI ownedDialog=null;
-        if(current!=null&&(current==battleEntryState.offer().dialog()||current==acceptedHostEntryDialog
+        var witness=nativeDispatch;
+        var dispatched=witness!=null && witness.round()==transition && witness.wrapper().hasRequestedNativeBattleEntry()
+                && witness.original().lifetime==session.lifecycleEpoch()
+                && witness.original().player.equals(session.localPlayerId()) ? witness.original() : null;
+        if (dispatched!=null) {
+            // Another encounter with the same NPC may already own the visible dialog.
+            ownedDialog=dispatched.dialog;
+            if(nativeBattle==null)nativeBattle=dispatched.nativeBattle;
+        } else if(current!=null&&(nativeBattle!=null && nativeBattle==dialogBattle(current)
+                || current==battleEntryState.offer().dialog()||current==acceptedHostEntryDialog
                 ||current.getPlugin()!=null&&current.getPlugin().getContext() instanceof com.fs.starfarer.api.campaign.FleetEncounterContextPlugin
                     &&CoopStationFleetIdentity.encounterTarget(current) instanceof CampaignFleetAPI target
                     &&(sharedTransitionNpcFleetIds.contains(CoopBattleEngineReadings.mirrorCoopFleetId(target))||sharedTransitionNpcFleetIds.contains(preEngageFleetId(target))))){
             ownedDialog=current;if(nativeBattle==null)nativeBattle=dialogBattle(current);
         }
-        if(engine==null&&ownedDialog==null)return;
-        var cancelled=new CancelledDelegatedScene(transition.sessionId(),transition.battleId(),session.localPlayerId(),engine,nativeBattle,fleet,ownedDialog);
+        // START can already have handed control to RC8 even though the
+        // dialog is gone and init has not yet published an engine (V01).
+        boolean started=transition.acceptedActions().containsKey(CoopBattleTransition.Action.START);
+        // During the RC8 handoff the campaign UI can already be empty. The
+        // admitted wrapper retains dispatch evidence for this exact START.
+        if (started && ownedDialog==null) {
+            var original=battleEntryState.originalAdmissionForAbort(transition);
+            var gate=battleEntryWrapper(original);
+            if (gate!=null && gate.hasRequestedNativeBattleEntry()) {
+                ownedDialog=original;
+                if(nativeBattle==null)nativeBattle=dialogBattle(original);
+            }
+        }
+        if (started && nativeBattle==null && fleet!=null && fleet.getBattle()!=null) {
+            var candidate=coop.compat.CoopEncounterBattleIdentity.original(fleet.getBattle());
+            if (candidate!=null && candidate.getBothSides()!=null && candidate.getBothSides().stream().anyMatch(
+                    f->f!=null && f!=fleet && (sharedTransitionNpcFleetIds.contains(preEngageFleetId(f))
+                    || sharedTransitionNpcFleetIds.contains(CoopBattleEngineReadings.mirrorCoopFleetId(f))))) nativeBattle=candidate;
+        }
+        if(engine==null&&ownedDialog==null && (!started || fleet==null))return;
+        var cancelled=dispatched!=null ? dispatched :
+                bindCancelledScene(transition.sessionId(),transition.battleId(),session.localPlayerId(),engine,nativeBattle,fleet,ownedDialog);
+        if(dispatched!=null && dispatched.fleet==fleet && (dispatched.nativeBattle==null || nativeBattle==dispatched.nativeBattle)) {
+            cancelled.engine=engine;
+            if (cancelled.nativeBattle==null) cancelled.nativeBattle=nativeBattle;
+        }
         // START permission alone does not prove native entry: a held callback must
         // still be dismissed immediately. An exact late engine can bind below.
-        var wrapper=ownedDialog!=null&&ownedDialog.getPlugin() instanceof CoopFleetInteractionDialogWrapper w?w
-                :ownedDialog!=null&&ownedDialog.getPlugin() instanceof CoopStationMarketDialog station?station.continuationGate():null;
-        cancelled.returned=engine==null&&(wrapper==null||!wrapper.hasRequestedNativeBattleEntry());cancelledDelegatedScene=cancelled;
-        pendingNativeSeal=null;pendingResult=null;pendingOutcome="";
+        var wrapper=battleEntryWrapper(ownedDialog);
+        // A vanished dialog after START is ambiguous. Keep the reservation for
+        // a late init instead of attesting an exit to the host at this cut.
+        retainUncommittedReplicaId(cancelled);
+        cancelled.nativeEntryRequested=dispatched!=null || wrapper!=null && wrapper.hasRequestedNativeBattleEntry();
+        if(dispatched==null && cancelled.nativeEntryRequested && CoopStationFleetIdentity.encounterTarget(ownedDialog) instanceof CampaignFleetAPI target) {
+            cancelled.originalTarget=target;
+            cancelled.targetAtDispatch=coop.compat.CoopEncounterBattleIdentity.original(target.getBattle());
+        }
+        cancelled.returned=engine==null && (!started || ownedDialog!=null)
+                && !cancelled.nativeEntryRequested;
+        cancelledDelegatedScene=cancelled;
+        pendingNativeSeal=null;pendingResult=null;originalReturn=null;pendingOutcome="";
         releaseCancelledCombatInputs();
-        if(engine!=null)maintainCancelledDelegatedScene(engine);
+        if(cancelled.engine!=null)maintainCancelledDelegatedScene(cancelled.engine);
     }
     private void acknowledgeCancelledScene(CancelledDelegatedScene cancelled){
+        if(!cancelled.returned && !(cancelled.returning && cancelled.cleaned))return;
+        // A host-led COMMIT has no delegated binding. Retire only this expired
+        // local copy after its proven return, never send an ABORT to the writer.
+        if (cancelled.linkEnded && cancelled.cleaned && ownsCancelledReturn(cancelled)) {
+            if (sharedBattleTransition!=null) {
+                sharedBattleTransition=null;
+                sharedTransitionNpcFleetIds.clear();
+            }
+            return;
+        }
         if (delegated == null || delegated.binding() == null || !delegated.binding().battleId().equals(cancelled.battle)) return;
         // A native return after session teardown cannot acknowledge a lease in another session.
-        if (cancelled.returned && !cancelled.linkEnded && cancelled.session.equals(session.sessionId())
+        if (!cancelled.linkEnded && cancelled.session.equals(session.sessionId())
                 && cancelled.player.equals(session.localPlayerId())) delegated.cancelledSceneReturned(cancelled.battle);
-        if (cancelled.returned) closeAbortedDelegatedAdmission();
-        if (cancelled.authorityExpired && cancelled.returned && sharedBattleTransition != null
+        closeAbortedDelegatedAdmission();
+        if (cancelled.authorityExpired && sharedBattleTransition != null
                 && cancelled.session.equals(sharedBattleTransition.sessionId())
                 && cancelled.battle.equals(sharedBattleTransition.battleId())) {
             delegated.localClosed();
@@ -1561,14 +2644,51 @@ public final class CoopBattleBridge implements AutoCloseable {
         }
     }
     private void bindCancelledLateEngine(CombatEngineAPI engine){
-        var cancelled=cancelledDelegatedScene;if(cancelled==null||engine==null||cancelled.engine!=null&&(cancelled.engine!=engine||cancelled.nativeBattle!=null)||!isCampaignBattle(engine)||sharedBattleTransition==null||!cancelled.battle.equals(sharedBattleTransition.battleId())||!cancelled.session.equals(session.sessionId()))return;
-        var context=engine.getContext();if(context==null)return;
-        var battle=coop.compat.CoopEncounterBattleIdentity.original(cancelled.fleet==null?null:cancelled.fleet.getBattle());
-        boolean exactEngine=cancelled.engine==engine;boolean exactFleet=context.getPlayerFleet()==cancelled.fleet||battle!=null&&context.getPlayerFleet()==battle.getCombinedFor(cancelled.fleet);
-        if(!exactEngine&&!exactFleet)return;
-        if(battle==null){if(!cancelled.returned&&(exactEngine||opponentCoopFleetIds(engine,service.role()==CoopConnectionRole.HOST).stream().anyMatch(sharedTransitionNpcFleetIds::contains))){cancelled.engine=engine;cancelled.returned=false;}return;}
-        if(cancelled.nativeBattle!=null&&battle!=cancelled.nativeBattle)return;
-        if(cancelled.nativeBattle==null&&opponentCoopFleetIds(engine,service.role()==CoopConnectionRole.HOST).stream().noneMatch(sharedTransitionNpcFleetIds::contains))return;
+        var cancelled=cancelledDelegatedScene;
+        observeCancelledLinkEnd(cancelled);
+        if(cancelled==null || engine==null || cancelled.cleaned || cancelled.returning
+                || cancelled.returned && (cancelled.released || cancelled.callbackSeen || cancelled.nativeBattle==null || session.remoteControlEnabled())
+                || !cancelledEndpoint(cancelled) || cancelled.engine!=null &&
+                (cancelled.engine!=engine || cancelled.nativeBattle!=null) || !isCampaignBattle(engine)) return;
+        if(session.remoteControlEnabled() && cancelled.engine==null && cancelled.nativeBattle==null && !cancelled.nativeEntryRequested)return;
+        if (sharedBattleTransition!=null && !cancelled.matches(sharedBattleTransition.sessionId(),sharedBattleTransition.battleId())) return;
+        if (session.sessionId()!=null && !cancelled.session.equals(session.sessionId())) return;
+        if (sharedBattleTransition==null && cancelled.nativeBattle==null) return;
+        if (session.sessionId()!=null && !cancelled.player.equals(session.localPlayerId())) return;
+        var context=engine.getContext();
+        var current=Global.getCombatEngine();
+        if(context==null || cancelled.fleet==null || current!=null && current!=engine)return;
+        var player=context.getPlayerFleet();
+        var enemy=context.getOtherFleet();
+        // Two missing combined fleets are not a match. A previous encounter
+        // with the very same fleet can also have a different native BattleAPI.
+        if(player==null || enemy==null || player==enemy)return;
+        var battle=coop.compat.CoopEncounterBattleIdentity.original(cancelled.fleet.getBattle());
+        if(player!=cancelled.fleet && (battle==null || player!=battle.getCombinedFor(cancelled.fleet)
+                && player!=battle.getPlayerCombined()))return;
+        var otherBattle=coop.compat.CoopEncounterBattleIdentity.original(enemy.getBattle());
+        // During handoff RC8 may still expose the target's *previous*
+        // pointer. Only the exact dispatched FID and its unchanged source
+        // objects can bridge this interval, never a repeated target id.
+        boolean pendingSource=cancelled.nativeEntryRequested && cancelled.originalTarget==enemy
+                && cancelled.targetAtDispatch==otherBattle && player==cancelled.fleet
+                && cancelled.dialog!=null && cancelled.dialog.getPlugin()!=null
+                && cancelled.dialog.getPlugin().getContext()==cancelled.context
+                && CoopStationFleetIdentity.encounterTarget(cancelled.dialog)==enemy
+                && dialogBattle(cancelled.dialog)==battle && (battle==null || battle.getNonPlayerCombined()==null);
+        if (!pendingSource && otherBattle!=null && (battle!=null && battle!=otherBattle
+                || cancelled.nativeBattle!=null && cancelled.nativeBattle!=otherBattle))return;
+        boolean host=service.role()==CoopConnectionRole.HOST;
+        if(battle==null){
+            if(!cancelled.returned && (cancelled.engine==engine
+                    || opponentCoopFleetIds(engine,host).stream().anyMatch(sharedTransitionNpcFleetIds::contains)))
+                cancelled.engine=engine;
+            return;
+        }
+        if(cancelled.nativeBattle!=null && battle!=cancelled.nativeBattle)return;
+        if(enemy!=battle.getNonPlayerCombined() || cancelled.nativeBattle==null) {
+            if(opponentCoopFleetIds(engine,host).stream().noneMatch(sharedTransitionNpcFleetIds::contains))return;
+        }
         cancelled.nativeBattle=battle;cancelled.engine=engine;cancelled.returned=false;
     }
     /** The campaign pump sleeps in combat. A socket drop is not a cancellation.
@@ -1578,7 +2698,7 @@ public final class CoopBattleBridge implements AutoCloseable {
         var round=sharedBattleTransition;
         if(engine==null || round==null || session.sessionId()!=null
                 || cancelledDelegatedScene!=null && !cancelledDelegatedScene.returned
-                || engine!=deploymentEntryEngine || deploymentEntryNativeBattle==null
+                || engine!=deploymentEntryEngine || deploymentEntryNativeBattle==null && delayedReplicaBattle==null
                 || !round.sessionId().equals(deploymentEntrySession) || !round.battleId().equals(deploymentEntryBattle)
                 || deploymentEntryOwner==null || deploymentEntryOwner.isBlank()) return;
         boolean prepared=round.phase().entryPending() && !round.acceptedActions().containsKey(CoopBattleTransition.Action.COMMIT);
@@ -1588,6 +2708,7 @@ public final class CoopBattleBridge implements AutoCloseable {
                 && round.committedParticipantPlayerIds().contains(deploymentEntryOwner);
         boolean expiredWriter=detachedDelegatedWriter(engine);
         if(!prepared && !replica && !expiredWriter) return;
+        if(deploymentEntryNativeBattle==null && !replica)return;
         if(expiredWriter) {
             if (isolatedWriter==committedScene || deploymentEntry==null) return;
             try {
@@ -1600,20 +2721,47 @@ public final class CoopBattleBridge implements AutoCloseable {
         var sector=safeCurrentSector();var fleet=sector==null?null:sector.getPlayerFleet();
         if(fleet==null)return;
         var ui=sector.getCampaignUI();var dialog=ui==null?null:ui.getCurrentInteractionDialog();
-        if(dialog!=null && dialogBattle(dialog)!=deploymentEntryNativeBattle)dialog=null;
+        var original=deploymentEntryNativeBattle;
+        if(original==null) {
+            // Only the expired, committed replica may consume this witness.
+            // Do not reinstall a deployment listener or lend the proof to a writer.
+            var first=delayedReplicaBattle;
+            try {
+                var current=replicaWitness(engine,fleet,dialog);
+                if(current==null || first.fleet()!=fleet || first.dialog()!=dialog || first.battle()!=current.battle()
+                        || first.enemy()!=current.enemy() || first.player()!=current.player()
+                        || coop.compat.CoopEncounterBattleIdentity.original(fleet.getBattle())!=first.battle()
+                        || !first.battle().isInvolved(fleet))return;
+                original=first.battle();
+            }catch(RuntimeException | LinkageError unavailable){
+                delayedReplicaBattle=null;
+                CoopLog.warn(getClass(),"Unverified delayed replica battle; retain the original exit fence",unavailable);
+                return;
+            }
+        }
+        if(dialog!=null && dialogBattle(dialog)!=original)dialog=null;
         if(prepared) {
             if(!round.authorityPlayerId().equals(deploymentEntryOwner)
                     && !round.acceptedParticipantPlayerIds().contains(deploymentEntryOwner))return;
             if(!round.apply(CoopBattleTransition.Action.ABORT,deploymentEntryOwner,"session expired before commit",clock.getAsLong()))return;
-            if(hostedTransfer!=null)hostedTransfer.cancel(round.sessionId(),round.battleId(),"PREPARATION_EXPIRED");
         }
-        var scene=new CancelledDelegatedScene(round.sessionId(),round.battleId(),deploymentEntryOwner,
-                engine,deploymentEntryNativeBattle,fleet,dialog);
+        var scene=bindCancelledScene(round.sessionId(),round.battleId(),deploymentEntryOwner,
+                engine,original,fleet,dialog);
         scene.nativeLocalBattleId=localBattleId;
         scene.linkEnded=true;
         scene.authorityExpired=replica || expiredWriter;
         cancelledDelegatedScene=scene;
         releaseCancelledCombatInputs();
+        // Revocation must survive a failed receipt write. onSessionEnded retries
+        // the same transfer, whose parent repairs are idempotent.
+        if (prepared && hostedTransfer!=null) {
+            try {
+                if (hostedTransfer.session.equals(round.sessionId()) && hostedTransfer.child.equals(round.battleId()))
+                    hostedTransfer.finishRevocation("PREPARATION_EXPIRED");
+            } catch (RuntimeException | LinkageError failure) {
+                CoopLog.warn(getClass(),"Coop pursuit receipts pending after ABORT round="+round.battleId(),failure);
+            }
+        }
         CoopLog.info(getClass(),"Coop native scene exiting after lease expiry round="+round.battleId()+" replica="+replica+" delegatedWriter="+expiredWriter);
     }
 
@@ -1627,6 +2775,7 @@ public final class CoopBattleBridge implements AutoCloseable {
                     && !engine.isCombatOver()));
     }
     private boolean maintainCancelledDelegatedScene(CombatEngineAPI engine){
+        bindPendingPursuit(engine);
         expireDetachedEngine(engine);
         // The writer's own session ended before an authenticated result. Do not
         // let it continue a detached native fight or fabricate a neutral outcome.
@@ -1653,36 +2802,197 @@ public final class CoopBattleBridge implements AutoCloseable {
         }
         bindCancelledLateEngine(engine);
         var cancelled=cancelledDelegatedScene;if(cancelled==null||cancelled.returned||engine==null||engine!=cancelled.engine)return false;
-        if(cancelled.nativeBattle==null){engine.setPaused(true);return true;}
-        engine.setDoNotEndCombat(false);engine.setCombatNotOverFor(0f);engine.setPaused(false);
-        if (!cancelled.submitted && clock.getAsLong() >= cancelled.retryEndAt) {
-            cancelled.submitted = true;
+        var current=Global.getCombatEngine();
+        // An old plugin can run once more after RC8 has installed another engine.
+        // Consume its input, but do not change either engine or accept a return.
+        if (current!=null && current!=engine) {
+            traceNativeCut(cancelled,"foreign-engine");
+            return true;
+        }
+        if(current==engine)cancelled.publishedEngine=true;
+        if(cancelled.submitting){
+            retainRevokedPause(engine);
+            return true;
+        }
+        if(cancelled.nativeBattle==null){
+            if(current==null && !cancelled.publishedEngine && !engine.isPaused())cancelled.privateInitPause=true;
+            retainRevokedPause(engine);
+            traceNativeCut(cancelled,"battle-pending");
+            return true;
+        }
+        // RC8 endCombat(0,null) drives the terminal fader even while paused.
+        // Keep the fence through the call (it may throw on either side of the
+        // effect). A clear UI alone is never permission to resume before that.
+        if (!cancelled.submitted && !cancelled.terminalObserved) {
+            traceNativeCut(cancelled,"before-end");
+            retainRevokedPause(engine);
+        }
+        engine.setDoNotEndCombat(false);
+        engine.setCombatNotOverFor(0f);
+        // A native call may throw after taking effect. The terminal flag only
+        // fences retries. It never proves a result, a closed panel or a return.
+        if (!cancelled.submitted && !cancelled.terminalObserved && cancelled.retryEndAt!=0) {
+            try {
+                cancelled.terminalObserved=engine.isCombatOver();
+            } catch (RuntimeException | LinkageError unavailable) {
+                if (!cancelled.exitUiFault) CoopLog.warn(getClass(),
+                        "Cannot check cancelled engine after interrupted end round="+cancelled.battle,unavailable);
+                cancelled.exitUiFault=true;
+                retainRevokedPause(engine);
+                return true;
+            }
+        }
+        if (!cancelled.submitted && !cancelled.terminalObserved && clock.getAsLong() >= cancelled.retryEndAt) {
+            cancelled.submitting = true;
             try {
                 engine.endCombat(0f, null);
-            } catch (RuntimeException exception) {
+                cancelled.submitted = true;
+            } catch (RuntimeException | LinkageError exception) {
                 if (cancelled.retryEndAt == 0) CoopLog.warn(CoopBattleBridge.class,
                         "Native engine could not close the original cancelled battle " + cancelled.battle, exception);
                 cancelled.submitted = false;
                 cancelled.retryEndAt = clock.getAsLong() + 1000L;
+            } finally {
+                cancelled.submitting = false;
             }
         }
-        if (cancelled.submitted && cancelled.nativeExit.request(engine))
-            CoopLog.info(getClass(),"Coop native cancellation requested, awaiting campaign callback round="+cancelled.battle);
+        if (cancelled.returned || cancelled!=cancelledDelegatedScene || engine!=cancelled.engine) return true;
+        if (!cancelled.submitted && !cancelled.terminalObserved) {
+            retainRevokedPause(engine);
+            traceNativeCut(cancelled,"retry");
+            return true;
+        }
+        try {
+            var active=Global.getCombatEngine();
+            if(active!=null && active!=engine)return true;
+            var ui=engine.getCombatUI();
+            if(ui==null){
+                // A private init can finish before the engine has ever been
+                // installed. Return only our own pre-publication pause. Losing
+                // the UI of a published engine is not evidence of dismissal.
+                cancelled.exitUiFault=true;
+                if (cancelled.privateInitPause && !cancelled.publishedEngine && active==null
+                        && cancelled.nativeEntryRequested && cancelled.submitted) {
+                    engine.setPaused(false);
+                    cancelled.privateInitPause=false;
+                } else if(cancelled.publishedEngine || active!=null || !cancelled.nativeEntryRequested)
+                    retainRevokedPause(engine);
+                traceNativeCut(cancelled,"ui-pending");
+                return true;
+            }
+            boolean deployment=ui.isShowingDeploymentDialog();
+            boolean command=ui.isShowingCommandUI();
+            boolean overlayHeld=deployment||command;
+            if(overlayHeld)retainRevokedPause(engine);
+            if (cancelled.nativeExit.request(engine,cancelled.battle,ui,deployment,command))
+                CoopLog.info(getClass(),"Coop native cancellation submitted="+cancelled.submitted
+                        +" terminalAfterException="+cancelled.terminalObserved+" awaiting campaign callback round="+cancelled.battle);
+            // One pause owner. No re-reads with a different UI for hints or a
+            // one-frame unpause between the input and advance callbacks.
+            if(!overlayHeld && active==engine && engine.isPaused()
+                    && engine==Global.getCombatEngine()
+                    && !cancelled.returned && cancelledDelegatedScene==cancelled)engine.setPaused(false);
+            cancelled.exitUiFault=false;
+            traceNativeCut(cancelled,"end-observed");
+        }catch(RuntimeException | LinkageError unavailable){
+            if(!cancelled.exitUiFault)CoopLog.warn(getClass(),
+                    "Cancelled exit display unavailable round="+cancelled.battle,unavailable);
+            cancelled.exitUiFault=true;
+            retainRevokedPause(engine);
+            traceNativeCut(cancelled,"ui-fault");
+        }
         return true;
     }
-    private void finishCancelledDelegatedLocal(){
-        var cancelled=cancelledDelegatedScene;if(cancelled==null||cancelled.cleaned)return;cancelled.cleaned=true;
-        if(!cancelled.session.equals(session.sessionId()) && !(cancelled.linkEnded && session.sessionId()==null)
-                ||localBattleActive&&!cancelled.battle.equals(localBattleId)
-                && (cancelled.nativeLocalBattleId.isEmpty() || !cancelled.nativeLocalBattleId.equals(localBattleId)))return;
-        clearDeploymentEntry();resetCombatInputState();closeEncoder();participantJournal.clear();localBattleActive=false;localBattleSharesTransition=false;sawCombatFrame=false;
-        pendingOutcome="";pendingResult=null;localBattleNpcFleetIds.clear();lastSeenShips.clear();clearPendingPreEngage();
-        if(service.role()==CoopConnectionRole.HOST&&pauseCoordinator!=null)pauseCoordinator.setEitherInCombat(false);
-        if(!cancelled.authorityExpired&&!localBattleEndSent&&cancelled.session.equals(session.sessionId())&&isSessionActive()&&service.isConnected()&&cancelled.battle.equals(localBattleId)){
-            service.send(CoopMessages.battleEnd(session.sessionId(),service.nextSeq(),clock.getAsLong(),localBattleId,session.localPlayerId(),"NOT_STARTED"));
+
+    private static void retainRevokedPause(CombatEngineAPI engine) {
+        if(!engine.isPaused())engine.setPaused(true);
+    }
+
+    // Read-only, edge-triggered. Do not read the wallet or pump a connection
+    // for diagnostics. An observed terminal engine does not prove a callback.
+    private void traceNativeCut(CancelledDelegatedScene c,String phase) {
+        CoopCutTrace.change("revoked-"+phase,c.battle,()->{
+            var e=c.engine;
+            boolean bound=e!=null && e==Global.getCombatEngine() && Global.getCurrentState()==GameState.COMBAT;
+            var ui=bound?e.getCombatUI():null;
+            return "scene="+System.identityHashCode(e)+" battle="+System.identityHashCode(c.nativeBattle)
+                    +" dialog="+System.identityHashCode(c.dialog)+" sid="+CoopCutTrace.tag(c.session)
+                    +" seat="+CoopCutTrace.tag(c.player)+" lease="+CoopCutTrace.tag(session.peerSessionId())
+                    +" sessionEnded="+c.linkEnded+" expired="+c.authorityExpired
+                    +" committed="+(sharedBattleTransition!=null && sharedBattleTransition.acceptedActions().containsKey(CoopBattleTransition.Action.COMMIT))
+                    +" state="+Global.getCurrentState()+" current="+(e!=null && e==Global.getCombatEngine())
+                    +" submitted="+c.submitted+" terminalAfterError="+c.terminalObserved
+                    +" pause="+(!bound?"?":e.isPaused())+" over="+(!bound?"?":e.isCombatOver())
+                    +" deployment="+(ui==null?"?":ui.isShowingDeploymentDialog())
+                    +" command="+(ui==null?"?":ui.isShowingCommandUI())
+                    +" modal="+(!bound?"?":e.isUIShowingDialog())
+                    +" active="+localBattleActive+" returned="+c.returned+" cleaned="+c.cleaned
+                    +" nativeHold="+(!c.returned && (c.engine!=null || c.nativeEntryRequested)
+                        && c.session.equals(session.sessionId()) && c.player.equals(session.localPlayerId()));
+        });
+    }
+
+    // A socket can disappear after ABORT while the deployment overlay is
+    // still up. Only the same guest lifecycle may finish that now-local cut.
+    private void observeCancelledLinkEnd(CancelledDelegatedScene c) {
+        if(c!=null && !c.returned && !c.linkEnded && session.sessionId()==null
+                && c.lifetime==session.lifecycleEpoch() && c.player.equals(session.localPlayerId()))
+            c.linkEnded=true;
+    }
+
+    private boolean cancelledEndpoint(CancelledDelegatedScene c) {
+        if (c.lifetime!=session.lifecycleEpoch())return false;
+        if (c.linkEnded) return session.sessionId()==null
+                && (session.localPlayerId()==null || c.player.equals(session.localPlayerId()));
+        return c.session.equals(session.sessionId()) && c.player.equals(session.localPlayerId())
+                && Objects.equals(c.lease,session.peerSessionId());
+    }
+
+    private boolean ownsCancelledReturn(CancelledDelegatedScene c) {
+        var engine=Global.getCombatEngine();
+        if(c.fleet!=null){
+            var sector=safeCurrentSector();
+            if(sector==null || sector.getPlayerFleet()!=c.fleet)return false;
+            var attached=coop.compat.CoopEncounterBattleIdentity.original(c.fleet.getBattle());
+            if(attached!=null && attached!=c.nativeBattle)return false;
+        }
+        return c==cancelledDelegatedScene && (!localBattleActive || c.ownsLocal(localBattleId))
+                && cancelledEndpoint(c) && (engine==null || engine==c.engine)
+                && (sharedBattleTransition==null || c.matches(sharedBattleTransition.sessionId(),sharedBattleTransition.battleId())
+                    && sharedBattleTransition.transitionId().equals(c.transition))
+                && (deploymentEntryEngine==null || c.engine==deploymentEntryEngine
+                    && (deploymentEntryOwner.isEmpty() || c.player.equals(deploymentEntryOwner))
+                    && (deploymentEntrySession.isEmpty() || c.session.equals(deploymentEntrySession))
+                    && (deploymentEntryBattle.isEmpty() || c.battle.equals(deploymentEntryBattle))
+                    && (deploymentEntryNativeBattle==null || c.nativeBattle==deploymentEntryNativeBattle));
+    }
+
+    private void finishCancelledDelegatedLocal(CancelledDelegatedScene c){
+        if(c.cleaned || !ownsCancelledReturn(c))return;
+        // Keep the exact listener and its owner until unregistering succeeds.
+        var entry=deploymentEntry;
+        if(entry!=null){
+            entry.close();
+            if(entry!=deploymentEntry || !entry.detachedFromEngine())return;
+        }
+        if(!cancelledInCampaign(c,safeCurrentSector()))return;
+        forgetDeploymentEntry();
+        resetCombatInputState();closeEncoder();participantJournal.clear();
+        pendingOutcome="";pendingResult=null;originalReturn=null;localBattleNpcFleetIds.clear();lastSeenShips.clear();clearPendingPreEngage();
+        if(!c.authorityExpired && !c.linkEnded && !localBattleEndSent && cancelledEndpoint(c)
+                && isSessionActive() && service.isConnected() && c.ownsLocal(localBattleId)){
+            if(!c.endQueued){
+                service.send(CoopMessages.battleEnd(c.session,service.nextSeq(),clock.getAsLong(),localBattleId,c.player,"NOT_STARTED"));
+                c.endQueued=true;
+            }
             service.flushOutbound();localBattleEndSent=true;
         }
+        if(localBattleActive && c.ownsLocal(localBattleId))lastCombatEndedAtMillis=clock.getAsLong();
+        localBattleActive=false;localBattleSharesTransition=false;sawCombatFrame=false;
+        if(service.role()==CoopConnectionRole.HOST&&pauseCoordinator!=null)pauseCoordinator.setEitherInCombat(false);
+        c.cleaned=true;
     }
+
     private boolean resumeAbortedParent(CancelledDelegatedScene scene,InteractionDialogAPI dialog,SectorAPI sector) {
         if (scene.authorityExpired || scene.linkEnded || sector==null || scene.dialog!=dialog || dialog==null
                 || !(dialog.getPlugin() instanceof CoopFleetInteractionDialogWrapper wrapper)
@@ -1707,36 +3017,175 @@ public final class CoopBattleBridge implements AutoCloseable {
         });
     }
 
-    private boolean suppressCancelledNativeSettlement(InteractionDialogAPI dialog){
-        var battle=dialogBattle(dialog);var cancelled=cancelledDelegatedScene;
-        if (battle == null) {
-            // The original dialog may have already dropped its BattleAPI during the fade.
-            if (dialog == null || cancelled == null || dialog != cancelled.dialog || dialog.getPlugin() == null
-                    || dialog.getPlugin().getContext() != cancelled.context) return false;
-            if (cancelled.nativeBattle == null || cancelled.returned) return true;
-            battle = cancelled.nativeBattle;
+    // RC8 can complete and detach the battle before it dismisses the dialog.
+    // Conversely, a missing dialog is not proof that a delayed START has ended.
+    // Retry an interrupted original callback, or require the complete detached
+    // witness below. The detached path cannot finish a still active BattleAPI.
+    private void observeCancelledReturn(SectorAPI sector) {
+        var c=cancelledDelegatedScene;
+        observeCancelledLinkEnd(c);
+        if (c==null || c.returned || c.nativeBattle==null || sector==null || sector!=safeCurrentSector()
+                || CoopBattleEngineReadings.currentGameState()!=GameState.CAMPAIGN) return;
+        var ui=sector.getCampaignUI();
+        if (ui==null) return;
+        var dialog=ui.getCurrentInteractionDialog();
+        // A campaign tick between CONTINUE and init can still see the original
+        // dialog. Its presence is not evidence of an engagement return.
+        // A pre-entry clock witness cannot prove teardown of a dispatched
+        // delegated scene. Require the original return proof and engine exit.
+        traceNativeCut(c,"campaign");
+        if (dialog!=null && dialog!=c.dialog || !ownsCancelledReturn(c) || c.returning || c.fleet==null
+                || Global.getSettings()==null || Global.getCurrentState()!=GameState.CAMPAIGN
+                || Global.getCombatEngine()!=null || dialog==null && ui.isShowingDialog()) return;
+        if(dialog!=null){
+            var visible=dialogBattle(dialog);
+            if(dialog.getPlugin()==null || dialog.getPlugin().getContext()!=c.context
+                    || visible!=null && visible!=c.nativeBattle)return;
         }
-        if(cancelledNativeBattles.contains(battle))return true;
-        if(cancelled==null||battle!=cancelled.nativeBattle)return false;
-        var sector=Global.getSector();var ui=sector==null?null:sector.getCampaignUI();if(ui!=null&&ui.getCurrentInteractionDialog()!=dialog)return false;
-        if(cancelled.parentSettlement)return false;
-        if(!cancelled.returned && resumeAbortedParent(cancelled,dialog,sector)){
-            cancelled.parentSettlement=true;
-            finishCancelledDelegatedLocal();
-            cancelled.returned=true;
-            CoopLog.info(getClass(),"Coop uncommitted pursuit dropped, original native parent settlement resumed");
+        if (c.callbackSeen) {
+            // The exact callback ran, but a later operation was interrupted.
+            // Never require RC8 to emit that one-shot callback a second time.
+            continueCancelledReturn(c,dialog);
+            return;
+        }
+        if ((!c.submitted && !c.terminalObserved) || c.engine==null || c.parentSettlement
+                || c.fleet.getBattle()!=null || !c.nativeBattle.isDone()
+                || c.nativeBattle.isInvolved(c.fleet) || c.nativeBattle.isPlayerInvolved()) return;
+        c.released=true;
+        continueCancelledReturn(c,dialog);
+    }
+
+    // Keep the neutral release, original dialog and local cleanup separate:
+    // leave, finish and dismiss may all throw after taking effect. Re-read
+    // native state and never replay an already completed step.
+    private static boolean originalDetached(CancelledDelegatedScene c){
+        return c.fleet!=null && c.nativeBattle!=null && c.fleet.getBattle()==null && c.nativeBattle.isDone()
+                && !c.nativeBattle.isInvolved(c.fleet) && !c.nativeBattle.isPlayerInvolved();
+    }
+    private boolean cancelledInCampaign(CancelledDelegatedScene c, SectorAPI sector) {
+        return sector!=null && sector==safeCurrentSector() && ownsCancelledReturn(c)
+                && Global.getSettings()!=null && Global.getCurrentState()==GameState.CAMPAIGN
+                && Global.getCombatEngine()==null && sector.getCampaignUI()!=null
+                && (!c.nativeEntryRequested || c.engine!=null || c.terminalObserved || originalDetached(c));
+    }
+    private boolean originalDialogOrGone(CancelledDelegatedScene c, SectorAPI sector) {
+        if(!cancelledInCampaign(c,sector))return false;
+        var ui=sector.getCampaignUI();
+        var current=ui.getCurrentInteractionDialog();
+        if(current==null)return !ui.isShowingDialog();
+        if(current!=c.dialog || current.getPlugin()==null || current.getPlugin().getContext()!=c.context)return false;
+        var visible=dialogBattle(current);
+        return visible==null || visible==c.nativeBattle;
+    }
+    private void continueCancelledReturn(CancelledDelegatedScene c, InteractionDialogAPI dialog) {
+        if(c.returning || c.returned || !ownsCancelledReturn(c))return;
+        c.returning=true;
+        try {
+            var sector=safeCurrentSector();
+            if(!originalDialogOrGone(c,sector))return;
+            if(!c.parentSettlement && c.callbackSeen && !c.released
+                    && resumeAbortedParent(c,dialog,sector)){
+                c.parentSettlement=true;
+                CoopLog.info(getClass(),"Coop uncommitted pursuit dropped, original native parent settlement resumed");
+            }
+            if(!c.parentSettlement){
+                if(c.nativeBattle==null || c.fleet==null)return;
+                if(!originalDetached(c)){
+                    if(!c.callbackSeen || c.released)return;
+                    if(!c.nativeBattle.isDone() && c.nativeBattle.isInvolved(c.fleet)){
+                        if(c.leaveRequested)return;
+                        c.nativeBattle.leave(c.fleet,false);
+                        c.leaveRequested=true;
+                    }
+                    if(!originalDialogOrGone(c,sector) || c.nativeBattle.isInvolved(c.fleet)
+                            || c.nativeBattle.isPlayerInvolved())return;
+                    if(!c.nativeBattle.isDone()){
+                        if(c.finishRequested)return;
+                        c.nativeBattle.finish(BattleAPI.BattleSide.NO_JOIN,false);
+                        c.finishRequested=true;
+                    }
+                }
+                if(!originalDialogOrGone(c,sector) || !originalDetached(c))return;
+                c.released=true;
+                var ui=sector.getCampaignUI();
+                var current=ui.getCurrentInteractionDialog();
+                if(current!=null){
+                    if(current!=dialog || c.dismissRequested)return;
+                    current.dismiss();
+                    c.dismissRequested=true;
+                }
+                if(!cancelledInCampaign(c,sector) || !originalDetached(c) || ui!=sector.getCampaignUI()
+                        || ui.getCurrentInteractionDialog()!=null || ui.isShowingDialog())return;
+                c.dismissed=true;
+            }
+            finishCancelledDelegatedLocal(c);
+            if(!c.cleaned || !cancelledInCampaign(c,sector))return;
+            if(!c.parentSettlement && (!originalDetached(c) || sector.getCampaignUI().isShowingDialog()
+                    || sector.getCampaignUI().getCurrentInteractionDialog()!=null))return;
+            if(!c.parentSettlement){
+                if(delegatedAnchor!=null){delegatedAnchor.restore();delegatedAnchor=null;}
+                restoreSharedJoinAnchor();
+                acknowledgeCancelledScene(c);
+                cancelledNativeBattles.add(c.nativeBattle);
+            }
+            c.returned=true;
+            traceNativeCut(c,"complete");
+            coop.util.CoopCutTrace.change("cancelled-return",c.battle,
+                    ()->"localReturned=true linkEnded="+c.linkEnded+" expired="+c.authorityExpired);
+        } catch(RuntimeException | LinkageError failure){
+            if(!c.cleanupFault) CoopLog.warn(getClass(),"Coop cancelled scene cleanup interrupted round="+c.battle
+                    +" released="+c.released+" dismissed="+c.dismissed+" cleaned="+c.cleaned,failure);
+            c.cleanupFault=true;
+        } finally { c.returning=false; }
+    }
+
+    private boolean suppressCancelledNativeSettlement(InteractionDialogAPI dialog){
+        return suppressCancelledNativeSettlement(dialog,null,true);
+    }
+    private boolean suppressCancelledNativeSettlement(InteractionDialogAPI dialog, EngagementResultAPI result, boolean returned){
+        var battle=dialogBattle(dialog);var cancelled=cancelledDelegatedScene;
+        observeCancelledLinkEnd(cancelled);
+        // The original dialog may have already dropped its BattleAPI during the fade.
+        if (battle==null && dialog!=null && cancelled!=null && dialog==cancelled.dialog
+                && dialog.getPlugin()!=null && dialog.getPlugin().getContext()==cancelled.context) {
+            if (cancelled.nativeBattle==null || cancelled.returned) return true;
+            battle=cancelled.nativeBattle;
+        }
+        if(battle!=null && cancelledNativeBattles.contains(battle))return true;
+        if(battle==null || cancelled==null || battle!=cancelled.nativeBattle){
+            // A delayed callback can now point at a dialog reused for a new
+            // battle. Consume the old result without touching that dialog.
+            if(result==null || cancelled==null && cancelledNativeBattles.isEmpty())return false;
+            var original=coop.compat.CoopEncounterBattleIdentity.original(result.getBattle());
+            return original!=null && (cancelledNativeBattles.contains(original)
+                    || cancelled!=null && original==cancelled.nativeBattle && !cancelled.parentSettlement);
+        }
+        // The option gate only suppresses stale input. The native result,
+        // when it names a battle, must belong to this original scene.
+        if (!returned && !cancelled.parentSettlement) return true;
+        if (result!=null && result.getBattle()!=null
+                && coop.compat.CoopEncounterBattleIdentity.original(result.getBattle())!=battle) return true;
+        var sector=Global.getSector();var ui=sector==null?null:sector.getCampaignUI();
+        if(ui!=null && ui.getCurrentInteractionDialog()!=dialog) {
+            traceNativeCut(cancelled,"foreign-dialog");
             return true;
         }
+        if(cancelled.parentSettlement)return false;
+        if (cancelled.returning)return true;
+        if (!cancelled.returned && (!ownsCancelledReturn(cancelled)
+                || cancelled.dialog!=null && (cancelled.dialog!=dialog || dialog.getPlugin()==null
+                    || cancelled.context!=dialog.getPlugin().getContext()))) {
+            traceNativeCut(cancelled,"rejected-return");
+            return true;
+        }
+        traceNativeCut(cancelled,"original-return");
         if(!cancelled.returned){
             if (rewards!=null && service.role()==CoopConnectionRole.HOST
                     && rewards.hostReturnRound(cancelled.nativeBattle,cancelled.session)!=null) {
                 queueBanner("追击未入场。请在待处理事项核对首战已确认的奖励和维修。未取得原生结算凭据的部分留待核对，请保留原档。");
             }
-            if(cancelled.nativeBattle.isInvolved(cancelled.fleet))cancelled.nativeBattle.leave(cancelled.fleet,false);
-            cancelled.nativeBattle.finish(BattleAPI.BattleSide.NO_JOIN,false);cancelledNativeBattles.add(cancelled.nativeBattle);
-            finishCancelledDelegatedLocal();cancelled.returned=true;
-            if(delegatedAnchor!=null){delegatedAnchor.restore();delegatedAnchor=null;}restoreSharedJoinAnchor();
-            acknowledgeCancelledScene(cancelled);dialog.dismiss();
+            cancelled.callbackSeen=true;
+            continueCancelledReturn(cancelled,dialog);
         }
         return true;
     }
@@ -1744,7 +3193,7 @@ public final class CoopBattleBridge implements AutoCloseable {
         var sector=Global.getSector();var ui=sector==null?null:sector.getCampaignUI();var dialog=ui==null?null:ui.getCurrentInteractionDialog();
         if(dialog==null||!(CoopStationFleetIdentity.encounterTarget(dialog) instanceof CampaignFleetAPI target)||!binding.target().equals(CoopBattleEngineReadings.mirrorCoopFleetId(target))&&!binding.target().equals(preEngageFleetId(target)))return;
         var battle=dialogBattle(dialog);var fleet=sector.getPlayerFleet();if(battle==null||fleet==null||cancelledNativeBattles.contains(battle))return;
-        if(battle.isInvolved(fleet))battle.leave(fleet,false);battle.finish(BattleAPI.BattleSide.NO_JOIN,false);cancelledNativeBattles.add(battle);
+        releaseNeutral(battle,fleet);cancelledNativeBattles.add(battle);
     }
     private void clearCancelledPeerPresence(String battle,String player){
         var remote=remoteBattles.get(player);if(remote!=null&&remote.id().equals(battle)){rememberClosedRemoteBattle(session.sessionId(),battle,player);remoteBattles.remove(player);}
@@ -1752,6 +3201,76 @@ public final class CoopBattleBridge implements AutoCloseable {
     }
     private record PendingNativeSeal(InteractionDialogAPI dialog,CoopFleetInteractionDialogWrapper wrapper,EngagementResultAPI result,String battle,BattleAPI nativeBattle){}
     private PendingNativeSeal pendingNativeSeal;
+    private record HostRoster(CoopBattleTransition source,BattleAPI battle,String round,Set<String> players){}
+    private HostRoster lastHostRoster;
+    private Set<String> sealedRoster(BattleAPI battle,String round){
+        var r=lastHostRoster;
+        return r!=null && r.source()==sharedBattleTransition && r.battle()==battle && r.round().equals(round)
+                && r.source().sessionId().equals(session.sessionId()) ? r.players():null;
+    }
+    private Set<String> freezeHostRoster(BattleAPI battle,String round){
+        var prior=sealedRoster(battle,round);
+        if(prior!=null){coop.presence.Flight.roster("FROZEN_AGAIN",round,prior);return prior;}
+        var effective=Set.copyOf(rewards.freezeHostedParticipation(battle,round,
+                round.equals(pilotRound)&&!pilotMember.isEmpty()));
+        if(sharedBattleTransition!=null && round.equals(sharedBattleTransition.battleId()))
+            lastHostRoster=new HostRoster(sharedBattleTransition,battle,round,effective);
+        coop.presence.Flight.roster("FROZEN",round,effective);
+        return effective;
+    }
+    private record HeldHostReturn(CommittedScene scene,SectorAPI sector,PendingNativeSeal callback){}
+    private HeldHostReturn heldHostReturn;
+    private boolean retryingHostReturn,hostCallbackEntered;
+    private boolean holdUnresolvedReturn(InteractionDialogAPI dialog,EngagementResultAPI result){
+        var held=heldHostReturn;
+        if(held!=null){
+            var callback=held.callback();
+            if(!retryingHostReturn || hostCallbackEntered || dialog!=callback.dialog()
+                    || result!=callback.result() || committedScene!=held.scene())return true;
+            hostCallbackEntered=true;
+            return false;
+        }
+        var proof=committedScene;
+        if(!remoteHostMode() || proof==null || !isCommittedAuthorityScene(proof.engine())
+                || remoteControlAuthority==null || captureFinalDeployments(proof.engine(),clock.getAsLong()))return false;
+        var battle=dialogBattle(dialog);
+        if(battle==null || recoveryBattle!=null && battle!=coop.compat.CoopEncounterBattleIdentity.original(recoveryBattle)
+                || result.getBattle()!=null && battle!=coop.compat.CoopEncounterBattleIdentity.original(result.getBattle())){
+            CoopLog.warn(getClass(),"Rejected unrelated return while verifying native launch "+proof.battle());
+            return true;
+        }
+        var gate=battleEntryWrapper(dialog);
+        if(gate==null && controls!=null && controls.dialog==dialog && nativeDispatch!=null
+                && nativeDispatch.round()==sharedBattleTransition)gate=nativeDispatch.wrapper();
+        var callback=new PendingNativeSeal(dialog,gate,result,proof.battle(),battle);
+        heldHostReturn=new HeldHostReturn(proof,safeCurrentSector(),callback);
+        hostCallbackEntered=false;
+        CoopLog.info(getClass(),"Holding host return for original deployment readback "+proof.battle());
+        return true;
+    }
+    private void resumeHostReturn(SectorAPI sector,long now){
+        var held=heldHostReturn;
+        if(held==null || retryingHostReturn || hostCallbackEntered || committedScene!=held.scene()
+                || sector==null || sector!=held.sector() || sector!=safeCurrentSector()
+                || !isCommittedAuthorityScene(held.scene().engine()))return;
+        var cb=held.callback();
+        if(sector.getCampaignUI()==null || sector.getCampaignUI().getCurrentInteractionDialog()!=cb.dialog()
+                || dialogBattle(cb.dialog())!=cb.nativeBattle())return;
+        var wrapper=battleEntryWrapper(cb.dialog());
+        if(wrapper==null || cb.wrapper()!=null && cb.wrapper()!=wrapper)return;
+        readRemoteBeforeDecision(held.scene().engine(),now);
+        if(remoteControlAuthority==null || !remoteControlAuthority.ownsEvidence(sharedBattleTransition,held.scene().engine())
+                || !captureFinalDeployments(held.scene().engine(),now))return;
+        retryingHostReturn=true;
+        try {
+            wrapper.backFromEngagement(cb.result());
+            if(hostCallbackEntered && heldHostReturn==held)heldHostReturn=null;
+        } finally {
+            // A callback that threw after entering may have modified native assets.
+            // Preserve the hold; it is unsafe to replay that call automatically.
+            retryingHostReturn=false;
+        }
+    }
     private record PendingPartialPursuit(String round, InteractionDialogAPI dialog, BattleAPI battle,
                                          CampaignFleetAPI flee, Set<String> survivors, Set<String> lost) {}
     private PendingPartialPursuit pendingPartialPursuit;
@@ -1789,7 +3308,16 @@ public final class CoopBattleBridge implements AutoCloseable {
     private boolean delegatedRewardSealReady(CoopBattleTransition.CommittedRound round) {
         String permit = delegated.binding().permit();
         var service = rewardService();
-        return service.battleParticipantsSealed(permit) && service.permitPlayers(permit).equals(round.rewardPlayers());
+        boolean sealed=service.battleParticipantsSealed(permit);
+        if(!sealed){
+            CoopCutTrace.change("REWARD_GATE",round.id(),()->"sealed=false");
+            return false;
+        }
+        var actual=service.permitPlayers(permit);
+        boolean exact=actual!=null && actual.equals(round.rewardPlayers());
+        CoopCutTrace.change("REWARD_GATE",round.id(),()->"sealed=true exact="+exact
+                +" permitCount="+(actual==null?-1:actual.size())+" rosterCount="+round.rewardPlayers().size());
+        return exact;
     }
     private boolean deferNativeReturnForSeal(InteractionDialogAPI dialog, BattleAPI nativeBattle,
             EngagementResultAPI result, CoopBattleTransition.CommittedRound round) {
@@ -1812,8 +3340,30 @@ public final class CoopBattleBridge implements AutoCloseable {
     public boolean onSharedGuestSettlement(InteractionDialogAPI dialog,EngagementResultAPI result) {
         if(result!=null && cancelledDelegatedScene!=null && cancelledDelegatedScene.parentSettlement
                 && cancelledDelegatedScene.dialog==dialog && dialogBattle(dialog)==cancelledDelegatedScene.nativeBattle)return true;
-        if(suppressCancelledNativeSettlement(dialog))return true;
+        if(suppressCancelledNativeSettlement(dialog,result,true))return true;
+        var replica=sharedGuestDialogBattle(dialog);
+        if(replica!=null) {
+            if (result!=null && result.getBattle()!=null
+                    && coop.compat.CoopEncounterBattleIdentity.original(result.getBattle())!=replica) {
+                CoopLog.info(getClass(),"Coop ignored a replica callback for a different native battle");
+                return true;
+            }
+            if (settledGuestBattles.contains(replica)) return true;
+            if (pendingReplicaRelease!=null) {
+                if (pendingReplicaRelease.battle()==replica && pendingReplicaRelease.dialog()==dialog)
+                    retryReplicaRelease(safeCurrentSector());
+                return true;
+            }
+        }
         if (result != null) {
+            if(holdUnresolvedReturn(dialog,result))return true;
+            if(delegated!=null && delegated.authority() && dialog!=null) {
+                var original=coop.compat.CoopEncounterBattleIdentity.original(result.getBattle());
+                if(original!=null && original!=dialogBattle(dialog)) {
+                    CoopLog.info(getClass(),"Ignoring delegated return from another native battle");
+                    return true;
+                }
+            }
             captureNativeReturn(dialog, result);
             if (settleDelegatedNativeReturn(dialog, result)) return true;
             if (result.didPlayerWin()) witnessSoloVictory(dialog, result);
@@ -1840,8 +3390,12 @@ public final class CoopBattleBridge implements AutoCloseable {
         // A non-terminal defeat can also precede a fresh round in this encounter.
         if (rewards != null && currentBattle != null && rewards.hasRecoveryBinding(currentBattle)) {
             var source = coop.compat.CoopEncounterBattleIdentity.original(result.getBattle());
+            if(source==currentBattle && recoveryBattle!=null && committedScene!=null
+                    && currentBattle==coop.compat.CoopEncounterBattleIdentity.original(recoveryBattle))
+                observeLateHostedShips(committedScene.engine(),clock.getAsLong());
             var returned = result.didPlayerWin() ? result.getWinnerResult() : result.getLoserResult();
             if (returned != null && (source == null || source == currentBattle)) {
+                rewards.observeReturnedHulls(currentBattle, returned);
                 rewards.nativeFriendlyLosses(currentBattle, returned.getDestroyed());
                 rewards.nativeFriendlyLosses(currentBattle, returned.getDisabled());
             }
@@ -1868,32 +3422,48 @@ public final class CoopBattleBridge implements AutoCloseable {
     private void settleHostReturn(InteractionDialogAPI dialog, EngagementResultAPI result) {
         var battle = dialogBattle(dialog);
         String scene = nativeSharedReturnScene(dialog);
+        if(scene.isEmpty())observeEarlyLossReturn(dialog,battle,result);
+        else earlyLossReturn=null;
+        Set<String> frozen=scene.isEmpty()?null:sealedRoster(battle,scene);
+        String bindingScene=scene;
+        if(bindingScene.isEmpty() && remoteHostMode() && committedScene!=null
+                && isCommittedAuthorityScene(committedScene.engine())
+                && controls!=null && controls.dialog==dialog && controls.round==sharedBattleTransition
+                && (result.getBattle()==null || coop.compat.CoopEncounterBattleIdentity.original(result.getBattle())==battle))
+            bindingScene=committedScene.battle();
         if (battle != null && !scene.isEmpty()) captureNativeMilestoneReturn(dialog,battle,result,scene);
+        if (rewards!=null && battle!=null && recoveryBattle!=null && battle==coop.compat.CoopEncounterBattleIdentity.original(recoveryBattle)
+                && !bindingScene.isBlank() && bindingScene.equals(recoveryRound) && rewards.hasRecoveryBinding(battle)) {
+            rewards.finishRecoveryRound(battle);
+            frozen=freezeHostRoster(battle,bindingScene);
+            rewardParticipants.put(battle,frozen);
+            encounterRewardPlayers.put(dialog,frozen);
+        }
         if (result.didPlayerWin() && battle != null) {
             try {
                 recordNativeTargetDefeats(dialog, battle, result);
-                rewardService().observeNativeBountyVictory(battle, result, rewardPlayers(dialog));
+                rewardService().observeNativeBountyVictory(battle, result,
+                        frozen==null?rewardPlayers(dialog):frozen);
             } catch (RuntimeException | LinkageError ex) {
                 CoopLog.warn(CoopBattleBridge.class, "Coop could not capture the host target outcome", ex);
             }
         }
-        if (rewards!=null && battle!=null && recoveryBattle!=null && battle==coop.compat.CoopEncounterBattleIdentity.original(recoveryBattle)
-                && !scene.isBlank() && scene.equals(recoveryRound) && rewards.hasRecoveryBinding(battle)) {
-            rewards.finishRecoveryRound(battle);
-            var effective=rewards.freezeHostedParticipation(battle,scene,scene.equals(pilotRound)&&!pilotMember.isEmpty());
-            rewardParticipants.put(battle,effective);
-        }
         if (!scene.isEmpty()) {
+            witnessedNativeReturnBattle = battle;
             witnessedNativeReturnDialog = dialog;
             witnessedNativeReturnScene = scene;
             rememberReturnedEncounter(dialog);
         }
         if (battle != null && ownsSharedCampaignBattle(battle) && !sharedEncounterInitiator.isBlank()) {
             var round = committedRound();
-            var players = round != null && localBattleId.equals(round.id())
+            var players = frozen!=null ? frozen : round != null && localBattleId.equals(round.id())
                     ? round.rewardPlayers() : rewardParticipants.getOrDefault(battle, Set.of());
             rememberEncounterDialog(dialog, sharedEncounterInitiator, players);
-            rememberRewardParticipants(dialog, players);
+            if(frozen==null)rememberRewardParticipants(dialog,players);
+            else {
+                rewardParticipants.put(battle,frozen);
+                encounterRewardPlayers.put(dialog,frozen);
+            }
             encounterInitiators.put(battle, sharedEncounterInitiator);
         }
         if (continuation != null || !scene.isBlank()) continuation().onBattleReturned(dialog, scene);
@@ -1915,25 +3485,56 @@ public final class CoopBattleBridge implements AutoCloseable {
         }
     }
 
+    private record ReplicaRelease(String session, String owner, String localId, SectorAPI sector,
+                                  CampaignFleetAPI fleet, BattleAPI battle, InteractionDialogAPI dialog,
+                                  EngagementResultAPI result) {}
+    private ReplicaRelease pendingReplicaRelease;
+    private boolean releasingReplica;
+    private void retryReplicaRelease(SectorAPI sector) {
+        var pending=pendingReplicaRelease;
+        if (pending==null || releasingReplica || sector==null || sector!=pending.sector()
+                || sector!=safeCurrentSector() || !isSessionActive() || !isBattleReplica()
+                || !pending.session().equals(session.sessionId()) || !pending.owner().equals(session.localPlayerId())
+                || !pending.localId().equals(localBattleId) || sector.getPlayerFleet()!=pending.fleet()
+                || sector.getCampaignUI()==null || sector.getCampaignUI().getCurrentInteractionDialog()!=pending.dialog()
+                || sharedGuestDialogBattle(pending.dialog())!=pending.battle()) return;
+        var attached=pending.fleet()==null?null:pending.fleet().getBattle();
+        if (attached!=null && coop.compat.CoopEncounterBattleIdentity.original(attached)!=pending.battle()) return;
+        finishReplicaRelease(pending,false);
+    }
+
     private boolean detachReplicaReturn(InteractionDialogAPI dialog, EngagementResultAPI result) {
         BattleAPI battle=sharedGuestDialogBattle(dialog);if(battle==null)return false;
+        if (settledGuestBattles.contains(battle) || pendingReplicaRelease!=null) return true;
         rewardService();
-        if(settledGuestBattles.add(battle)) {
-            try {
-                var sector=Global.getSector();var player=sector==null?null:sector.getPlayerFleet();
-                // This is the guest process's remembered replica battle, never the host object.
-                // Neutral cleanup releases both sides' mirror battle handles without native
-                // engagement-result processing, salvage or XP/credit awards.
-                if(player!=null && battle.isInvolved(player))battle.leave(player,false);
-                battle.finish(BattleAPI.BattleSide.NO_JOIN,false);
-            }catch(RuntimeException|LinkageError ex){CoopLog.warn(CoopBattleBridge.class,"Coop guest return detach failed",ex);}
-            if(settledGuestBattles.size()>64){settledGuestBattles.clear();settledGuestBattles.add(battle);}
-            if(result!=null)onPlayerEngagement(result.isPlayerOutBeforeEnd()?"DISENGAGED":result.didPlayerWin()?"WIN":"LOSS");
-            queueBanner("联机：共享战斗已结束，追击由战斗发起者选择；奖励将通过共享结算池分配，舰船战损由主机同步。");
-            CoopLog.info(CoopBattleBridge.class,"Coop shared guest native pursuit/loot suppressed; encounter initiator chooses pursuit; host retains reward execution");
-        }
+        var sector=safeCurrentSector();
+        var player=sector==null?null:sector.getPlayerFleet();
+        pendingReplicaRelease=new ReplicaRelease(session.sessionId(),session.localPlayerId(),localBattleId,
+                sector,player,battle,dialog,result);
+        finishReplicaRelease(pendingReplicaRelease,true);
+        return true;
+    }
+
+    private void finishReplicaRelease(ReplicaRelease pending, boolean first) {
+        releasingReplica=true;
+        try {
+            releaseNeutral(pending.battle(),pending.fleet());
+        } catch(RuntimeException|LinkageError ex) {
+            if (first) {
+                CoopLog.warn(getClass(),"Coop guest detach incomplete, retaining original return "+pending.localId(),ex);
+                queueBanner("联机：原战场尚未退出，正在核对原战场。请保留当前对话，暂勿另开战斗。");
+            }
+            return;
+        } finally { releasingReplica=false; }
+        if (pending!=pendingReplicaRelease) return;
+        settledGuestBattles.add(pending.battle());
+        pendingReplicaRelease=null;
+        var result=pending.result();
+        if(result!=null)onPlayerEngagement(result.isPlayerOutBeforeEnd()?"DISENGAGED":result.didPlayerWin()?"WIN":"LOSS");
+        queueBanner("联机：共享战斗已结束，追击由战斗发起者选择；奖励将通过共享结算池分配，舰船战损由主机同步。");
+        CoopLog.info(getClass(),"Coop shared guest native pursuit/loot suppressed; encounter initiator chooses pursuit; host retains reward execution");
         if(delegated!=null&&delegated.binding()!=null){refreshDelegatedAssets();if(delegatedAnchor!=null)delegatedAnchor.restore();}
-        dialog.dismiss();return true;
+        pending.dialog().dismiss();
     }
 
     private void witnessSoloMilitaryBounty(InteractionDialogAPI dialog, EngagementResultAPI result) {
@@ -2018,6 +3619,130 @@ public final class CoopBattleBridge implements AutoCloseable {
         return ui == null || ui.getCurrentInteractionDialog() == dialog ? round : null;
     }
 
+    // RETURN_COMMIT seals tactical participation, not awards. A guest's stock
+    // terminal menu can itself be waiting for the world receipt. In that one
+    // case use the exact, pre-removal native rosters and casualty attribution.
+    // Never classify a missing world lookup as a kill while a dialog is open.
+    private record TerminalReport(InteractionDialogAPI dialog,BattleAPI battle,String permit,
+                                  CoopBattleResult result) {}
+    private TerminalReport terminalReport;
+    private String submittedTerminal="";
+
+    private String witnessTerminalReport(InteractionDialogAPI dialog,BattleAPI battle,
+            EngagementResultAPI result,CoopDelegatedBattleCoordinator.Binding binding,SectorAPI sector) {
+        if (result==null || battle==null) return "NO_CONTEXT";
+        if (binding.battleId().equals(submittedTerminal)) return "ALREADY_SUBMITTED";
+        var source=coop.compat.CoopEncounterBattleIdentity.original(result.getBattle());
+        if (source!=battle) return source==null ? "RESULT_BATTLE_MISSING" : "RESULT_BATTLE_DIFFERENT";
+        var opposition=result.didPlayerWin()?result.getLoserResult():result.getWinnerResult();
+        if(opposition==null || opposition.getDestroyed()==null || opposition.getDisabled()==null
+                || opposition.getFleet()==null || sector==null || battle.getNonPlayerSideSnapshot()==null) return "OPPOSITION_INCOMPLETE";
+        var dead=new ArrayList<String>();
+        var surviving=new ArrayList<CoopBattleResult.SurvivingFleet>();
+        var seen=new LinkedHashSet<String>();
+        var classified=Collections.newSetFromMap(new IdentityHashMap<FleetMemberAPI,Boolean>());
+        for(var enemy:battle.getNonPlayerSideSnapshot()) {
+            if(enemy==null || enemy!=opposition.getFleet() && battle.getCombinedFor(enemy)!=opposition.getFleet())return "OPPOSITION_MISMATCH";
+            String id=CoopBattleEngineReadings.mirrorCoopFleetId(enemy);
+            if (!CoopEncounterTargetHolds.validId(id) || !seen.add(id))return "TARGET_ID";
+            var roster=CoopRoundDefeatProof.fleetMembers(enemy);
+            var losses=CoopRoundDefeatProof.opponentCasualties(battle,result,enemy);
+            if(roster==null || roster.isEmpty() || !roster.containsAll(losses))return "ROSTER_OR_CASUALTIES";
+            for(var loss:losses)if(!classified.add(loss))return "DUPLICATE_CASUALTY";
+            var members=safeMembers(enemy);
+            if(members==null || members.size()!=roster.size())return "ROSTER_SIZE";
+            var exact=originalNpcMembers(id,enemy,members);
+            if(exact.size()!=members.size())return "MEMBER_MAPPING";
+            var removed=CoopRoundDefeatProof.mapDelegatedLosses(losses,
+                    ship->npcMemberResolver.hostMemberId(id,enemy,ship.getId()),Map.of());
+            if(!removed.exact())return "CASUALTY_MAPPING";
+            var kept=exact.stream().filter(m->!removed.members().contains(m.fleetMemberId())).toList();
+            if(kept.size()+losses.size()!=roster.size())return "ROSTER_BALANCE";
+            if(kept.isEmpty())dead.add(id);
+            else surviving.add(new CoopBattleResult.SurvivingFleet(id,kept,true));
+        }
+        if (!seen.contains(binding.target()) || !classified.containsAll(opposition.getDestroyed())
+                || !classified.containsAll(opposition.getDisabled())) return "TARGET_OR_CASUALTY_COVERAGE";
+        var proof=new CoopBattleResult(binding.battleId(),binding.authority(),result.didPlayerWin()?"WIN":"LOSS",
+                localFleetSize(sector),dead,surviving);
+        terminalReport=new TerminalReport(dialog,battle,binding.permit(),proof);
+        return "CAPTURED";
+    }
+
+    // Observe the pre-native check and its evidence at the reputation page.
+    // Read only local snapshots. Never query the encounter or retry a guard.
+    private static void traceLossWitness(String round, String step, InteractionDialogAPI dialog,
+                                         TerminalReport witness, PendingResult parked) {
+        try {
+            CoopCutTrace.change("LOSS_WITNESS",round,()->"step="+step
+                    +" witness="+(witness!=null)+" pending="+(parked!=null)
+                    +(witness==null ? "" : " sameDialog="+(witness.dialog()==dialog)
+                            +" sameRound="+round.equals(witness.result().battleId()))
+                    +(parked==null ? "" : " pendingSameRound="+round.equals(parked.battleId())));
+        } catch (RuntimeException | LinkageError ignored) {
+            // An unavailable diagnostic must not interrupt the return.
+        }
+    }
+
+    static boolean terminalChoice(Object option,CoopBattleResult proof,String battle,String actor,
+                                  String outcome,List<String> targets) {
+        if(!(option instanceof com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId id)
+                || proof==null || targets.isEmpty() || targets.size()!=new LinkedHashSet<>(targets).size()
+                || !battle.equals(proof.battleId()) || !actor.equals(proof.engagingPlayerId())
+                || !outcome.equals(proof.outcome()) || !Set.of("WIN","LOSS").contains(outcome)
+                || !new LinkedHashSet<>(targets).equals(new LinkedHashSet<>(proof.involvedFleetIds()))
+                || targets.size()!=proof.destroyedFleetIds().size()+proof.survivingFleets().size()
+                || proof.survivingFleets().stream().anyMatch(x->!x.hostMemberIds()||x.members().isEmpty()))return false;
+        return switch(id) {
+            case CONTINUE_LOOT,LOOT_THEN_LEAVE,RECOVERY_CONTINUE,CONTINUE_LEAVE,LET_THEM_GO -> true;
+            default -> false;
+        };
+    }
+
+    private void submitTerminalReport(InteractionDialogAPI dialog,Object option,String permit) {
+        var witness=terminalReport;
+        var parked=pendingResult;
+        var round=committedRound();
+        if (round!=null && option==com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.CONTINUE_LEAVE
+                && (parked!=null && "LOSS".equals(parked.outcome()) || witness!=null && "LOSS".equals(witness.result().outcome())))
+            traceLossWitness(round.id(),"CONTINUE_LEAVE",dialog,witness,parked);
+        if (witness==null || parked==null || localBattleActive || battleResultSink==null
+                || !service.isConnected() || !isSessionActive() || delegated==null || !delegated.authority()
+                || delegated.pursuitPending() || round==null || round.phase()!=CoopBattleTransition.Phase.CLOSED
+                || !round.id().equals(parked.battleId()) || !round.authority().equals(session.localPlayerId())
+                || !sharedBattleTransition.sessionId().equals(session.sessionId())
+                || !delegated.binding().battleId().equals(round.id()) || !round.id().equals(witness.result().battleId())
+                || session.peerSessionId()==null || !session.peerSessionId().equals(delegated.binding().leases().get(session.localPlayerId()))
+                || !witness.permit().equals(permit) || !rewards.ownsRewardPermit(permit)
+                || !delegatedRewardSealReady(round) || witness.dialog()!=dialog || witness.battle()!=dialogBattle(dialog)
+                || !sharedBattleTransition.outcome().equals(parked.outcome())
+                || !terminalChoice(option,witness.result(),parked.battleId(),round.authority(),parked.outcome(),parked.npcFleetIds()))return;
+        var sector=safeCurrentSector();
+        if(sector==null || sector.getCampaignUI()==null || sector.getCampaignUI().getCurrentInteractionDialog()!=dialog)return;
+        // The sink persists WAIT + OUTBOX before sending. The callback remains
+        // blocked. Only the normal host receipt can admit the next click.
+        var original=originalReturn;
+        if(original!=null) {
+            if(!sameOriginalReturn(original,sector) || !original.round.equals(round.id())
+                    || original.proof!=null && !original.proof.equals(witness.result()))return;
+            // A synchronous receipt may consume the journal before accept returns.
+            original.proof=witness.result();
+        }
+        try {
+            if(original==null || !original.recorded(sector.getPersistentData()))battleResultSink.accept(witness.result());
+        } catch(RuntimeException | LinkageError interrupted){
+            CoopLog.warn(getClass(),"Terminal submission interrupted round="+round.id(),interrupted);
+        }
+        if(terminalReport!=witness || pendingResult!=parked || sector!=safeCurrentSector()
+                || originalReturn!=original || original!=null && !sameOriginalReturn(original,sector))return;
+        var data=sector.getPersistentData();
+        if(original!=null ? original.recorded(data) : CoopDelegatedReceipt.queued(data,session.sessionId(),witness.result())) {
+            submittedTerminal=round.id();
+            terminalReport=null;
+            CoopLog.info(getClass(),"Coop delegated terminal submitted; awaiting world receipt battle="+round.id());
+        }
+    }
+
     private boolean settleDelegatedNativeReturn(InteractionDialogAPI dialog, EngagementResultAPI result) {
         if (dialog == null || delegated == null || !delegated.authority()) return false;
         var binding = delegated.binding();
@@ -2025,10 +3750,20 @@ public final class CoopBattleBridge implements AutoCloseable {
         var sector = Global.getSector();
         var round = nativeOutcomeRound(dialog, battle, sector, binding.battleId());
         if (round == null) return false;
+        String check;
+        try {
+            check=witnessTerminalReport(dialog,battle,result,binding,sector);
+        } catch (RuntimeException | LinkageError unavailable) {
+            check="UNAVAILABLE";
+            CoopLog.warn(getClass(),"Cannot witness exact delegated terminal roster; holding the native callback",unavailable);
+        }
         if (result.didPlayerWin()) {
             guestPursuit.won(round.id(), dialog, battle);
             recordDelegatedTargetDefeat(dialog, battle, result, sector, binding, round);
-        } else reportDelegatedEnemyLosses(battle,result,round.id());
+        } else {
+            traceLossWitness(round.id(),check,dialog,terminalReport,pendingResult);
+            reportDelegatedEnemyLosses(battle,result,round.id());
+        }
         return deferNativeReturnForSeal(dialog, battle, result, round);
     }
 
@@ -2356,6 +4091,19 @@ public final class CoopBattleBridge implements AutoCloseable {
 
     /** Bind the root used by stock FleetEncounterContext immediately before native Continue. */
     public boolean prepareNativeStation(InteractionDialogAPI dialog) {
+        if(controlMode() && sharedTransitionActive() && !reserveRemoteEngine(dialog))return false;
+        if(freeChoice!=null && (freeDialog==dialog || soloBattle==dialogBattle(dialog))) {
+            // PURSUE advances the stock menu first. A later CONTINUE cannot inherit a stale lease.
+            if(freeContinued || !soloDispatched || freeStopped || freeDialog!=dialog || !CoopFreeSoloChoice.enabled()
+                    || !ordinarySolo(dialog) || !originalSolo(dialog) || !freeChoice.valid(soloOrigin)
+                    || !(dialog.getPlugin() instanceof CoopFleetInteractionDialogWrapper wrapper)
+                    || !wrapper.supportsOrdinaryRestoredPursuit() || !wrapper.canContinueAcceptedEngage())return false;
+            if (!freeReadyLease.equals(session.peerSessionId())) {
+                if(!Objects.equals(freeLastLease,session.peerSessionId()) || clock.getAsLong()>=freeRetryAt)sendFree("QUERY");
+                return false;
+            }
+            freeContinued=true;
+        }
         if (service.role() != CoopConnectionRole.GUEST || delegated == null || !delegated.authority()
                 || delegated.localStationBaseline() == null) return true;
         var initial = delegated.localStationBaseline();
@@ -2477,7 +4225,16 @@ public final class CoopBattleBridge implements AutoCloseable {
                 ? wings : List.of();
     }
 
+    private boolean alreadyReportedTerminal(Object option) {
+        if (!submittedTerminal.isEmpty() && delegated!=null && delegated.authority()
+                && submittedTerminal.equals(delegated.binding().battleId())
+                && (manualPursuit(option) || option==com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.FORCE_ENGAGE
+                || option==com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.AUTORESOLVE_PURSUE
+                || option==com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.HARRY_PURSUE)) return true;
+        return false;
+    }
     public boolean blockSharedGuestSettlementOption(InteractionDialogAPI dialog,Object option) {
+        if (alreadyReportedTerminal(option)) return true;
         if (guestPursuit.expired() && guestPursuit.blocks(dialog, dialogBattle(dialog), option)) return true;
         if (option==com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.FORCE_ENGAGE
                 && (paidRound(dialog) && !forceReceipt(dialog)
@@ -2485,11 +4242,13 @@ public final class CoopBattleBridge implements AutoCloseable {
                 && guestPursuit.matchesEncounter(dialog,dialogBattle(dialog)) && !paidGuest(dialog))) return true;
         if (manualPursuit(option) && service.role()==CoopConnectionRole.GUEST && delegated!=null && delegated.authority()
                 && CoopGuestForce.exists(CoopPursuitOrders.data(),delegated.binding().battleId())) return true;
-        if(suppressCancelledNativeSettlement(dialog))return true;
+        if(suppressCancelledNativeSettlement(dialog,null,false))return true;
+        if(heldHostReturn!=null && heldHostReturn.callback().dialog()==dialog)return true;
         if(pendingNativeSeal!=null&&pendingNativeSeal.dialog()==dialog)return true;
         if (dialog!=null && rewards!=null && service.role()==CoopConnectionRole.GUEST && !localBattleActive
                 && option instanceof com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId
                 && rewards.awaitingNativeSettlement(rewardPermit(dialog),option)) {
+            submitTerminalReport(dialog,option,rewardPermit(dialog));
             queueBanner("联机：房主尚未确认本轮返回和战损，保留原战果。确认后可继续结算。");
             return true;
         }
@@ -2519,17 +4278,28 @@ public final class CoopBattleBridge implements AutoCloseable {
     private String pilotRound="", pilotMember="";
     private void observeNativePilot(CombatEngineAPI engine,String round) {
         if (!round.equals(pilotRound)) {pilotRound=round;pilotMember="";}
-        if (!pilotMember.isEmpty() || recoveryBattle==null || !round.equals(recoveryRound)) return;
-        var fleet=Global.getSector().getPlayerFleet();
-        for (var ship:engine.getShips()) {
+        if (!pilotMember.isEmpty())return;
+        if(recoveryBattle==null || !round.equals(recoveryRound)){
+            if(coop.presence.Flight.on()) coop.presence.Flight.log("BATTLE","HOME_BODY","CHANGE","SKIP",recoveryBattle==null?"UNBOUND":"OTHER_ROUND","",round,"","");
+            return;
+        }
+        var sector=safeCurrentSector();
+        var fleet=sector==null?null:sector.getPlayerFleet();
+        var ships=engine==null?null:engine.getShips();
+        if(fleet==null || ships==null)return;
+        for (var ship:ships) {
             if (ship==null || ship.getOwner()!=0 || ship.isFighter() || ship.isDrone() || ship.isShuttlePod()
                     || ship.isStationModule() || ship.getParentStation()!=null) continue;
             String foreign=combatEntityMapper.entityIdForRemoteOwner(ship);
             if (foreign!=null && !foreign.isBlank()) continue;
             var member=ship.getFleetMember();
+            String witness="";
             if (member!=null && member.getId()!=null && !member.getId().isBlank()
-                    && member.getId().equals(ship.getFleetMemberId()) && recoveryBattle.getSourceFleet(member)==fleet) {
+                    && (witness=member.getId()).equals(ship.getFleetMemberId())
+                    && coop.presence.Flight.source("HOME_SOURCE",recoveryBattle.getSourceFleet(member),fleet,"",round,"",witness)==fleet) {
                 pilotMember=member.getId();
+                if(coop.presence.Flight.on())coop.presence.Flight.log("BATTLE","HOME_BODY","WRITE","OK","NATIVE_MEMBER_MATCH","",round,"",pilotMember,
+                    "member",coop.presence.Flight.ref(member),"body",coop.presence.Flight.ref(ship),"fleet",coop.presence.Flight.ref(fleet));
                 break;
             }
         }
@@ -2539,10 +4309,184 @@ public final class CoopBattleBridge implements AutoCloseable {
     private List<String> selectionAudit=List.of();
     private java.util.function.Consumer<CoopMessages.Message> rewardLossHandler=message->{};
     public void setRewardLossHandler(java.util.function.Consumer<CoopMessages.Message> handler){rewardLossHandler=Objects.requireNonNull(handler);}
-    private void bindAuthorityRecoveryRound(){
-        if(sharedBattleTransition==null||!isBattleAuthority())return;
-        String round=sharedBattleTransition.battleId();if(round.equals(recoveryRound))return;
-        var sector=Global.getSector();var fleet=sector==null?null:sector.getPlayerFleet();var battle=fleet==null?null:fleet.getBattle();if(battle==null)return;
+    // A COMMIT can precede the campaign fleet's native battle reference by one frame.
+    // Keep only observations. The journal owns deployment, the recovery service owns the row.
+    private long combatFrameNumber;
+    private boolean firstAuthorityFrame;
+    private OpeningDeployment openingDeployment;
+
+    private record DeployedHull(ShipAPI body, FleetMemberAPI member,
+                                com.fs.starfarer.api.fleet.RepairTrackerAPI tracker, String engineId) {
+        boolean same(DeployedHull other) {
+            return body==other.body && member==other.member && tracker==other.tracker
+                    && engineId.equals(other.engineId);
+        }
+    }
+    private record OpeningDeployment(long frame, CommittedScene scene, CoopHostedParticipation seats,
+                                     SectorAPI sector, long epoch, String lease, BattleAPI battle,
+                                     CampaignFleetAPI home, CampaignFleetAPI mirror, String key,
+                                     DeployedHull pilot, DeployedHull guest) {
+        boolean follows(OpeningDeployment first) {
+            if(coop.presence.Flight.on())coop.presence.Flight.log("BATTLE","CONTINUITY_KEYS","READ","INFO","OBJECT_REFERENCES",key,"","","","frame",frame,"nextFrame",frame==first.frame+1,"sameRound",scene==first.scene,"sameOwner",seats==first.seats,"sameSource",mirror==first.mirror,"sameMember",guest.member==first.guest.member,"sameShip",guest.body==first.guest.body,"sameTracker",guest.tracker==first.guest.tracker,"sameObject",battle==first.battle,"identity",key.equals(first.key));
+            return frame==first.frame+1 && scene==first.scene && seats==first.seats
+                    && sector==first.sector && epoch==first.epoch && lease.equals(first.lease)
+                    && battle==first.battle && home==first.home && mirror==first.mirror
+                    && key.equals(first.key) && pilot.same(first.pilot) && guest.same(first.guest);
+        }
+    }
+
+    // Never resolve a combat member here. That path can apply equipment to the mirror.
+    private static boolean uniqueHull(List<FleetMemberAPI> roster, FleetMemberAPI member, String id) {
+        if (roster==null) return false;
+        boolean found=false;
+        for (var item:roster) {
+            if (item==null) return false;
+            if (!id.equals(item.getId())) continue;
+            if (found || item!=member) return false;
+            found=true;
+        }
+        return found;
+    }
+
+    private static DeployedHull deployedHull(CombatEngineAPI engine, ShipAPI ship, CampaignFleetAPI fleet,
+                                             List<FleetMemberAPI> deployed, Set<ShipAPI> entered) {
+        var member=ship.getFleetMember();
+        String id=ship.getFleetMemberId();
+        var manager=engine.getFleetManager(0);
+        if (coop.presence.Flight.term("HULL_01",member==null) || coop.presence.Flight.term("HULL_02",id==null) || coop.presence.Flight.term("HULL_03",id.isBlank()) || coop.presence.Flight.term("HULL_04",!id.equals(member.getId()))
+                || coop.presence.Flight.term("HULL_05",ship.getOriginalOwner()!=0) || coop.presence.Flight.term("HULL_06",!ship.isAlive()) || coop.presence.Flight.term("HULL_07",ship.isHulk()) || coop.presence.Flight.term("HULL_08",!(ship.getHitpoints()>0))
+                || coop.presence.Flight.term("HULL_09",ship.isStation()) || coop.presence.Flight.term("HULL_10",ship.isStationModule()) || coop.presence.Flight.term("HULL_11",ship.getParentStation()!=null) || coop.presence.Flight.term("HULL_12",ship.getStationSlot()!=null)
+                || coop.presence.Flight.term("HULL_13",member.isFighterWing()) || coop.presence.Flight.term("HULL_14",member.isStation()) || coop.presence.Flight.term("HULL_15",member.isMothballed())
+                || coop.presence.Flight.term("HULL_16",!entered.contains(ship)) || coop.presence.Flight.term("HULL_17",!engine.isEntityInPlay(ship))
+                || coop.presence.Flight.term("HULL_18",manager.getShipFor(member)!=ship) || coop.presence.Flight.term("HULL_19",!uniqueHull(deployed,member,id))
+                || coop.presence.Flight.term("HULL_20",!uniqueHull(fleet.getFleetData().getMembersListCopy(),member,id))) return coop.presence.Flight.absent("REJECT_01");
+        for (var others:List.of(manager.getReservesCopy(),manager.getRetreatedCopy(),
+                                manager.getDisabledCopy(),manager.getDestroyedCopy()))
+            for (var other:others) if (other==null || id.equals(other.getId())) return coop.presence.Flight.absent("REJECT_02");
+        var tracker=member.getRepairTracker();
+        return tracker==null ? null : new DeployedHull(ship,member,tracker,id);
+    }
+
+    private OpeningDeployment openingEvidence(CombatEngineAPI engine, boolean missing) {
+        var t=sharedBattleTransition;
+        if (coop.presence.Flight.term("OPEN_01",service.role()!=CoopConnectionRole.HOST) || coop.presence.Flight.term("OPEN_02",session.remoteControlEnabled()) || coop.presence.Flight.term("OPEN_03",controlMode())
+                || coop.presence.Flight.term("OPEN_04",remoteHostMode()) || coop.presence.Flight.term("OPEN_05",delegatedDispatch) || coop.presence.Flight.term("OPEN_06",delegated!=null && delegated.binding()!=null)
+                || coop.presence.Flight.term("OPEN_07",hostedTransfer!=null) || coop.presence.Flight.term("OPEN_08",!pursuitParent.isBlank()) || coop.presence.Flight.term("OPEN_09",!sharedCombatInputReady())
+                || coop.presence.Flight.term("OPEN_10",!isCommittedAuthorityScene(engine)) || coop.presence.Flight.term("OPEN_11",!matchesSharedTransitionScene())
+                || coop.presence.Flight.term("OPEN_12",engine!=Global.getCombatEngine()) || coop.presence.Flight.term("OPEN_13",!engine.isInCampaign()) || coop.presence.Flight.term("OPEN_14",engine.isCombatOver())
+                || coop.presence.Flight.term("OPEN_15",participation==null) || coop.presence.Flight.term("OPEN_16",!participation.owns(t)) || coop.presence.Flight.term("OPEN_17",!t.sessionId().equals(session.sessionId()))
+                || coop.presence.Flight.term("OPEN_18",!t.authorityPlayerId().equals(session.localPlayerId()))
+                || coop.presence.Flight.term("OPEN_19",session.peerRegistry().snapshot().size()!=1) || coop.presence.Flight.term("OPEN_20",t.committedParticipantPlayerIds().size()!=1)) return coop.presence.Flight.absent("REJECT_03");
+        String owner=t.committedParticipantPlayerIds().iterator().next();
+        var peer=readyFleetCommandPeer(owner);
+        if (coop.presence.Flight.term("SEAT_01",peer==null) || coop.presence.Flight.term("SEAT_02",!participation.stillHere(t,owner,peer.peerSessionId()))
+                || coop.presence.Flight.term("SEAT_03",!t.acceptedParticipantPlayerIds().contains(owner)) || coop.presence.Flight.term("SEAT_04",t.committedRound()==null)
+                || coop.presence.Flight.term("SEAT_05",!t.committedRound().rewardPlayers().equals(Set.of(session.localPlayerId(),owner)))) return coop.presence.Flight.absent("REJECT_04");
+
+        var sector=Global.getSector();
+        var home=sector.getPlayerFleet();
+        var mirror=CoopGuestMirrorHandle.publishedForObservation(owner);
+        if(coop.presence.Flight.on())coop.presence.Flight.log("BATTLE","OPEN_FLEETS","READ","INFO","ORIGINAL","",t.battleId(),owner,"","home",coop.presence.Flight.ref(home),"mirror",coop.presence.Flight.ref(mirror),"same",home==mirror,"frame",combatFrameNumber);
+        var context=engine.getContext();
+        if (coop.presence.Flight.term("MIRROR_01",home==null) || coop.presence.Flight.term("MIRROR_02",mirror==null) || coop.presence.Flight.term("MIRROR_03",home==mirror) || coop.presence.Flight.term("MIRROR_04",mirror.isPlayerFleet()) || coop.presence.Flight.term("MIRROR_05",!home.isAlive()) || coop.presence.Flight.term("MIRROR_06",!mirror.isAlive())
+                || coop.presence.Flight.term("MIRROR_07",home.getContainingLocation()==null) || coop.presence.Flight.term("MIRROR_08",home.getContainingLocation()!=mirror.getContainingLocation())
+                || coop.presence.Flight.term("MIRROR_09",!mirror.getMemoryWithoutUpdate().getBoolean(CoopMirrorTags.PLAYER_MIRROR_TAG))
+                || coop.presence.Flight.term("MIRROR_10",context==null) || coop.presence.Flight.term("MIRROR_11",context.getPlayerFleet()!=home) || coop.presence.Flight.term("MIRROR_12",context.getOtherFleet()==null)) return coop.presence.Flight.absent("REJECT_05");
+        var battle=mirror.getBattle();
+        if (coop.presence.Flight.term("SOURCE_01",battle==null) || coop.presence.Flight.term("SOURCE_02",battle.isDone()) || coop.presence.Flight.term("SOURCE_03",battle!=context.getOtherFleet().getBattle())
+                || coop.presence.Flight.term("SOURCE_04",battle!=coop.compat.CoopEncounterBattleIdentity.original(battle))
+                || coop.presence.Flight.term("SOURCE_05",battle.getPlayerSide().stream().filter(f->f==home).count()!=1)
+                || coop.presence.Flight.term("SOURCE_06",battle.getPlayerSide().stream().filter(f->f==mirror).count()!=1)
+                || coop.presence.Flight.term("SOURCE_07",home.getBattle()!=(missing?null:battle)) || coop.presence.Flight.term("SOURCE_08",sealedRoster(battle,t.battleId())!=null)) return coop.presence.Flight.absent("REJECT_06");
+        if (missing ? coop.presence.Flight.term("BIND_01",rewards!=null && rewards.hasRecoveryBinding(battle))
+                    : coop.presence.Flight.term("BIND_02",battle!=recoveryBattle) || coop.presence.Flight.term("BIND_03",!recoveryRound.equals(t.battleId())) || coop.presence.Flight.term("BIND_04",!pilotRound.equals(recoveryRound))) return coop.presence.Flight.absent("REJECT_07");
+
+        var entered=CoopCombatDeploymentEntry.enteredShips(engine);
+        if(coop.presence.Flight.on())coop.presence.Flight.log("BATTLE","ENTERED_BODIES","READ","INFO","NATIVE_SET","",t.battleId(),owner,"","frame",combatFrameNumber,"count",entered==null?null:entered.size());
+        var deployed=engine.getFleetManager(0).getDeployedCopy();
+        DeployedHull pilot=null,guest=null;
+        String key=null;
+        var ships=engine.getShips();
+        for (var ship:ships) {
+            if (ship.getOwner()!=0 || ship.isDrone() || ship.isShuttlePod() || ship.isFighter()) continue;
+            String mapped=combatEntityMapper.entityIdForRemoteOwner(ship);
+            if (mapped==null || mapped.isBlank()) {
+                if (pilot!=null || coop.presence.Flight.term("PILOT_NOT_HOME",battle.getSourceFleet(ship.getFleetMember())!=home)) continue;
+                pilot=deployedHull(engine,ship,home,deployed,entered);
+                if (pilot==null || !missing && !pilot.engineId.equals(pilotMember)) return coop.presence.Flight.absent("REJECT_08");
+            } else {
+                if(coop.presence.Flight.on())coop.presence.Flight.log("BATTLE","GUEST_ENTITY","READ","INFO","MAPPED",mapped,t.battleId(),owner,"","body",coop.presence.Flight.ref(ship),"frame",combatFrameNumber);
+                if (coop.presence.Flight.term("SECOND_GUEST",guest!=null) || coop.presence.Flight.term("JOURNAL_MISS",participantJournal.recorded(mapped)!=ship)) return coop.presence.Flight.absent("REJECT_09");
+                var id=CoopBattleEntityId.fromWireKey(mapped);
+                if (coop.presence.Flight.term("GUEST_01",!owner.equals(id.playerId())) || coop.presence.Flight.term("GUEST_02",!mapped.equals(id.wireKey()))
+                        || coop.presence.Flight.term("GUEST_03",id.localEntityId().startsWith("fleet-member:"))
+                        || coop.presence.Flight.term("GUEST_04",!CoopGuestMirrorHandle.confirmsSource(owner,mirror,ship.getFleetMemberId(),id.localEntityId()))
+                        || coop.presence.Flight.term("GUEST_05",coop.presence.Flight.source("GUEST_SOURCE",battle.getSourceFleet(ship.getFleetMember()),mirror,mapped,t.battleId(),owner,id.localEntityId())!=mirror)) return coop.presence.Flight.absent("REJECT_10");
+                guest=deployedHull(engine,ship,mirror,deployed,entered);
+                if (guest==null) return coop.presence.Flight.absent("REJECT_11");
+                key=mapped;
+            }
+        }
+        if (pilot==null || guest==null || pilot.member==guest.member || pilot.tracker==guest.tracker) return coop.presence.Flight.absent("REJECT_12");
+        for (var ship:ships) {
+            if (ship!=pilot.body && pilot.engineId.equals(ship.getFleetMemberId())
+                    || ship!=guest.body && guest.engineId.equals(ship.getFleetMemberId())) return coop.presence.Flight.absent("REJECT_13");
+        }
+        // A second guest member may already be deployed without appearing in getShips yet.
+        for (var member:deployed) {
+            if (member==guest.member || member==pilot.member) continue;
+            var source=battle.getSourceFleet(member);
+            if (source==null || source==mirror || CoopGuestMirrorHandle.sourceMemberId(mirror,member.getId())!=null)
+                return coop.presence.Flight.absent("REJECT_14");
+        }
+        return new OpeningDeployment(combatFrameNumber,committedScene,participation,sector,session.lifecycleEpoch(),
+                peer.peerSessionId(),battle,home,mirror,key,pilot,guest);
+    }
+
+    private void observeOpeningBinding(CombatEngineAPI engine, boolean missing, OpeningDeployment first) {
+        OpeningDeployment current;
+        try {
+            coop.presence.Flight.frame(sharedBattleTransition==null?"":sharedBattleTransition.battleId(),combatFrameNumber,missing);
+            current=openingEvidence(engine,missing);
+        } catch (RuntimeException | LinkageError unavailable) {
+            coop.presence.Flight.caught("OPEN_READ_EXCEPTION","ABANDON_WITNESS",unavailable);
+            return; // Optional observation only. Never infer an owner or retry an incomplete reading.
+        } finally { coop.presence.Flight.endFrame(); }
+        if(coop.presence.Flight.on()) coop.presence.Flight.log("BATTLE","OPEN_WITNESS",missing?"FIRST":"SECOND",current==null?"SKIP":"OK",current==null?"REJECTED":"VALID",current==null?"":current.key,sharedBattleTransition==null?"":sharedBattleTransition.battleId(),"","","frame",combatFrameNumber,"member",coop.presence.Flight.ref(current==null?null:current.guest.member),"tracker",coop.presence.Flight.ref(current==null?null:current.guest.tracker),"previous",first!=null);
+        if (missing) {
+            openingDeployment=current;
+            return;
+        }
+        if (current==null || !current.follows(first)) {
+            if(coop.presence.Flight.on()) coop.presence.Flight.log("BATTLE","OPEN_CONTINUITY","CHECK","SKIP",current==null?"NO_SECOND":"OBJECT_OR_ROUND_CHANGED",first==null?"":first.key,first==null?"":first.scene.battle(),"","","frame",combatFrameNumber);
+            return;
+        }
+        var players=sharedBattleTransition.committedRound().rewardPlayers();
+        var owner=CoopBattleEntityId.fromWireKey(current.key).playerId();
+        var peer=readyFleetCommandPeer(owner);
+        if (peer==null || !first.lease.equals(peer.peerSessionId())
+                || !first.seats.stillHere(sharedBattleTransition,owner,first.lease)
+                || !players.equals(Set.of(current.scene.local(),owner))
+                || !rewards.firstHostedRowMatches(recoveryBattle,recoveryRound,players,null,null,null)) {
+            coop.presence.Flight.log("BATTLE","OPEN_RECHECK","BEFORE","SKIP","LEASE_OR_TABLE",current.key,recoveryRound,owner,"");return;
+        }
+        coop.presence.Flight.log("BATTLE","OPEN_REGISTER","BEFORE","INFO","TWO_FRAMES",current.key,recoveryRound,owner,"","frame",combatFrameNumber);
+        try {
+            rewards.observeRecoveryParticipant(recoveryBattle,recoveryRound,current.key,current.guest.body);
+            if (!rewards.firstHostedRowMatches(recoveryBattle,recoveryRound,players,current.key,current.guest.body,current.guest.member)
+                    || !players.equals(sharedBattleTransition.committedRound().rewardPlayers()))
+                {coop.presence.Flight.log("BATTLE","OPEN_REGISTER","READBACK","FAIL","TABLE_CHANGED",current.key,recoveryRound,owner,"","expected",true,"actual",false,"rule","OPEN_ROW_AND_PLAYERS","evaluated",true,"exceptionAllowed",false);throw new IllegalStateException("Opening deployment identity changed during registration");}
+            coop.presence.Flight.log("BATTLE","OPEN_REGISTER","READBACK","OK","SINGLE_ROW",current.key,recoveryRound,owner,"","frame",combatFrameNumber,"expected",true,"actual",true,"rule","OPEN_ROW_AND_PLAYERS","evaluated",true,"exceptionAllowed",false);
+        } finally {coop.presence.Flight.endRegistration();}
+    }
+
+    // True only when the actual lookup found a player fleet without its battle.
+    private boolean bindAuthorityRecoveryRound(){
+        if(sharedBattleTransition==null||!isBattleAuthority())return false;
+        String round=sharedBattleTransition.battleId();if(round.equals(recoveryRound))return false;
+        var sector=Global.getSector();var fleet=sector==null?null:sector.getPlayerFleet();var battle=fleet==null?null:fleet.getBattle();
+        if(coop.presence.Flight.on())coop.presence.Flight.log("BATTLE","HOME_BATTLE","CHANGE",battle==null?"HOLD":"OK",fleet==null?"NO_HOME":battle==null?"NO_BATTLE":"BOUND","",round,"","","home",coop.presence.Flight.ref(fleet),"battle",coop.presence.Flight.ref(battle));
+        if(battle==null)return fleet!=null;
         var players=new LinkedHashSet<>(sharedBattleTransition.committedParticipantPlayerIds());players.add(sharedBattleTransition.authorityPlayerId());
         String permit=delegated!=null&&delegated.authority()?delegated.binding().permit():"";
         if (service.role() == CoopConnectionRole.HOST) {
@@ -2552,8 +4496,10 @@ public final class CoopBattleBridge implements AutoCloseable {
         }
         rewardService().bindRecoveryEncounter(battle,round,players,permit,delegated!=null&&delegated.authority()?delegated.inheritedScene():!pursuitParent.isBlank());
         recoveryBattle=battle;recoveryRound=round;
+        if(coop.presence.Flight.on()) coop.presence.Flight.log("BATTLE","RECOVERY_BIND","WRITE","OK","ROUND","",round,"","","battle",coop.presence.Flight.ref(battle),"players",players.size());
         var effective=sharedBattleTransition.committedRound().rewardPlayers();
         for (String id:players) if (!effective.contains(id)) rewardService().markUnusedSeat(battle,round,id);
+        return false;
     }
     public coop.career.CoopEncounterRounds.Round committedRound(String encounterId, String roundId) {
         var sector = Global.getSector();
@@ -2599,10 +4545,39 @@ public final class CoopBattleBridge implements AutoCloseable {
     private final Map<BattleAPI,Set<String>> rewardParticipants=new IdentityHashMap<>();
     private CoopDelegatedBattleCoordinator delegated;
 
+    /** Last primary timeout only. Never end the whole room for a secondary
+     * blip; the participation clock must still see the original session. */
+    public void beforeHostGraceExpires(String sid,String owner,long now) {
+        var t=sharedBattleTransition;
+        if(closed || service.role()!=CoopConnectionRole.HOST || t==null || t.committedRound()==null
+                || !t.sessionId().equals(sid) || !sid.equals(session.sessionId())
+                || !t.authorityPlayerId().equals(session.localPlayerId())
+                || !t.committedParticipantPlayerIds().contains(owner))return;
+        var original=committedScene;
+        if(original!=null && isCommittedAuthorityScene(original.engine()))finishExpiredSeats(original.engine(),now);
+        if(!owner.equals(sharedEncounterInitiator) || continuation==null || hostedTransfer!=null)return;
+        if(CoopPursuitOrders.chosen(CoopPursuitOrders.data(),t.battleId()))return;
+        var suspended=original!=null && isCommittedAuthorityScene(original.engine()) && !t.isParticipant(owner)
+                && t.battleId().equals(recoveryRound)?coop.compat.CoopEncounterBattleIdentity.original(recoveryBattle):null;
+        continuation.expireHostOwner(t.battleId(),owner,suspended);
+    }
+
     public void observeDelegatedDrop(String sourceSession, String player, String lease, long until) {
+        if(controlling() && controls.host && controls.round.sessionId().equals(sourceSession)) {
+            var seat=controls.seats.get(player);
+            if(seat!=null && seat.lease.equals(lease)) {
+                seat.accepted=false;
+                controls.startAvailable=false;
+                controls.dropped.merge(player,until,Math::min);
+                if(!controls.dispatched && controls.round.phase().entryPending())
+                    abortSharedTransition("seat lost before native dispatch");
+            }
+        }
         if (hostedTransfer!=null) hostedTransfer.drop(sourceSession,player,lease,until);
-        if (participation!=null && participation.owns(sharedBattleTransition))
+        if (participation!=null && participation.owns(sharedBattleTransition)) {
             participation.lost(sourceSession,player,lease,until);
+            if (participation.pending()) openingDeployment=null;
+        }
         if (service.role()==CoopConnectionRole.HOST) continuation().observeDrop(sourceSession,player,lease,until);
         if (delegated != null) delegated.observeDrop(sourceSession, player, lease, until);
     }
@@ -2633,7 +4608,17 @@ public final class CoopBattleBridge implements AutoCloseable {
     }
     private CoopDelegatedBattleCoordinator delegation(){
         if(delegated==null)delegated=new CoopDelegatedBattleCoordinator(service,session,clock,new CoopDelegatedBattleCoordinator.Hooks(){
-            public boolean busy(){return localBattleActive||sharedTransitionActive()||pendingEngage!=null||cancelledDelegatedScene!=null&&!cancelledDelegatedScene.returned;}
+            public void retryPayment(String parent,String charge){
+                var op=guestForce;
+                if(op==null || delegated==null || !delegated.authority() || forceCapture==null
+                        || !op.scope.round().equals(parent) || !charge.equals(op.confirmed())
+                        || !op.scope.lease().equals(session.peerSessionId())
+                        || !op.scope.equals(CoopGuestForce.scope(session.sessionId(),delegated.binding())))return;
+                var fields=new java.util.TreeMap<>(op.scope.tag(charge,true));
+                fields.put("forceStage","REPLAY"); // Local request only. Wire still carries BEFORE/AFTER.
+                forceCapture.apply(fields);
+            }
+            public boolean busy(){return localBattleActive||sharedTransitionActive()||pendingOriginalSubmission()||pendingEngage!=null||cancelledDelegatedScene!=null&&!cancelledDelegatedScene.returned;}
             public String authorize(String target,String producer,Set<String> players,String battle){return rewardService().authorizeSharedBattle(target,producer,players,battle);}
             public void solo(String target,String player,long request){String permit=rewardService().authorizeBattle(target,player,Set.of(player));service.sendToPeerIfConnected(player,CoopMessages.battleInvite(session.sessionId(),service.nextSeq(),clock.getAsLong(),true,target,request,true,permit));}
             public void activate(CoopDelegatedBattleCoordinator.Binding b){activateDelegatedBattle(b);}
@@ -2645,6 +4630,7 @@ public final class CoopBattleBridge implements AutoCloseable {
             }
             public void committed(String permit,Set<String> players){rewardService().sealBattleParticipants(permit,players);}
             public void roundCommitted(CoopDelegatedBattleCoordinator.Binding b, String parent, Set<String> players, Set<String> wings) {
+                retireCompetingOffer(players);
                 var targets = new LinkedHashSet<>(wings);
                 targets.add(b.target());
                 recordCommittedRound(b.battleId(), parent, b.authority(), b.authority(), players, targets);
@@ -2784,6 +4770,9 @@ public final class CoopBattleBridge implements AutoCloseable {
                     if(!current.authority().equals(session.localPlayerId())){combatPause=new CoopCombatPauseState();pendingCombatPause=null;}
                 }
                 if(current.authority().equals(session.localPlayerId())){
+                    for(var id:current.replicas())
+                        if(!Objects.equals(prior.leases().get(id),current.leases().get(id)))
+                            sharedBattleTransition.requireCurrentScene(id);
                     var leases=delegated.replicaLeases();
                     if(combatStreams.server()!=null)combatStreams.server().recipients(leases,clock.getAsLong());
                     invalidateUnavailableCombatInputs(leases);
@@ -2794,6 +4783,19 @@ public final class CoopBattleBridge implements AutoCloseable {
                 return rewardService().verifiedBattlePermit(b.permit(),b.battleId(),b.target(),b.authority(),b.players(),ready);
             }
             public void settled(String permit){rewardService().commitBattleSettlement(permit);}
+            public boolean provisionalHostSeat(String id){
+                return provisionalOfferSeat(id);
+            }
+            public boolean hostPreparing(String id){
+                return hostPreparingSeat(id);
+            }
+            public boolean collectingHostVote(){
+                var t=sharedBattleTransition;
+                return !localBattleActive && t!=null && t.phase()==CoopBattleTransition.Phase.OFFERED
+                        && (t.transitionId().equals(consentTransitionId) || t.transitionId().equals(consentGrantedTransitionId))
+                        && !pendingOriginalSubmission() && pendingEngage==null
+                        && (cancelledDelegatedScene==null || cancelledDelegatedScene.returned);
+            }
             public boolean conflictsWithHost(String target,Set<String> players) {
                 return hostedClaim(target,players);
             }
@@ -2896,9 +4898,16 @@ public final class CoopBattleBridge implements AutoCloseable {
                 return encounterTargetHolds.validInitial(sector,encounter,target,fleet);
             }
             public boolean requiresPatrolOrder(String target) { return holdsDiktatHandoverTarget(target); }
+            public boolean staleRequest(String target,long request){
+                long elapsed=clock.getAsLong()-requestedGuestInviteAt;
+                return !requestedSoloEncounter(target,request) || elapsed<0 || elapsed>=PENDING_ACTION_TIMEOUT_MILLIS;
+            }
+            public void pendingAccepted(){requestedGuestInviteAt=clock.getAsLong();}
             public boolean requestedSoloEncounter(String target, long request) {
                 return service.role() == CoopConnectionRole.GUEST && !requestedGuestFleetId.isEmpty()
-                        && requestedGuestFleetId.equals(target) && requestedGuestInviteSeq == request;
+                        && requestedGuestFleetId.equals(target) && requestedGuestInviteSeq == request
+                        && (!session.remoteControlEnabled() || !requestedGuestLease.isBlank()
+                        && requestedGuestLease.equals(session.peerSessionId()));
             }
             public String preparePatrol(String encounter, String round, String authority, String target) {
                 if (diktatEncounterChannel == null) return holdsDiktatHandoverTarget(target) ? null : "";
@@ -3046,6 +5055,8 @@ public final class CoopBattleBridge implements AutoCloseable {
     }
     private void activateDelegatedBattle(CoopDelegatedBattleCoordinator.Binding binding){
         guestStationRound = null;
+        awaitingOriginalReturn=null;
+        terminalReport=null;submittedTerminal="";
         pendingNativeSeal=null;pendingPartialPursuit=null;pendingPairPursuit=null;if(cancelledDelegatedScene!=null&&cancelledDelegatedScene.returned)cancelledDelegatedScene=null;
         try{
             if(!delegation().restoredParent().isEmpty()&&delegation().authority()
@@ -3055,6 +5066,7 @@ public final class CoopBattleBridge implements AutoCloseable {
             }
             delegatedAnchor=CoopBattleReturnAnchor.capture(Global.getSector());delegation().anchor(delegatedAnchor.describe());
             sharedBattleTransition=new CoopBattleTransition(session.sessionId(),"st1."+binding.battleId(),binding.battleId(),binding.authority(),binding.replicas(),clock.getAsLong());
+            coop.rewards.CoopBattleAssetAudit.roster(session,sharedBattleTransition.battleId());
             sharedBattleTransition.apply(CoopBattleTransition.Action.OFFER,binding.authority(),"room-host authorized delegated battle",clock.getAsLong());
             sharedTransitionEnemySummary=binding.enemy();sharedTransitionLocationName=binding.location();sharedTransitionNpcFleetIds.clear();sharedTransitionNpcFleetIds.add(binding.target());
             consentGrantedTransitionId=sharedBattleTransition.transitionId();consentTransitionId="";requestedGuestFleetId="";
@@ -3102,7 +5114,15 @@ public final class CoopBattleBridge implements AutoCloseable {
         if (delegated!=null) delegated.worldApplied(message);
     }
     public void rememberDelegatedReport(CoopMessages.Message message) {
-        if (delegated!=null) delegated.rememberReport(message);
+        if (delegated==null)return;
+        delegated.rememberReport(message);
+        var original=originalReturn;
+        if(original!=null && original.proof!=null && sameOriginalReturn(original,safeCurrentSector())
+                && message.type()==CoopMessages.Type.BATTLE_RESULT && original.session.equals(message.sessionId())
+                && (message.senderId()==null || original.actor.equals(message.senderId()))
+                && original.proof.equals(CoopWorldEvidence.result(message))) {
+            original.submittedFact=CoopDelegatedReceipt.fact(original.actor,original.round,CoopDelegatedReceipt.signature(message));
+        }
     }
 
     public boolean canApplyEncounterTargets(CoopBattleResult result) {
@@ -3110,6 +5130,20 @@ public final class CoopBattleBridge implements AutoCloseable {
     }
 
     public boolean canApplyEncounterTargets(CoopBattleResult result, String receipt, boolean provenConnection) {
+        return canApplyEncounterTargets(result,receipt,provenConnection,-1);
+    }
+    public boolean canApplyEncounterTargets(CoopBattleResult result,String receipt,boolean provenConnection,long sequence) {
+        if(service.role()==CoopConnectionRole.HOST) {
+            var sector=Global.getSector();
+            var data=sector==null?null:sector.getPersistentData();
+            var origin=soloReturns.origin(result.battleId());
+            var peer=origin==null || !provenConnection || sequence<0 ? null : readyFleetCommandPeer(origin.owner());
+            // A delayed parent can close a choice only on the SELECT connection after
+            // the menu actually returned. Neither TTL nor a prior WIN settles it.
+            boolean returned=peer!=null && data!=null && CoopFreeSoloLedger.recorded(data,result.battleId())
+                    && CoopFreeSoloLedger.laterParent(data,result,peer.peerSessionId(),sequence,freeVersion(origin));
+            if(!soloReturns.canReconcile(result,clock.getAsLong(),data,returned))return false;
+        }
         String encounter = delegated == null ? "" : delegated.encounterFor(result.battleId());
         String patrol = delegated == null ? "" : delegated.preparedPatrolTarget(result.battleId());
         if (patrol.isEmpty() && !receipt.isEmpty() || !patrol.isEmpty() && (!provenConnection
@@ -3229,9 +5263,30 @@ public final class CoopBattleBridge implements AutoCloseable {
         if (delegated != null) delegated.campaignResultApplied(battleId);
     }
 
+    private boolean reportedUnreadableSolo;
+    private boolean unsettledSoloTarget(String target) {
+        if(service.role()!=CoopConnectionRole.HOST) return false;
+        if(soloReturns.freeHeld(target,clock.getAsLong()))return true;
+        var sector=Global.getSector();
+        if(sector==null)return false;
+        try {
+            return CoopFreeSoloLedger.held(sector.getPersistentData(),target)
+                    || CoopGuestForce.unresolvedSolo(sector.getPersistentData(),target);
+        } catch(RuntimeException invalid) {
+            if(!reportedUnreadableSolo) {
+                reportedUnreadableSolo=true;
+                CoopLog.warn(getClass(),"Coop held target for unreadable solo payment proof",invalid);
+                queueBanner("联机：追击原单无法核验，暂缓该目标的新战斗。请保留原档核账。");
+            }
+            return true;
+        }
+    }
+
     public boolean holdsEncounterTarget(CampaignFleetAPI target) {
         return encounterTargetHolds.blocked(target)||CoopEncounterTargetHolds.restored(Global.getSector(),null,target)
-                || target != null && (coop.career.NativeKallichorePatrolChoice.holds(Global.getSector(), target.getId())
+                || target != null && (unsettledSoloTarget(target.getId())
+                || unsettledSoloTarget(CoopBattleEngineReadings.mirrorCoopFleetId(target))
+                || coop.career.NativeKallichorePatrolChoice.holds(Global.getSector(), target.getId())
                 || coop.career.NativeZigguratPatrolChoice.holds(Global.getSector(), target.getId())
                 || holdsDiktatHandoverTarget(target.getId()));
     }
@@ -3252,7 +5307,8 @@ public final class CoopBattleBridge implements AutoCloseable {
 
     public boolean holdsBattleEncounterTargetId(String target) {
         var sector=Global.getSector();
-        return encounterTargetHolds.blocked(target) || CoopEncounterTargetHolds.restored(sector,target,null)
+        return encounterTargetHolds.blocked(target) || unsettledSoloTarget(target)
+                || CoopEncounterTargetHolds.restored(sector,target,null)
                 || sector!=null && CoopWorldEvidence.blocked(sector.getPersistentData(),target);
     }
 
@@ -3414,7 +5470,11 @@ public final class CoopBattleBridge implements AutoCloseable {
     public void refreshDelegatedAssets(){if(!closed&&delegated!=null&&delegated.binding()!=null){rewardService().inBattle(delegated.binding().permit(),()->{});rewardAssetSync.run();}}
     public boolean routeDelegatedDatagram(String sender,CoopMessages.Datagram datagram,long receivedAt){
         if(closed||delegated==null)return false;
-        if(service.role()==CoopConnectionRole.HOST)return delegated.relayDatagram(sender,datagram);
+        if(service.role()==CoopConnectionRole.HOST){
+            if(datagram.type()==CoopMessages.Type.COMBAT_INPUT
+                    && !service.isPeerConnectionProven(service.peerConnectionGeneration(sender),sender))return true;
+            return delegated.relayDatagram(sender,datagram);
+        }
         if(!delegated.active()||!session.remotePlayerId().equals(sender))return false;
         if(datagram.type()==CoopMessages.Type.COMBAT_INPUT&&delegated.authority()){
             for(var section:datagram.sections()){var input=CoopCombatInputCommand.decodeBody(section.body());if(delegated.binding().battleId().equals(input.battleId())&&java.util.Objects.equals(delegated.replicaLeases().get(input.playerId()),input.peerSessionId()))enqueueCombatInput(input.playerId(),input,receivedAt);}return true;
@@ -3449,7 +5509,7 @@ public final class CoopBattleBridge implements AutoCloseable {
         return !closed&&rewards!=null&&rewards.requestPendingPool(id);
     }
 
-    private coop.rewards.CoopSharedRewardService rewardService(){if(rewards==null){rewards=new coop.rewards.CoopSharedRewardService(service,session);rewards.setAssetsChanged(()->rewardAssetSync.run());rewards.setLossReady(id->rewardLossReady.test(id));rewards.setRecoveryOwner(m->rewardRecoveryOwner.apply(m));rewards.setLossHandler(message->rewardLossHandler.accept(message));rewards.setLossRelay(message->delegated!=null&&delegated.relayControl(message));
+    private coop.rewards.CoopSharedRewardService rewardService(){if(rewards==null){rewards=new coop.rewards.CoopSharedRewardService(service,session);rewards.setAssetsChanged(()->rewardAssetSync.run());rewards.setLossReady(id->rewardLossReady.test(id));rewards.setRecoveryOwner(m->rewardRecoveryOwner.apply(m));rewards.setLossHandler(message->rewardLossHandler.accept(message));rewards.setLossRelay(message->delegated!=null&&delegated.authorizeLossDelivery(message));
         rewards.setSoloMilitaryTargetAvailable((target, round) -> {
             if (!holdsCampaignTargetId(target)) return true;
             String permit = rewards.soloStockSourcePermit(CoopBattleIdentity.parseId(round).playerId(), round, target);
@@ -3514,7 +5574,7 @@ public final class CoopBattleBridge implements AutoCloseable {
         if(service.role()!=CoopConnectionRole.HOST||dialog.getPlugin()==null)return Set.of();
         if(!(dialog.getPlugin().getContext() instanceof com.fs.starfarer.api.campaign.FleetEncounterContextPlugin c))return Set.of();
         var battle=coop.compat.CoopEncounterBattleIdentity.original(c.getBattle());if(battle==null)return Set.of();
-        var roster=rewardParticipants.get(battle);if(roster!=null)return roster;
+        var roster=rewardParticipants.get(battle);if(roster!=null){coop.presence.Flight.roster("BATTLE_PARTICIPANTS","",roster);return roster;}
         roster=encounterRewardPlayers.get(dialog);
         if(roster==null){
             var plugin=dialog.getPlugin();var nativePlugin=plugin instanceof CoopFleetInteractionDialogWrapper w?w.nativeDelegate()
@@ -3523,7 +5583,9 @@ public final class CoopBattleBridge implements AutoCloseable {
             if(!(nativePlugin instanceof com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl)
                     &&!encounterDialogInitiators.containsKey(dialog)&&(player==null||player.getBattle()!=battle))return Set.of();
             roster=Set.of(session.localPlayerId());
+            coop.presence.Flight.roster("LOCAL_FALLBACK","",roster);
         }
+        if(coop.presence.Flight.on())coop.presence.Flight.roster("DIALOG_ROSTER","",roster);
         rememberRewardParticipants(dialog,roster);return roster;
     }
     public void reconciledBounty(CoopBattleResult result){
@@ -3531,6 +5593,10 @@ public final class CoopBattleBridge implements AutoCloseable {
         if (service.role() == CoopConnectionRole.HOST) {
             try {
                 soloReturns.reconciled(sector.getPersistentData(),result.engagingPlayerId(),result.battleId(),Set.copyOf(result.involvedFleetIds()));
+            } catch (RuntimeException | LinkageError ex) {
+                CoopLog.warn(CoopBattleBridge.class,"Coop solo terminal index deferred after campaign application",ex);
+            }
+            try {
                 rewardService().reconciledSoloStock(result);
             } catch (RuntimeException | LinkageError ex) {
                 CoopLog.warn(CoopBattleBridge.class, "Coop original solo loot reconciliation deferred", ex);
@@ -3550,7 +5616,7 @@ public final class CoopBattleBridge implements AutoCloseable {
             var sector=Global.getSector();if(sector==null || sector.getPlayerFleet()==null)return;
             var battle=sector.getPlayerFleet().getBattle();if(battle==null)return;
             if(!ownsSharedCampaignBattle(battle)){
-                if(sharedCampaignBattles.size()>=64)sharedCampaignBattles.removeFirst();
+                if(sharedCampaignBattles.size()>=64)settledGuestBattles.remove(sharedCampaignBattles.removeFirst());
                 sharedCampaignBattles.addLast(battle);
             }
             if(!sharedEncounterInitiator.isBlank())encounterInitiators.put(battle,sharedEncounterInitiator);
@@ -3560,7 +5626,8 @@ public final class CoopBattleBridge implements AutoCloseable {
             if(service.role()==CoopConnectionRole.HOST&&sharedBattleTransition!=null
                     &&sharedBattleTransition.acceptedActions().containsKey(CoopBattleTransition.Action.COMMIT)){
                 if(rewardParticipants.size()>=64&&!rewardParticipants.containsKey(battle))rewardParticipants.clear();
-                var eligible=sharedBattleTransition.committedRound().rewardPlayers();
+                var eligible=sealedRoster(battle,sharedBattleTransition.battleId());
+                if(eligible==null)eligible=sharedBattleTransition.committedRound().rewardPlayers();
                 rewardParticipants.put(battle,Set.copyOf(eligible));
                 for(var dialog:List.copyOf(encounterDialogInitiators.keySet()))if(dialogBattle(dialog)==battle)rememberRewardParticipants(dialog,eligible);
             }
@@ -3571,6 +5638,7 @@ public final class CoopBattleBridge implements AutoCloseable {
     private String permittedGuestSoloPermit="";
     private long permittedGuestSoloUntil;
     private long requestedGuestInviteSeq;
+    private String requestedGuestLease="";
     private long requestedGuestInviteAt;
     // The request number belongs to one socket. Two guests may legitimately send the same number.
     private record HostRequest(String session,String owner,String lease,String target,long number) {}
@@ -3586,6 +5654,7 @@ public final class CoopBattleBridge implements AutoCloseable {
     private boolean currentRequest(HostRequest key) {
         if (key==null || queuedRequest!=key || !key.target.equals(requestedHostFleetId)
                 || !originalPeer(key) || localBattleActive || sharedTransitionActive()
+                || unsettledSoloTarget(key.target)
                 || clock.getAsLong()-requestedHostInviteAt>=PENDING_ACTION_TIMEOUT_MILLIS
                 || delegated!=null && delegated.engaged(key.owner)) return false;
         if (queuedFleet==null) return true; // The bounded lookup may still be resolving the reported id.
@@ -3705,6 +5774,12 @@ public final class CoopBattleBridge implements AutoCloseable {
                 session::localPlayerId, fleetCommandChannel::revision);
         fleetExecutor.tacticalControllers(combatPilots::isPlayerShip, combatPilots::tacticalAI);
         fleetExecutor.pilotLookup(combatPilots::installedPilot);
+        crObservation=new coop.rewards.CoopCrObservation(session,
+                ()->closed || localBattleActive || remoteBattleActive || sharedTransitionActive() || recoveryBattle!=null,
+                on->participantDeployer.placementAudit(on?(key,path,resolved,ship)->{
+                    if(rewards!=null && sharedBattleTransition!=null)
+                        rewards.tracePlacement(recoveryBattle,sharedBattleTransition.battleId(),key,path,resolved,ship);
+                }:null),participantDeployer::observingPlacement);
         synchronized (CoopBattleBridge.class) {
             activeBridge = this;
         }
@@ -3774,8 +5849,11 @@ public final class CoopBattleBridge implements AutoCloseable {
      */
     @Override
     public synchronized void close() {
+        openingDeployment=null;
         if (closed) return;
         closed = true;
+        crObservation.close();
+        cleanupOwned("remote control view",()->dropDesk(controls,true));
         hostPatrol = null;
         postBattleOverlap.clear();
         battleEntryState.close();
@@ -3784,7 +5862,8 @@ public final class CoopBattleBridge implements AutoCloseable {
         battleEntryPreparation = null;
         combatStreams.retire();
         clearHostSoloAdmission();
-        witnessedNativeReturnDialog=null;witnessedNativeReturnScene="";pendingNativeSeal=null;pendingPartialPursuit=null;pendingPairPursuit=null;
+        earlyLossReturn=null;
+        witnessedNativeReturnBattle=null;witnessedNativeReturnDialog=null;witnessedNativeReturnScene="";pendingNativeSeal=null;pendingPartialPursuit=null;pendingPairPursuit=null;
         rewardValidationWaiting=false;repairEvidenceNotice=false;nextRewardValidationNoticeAt=0;
         boolean ownedActiveSlot = unbindActiveSession();
         // Codec work can outlive a game-thread callback. Block its outgoing control callback before
@@ -3819,10 +5898,12 @@ public final class CoopBattleBridge implements AutoCloseable {
         cleanupOwned("deployment entry",this::clearDeploymentEntry);
         if (deploymentRuntime != null) cleanupOwned("deployment state", deploymentRuntime::clear);
         if (ownedActiveSlot && continuation != null) cleanupOwned("encounter continuation", continuation::clear);
+        detachedPursuits.clear();
         hostedTransfer = null;
         continuation = null;
         if (delegated != null) cleanupOwned("delegated battle", delegated::clear);
         terminalExit.clear();
+        replicaReturnExit.clear();
         spectatorExit.clear();
         wipeExit.clear();
         autosave.cancel();
@@ -3834,7 +5915,9 @@ public final class CoopBattleBridge implements AutoCloseable {
         remoteBattles.clear();
         sharedCampaignBattles.clear();
         settledGuestBattles.clear();
+        pendingReplicaRelease=null;
         soloRewardPermits.clear();
+        pendingAuthorityReturn=null;campaignReturn=null;sealedCampaign=null;
         returnJournal.clear();
         localBattleNpcFleetIds.clear();
         remoteBattleNpcFleetIds.clear();
@@ -3844,6 +5927,7 @@ public final class CoopBattleBridge implements AutoCloseable {
         pendingEngage = null;
         pendingDialog = null;
         pendingResult = null;
+        originalReturn = null;
         sharedBattleTransition = null;
         fleetCommandEngine = null;
         combatAuthorityModel = null;
@@ -3904,10 +5988,16 @@ public final class CoopBattleBridge implements AutoCloseable {
     private String fleetCommandReplicaBattle() {
         if (isBattleReplica() && sharedCombatInputReady() && sharedBattleTransition.isParticipant(session.localPlayerId()))
             return sharedBattleTransition.battleId();
+        var cut=cancelledDelegatedScene;
+        if(cut!=null && cut.matches(session.sessionId(),remoteBattleId))return "";
         return remoteBattleActive && !localBattleActive ? remoteBattleId : "";
     }
 
     private void sendFleetCommandRequest(CoopFleetCommand.Request request, long when) {
+        if(controlMode() && isBattleReplica() && remotePilotActive()) {
+            sendPilot(sharedBattleTransition.authorityPlayerId(),"PILOT_COMMAND",request.encodeBody());
+            return;
+        }
         var binding = delegated == null ? null : delegated.binding();
         if (binding != null && binding.battleId().equals(request.battleId())) {
             service.send(CoopMessages.fleetCommandRequest(session.sessionId(), service.nextSeq(), when,
@@ -3957,15 +6047,53 @@ public final class CoopBattleBridge implements AutoCloseable {
             event.consume();
         }
     }
+    // Every seat has a native UI. Only H owns a HostedTransfer. The
+    // transition and exact engine, not that H-only object, gate native input.
+    private boolean pendingNativeEntry(CombatEngineAPI engine) {
+        var round=sharedBattleTransition;
+        if (engine==null || round==null || !round.phase().admittingNativeScene()) return false;
+        if (engine==deploymentEntryEngine && round.sessionId().equals(deploymentEntrySession)
+                && round.battleId().equals(deploymentEntryBattle)) return true;
+        if (engine!=Global.getCombatEngine() || !isCampaignBattle(engine)
+                || deploymentEntryEngine!=null || !round.sessionId().equals(session.sessionId())) return false;
+        String local=session.localPlayerId();
+        return (local.equals(round.authorityPlayerId()) || round.acceptedParticipantPlayerIds().contains(local))
+                && !hostPreparingPursuit() && opponentCoopFleetIds(engine,service.role()==CoopConnectionRole.HOST)
+                      .stream().anyMatch(sharedTransitionNpcFleetIds::contains);
+    }
+
     public void captureCombatInputEvents(List<InputEventAPI> events) {if(!closed)captureCombatInputEvents(Global.getCombatEngine(),events);}
     public void captureCombatInputEvents(CombatEngineAPI engine,List<InputEventAPI> events) {
         if (closed||foreignDelegatedCombatEngine(engine)) return;
-        if(maintainCancelledDelegatedScene(engine)){
-            boolean isolated=isolatedWriter!=null && isolatedWriter==committedScene && isolatedWriter.engine()==engine;
+        // An RC8 UI callback may disappear between two reads, including
+        // while deciding whether to pass through Esc. Fence the remaining
+        // inputs before the plugin logs the failure, only on this engine.
+        try {
+            if(maintainCancelledDelegatedScene(engine)){
+                boolean isolated=isolatedWriter!=null && isolatedWriter==committedScene && isolatedWriter.engine()==engine;
+                var scene=cancelledDelegatedScene;
+                consumeRevokedInputs(events,isolated,engine,
+                        scene!=null && !scene.returned && scene.engine==engine && scene.nativeBattle!=null
+                        && (scene.submitted || scene.terminalObserved) && !scene.exitUiFault ? scene.nativeExit : null);
+                return;
+            }
+        } catch (RuntimeException | LinkageError failure) {
             var scene=cancelledDelegatedScene;
-            consumeRevokedInputs(events,isolated,engine,
-                    scene!=null && !scene.returned && scene.engine==engine && scene.nativeBattle!=null
-                    && scene.submitted ? scene.nativeExit : null);
+            if (scene!=null && scene.engine==engine && engine!=null && !scene.returned) {
+                consumeRevokedInputs(events,false);
+                engine.setPaused(true);
+            }
+            throw failure;
+        }
+        if (pendingNativeEntry(engine)) {
+            // The native dialog accepts clicks even while paused. Leave the
+            // inbound pump running so a timely reconnect can still commit.
+            consumeRevokedInputs(events,false);
+            return;
+        }
+        if(waitForInitialDeployment(engine)) {
+            // H retains the native start action, including its cancellation path.
+            consumeRevokedInputs(events,true);
             return;
         }
         // A confirmed return clears the lease before any input/pause path can renew it.
@@ -4032,22 +6160,74 @@ public final class CoopBattleBridge implements AutoCloseable {
     private PauseScope combatPauseScope;private String combatPauseEpoch="";
     private boolean manualCombatPause;private PauseSnapshot pendingCombatPause;
     private final Map<String,PauseSent> pauseSent=new LinkedHashMap<>();
-    private record PauseAcknowledged(String epoch,String lease,long revision,String authorityLease){}
+    private record PauseAcknowledged(String epoch,String lease,long revision,String authorityLease,long baseline){}
+    private long inputBaseline(String player,String lease){
+        var server=combatStreams.server();
+        if(server==null)return 0;
+        var state=server.state(player);
+        return state!=null && lease.equals(state.lease)?state.baselineVersion:-1;
+    }
     private final Map<String,PauseAcknowledged> pauseAcknowledged=new LinkedHashMap<>();
     private final Set<String> pauseRequired=new LinkedHashSet<>();
     private String pauseAuthorityLease(){return delegated!=null&&delegated.binding()!=null?delegated.binding().leases().getOrDefault(delegated.binding().authority(),""):"";}
     private boolean currentReplicaPauseKnown(){return combatStreams.client()!=null&&combatPause.known()&&combatPauseEpoch.equals(combatStreams.client().epoch())&&combatStreams.client().belongs(session.sessionId(),sharedBattleTransition.battleId(),sharedBattleTransition.authorityPlayerId(),session.peerSessionId());}
-    private boolean combatPeerInputReady(String player,String lease){
-        if(lease==null||lease.isBlank())return false;var peer=readyFleetCommandPeer(player);if(peer==null||!lease.equals(peer.peerSessionId()))return false;
-        if(combatStreams.server()!=null&&!combatStreams.server().readyForInput(player,lease)){pauseRequired.add(player);pauseAcknowledged.remove(player);return false;}
-        if(!pauseRequired.contains(player))return true;var ack=pauseAcknowledged.get(player);
-        return ack!=null&&combatStreams.sender()!=null&&ack.epoch().equals(combatStreams.sender().epoch)&&ack.lease().equals(lease)&&ack.revision()==combatPause.revision()&&ack.authorityLease().equals(pauseAuthorityLease());
+    // The replica has no direct socket to a delegated authority. The room host
+    // authenticates the original sender before relaying the seat-bound command.
+    private long pilotGeneration(String player) {
+        return service.role()==CoopConnectionRole.GUEST ? service.connectionGeneration()
+                : service.peerConnectionGeneration(player);
     }
+    private boolean provenPilot(String player,String lease,long generation) {
+        if(player==null || lease==null || lease.isBlank() || generation!=pilotGeneration(player))return false;
+        if(service.role()==CoopConnectionRole.HOST)
+            return service.isPeerConnectionProven(generation,player);
+        return service.role()==CoopConnectionRole.GUEST && delegated!=null && delegated.authority()
+                && delegated.active() && sharedBattleTransition!=null
+                && delegated.binding().battleId().equals(sharedBattleTransition.battleId())
+                && lease.equals(delegated.replicaLeases().get(player))
+                && service.isPeerConnectionProven(generation,session.remotePlayerId());
+    }
+    private boolean currentPilot(AuthenticatedCombatInput item) {
+        var cmd=item.command();
+        return sharedCombatInputReady() && cmd.sessionId().equals(session.sessionId())
+                && cmd.battleId().equals(sharedBattleTransition.battleId())
+                && sharedBattleTransition.isParticipant(item.authenticatedPlayerId())
+                && provenPilot(item.authenticatedPlayerId(),cmd.peerSessionId(),item.generation())
+                && combatPeerInputReady(item.authenticatedPlayerId(),cmd.peerSessionId());
+    }
+    private boolean combatPeerInputReady(String player,String lease){
+        if(!provenPilot(player,lease,pilotGeneration(player)))return false;
+        if(remoteHostMode() && !remotePilotSeat(player,lease))return false;
+        if(lease==null||lease.isBlank())return false;var peer=readyFleetCommandPeer(player);if(peer==null||!lease.equals(peer.peerSessionId()))return false;
+        if(combatStreams.server()!=null&&!combatStreams.server().readyForInput(player,lease)){// Reject this input, but do not erase an ACK for the same transfer.
+            // PAUSE and COMMIT travel independently. Both are required below.
+            pauseRequired.add(player);return false;}
+        if(!pauseRequired.contains(player))return true;var ack=pauseAcknowledged.get(player);
+        return ack!=null&&combatStreams.sender()!=null&&ack.epoch().equals(combatStreams.sender().epoch)&&ack.lease().equals(lease)&&ack.revision()==combatPause.revision()&&ack.authorityLease().equals(pauseAuthorityLease())
+                &&ack.baseline()>=0 && ack.baseline()==inputBaseline(player,lease);
+    }
+    private final Map<String,Long> activePilotGenerations = new LinkedHashMap<>();
     private void invalidateUnavailableCombatInputs(Map<String,String> leases){
         var ready=new LinkedHashMap<>(leases);ready.entrySet().removeIf(e->!combatPeerInputReady(e.getKey(),e.getValue()));
+        // A replacement may recover the same installed lease. Retire cached
+        // controls on the old transport without disturbing another pilot.
+        activePilotGenerations.keySet().retainAll(ready.keySet());
+        var retained = new LinkedHashMap<>(ready);
+        for (String id : ready.keySet()) {
+            long generation=pilotGeneration(id);
+            Long old=activePilotGenerations.put(id,generation);
+            if(old!=null && old!=generation)retained.remove(id);
+        }
+        if(!retained.equals(ready)){
+            if(combatAuthorityModel!=null)combatAuthorityModel.syncPeerSessionBindings(retained);
+            combatPilots.retainPlayers(retained.keySet());
+            participantDeployer.retainPlayers(retained.keySet());
+        }
         if(combatAuthorityModel!=null)combatAuthorityModel.syncPeerSessionBindings(ready);
-        queuedCombatInputs.removeIf(i->!Objects.equals(ready.get(i.authenticatedPlayerId()),i.command().peerSessionId()));
+        queuedCombatInputs.removeIf(i->!currentPilot(i)||!Objects.equals(ready.get(i.authenticatedPlayerId()),i.command().peerSessionId()));
         participantDeployer.retainPlayers(ready.keySet());
+        ready.forEach(participantDeployer::bindLease);
+        combatPilots.retainLeases(ready);
         combatPilots.retainPlayers(ready.keySet());
     }
     private void ensureCombatPause(){
@@ -4075,7 +6255,7 @@ public final class CoopBattleBridge implements AutoCloseable {
             if(paused||combatAuthorityModel.inputsPaused()){
                 combatAuthorityModel.pauseInputs(true);
                 for(AuthenticatedCombatInput item; (item=queuedCombatInputs.pollFirst())!=null;)
-                    combatAuthorityModel.submitInput(item.command(),item.authenticatedPlayerId(),item.receivedAtMillis());
+                    if(currentPilot(item))combatAuthorityModel.submitInput(item.command(),item.authenticatedPlayerId(),item.receivedAtMillis());
             }
             combatAuthorityModel.pauseInputs(paused);
         }
@@ -4097,7 +6277,7 @@ public final class CoopBattleBridge implements AutoCloseable {
         if(!combatPauseInputReady()||engine==null||!isCampaignBattle(engine))return;
         ensureCombatPause();
         if(consumeCombatPauseKeys(events,null)&&localPauseAuthority()&&!combatPauseUiOpen(engine))manualCombatPause=!manualCombatPause;
-        driveCombatPause(engine);
+        updateCombatPause(engine);
     }
     private void handleCombatPause(CoopMessages.Message message){
         if(delegated!=null&&delegated.binding()!=null&&!delegatedDispatch)return;
@@ -4107,7 +6287,8 @@ public final class CoopBattleBridge implements AutoCloseable {
                         &&sharedBattleTransition.battleId().equals(p.requiredString("battleId"))&&session.localPlayerId().equals(p.requiredString("target"))
                         &&combatStreams.sender().epoch.equals(p.requiredString("epoch"))&&peer.peerSessionId().equals(p.requiredString("lease"))
                         &&p.requiredLong("revision")==combatPause.revision()&&pauseAuthorityLease().equals(p.optionalString("authorityLease","")))
-                    pauseAcknowledged.put(message.senderId(),new PauseAcknowledged(combatStreams.sender().epoch,peer.peerSessionId(),combatPause.revision(),pauseAuthorityLease()));
+                    pauseAcknowledged.put(message.senderId(),new PauseAcknowledged(combatStreams.sender().epoch,peer.peerSessionId(),combatPause.revision(),pauseAuthorityLease(),
+                            inputBaseline(message.senderId(),peer.peerSessionId())));
             }catch(RuntimeException ignored){}return;
         }
         if(message==null||!sharedCombatPauseReady()||!isBattleReplica()||!session.sessionId().equals(message.sessionId())
@@ -4162,11 +6343,21 @@ public final class CoopBattleBridge implements AutoCloseable {
             catch(RuntimeException ex){CoopLog.warn(CoopBattleBridge.class,"Coop combat pause delivery will retry target="+target);}
         }
     }
-    private final CombatResumeNotice resumeNotice = new CombatResumeNotice();
+    private CombatResumeNotice resumeNotice = new CombatResumeNotice();
+    private java.lang.ref.WeakReference<CombatEngineAPI> noticeEngine = new java.lang.ref.WeakReference<>(null);
+    private long resumedAtMillis;
+    private boolean showingResume;
+    private static final String STREAM_STATUS="coop.stream.pause";
 
     private void driveCombatPause(CombatEngineAPI engine){
-        if(engine==null||!combatPauseInputReady()||!isCampaignBattle(engine))return;
-        if(terminalExit.maintain(engine)||spectatorExit.maintain(engine)||replicaReturnExit.maintain(engine))return;
+        if (updateCombatPause(engine)) showCombatResume(engine);
+    }
+
+    // Input can precede a new pause revision. Observe every sample, but only the
+    // final sample of the active frame may publish to the shared status slot.
+    private boolean updateCombatPause(CombatEngineAPI engine){
+        if(engine==null||!combatPauseInputReady()||!isCampaignBattle(engine))return false;
+        if(terminalExit.maintain(engine)||spectatorExit.maintain(engine)||replicaReturnExit.maintain(engine))return false;
         ensureCombatPause();refreshCombatPause();
         if(localPauseAuthority()){
             boolean effective=manualCombatPause||combatPauseUiOpen(engine)&&engine.isPaused()||delegatedSceneHold||delegated!=null&&delegated.faulted();
@@ -4178,14 +6369,31 @@ public final class CoopBattleBridge implements AutoCloseable {
         releaseReplicaUiPause(engine);
         var hud = engine.getCombatUI();
         float elapsed=engine.getTotalElapsedTime(false);
+        if (noticeEngine.get() != engine) {
+            noticeEngine = new java.lang.ref.WeakReference<>(engine);
+            resumeNotice = new CombatResumeNotice();
+            showingResume = false;
+        }
         if (resumeNotice.observe(combatPauseScope, held || engine.isPaused() || combatPauseUiOpen(engine) || replicaStreamPaused,
                 hud != null && combatPause.known() && !combatPause.paused(), elapsed,combatPause.revision())) {
-            hud.addMessage(0, "联机战斗已继续。上方 Paused 是之前的暂停记录，无需再按空格。");
             CoopLog.info(getClass(), "Coop native resume notice revision=" + combatPause.revision());
         }
-        if (hud!=null && resumeNotice.recent(elapsed))
-            engine.maintainStatusForPlayerShip("coop.stream.pause",null,"联机战斗","已继续",false);
+        // Native history cannot retract either half of a transient status pair.
+        // Replace the same live slot, even on a slow frame or another short stall.
+        long now = clock.getAsLong();
+        boolean recent = hud != null && resumeNotice.recent(elapsed);
+        if (recent && !showingResume) resumedAtMillis = now;
+        showingResume = recent;
+        boolean visible = recent && now >= resumedAtMillis && now - resumedAtMillis < 2000;
         broadcastCombatPause(clock.getAsLong());
+        return visible;
+    }
+
+    private void showCombatResume(CombatEngineAPI engine) {
+        var current = Global.getCombatEngine();
+        if ((current == null || current == engine) && !engine.isCombatOver() && !engine.isPaused()
+                && engine.getCombatUI() != null)
+            engine.maintainStatusForPlayerShip(STREAM_STATUS, null, "联机战斗", "已继续，无需再按空格", false);
     }
 
     private long replicaUiPauseReleases;
@@ -4232,11 +6440,13 @@ public final class CoopBattleBridge implements AutoCloseable {
             // datagrams after reconnect. It deliberately fails closed when the peer is not ready.
             return;
         }
+        long generation=pilotGeneration(authenticatedSenderId);
+        if (!confirmedRemotePilot(command) || !provenPilot(authenticatedSenderId,command.peerSessionId(),generation)) return;
         if (queuedCombatInputs.size() >= MAX_QUEUED_COMBAT_INPUTS) {
             // Keep newer pilot state; input is a latest-wins stream, not a reliable action queue.
             queuedCombatInputs.pollFirst();
         }
-        queuedCombatInputs.addLast(new AuthenticatedCombatInput(authenticatedSenderId, command, receivedAtMillis));
+        queuedCombatInputs.addLast(new AuthenticatedCombatInput(authenticatedSenderId, command, receivedAtMillis, generation));
     }
 
     @FunctionalInterface
@@ -4246,7 +6456,7 @@ public final class CoopBattleBridge implements AutoCloseable {
     }
 
     private record AuthenticatedCombatInput(String authenticatedPlayerId, CoopCombatInputCommand command,
-                                            long receivedAtMillis) { }
+                                            long receivedAtMillis, long generation) { }
 
     /**
      * Gives the bridge a bounded path to dispatch combat-safe TCP control messages while Starsector
@@ -4328,14 +6538,15 @@ public final class CoopBattleBridge implements AutoCloseable {
                 latestRemoteAuthorityReceivedAtMillis,now)||(active&&combatStreams.client()!=null&&combatStreams.client().holding());
         if(hold){
             boolean deliberate=isSessionActive() && service.isConnected() && combatPause.known() && combatPause.paused();
+            showingResume = false;
+            String hint = deliberate ? "已暂停，等待权威端继续" : "更新中断，暂停同步中，请勿结算";
+            String advice = deliberate ? "联机战斗" : "无法恢复时请退至主菜单并保留双方日志";
             if(engine.getCombatUI()!=null)
-                engine.maintainStatusForPlayerShip("coop.stream.pause",null,"联机战斗",
-                        deliberate?"已暂停，等待权威端继续":"更新中断，等待重新同步",true);
+                engine.maintainStatusForPlayerShip(STREAM_STATUS,null,advice,hint,true);
             if(!replicaStreamPaused){
                 replicaStreamPriorPause=engine.isPaused();replicaStreamPaused=true;combatInputCollector.releaseControls();
                 if(resumeNotice.announceWait(combatPauseScope,combatPause.revision(),engine.getTotalElapsedTime(false),deliberate)) {
-                    if(deliberate) queueBanner("联机：战斗已暂停，等待权威端同步后继续。");
-                    else queueBanner("联机：战场更新中断，已暂停等待同步。请勿继续结算；若连接无法恢复，请退出至主菜单并保留双方日志。");
+                    CoopLog.info(CoopBattleBridge.class, "Coop replica stream paused " + hint + " " + advice);
                 }
                 CoopLog.warn(CoopBattleBridge.class,"Coop replica stream stalled; holding combat reason="+(combatStreams.client()==null?"missing stream":combatStreams.client().failure())+" ageMs="+(latestRemoteAuthorityReceivedAtMillis<=0?-1:Math.max(0,now-latestRemoteAuthorityReceivedAtMillis)));
             }
@@ -4400,11 +6611,52 @@ public final class CoopBattleBridge implements AutoCloseable {
     }
 
     private final CoopCombatFrameProfiler frameProfiler=new CoopCombatFrameProfiler();
-    public void onCombatFrame(CombatEngineAPI engine,long nowMillis){if(closed||foreignDelegatedCombatEngine(engine)||maintainCancelledDelegatedScene(engine))return;long wall=frameProfiler.begin(),cpu=CoopCombatFrameProfiler.cpu();try{coop.util.CoopPerformanceDiagnostics.context(service.role().name(),isBattleAuthority()?"authority":isBattleReplica()?"replica":"inactive");advanceCombatFrame(engine,nowMillis);}finally{frameProfiler.end(wall,cpu);}}
+    // The campaign listener sleeps while an aborted RC8 overlay is on screen.
+    // Do not give this engine to the fleet-command path to service its socket.
+    private boolean connectionOnlyDrain;
+    public boolean connectionOnlyDrain() { return connectionOnlyDrain; }
+    public void onCombatFrame(CombatEngineAPI engine,long nowMillis) {
+        ++combatFrameNumber;
+        var due=openingDeployment;
+        try {
+            dispatchCombatFrame(engine,nowMillis);
+        } finally {
+            // A skipped or aborted step cannot extend the one-frame window.
+            if (openingDeployment==due) {
+                if(due!=null&&coop.presence.Flight.on())coop.presence.Flight.log("BATTLE","WITNESS_EXPIRES","FINALLY","SKIP","FRAME_ENDED",due.key,"","","","frame",combatFrameNumber);
+                openingDeployment=null;
+            }
+            firstAuthorityFrame=false;
+        }
+    }
+    private void dispatchCombatFrame(CombatEngineAPI engine,long nowMillis) {
+        if (closed || foreignDelegatedCombatEngine(engine) || connectionOnlyDrain) return;
+        if (maintainCancelledDelegatedScene(engine)) {
+            var scene=cancelledDelegatedScene;
+            if (scene==null || scene.engine!=engine || scene.returned || scene.linkEnded
+                    || engine!=Global.getCombatEngine() || !isCampaignBattle(engine)
+                    || !cancelledEndpoint(scene)
+                    || sharedBattleTransition!=null && !scene.matches(sharedBattleTransition.sessionId(),sharedBattleTransition.battleId())) return;
+            fleetCommandEngine=null;
+            fleetCommandEngineBattleId="";
+            connectionOnlyDrain=true;
+            try { combatInboundDrainer.run(); }
+            finally { connectionOnlyDrain=false; }
+            return;
+        }
+        long wall=frameProfiler.begin(),cpu=CoopCombatFrameProfiler.cpu();
+        try {
+            coop.util.CoopPerformanceDiagnostics.context(service.role().name(),isBattleAuthority()?"authority":isBattleReplica()?"replica":"inactive");
+            advanceCombatFrame(engine,nowMillis);
+        } finally { frameProfiler.end(wall,cpu); }
+    }
     /** Fixed frame order; each phase rechecks live state at the same effect boundary as before. */
     private void advanceCombatFrame(CombatEngineAPI engine, long nowMillis) {
+        // This frame predates everything drained now. ABORT must not turn a
+        // provisional campaign frame into a fresh solo BEGIN on the same tick.
+        boolean waitingBeforeDrain=unpublishedEngine(engine) || waitingForNativeDispatch();
         drainCombatConnectionControl(engine);
-        if(maintainCancelledDelegatedScene(engine))return;
+        if(maintainCancelledDelegatedScene(engine) || waitingBeforeDrain || waitingForNativeDispatch())return;
         if(hostedTransfer!=null && engine==deploymentEntryEngine && sharedBattleTransition!=null
                 && sharedBattleTransition.phase().entryPending() && hostedTransfer.child.equals(sharedBattleTransition.battleId())
                 && isSessionActive() && !checkHostedTransfer(clock.getAsLong())) {
@@ -4488,6 +6740,8 @@ public final class CoopBattleBridge implements AutoCloseable {
     }
 
     private boolean holdOrResetCombatConnection(CombatEngineAPI engine, long nowMillis) {
+        if (sealedDispatch() && isSessionActive() && engine!=null && engine==Global.getCombatEngine()
+                && controls.round.sessionId().equals(session.sessionId()))return false;
         if(maintainAuthorityReconnectHold(engine))return true;
         if(maintainDelegatedReconnectHold(engine))return true;
         if(engine!=null&&authorityEngineReplica!=null&&(!isSessionActive()||!service.isConnected())
@@ -4511,6 +6765,7 @@ public final class CoopBattleBridge implements AutoCloseable {
     }
 
     private boolean prepareCombatSceneFrame(CombatEngineAPI engine, long nowMillis) {
+        if(awaitOriginalEngine(engine))return false;
         // The campaign EveryFrameScript is stopped in COMBAT. Pull only battle-control messages
         // here; CoopNetPump defers all campaign mutations until the first campaign frame again.
         // Capture the live engine before draining requests. Admission and execution both rebuild
@@ -4526,6 +6781,12 @@ public final class CoopBattleBridge implements AutoCloseable {
         flushCombatBanners(engine);
         pruneDisconnectedBattleGuests(nowMillis);
         driveSharedTransitionInCombat(nowMillis);
+        // A timeout may have run while draining/advancing the transition.
+        // Recheck before allocating a new solo id or emitting BATTLE_BEGIN.
+        if (maintainCancelledDelegatedScene(engine) || waitingForNativeDispatch()) return false;
+        if(!localBattleActive && (cancelledDelegatedScene!=null && cancelledDelegatedScene.returned
+                && engine==cancelledDelegatedScene.engine || session.remoteControlEnabled()
+                && (engine!=Global.getCombatEngine() || engine.isCombatOver())))return false;
         beginLocalBattleFromFrame(engine);
         recordSoloShip(engine);
         deployFragmentsSupport(engine);
@@ -4610,8 +6871,370 @@ public final class CoopBattleBridge implements AutoCloseable {
         }
     }
 
+    // The experimental desk is a campaign view of H's stream. No CombatEngine
+    // or native deployment request is created on the guest, even on reconnect.
+    private CoopRemoteControlAuthority remoteControlAuthority;
+    private boolean remoteHostMode() {
+        return service.role()==CoopConnectionRole.HOST && controlMode();
+    }
+    private Map<String,Integer> remotePilotRoster(String player) {
+        try {
+            boolean mirror=!session.localPlayerId().equals(player);
+            if(mirror && service.role()!=CoopConnectionRole.HOST)return Map.of();
+            return CoopRemoteControlAuthority.roster(player,mirror?CoopGuestMirrorHandle.current(player):
+                    Global.getSector().getPlayerFleet(),mirror);
+        } catch(RuntimeException|LinkageError unavailable) {
+            CoopLog.warn(getClass(),"Remote pilot roster unavailable",unavailable);
+            return Map.of();
+        }
+    }
+    private int remotePilotBudget() {
+        return (int)CoopSharedDeploymentPool.CAPACITY;
+    }
+    private CoopRemoteDesk makeRemoteDesk(String sid,String battle,String authority,String player,String lease,
+                                           Map<String,Integer> costs,int budget) {
+        return new CoopRemoteControlView(sid,battle,authority,player,lease,costs,budget,new CoopRemoteControlView.Output() {
+            public boolean valid() {
+                return sid.equals(session.sessionId()) && lease.equals(session.peerSessionId())
+                        && player.equals(session.localPlayerId()) && authority.equals(session.remotePlayerId())
+                        && sharedBattleTransition!=null && battle.equals(sharedBattleTransition.battleId())
+                        && remotePilotLinked();
+            }
+            public String flightBlock(){
+                if(!sid.equals(session.sessionId()) || !lease.equals(session.peerSessionId()))return "LEASE";
+                if(!valid() || !remotePilotActive() || !sharedCombatInputReady())return "SEAT";
+                if(!currentReplicaPauseKnown())return "PAUSE_UNKNOWN";
+                if(combatPauseHeld())return "PAUSED";
+                if(combatStreams.client()==null || combatStreams.client().holding())return "SYNC";
+                if(latestRemoteAuthorityFrame==null)return "FRAME_WAIT";
+                return latestRemoteAuthorityFrame.belongsTo(sid,battle,authority)?"":"FOREIGN_FRAME";
+            }
+            public void suspendFlight(){
+                if(!valid())return;
+                inputRedundancy.clear();
+                var client=combatStreams.client();
+                if(client!=null)client.suspendPilot(player,lease,battle);
+            }
+            private boolean live() {return flightBlock().isEmpty();}
+            public boolean initial(CoopCombatInputCommand order) {
+                if(!canStage() || !order.deploymentOnly() || !sid.equals(order.sessionId())
+                        || !battle.equals(order.battleId()) || !player.equals(order.playerId())
+                        || !lease.equals(order.peerSessionId()))return false;
+                var ids=CoopCombatStringListCodec.unpack(order.deployedMembers());
+                if(ids.size()!=1 || !costs.containsKey(ids.get(0))
+                        || !costs.get(ids.get(0)).equals(remotePilotRoster(player).get(ids.get(0))))return false;
+                return sendPilot(authority,"PILOT_INITIAL",new org.json.JSONObject(Map.of(
+                        "member",ids.get(0),"sequence",Long.toString(order.inputSequence()))).toString());
+            }
+            public boolean finish(String manifest){
+                return canStage() && sendPilot(authority,"PILOT_FINISH",new org.json.JSONObject(
+                        Map.of("manifest",manifest)).toString());
+            }
+            public boolean support(long seq) {
+                return live() && sendPilot(authority,"PILOT_SUPPORT",new org.json.JSONObject(
+                        Map.of("sequence",Long.toString(seq))).toString());
+            }
+            private boolean canStage(){
+                return valid() && remotePilotActive() && sharedCombatInputReady() && currentReplicaPauseKnown()
+                        && !combatStreams.client().holding() && latestRemoteAuthorityFrame!=null
+                        && latestRemoteAuthorityFrame.belongsTo(sid,battle,authority);
+            }
+            public boolean pilot(CoopCombatInputCommand c) {
+                if(!live() || !sid.equals(c.sessionId()) || !battle.equals(c.battleId())
+                        || !player.equals(c.playerId()) || !lease.equals(c.peerSessionId()))return false;
+                if(c.deploymentOnly()){
+                    var ids=CoopCombatStringListCodec.unpack(c.deployedMembers());
+                    if(ids.size()!=1 || !costs.containsKey(ids.get(0))
+                            || !costs.get(ids.get(0)).equals(remotePilotRoster(player).get(ids.get(0))))return false;
+                    return sendPilot(authority,"PILOT_DEPLOY",new org.json.JSONObject(Map.of(
+                            "member",ids.get(0),"sequence",Long.toString(c.inputSequence()))).toString());
+                }
+                if(!c.deployedMembers().isEmpty() || !CoopBattleEntityId.belongsToPlayer(c.controlledEntityId(),player)
+                        || !costs.containsKey(CoopBattleEntityId.fromWireKey(c.controlledEntityId()).localEntityId()))return false;
+                var client=combatStreams.client();
+                String packet=inputRedundancy.encode(c,clock.getAsLong());
+                if(CoopMessages.utf8Length(packet)>CoopNetService.MAX_DATAGRAM_BYTES)return false;
+                if(c.ventRequested() || c.systemActivationRequested())client.important(c);
+                client.prefer(c.controlledEntityId());
+                service.sendDatagram(packet);
+                return true;
+            }
+            public boolean order(CoopFleetCommand.Action action,String controlled,String target) {
+                return live() && submitFleetCommand(action,controlled,target,clock.getAsLong());
+            }
+        });
+    }
+    private void remoteInputTick(long now) {
+        if(!remotePilotActive() || !sharedCombatInputReady())return;
+        ensureCombatPause();
+        ensureSyncClient(sharedBattleTransition.authorityPlayerId(),sharedBattleTransition.battleId());
+        flushEntityStream(now);
+        refreshCombatPause();
+    }
+    private void remotePilotTeardown() {
+        if(service.role()==CoopConnectionRole.HOST || localBattleActive)return;
+        if(pendingFleetCommand!=null)retirePendingFleetCommand();
+        inputRedundancy.clear();
+        combatStreams.reset();
+        authorityFrameReplica=null;authorityFrameAssembler=null;authorityFrameReplicaBattleId="";
+        latestRemoteAuthorityFrame=null;latestRemoteMotionSamples=Map.of();latestRemoteCompleteLoadouts=null;
+        latestRemoteAuthorityReceivedAtMillis=0;pendingCombatPause=null;combatPauseEpoch="";
+        combatPause=new CoopCombatPauseState();combatPauseScope=null;
+    }
+    private boolean originalPanel(CombatEngineAPI engine){
+        if(!remoteHostMode() || !controlling() || !controls.entered || !controls.host
+                || controls.initialPanelReleased || engine==null || engine!=Global.getCombatEngine()
+                || !isCommittedAuthorityScene(engine) || !isCampaignBattle(engine)
+                || sharedBattleTransition.phase()!=CoopBattleTransition.Phase.ACTIVE || engine.isCombatOver())return false;
+        var ui=engine.getCombatUI();
+        if(ui==null)return false;
+        if(ui.isShowingDeploymentDialog()){
+            controls.sawPanel(engine.getTotalElapsedTime(false));
+            return true;
+        }
+        controls.afterPanel(engine.getTotalElapsedTime(false));
+        return false;
+    }
+    private boolean waitForInitialDeployment(CombatEngineAPI engine){
+        if(!originalPanel(engine))return false;
+        // Hand the native start control back to H only when every live desk has
+        // confirmed the exact set of deployed hulls. Never infer this from READY.
+        controls.startAvailable=false;
+        for(String id:controls.original){
+            if(!sharedBattleTransition.isParticipant(id))continue;
+            var seat=controls.seats.get(id);
+            if(seat==null || !seat.deploymentDone || !remotePilotSeat(id,seat.lease)
+                    || remoteControlAuthority==null || !remoteControlAuthority.owns(sharedBattleTransition,engine)
+                    || !remoteControlAuthority.confirmedFor(id,remoteControlAuthority.members(id).size())
+                    || !combatPeerInputReady(id,seat.lease))return true;
+        }
+        if(unresolvedRemote(engine))return true;
+        controls.startAvailable=true;
+        return false;
+    }
+    private boolean initialDeploymentActive(CombatEngineAPI engine){
+        return remoteHostMode() && controlling() && controls.host
+                && (originalPanel(engine) || controls.initialPanelSeen && !controls.initialPanelReleased);
+    }
+    private boolean remoteDeployReady(CombatEngineAPI engine,String player,String lease,boolean initial) {
+        return remoteHostMode() && sharedCombatInputReady()
+                && (initial?originalPanel(engine):!combatPauseHeld() && !originalPanel(engine)
+                    && (!controls.initialPanelSeen || controls.initialPanelReleased))
+                && engine!=null && engine==Global.getCombatEngine() && isCommittedAuthorityScene(engine)
+                && deploymentRuntime!=null && deploymentRuntime.activeFor(engine,sharedBattleTransition.battleId())
+                && remotePilotSeat(player,lease) && combatPeerInputReady(player,lease)
+                && combatStreams.server()!=null && combatStreams.server().readyForInput(player,lease);
+    }
+    private void receivePilot(String sender,String action,String data,long seq,boolean olderPage) {
+        try {
+            if(!sharedCombatInputReady())return;
+            if("PILOT_COMMAND".equals(action) && remoteHostMode()) {
+                var request=CoopFleetCommand.Request.decodeBody(data);
+                handleFleetCommandRequest(CoopMessages.fleetCommandRequest(session.sessionId(),service.nextSeq(),
+                        clock.getAsLong(),request).withSenderId(sender),true);
+                return;
+            }
+            if("PILOT_RESULT".equals(action) && remotePilotActive() && sender.equals(sharedBattleTransition.authorityPlayerId())) {
+                var result=CoopFleetCommand.Result.decodeBody(data);
+                handleFleetCommandResult(CoopMessages.fleetCommandResult(session.sessionId(),service.nextSeq(),
+                        clock.getAsLong(),result).withSenderId(sender),true);
+                return;
+            }
+            var p=new org.json.JSONObject(data);
+            if("PILOT_OBJECTIVES".equals(action) && remotePilotActive()
+                    && sender.equals(sharedBattleTransition.authorityPlayerId())){
+                var view=remotePilotView();if(view==null)return;
+                var list=p.getJSONArray("markers");
+                if(list.length()>128)return;
+                var markers=new LinkedHashMap<String,Integer>();
+                for(int i=0;i<list.length();i++){
+                    var row=list.getJSONObject(i);
+                    String key=row.getString("id");
+                    if(key.length()>CoopFleetCommand.MAX_ID_CHARS
+                            || markers.putIfAbsent(key,row.getInt("side"))!=null)return;
+                }
+                view.objectives(markers);
+                return;
+            }
+            if("PILOT_ACK".equals(action) && remotePilotActive() && sender.equals(sharedBattleTransition.authorityPlayerId())){
+                var view=remotePilotView();if(view==null)return;
+                int budget=p.getInt("remaining");if(budget<0 || budget>remotePilotBudget())return;
+                float precise=Float.parseFloat(p.getString("available"));
+                if(!Float.isFinite(precise) || precise<0 || precise>remotePilotBudget()
+                        || (int)Math.floor(precise)!=budget)return;
+                var members=p.getJSONArray("members");
+                if(members.length()>8)return;
+                var offered=remoteOriginalRoster(session.localPlayerId());
+                var page=new LinkedHashSet<String>();
+                for(int i=0;i<members.length();i++){
+                    String id=members.getString(i);
+                    if(!offered.containsKey(id) || !page.add(id))return;
+                }
+                // A late page can prove an immutable launch on this exact desk.
+                // It may never rewind DP, status or deployment confirmation.
+                if(olderPage){
+                    for(String member:page)view.deployed(member);
+                    return;
+                }
+                String status=p.getString("status");
+                boolean initial=p.getBoolean("initial"),done=p.getBoolean("done");
+                var ackSeat=controls.seats.get(session.localPlayerId());
+                if(ackSeat==null || seq<=ackSeat.ackFloor)return;
+                ackSeat.ackFloor=seq;
+                view.deploymentPhase(initial,done);
+                if("BLOCKED".equals(status)||"BUDGET".equals(status)||"USED".equals(status)
+                        ||"WAIT".equals(status))view.rejectedDeployment();
+                view.budget(precise);
+                for(String member:page)view.deployed(member);
+                switch(p.getString("status")){
+                    case "DEPLOYED" -> view.notice("本人舰船已进入权威战场","Ship deployed by authority");
+                    case "WAIT" -> view.notice("等待权威战场确认舰船","Waiting for ship confirmation");
+                    case "BUDGET" -> view.notice("共享部署点不足","Insufficient deployment points");
+                    case "BLOCKED","USED" -> view.notice("未新增部署，请核对本席舰船","No new deployment. Check your roster");
+                }
+                return;
+            }
+            if(!remoteHostMode())return;
+            boolean support="PILOT_SUPPORT".equals(action);
+            boolean finish="PILOT_FINISH".equals(action);
+            boolean initial=finish || "PILOT_INITIAL".equals(action);
+            if(!support && !initial && !"PILOT_DEPLOY".equals(action))return;
+            var peer=readyFleetCommandPeer(sender);if(peer==null)return;
+            var lease=peer.peerSessionId();
+            var engine=Global.getCombatEngine();
+            if(!remoteDeployReady(engine,sender,lease,initial) || remoteControlAuthority==null
+                    || !remoteControlAuthority.owns(sharedBattleTransition,engine))return;
+            var seat=controls.seats.get(sender);
+            if(finish){
+                var launched=remoteControlAuthority.members(sender);
+                if(!remoteControlAuthority.confirmedFor(sender,launched.size())
+                        || !CoopRemoteControlAuthority.manifest(launched).equals(p.getString("manifest")))return;
+                if(!seat.deploymentDone)CoopLog.info(getClass(),"Coop explicit deployment confirmed round="
+                        +sharedBattleTransition.battleId()+" seat="+sender+" members="+launched.size());
+                seat.deploymentDone=true;
+                waitForInitialDeployment(engine);
+                sendDeploymentFeedback(sender,engine,null);
+                return;
+            }
+            if(initial && seat.deploymentDone)return;
+            String member=support?bestRemoteSupport(sender):p.getString("member");
+            if(member.isBlank()){
+                sendDeploymentFeedback(sender,engine,CoopRemoteControlAuthority.Result.BLOCKED);
+                return;
+            }
+            var order=new CoopCombatInputCommand(session.sessionId(),sharedBattleTransition.battleId(),sender,lease,
+                    Long.parseLong(p.getString("sequence")),clock.getAsLong(),CoopCombatInputCommand.deploymentIdentity(sender),
+                    0,0,0,0,-1,false,false,"").withAutopilot(true).withDeployment(List.of(member));
+            var mode=support?CoopRemoteControlAuthority.Entry.SUPPORT
+                    :initial?CoopRemoteControlAuthority.Entry.INITIAL:CoopRemoteControlAuthority.Entry.NORMAL;
+            var status=remoteControlAuthority.deploy(sender,lease,order,remoteOriginalRoster(sender),
+                    deploymentRuntime,remoteCombatMemberResolver,combatEntityMapper::entityIdForRemoteOwner,
+                    participantDeployer.entryReservations(),()->remoteDeployReady(engine,sender,lease,initial),mode,
+                    initial?reserveFirstHulls(sender):0f);
+            if(status==CoopRemoteControlAuthority.Result.DEPLOYED)observeRemoteLaunch(engine,clock.getAsLong());
+            sendDeploymentFeedback(sender,engine,status);
+        } catch (RuntimeException|org.json.JSONException|LinkageError ex) {
+            CoopLog.warn(getClass(),"Remote deployment readback unavailable",ex);
+        }
+    }
+    private void sendRemoteObjectives(String player,CombatEngineAPI engine){
+        var entries=new ArrayList<Map<String,Object>>();
+        var objectives=engine.getObjectives();
+        if(objectives!=null)for(var objective:objectives){
+            if(objective==null || objective.isExpired())continue;
+            String id=CoopTacticalOrder.objectiveId(objective);
+            if(id.isEmpty() || id.length()>CoopFleetCommand.MAX_ID_CHARS
+                    || CoopTacticalOrder.objective(engine,id)!=objective)continue;
+            entries.add(Map.of("id",id,"side",objective.getOwner()));
+        }
+        // Never give a truncated roster meaning as a complete map.
+        var array=new org.json.JSONArray();
+        for(var row:entries)array.put(new org.json.JSONObject(row));
+        String data=new org.json.JSONObject(Map.of("markers",array)).toString();
+        if(entries.size()>128 || CoopMessages.utf8Length(data)>12000)data="{\"markers\":[]}";
+        sendPilot(player,"PILOT_OBJECTIVES",data);
+    }
+    private String bestRemoteSupport(String owner){
+        var choices=new java.util.IdentityHashMap<com.fs.starfarer.api.fleet.FleetMemberAPI,String>();
+        for(var row:remoteOriginalRoster(owner).entrySet()){
+            String key=new CoopBattleEntityId(owner,row.getKey()).wireKey();
+            if(remoteControlAuthority.launched(key))continue;
+            var m=remoteCombatMemberResolver.apply(key);
+            if(m==null || m.isStation() || m.isFighterWing() || !m.canBeDeployedForCombat()
+                    || (int)Math.ceil(m.getDeploymentPointsCost())!=row.getValue()
+                    || !deploymentRuntime.remoteAvailable(owner,key,m))continue;
+            if(choices.put(m,row.getKey())!=null)return "";
+        }
+        var best=CoopSharedDeploymentRuntime.strongestAffordable(choices.keySet(),m->true,deploymentRuntime.remoteRemaining());
+        return best==null?"":choices.get(best);
+    }
+    private float reserveFirstHulls(String sender){
+        float reserve=deploymentRuntime.firstLocalReserve();
+        for(String id:controls.original){
+            if(id.equals(sender) || !sharedBattleTransition.isParticipant(id)
+                    || !remoteControlAuthority.members(id).isEmpty())continue;
+            var seat=controls.seats.get(id);
+            if(seat==null)return Float.POSITIVE_INFINITY;
+            float floor=Float.POSITIVE_INFINITY;
+            for(var offer:seat.costs.entrySet()){
+                String key=new CoopBattleEntityId(id,offer.getKey()).wireKey();
+                var member=remoteCombatMemberResolver.apply(key);
+                float price=member==null?offer.getValue():member.getDeploymentPointsCost();
+                if(Float.isFinite(price) && price>=0 && (int)Math.ceil(price)==offer.getValue())
+                    floor=Math.min(floor,price);
+            }
+            reserve+=floor;
+        }
+        return reserve;
+    }
+    private void sendDeploymentFeedback(String player,CombatEngineAPI engine,CoopRemoteControlAuthority.Result status){
+        if(!controlling() || !controls.host || remoteControlAuthority==null)return;
+        var seat=controls.seats.get(player);
+        if(seat==null)return;
+        boolean panel=initialDeploymentActive(engine);
+        float available=deploymentRuntime.remoteRemaining()-(panel?reserveFirstHulls(player):0f);
+        for(var ids:CoopRemoteControlAuthority.pages(remoteControlAuthority.members(player))) {
+            if(!sendPilot(player,"PILOT_ACK",CoopRemoteControlAuthority.page(
+                    ids,available,status,panel,seat.deploymentDone)))break;
+            status=null;
+        }
+    }
+    private void reconcileRemoteBodies(CombatEngineAPI engine,long now) {
+        if(sharedBattleTransition==null || sharedBattleTransition.phase()!=CoopBattleTransition.Phase.ACTIVE)return;
+        if(!remoteHostMode() || !isCommittedAuthorityScene(engine) || deploymentRuntime==null
+                || !deploymentRuntime.activeFor(engine,sharedBattleTransition.battleId()))return;
+        if(remoteControlAuthority==null || !remoteControlAuthority.owns(sharedBattleTransition,engine)){
+            if(remoteControlAuthority!=null && remoteControlAuthority.unresolved())return;
+            remoteControlAuthority=new CoopRemoteControlAuthority(sharedBattleTransition,engine);
+        }
+        if(remoteControlAuthority.observe(deploymentRuntime,combatEntityMapper::entityIdForRemoteOwner))
+            observeRemoteLaunch(engine,now);
+        if(originalPanel(engine))waitForInitialDeployment(engine);
+        for(String player:sharedBattleTransition.committedParticipantPlayerIds()){
+            var peer=readyFleetCommandPeer(player);
+            if(peer!=null && remotePilotSeat(player,peer.peerSessionId()) && remoteControlAuthority.due(player,now)){
+                sendDeploymentFeedback(player,engine,null);
+                sendRemoteObjectives(player,engine);
+            }
+        }
+    }
+    private boolean confirmedRemotePilot(CoopCombatInputCommand command) {
+        if(!remoteHostMode())return true;
+        if(initialDeploymentActive(Global.getCombatEngine()))return false;
+        return remoteControlAuthority!=null && remoteControlAuthority.owns(sharedBattleTransition,Global.getCombatEngine())
+                && !command.deploymentOnly() && command.deployedMembers().isEmpty()
+                && CoopBattleEntityId.belongsToPlayer(command.controlledEntityId(),command.playerId())
+                && remoteControlAuthority.launched(command.controlledEntityId());
+    }
+
     private boolean sharedCombatInputReady() {
-        return localBattleActive && sawCombatFrame && localBattleSharesTransition
+        // A fresh connection cannot revive controls for an expired COMMIT,
+        // even if the host still has a legitimate ACTIVE battle with this id.
+        var cut=cancelledDelegatedScene;
+        if(cut!=null && sharedBattleTransition!=null
+                && cut.matches(sharedBattleTransition.sessionId(),sharedBattleTransition.battleId()))return false;
+        return (localBattleActive && sawCombatFrame && localBattleSharesTransition
+                || service.role()==CoopConnectionRole.GUEST && controlMode() && remotePilotActive())
                 && isSessionActive() && service.isConnected() && sharedBattleTransition != null
                 && sharedBattleTransition.phase() == CoopBattleTransition.Phase.ACTIVE
                 && !sharedBattleTransition.battleId().isBlank();
@@ -4637,7 +7260,7 @@ public final class CoopBattleBridge implements AutoCloseable {
         }
         if(replicaStreamPaused&&sharedBattleTransition!=null&&sharedBattleTransition.phase()!=CoopBattleTransition.Phase.ACTIVE)
             holdReplicaForStream(engine,nowMillis);
-        driveCombatPause(engine);
+        boolean showResume = updateCombatPause(engine);
         if (engine == null || !sharedCombatInputReady()) {
             maintainUnreadyCombatInput(engine, nowMillis);
             return;
@@ -4648,19 +7271,126 @@ public final class CoopBattleBridge implements AutoCloseable {
             return;
         }
         if (isBattleAuthority()) {
+            if (showResume) showCombatResume(engine);
             applyQueuedCombatInputs(engine, nowMillis, sharedBattleId);
-            bindAuthorityRecoveryRound();
+            var previous=openingDeployment;
+            openingDeployment=null;
+            boolean unbound=recoveryBattle==null && recoveryRound.isEmpty();
+            boolean missing=bindAuthorityRecoveryRound();
             observeNativePilot(engine,sharedBattleId);
-            participantJournal.observe(engine.getShips(),ship->combatEntityMapper.entityIdForRemoteOwner(ship),(id,ship)->{
-                if(!participantJournal.has(id)){
-                    CoopLog.info(getClass(),"Coop deployment OBSERVED battle="+sharedBattleId+" entity="+id
-                            +" inPlay="+engine.isEntityInPlay(ship)+" time="+nowMillis);
-                    if (participation!=null && participation.owns(sharedBattleTransition)) participation.observed(id);
-                }else CoopLog.info(getClass(),"Coop deployment evidence changed battle="+sharedBattleId+" entity="+id);
-                if(recoveryBattle!=null)rewardService().observeRecoveryParticipant(recoveryBattle,recoveryRound,id,ship);
-            });
+            observeAuthorityParticipants(engine,nowMillis,sharedBattleId);
+            if(coop.presence.Flight.on() && (firstAuthorityFrame||previous!=null))coop.presence.Flight.log("BATTLE","FRAME_GATE","READ","INFO","AUTHORITATIVE","",sharedBattleId,"","","frame",combatFrameNumber,"first",firstAuthorityFrame,"unbound",unbound,"missing",missing,"previous",previous!=null,"bound",recoveryBattle!=null);
+        if (unbound && (missing && firstAuthorityFrame
+                    || !missing && previous!=null && recoveryBattle!=null))
+                observeOpeningBinding(engine,missing,previous);
             sendAuthorityStateFrame(engine, nowMillis, sharedBattleId);
         }
+    }
+
+    // A native pull-in is not evidence of an explicit pilot deployment. After the first
+    // authenticated body, preserve the journal's duplicate-wrapper and wreck checks.
+    private String authorityWitness(CombatEngineAPI engine,ShipAPI ship) {
+        String live=combatEntityMapper.entityIdForRemoteOwner(ship);
+        var a=remoteControlAuthority;
+        return remoteHostMode() && a!=null && a.ownsEvidence(sharedBattleTransition,engine)?a.witnessedOwner(ship,live):live;
+    }
+    private String participationEntity(CombatEngineAPI engine,ShipAPI ship) {
+        if(remoteHostMode() && CoopRemoteControlAuthority.module(ship))return null;
+        String id=authorityWitness(engine,ship);
+        if(!remoteHostMode())return id;
+        var a=remoteControlAuthority;
+        if(id==null || id.isBlank() || a==null || !a.ownsEvidence(sharedBattleTransition,engine) || !a.launched(id))return null;
+        return participantJournal.has(id) || a.hasLaunch(id,ship) ? id : null;
+    }
+    private void observeRemoteLaunch(CombatEngineAPI engine,long now) {
+        // Do not lose a confirmed deployment to a disconnect or terminal return in this same tick.
+        bindAuthorityRecoveryRound();
+        observeAuthorityParticipants(engine,now,sharedBattleTransition.battleId());
+    }
+    private void observeAuthorityParticipants(CombatEngineAPI engine,long nowMillis,String sharedBattleId) {
+        recordAuthorityParticipants(engine,engine.getShips(),nowMillis,sharedBattleId);
+    }
+    // The deployment listener can see a guest one frame before getShips().
+    // Either the native result or RETURN_BEGIN can precede the next ordinary sample.
+    private void observeLateHostedShips(CombatEngineAPI engine,long now) {
+        var round=sharedBattleTransition;
+        if(service.role()!=CoopConnectionRole.HOST || remoteHostMode() || delegated!=null && delegated.authority()
+                || !localBattleActive || !localBattleSharesTransition || !isCommittedAuthorityScene(engine)
+                || round.phase()!=CoopBattleTransition.Phase.ACTIVE || !round.battleId().equals(recoveryRound))return;
+        if(recoveryBattle==null){coop.presence.Flight.log("BATTLE","LATE_HOSTED","CHANGE","SKIP","NO_BINDING","",recoveryRound,"","");return;}
+        if(sealedRoster(recoveryBattle,recoveryRound)!=null){coop.presence.Flight.log("BATTLE","LATE_HOSTED","CHANGE","SKIP","ALREADY_SEALED","",recoveryRound,"","");return;}
+        if(participation==null || !participation.owns(round)){coop.presence.Flight.log("BATTLE","LATE_HOSTED","CHANGE","SKIP","NO_AUTHORIZATION","",recoveryRound,"","");return;}
+        try {
+            if(engine!=Global.getCombatEngine() || !engine.isInCampaign())return;
+            var entered=CoopCombatDeploymentEntry.enteredShips(engine);
+            var manager=engine.getFleetManager(0);
+            if(entered.isEmpty() || manager==null)return;
+            var deployed=manager.getDeployedCopy();
+            var ships=engine.getShips();
+            if(deployed==null || ships==null)return;
+            recordParticipants(engine,ships,now,recoveryRound,ship->{
+                if(!entered.contains(ship) || ship.getOwner()!=0 || !engine.isEntityInPlay(ship)
+                        || ship.isStation() || ship.getStationSlot()!=null)return null;
+                var member=ship.getFleetMember();
+                if(member==null || manager.getShipFor(member)!=ship || deployed.stream().noneMatch(m->m==member))return null;
+                var key=participationEntity(engine,ship);
+                if(key==null || key.isBlank() || participantJournal.has(key)
+                        || !round.committedParticipantPlayerIds().contains(CoopBattleEntityId.fromWireKey(key).playerId()))return null;
+                return remoteCombatMemberResolver.apply(key)==member ? key : null;
+            });
+        } catch(RuntimeException|LinkageError ex){coop.presence.Flight.caught("CATCH_BATTLE_BRIDGE","EXISTING_HANDLER",ex);
+            CoopLog.warn(getClass(),"Could not confirm late hosted deployment",ex);
+        }
+    }
+
+    // Reuse the exact admitted root even if it retreated between native admission
+    // and journal observation. Never issue a second deployment to recover a read.
+    private boolean captureFinalDeployments(CombatEngineAPI engine,long now) {
+        var authority=remoteControlAuthority;
+        if(!remoteHostMode() || authority==null)return true;
+        if(!authority.ownsEvidence(sharedBattleTransition,engine) || authority.unresolved())return false;
+        if(recoveryBattle!=null && sealedRoster(recoveryBattle,recoveryRound)!=null)return true;
+        try {
+            var live=engine.getShips();
+            if(live==null)return false;
+            var roots=authority.admittedBodies();
+            var round=sharedBattleTransition.battleId();
+            observeNativePilot(engine,round);
+            recordAuthorityParticipants(engine,roots,now,round);
+            recordAuthorityParticipants(engine,live,now,round);
+            for(var body:roots){
+                var key=participationEntity(engine,body);
+                var recorded=participantJournal.recorded(key);
+                if(key==null || recorded==null)return false;
+                if(rewards!=null && recoveryBattle!=null){
+                    if(!round.equals(recoveryRound))return false;
+                    if(!rewards.recoveryWitness(recoveryBattle,round,key,recorded)){
+                        rewards.observeRecoveryParticipant(recoveryBattle,round,key,recorded);
+                        if(!rewards.recoveryWitness(recoveryBattle,round,key,recorded))return false;
+                    }
+                }
+                if(participation!=null && participation.owns(sharedBattleTransition))participation.observed(key);
+            }
+            return !authority.unresolved();
+        } catch(RuntimeException|LinkageError ex){
+            CoopLog.warn(getClass(),"Pending original deployment readback",ex);
+            return false;
+        }
+    }
+    private void recordAuthorityParticipants(CombatEngineAPI engine,List<ShipAPI> ships,long nowMillis,String sharedBattleId) {
+        recordParticipants(engine,ships,nowMillis,sharedBattleId,ship->participationEntity(engine,ship));
+    }
+    private void recordParticipants(CombatEngineAPI engine,List<ShipAPI> ships,long nowMillis,String sharedBattleId,
+                                    java.util.function.Function<ShipAPI,String> mapper) {
+        participantJournal.observe(ships,mapper,(id,ship)->{
+            if(!participantJournal.has(id)){
+                CoopLog.info(getClass(),"Coop deployment OBSERVED battle="+sharedBattleId+" entity="+id
+                        +" inPlay="+engine.isEntityInPlay(ship)+" time="+nowMillis);
+                if (participation!=null && participation.owns(sharedBattleTransition)) participation.observed(id);
+            }else CoopLog.info(getClass(),"Coop deployment evidence changed battle="+sharedBattleId+" entity="+id);
+            if(recoveryBattle!=null)rewardService().observeRecoveryParticipant(recoveryBattle,recoveryRound,id,ship);
+            else if(coop.presence.Flight.on()) coop.presence.Flight.log("BATTLE","JOURNAL_BIND","CHECK","HOLD","NO_RECOVERY_BATTLE",id,sharedBattleId,"","","body",coop.presence.Flight.ref(ship));
+        });
     }
 
     private void maintainUnreadyCombatInput(CombatEngineAPI engine, long nowMillis) {
@@ -4704,8 +7434,9 @@ public final class CoopBattleBridge implements AutoCloseable {
         long flushStarted=coop.util.CoopPerformanceDiagnostics.start();
         try{flushEntityStream(nowMillis);}
         finally{coop.util.CoopPerformanceDiagnostics.elapsed(coop.util.CoopPerformanceDiagnostics.Stage.REPLICA_FLUSH,flushStarted);}
-        driveCombatPause(engine);
+        boolean showResume = updateCombatPause(engine);
         if(holdReplicaForStream(engine,nowMillis))return;
+        if (showResume) showCombatResume(engine);
         ensureAuthorityGhostRenderer(engine,sharedBattleId);
         if(lastReplicaAdvanceAt>0)replicaGapPeakMs=Math.max(replicaGapPeakMs,Math.max(0,nowMillis-lastReplicaAdvanceAt));
         lastReplicaAdvanceAt=nowMillis;
@@ -4773,7 +7504,8 @@ public final class CoopBattleBridge implements AutoCloseable {
         // A lost UDP deployment must not turn a pilot into a permanent spectator.
         // Only forward this player's current native selection, never a reserve or an input.
         var stream=combatStreams.client();
-        if(stream!=null && delegated!=null && delegated.replica() && !combatPauseHeld()
+        if(stream!=null && isBattleReplica() && sharedCombatInputReady() && !combatPauseHeld()
+                && sharedBattleTransition.isParticipant(session.localPlayerId())
                 && stream.belongs(session.sessionId(),sharedBattleId,sharedBattleTransition.authorityPlayerId(),session.peerSessionId())){
             var ids=selected.stream().map(com.fs.starfarer.api.fleet.FleetMemberAPI::getId)
                     .filter(java.util.Objects::nonNull).toList();
@@ -4785,8 +7517,18 @@ public final class CoopBattleBridge implements AutoCloseable {
             stream.sampleDeployment(ids,nowMillis);
         }
         ShipAPI chosen=CoopCombatDeploymentSelection.pilot(engine,selected);
-        if(chosen==null){sendSpectatorCombatInput(engine,nowMillis,sharedBattleId,selected.size());return;}
-        sendPilotedCombatInput(engine,nowMillis,sharedBattleId,ship,selected.size());
+        if(chosen==null){
+            if(coop.presence.Flight.on())coop.presence.Flight.log("INPUT","PILOT_MODE","CHANGE","INFO","SPECTATOR","",sharedBattleId,"","","engine",coop.presence.Flight.ref(engine),"control","SPECTATOR","automatic","NOT_EVALUATED");
+            sendSpectatorCombatInput(engine,nowMillis,sharedBattleId,selected.size());return;}
+        if (chosen!=ship) {
+            if(coop.presence.Flight.on()) coop.presence.Flight.log("INPUT","PILOT_MODE","CHANGE","HOLD","MIXED_SAMPLE","",sharedBattleId,"","","prior",coop.presence.Flight.ref(ship),"body",coop.presence.Flight.ref(chosen));
+            // The old body was read before RC8 rebuilt the roster. Neither body owns this mixed sample.
+            combatInputCollector.releaseControls();
+            guestShieldIntent=-1;
+            inputRedundancy.clear();
+            return;
+        }
+        sendPilotedCombatInput(engine,nowMillis,sharedBattleId,chosen,selected.size());
     }
 
     private void sendSpectatorCombatInput(CombatEngineAPI engine,long nowMillis,String sharedBattleId,int selectedCount){
@@ -4820,6 +7562,8 @@ public final class CoopBattleBridge implements AutoCloseable {
         }
         if(!memberId.equals(guestPilotMemberId)){
             CoopLog.info(CoopBattleBridge.class,"Coop local native pilot selected member="+memberId+" deployed="+selectedCount);
+            if(coop.presence.Flight.on()) coop.presence.Flight.log("INPUT","PILOT_SELECT","WRITE","INFO",guestPilotMemberId.isEmpty()?"FIRST":"CHANGED","",sharedBattleId,"",memberId,
+                    "engine",coop.presence.Flight.ref(engine),"body",coop.presence.Flight.ref(ship),"prior",coop.presence.Flight.hash("ship",guestPilotMemberId),"count",selectedCount);
             guestPilotMemberId=memberId;guestShieldIntent=-1;
         }
         if(combatInputCollector.takeTargetRequest())CoopCombatTargeting.select(engine,ship,target->authorityEngineReplica==null||!authorityEngineReplica.entityId(target).isEmpty()&&authorityEngineReplica.present(target));
@@ -4842,6 +7586,9 @@ public final class CoopBattleBridge implements AutoCloseable {
                 new CoopBattleEntityId(session.localPlayerId(), memberId).wireKey(),
                 input.throttle(), input.strafe(), input.turn(), input.weaponGroupMask(), guestShieldIntent,
                 input.ventRequested(), input.systemActivationRequested()||combatInputCollector.heldGuidance(ship), authorityEngineReplica==null?"":authorityEngineReplica.entityId(ship.getShipTarget())).withAim(ship.getMouseTarget()).withDeployment(deploymentPage(engine)).withTurnToCursor(input.turnToCursor()).withAutopilot(combatInputCollector.autopilot()).withWeaponControl(combatInputCollector.autofireMask(),combatInputCollector.selectedGroup());
+        if(coop.presence.Flight.on()) coop.presence.Flight.log("INPUT","PILOT_MODE","CHANGE","INFO","COMMAND_BUILT","",sharedBattleId,command.playerId(),"",
+                "engine",coop.presence.Flight.ref(engine),"body",coop.presence.Flight.ref(ship),"target",coop.presence.Flight.hash("ship",memberId),"control",command.autopilot()?"AUTOPILOT":"LOCAL",
+                "automatic",command.autopilot(),"count",selectedCount);
         publishLocalCombatInput(engine,nowMillis,ship,memberId,input,command);
     }
 
@@ -4870,7 +7617,7 @@ public final class CoopBattleBridge implements AutoCloseable {
     private String commissionKillSource(ShipAPI ship) {
         if (!isBattleAuthority() || sharedBattleTransition == null
                 || !sharedBattleTransition.acceptedActions().containsKey(CoopBattleTransition.Action.COMMIT)) return null;
-        String entity = combatEntityMapper.entityIdForRemoteOwner(ship);
+        String entity = authorityWitness(Global.getCombatEngine(),ship);
         if (entity != null && !entity.isBlank()) return participantJournal.witnessed(entity, ship) ? entity : null;
         if (delegated == null || !delegated.authority() || recoveryBattle == null || ship.getOwner() != 0
                 || !sharedBattleTransition.battleId().equals(recoveryRound)) return null;
@@ -4977,7 +7724,7 @@ public final class CoopBattleBridge implements AutoCloseable {
             long captureStarted=System.nanoTime();
             CoopCombatAuthorityFrame frame = combatAuthorityCapture.capture(engine, session.sessionId(),
                     sharedBattleId, session.localPlayerId(), ++combatAuthorityTick,
-                    ship -> combatEntityMapper.entityIdForRemoteOwner(ship),nowMillis).withAuthorityMillis(nowMillis);
+                    ship -> authorityWitness(engine,ship),nowMillis).withAuthorityMillis(nowMillis);
             long captureUs=(System.nanoTime()-captureStarted)/1000;
             coop.util.CoopPerformanceDiagnostics.sample(coop.util.CoopPerformanceDiagnostics.Stage.CAPTURE,captureUs*1000);
             if (!combatStreams.ensureAuthority(
@@ -4990,14 +7737,17 @@ public final class CoopBattleBridge implements AutoCloseable {
                     public boolean datagram(String target,String packet){if(delegated!=null&&delegated.authority()){service.sendDatagram(CoopCombatStreamWire.targetPacket(packet,target));return true;}return service.sendDatagramToPeerIfConnected(target,packet);}
                     public CoopNetService.PeerPressure pressure(String target){return service.peerPressure(target);}
                     public void deployment(String owner,String lease,List<String> page){
-                        if(delegated==null||!delegated.authority()||!sharedCombatInputReady()||combatPauseHeld()
+                        if(remoteHostMode())return; // no native replica manifests in desk rooms
+                        if(!isBattleAuthority()||!sharedCombatInputReady()||combatPauseHeld()
                                 ||!sharedBattleId.equals(sharedBattleTransition.battleId())
+                                ||!sharedBattleTransition.isParticipant(owner)
                                 ||!sharedBattleTransition.committedParticipantPlayerIds().contains(owner)
                                 ||!combatPeerInputReady(owner,lease))return;
+                        participantDeployer.bindLease(owner,lease);
                         participantDeployer.requestManifest(owner,page);
                     }
-                    public boolean input(CoopCombatInputCommand command,long now){return combatPeerInputReady(command.playerId(),command.peerSessionId())&&combatAuthorityModel!=null&&combatAuthorityModel.submitReliableAction(command,command.playerId(),now).accepted();}
-                    public List<CoopCombatEncodeWorker.Input> recovery(long now){return combatAuthorityCapture.recoveryPages(engine,session.sessionId(),sharedBattleId,session.localPlayerId(),++combatAuthorityTick,now,ship->combatEntityMapper.entityIdForRemoteOwner(ship));}
+                    public boolean input(CoopCombatInputCommand command,long now){return confirmedRemotePilot(command)&&combatPeerInputReady(command.playerId(),command.peerSessionId())&&combatAuthorityModel!=null&&combatAuthorityModel.submitReliableAction(command,command.playerId(),now).accepted();}
+                    public List<CoopCombatEncodeWorker.Input> recovery(long now){return combatAuthorityCapture.recoveryPages(engine,session.sessionId(),sharedBattleId,session.localPlayerId(),++combatAuthorityTick,now,ship->authorityWitness(engine,ship));}
                 }))) return;
             var leases=new java.util.LinkedHashMap<String,String>();
             if(delegated!=null&&delegated.authority())leases.putAll(delegated.replicaLeases());
@@ -5092,6 +7842,10 @@ public final class CoopBattleBridge implements AutoCloseable {
                 return;
             }
             coop.util.CoopPerformanceDiagnostics.receivedState(0,sharedBattleId,frame.authorityMillis()>=0?frame.authorityMillis():frame.simulationMillis(),receivedAtMillis);
+            if(controlMode() && isBattleReplica()) {
+                var desk=remotePilotView();
+                if(!remotePilotActive() || desk==null || !desk.accept(frame))return;
+            }
             latestRemoteAuthorityFrame = frame;
             latestRemoteCompleteLoadouts = loadouts;
             latestRemoteAuthorityReceivedAtMillis = receivedAtMillis;
@@ -5287,14 +8041,24 @@ public final class CoopBattleBridge implements AutoCloseable {
         combatAuthorityModel.pauseInputs(combatPauseHeld());
         combatPilots.clearInputs();
 
-        Map<String, ShipAPI> remoteShips = collectRemoteCombatShips(engine);
+        Set<String> ambiguous=new java.util.HashSet<>();
+        reconcileRemoteBodies(engine,nowMillis);
+        Map<String, ShipAPI> remoteShips = collectRemoteCombatShips(engine,ambiguous);
         if (remoteShips == null) return; // Keep queued input if the native ship list is unavailable.
+        if(remoteHostMode())remoteShips.entrySet().removeIf(e->remoteControlAuthority==null
+                || !remoteControlAuthority.owns(sharedBattleTransition,engine)
+                || !remoteControlAuthority.hasLaunch(e.getKey(),e.getValue()));
         markRemoteCombatShipsDeployed(remoteShips);
         if (combatStreams.server() != null) combatAuthorityModel.reliableActions();
 
         int remainingDeployments = drainQueuedCombatInputs(engine, nowMillis, sharedBattleId,
-                activePeerSessions, remoteShips);
+                activePeerSessions, remoteShips, ambiguous);
         deployRequestedCombatMembers(engine, nowMillis, activePeerSessions, remoteShips, remainingDeployments);
+        for(String id:ambiguous) {
+            combatAuthorityModel.discardAmbiguousInput(id);
+            combatPilots.discardSelection(id);
+        }
+        invalidateUnavailableCombatInputs(activePeerSessions);
         combatPilots.apply(engine, remoteShips, combatAuthorityModel, nowMillis, combatStreams.server() != null);
     }
 
@@ -5327,9 +8091,8 @@ public final class CoopBattleBridge implements AutoCloseable {
         return active;
     }
 
-    private Map<String, ShipAPI> collectRemoteCombatShips(CombatEngineAPI engine) {
+    private Map<String, ShipAPI> collectRemoteCombatShips(CombatEngineAPI engine,Set<String> ambiguousIds) {
         Map<String, ShipAPI> remoteShips = new LinkedHashMap<>();
-        Set<String> ambiguousIds = new java.util.HashSet<>();
         List<ShipAPI> ships;
         try { ships = engine.getShips(); }
         catch (RuntimeException | LinkageError ex) { return null; }
@@ -5347,6 +8110,7 @@ public final class CoopBattleBridge implements AutoCloseable {
     private void collectRemoteCombatShip(CombatEngineAPI engine, ShipAPI ship, Set<String> consentOwners,
                                          Map<String, ShipAPI> remoteShips, Set<String> ambiguousIds) {
         if (ship == null || ship.isHulk()) return;
+        if(remoteHostMode() && CoopRemoteControlAuthority.module(ship))return;
         String entityId;
         try { entityId = combatEntityMapper.entityIdForRemoteOwner(ship); }
         catch (RuntimeException | LinkageError ex) { entityId = null; }
@@ -5359,13 +8123,27 @@ public final class CoopBattleBridge implements AutoCloseable {
                     && !delegated.binding().players().contains(identity.playerId());
             boolean outsideConsent = consentOwners != null && !consentOwners.contains(identity.playerId());
             if (outsideDelegation || outsideConsent) {
+                // Expiry ends the pilot lease. An already witnessed hull stays in play under native AI.
+                if(!outsideDelegation && remoteHostMode() && remoteControlAuthority!=null
+                        && remoteControlAuthority.owns(sharedBattleTransition,engine)
+                        && remoteControlAuthority.hasLaunch(entityId,ship))return;
                 engine.removeEntity(ship);
+                return;
+            }
+            if (!CoopFleetCommandScope.commandHull(ship)) {
+                // Hold this id for the current observation. Keep the actor's
+                // input watermark, but do not displace its live hull selection.
+                participantDeployer.recordDeployed(entityId);
+                ambiguousIds.add(entityId);
+                remoteShips.remove(entityId);
+                combatAuthorityModel.registerControlledEntity(entityId,identity.playerId());
                 return;
             }
             combatAuthorityModel.registerControlledEntity(entityId, identity.playerId());
             if (!ambiguousIds.contains(entityId) && remoteShips.putIfAbsent(entityId, ship) != null) {
                 remoteShips.remove(entityId);
                 ambiguousIds.add(entityId);
+                participantDeployer.recordDeployed(entityId);
                 CoopLog.warn(CoopBattleBridge.class,
                         "Coop duplicate remote combat entity mapping; inputs blocked for " + entityId);
             }
@@ -5379,7 +8157,7 @@ public final class CoopBattleBridge implements AutoCloseable {
     }
 
     private int drainQueuedCombatInputs(CombatEngineAPI engine, long nowMillis, String sharedBattleId,
-                                        Map<String, String> activePeerSessions, Map<String, ShipAPI> remoteShips) {
+                                        Map<String, String> activePeerSessions, Map<String, ShipAPI> remoteShips,Set<String> ambiguous) {
         int deployBudget = 2;
         int drained = 0;
         while (!queuedCombatInputs.isEmpty() && drained++ < MAX_QUEUED_COMBAT_INPUTS) {
@@ -5389,11 +8167,14 @@ public final class CoopBattleBridge implements AutoCloseable {
             var deploymentPeer = readyFleetCommandPeer(item.authenticatedPlayerId());
             var command = item.command();
             if (!Objects.equals(activePeerSessions.get(item.authenticatedPlayerId()), command.peerSessionId())
-                    || !combatPeerInputReady(item.authenticatedPlayerId(), command.peerSessionId())) continue;
-            collectCombatDeploymentManifest(item, deploymentPeer, sharedBattleId);
+                    || !currentPilot(item)) continue;
+            if(remoteHostMode() && (!confirmedRemotePilot(command) || !remoteShips.containsKey(command.controlledEntityId()))) continue;
             CoopCombatAuthorityModel.InputResult result = combatAuthorityModel.submitInput(
                     command, item.authenticatedPlayerId(), item.receivedAtMillis());
-            if (result.status() == CoopCombatAuthorityModel.InputStatus.UNKNOWN_ENTITY && deployBudget > 0
+            if (combatAuthorityModel.inputsPaused() || ambiguous.contains(command.controlledEntityId())) continue;
+            if (result.accepted() || result.status()==CoopCombatAuthorityModel.InputStatus.UNKNOWN_ENTITY)
+                collectCombatDeploymentManifest(item, deploymentPeer, sharedBattleId);
+            if (!remoteHostMode() && result.status() == CoopCombatAuthorityModel.InputStatus.UNKNOWN_ENTITY && deployBudget > 0
                     && participantDeployer.beginInputAttempt(command.controlledEntityId(), nowMillis)) {
                 String entityId = command.controlledEntityId();
                 deployBudget--;
@@ -5402,6 +8183,7 @@ public final class CoopBattleBridge implements AutoCloseable {
                     if (deployed.noSafeSlot()) continue; // Retain the original retry/counter semantics.
                     if (deployed.ship() != null) {
                         registerDeployedCombatShip(entityId, item.authenticatedPlayerId(), deployed.ship(), remoteShips);
+                        if(!currentPilot(item))continue;
                         result = combatAuthorityModel.submitInput(command, item.authenticatedPlayerId(), item.receivedAtMillis());
                         CoopLog.info(CoopBattleBridge.class, "Coop authority deployed accepted participant ship entityId=" + entityId);
                     }
@@ -5428,6 +8210,10 @@ public final class CoopBattleBridge implements AutoCloseable {
     private void registerDeployedCombatShip(String entityId, String playerId, ShipAPI ship,
                                            Map<String, ShipAPI> remoteShips) {
         participantDeployer.recordDeployed(entityId);
+        if (!CoopFleetCommandScope.commandHull(ship)) {
+            CoopLog.warn(getClass(),"Uncontrollable native deployment, no pilot or participation granted "+entityId);
+            return;
+        }
         if (participation!=null && participation.owns(sharedBattleTransition)) participation.observed(entityId);
         remoteShips.put(entityId, ship);
         combatAuthorityModel.registerControlledEntity(entityId, playerId);
@@ -5565,6 +8351,7 @@ public final class CoopBattleBridge implements AutoCloseable {
      * has a staged candidate before the dialog click; the guest's ACCEPT is staged by the click hook.
      */
     public boolean shouldDeferNativeEngage(InteractionDialogAPI dialog) {
+        if(freeWaiting && freeDialog==dialog)return true;
         if(soloWaiting&&soloDialog==dialog)return true;
         if(delegated!=null&&delegated.pursuitPending())return true;
         if(delegated!=null&&delegated.authority()&&dialog!=null&&sharedTransitionActive()
@@ -5591,10 +8378,17 @@ public final class CoopBattleBridge implements AutoCloseable {
     /** Resolves the held host option without blocking the game's UI thread on network I/O. */
     public CoopFleetInteractionDialogWrapper.DeferredEngageState hostNativeEngageGateState(
             InteractionDialogAPI dialog) {
+        if(controlMode() && sharedTransitionActive() && sharedBattleTransition.phase().admittingNativeScene()
+                && (!controlling() || controls.dispatched || !controls.complete(session,service)
+                || !CoopRemoteCampaignRelease.foreground(safeCurrentSector(),dialog)))
+            return CoopFleetInteractionDialogWrapper.DeferredEngageState.WAITING;
         // A UI wrapper may be reused while a participant's old lease is still reserved.
         // Validate the native scene before polling status, which can release the next scene.
         var held = battleEntryState.heldPursuit(dialog);
-        if (held != null && held.nativeBattle() != dialogBattle(dialog)) {
+        // During RETURNING the native follow-up page need not exist yet.
+        // Revalidate its plain option when the parent can actually release the hold.
+        if (held != null && (held.nativeBattle() != dialogBattle(dialog)
+                || !sharedTransitionActive() && manualPursuit(held.option()) && !currentPursuitOption(dialog))) {
             battleEntryState.takePursuit(dialog);
             var pending = hostedTransfer;
             if (pending != null && sharedBattleTransition != null
@@ -5606,11 +8400,28 @@ public final class CoopBattleBridge implements AutoCloseable {
             }
             return CoopFleetInteractionDialogWrapper.DeferredEngageState.CANCELLED;
         }
+        var offered=hostedTransfer;
+        if (offered!=null && sharedBattleTransition!=null && offered.child.equals(sharedBattleTransition.battleId())
+                && offered.child.equals(battleEntryState.offer().battle())) {
+            if (dialog==null || dialog!=battleEntryState.offer().dialog())
+                return CoopFleetInteractionDialogWrapper.DeferredEngageState.CANCELLED;
+            var row=CoopPursuitOrders.read(CoopPursuitOrders.data(),offered.target,offered.parent);
+            if (!row.containsKey("nativeDispatch") && offered.sameOrder(row)
+                    && (offered.parentBattle()==null || offered.parentBattle()!=dialogBattle(dialog)
+                    || offered.parentBattle().isDone()
+                    || "PURSUE".equals(row.get("choice")) && !currentPursuitOption(dialog))) {
+                abortSharedTransition("original pursuit menu changed before dispatch");
+                return CoopFleetInteractionDialogWrapper.DeferredEngageState.CANCELLED;
+            }
+        }
         if (hostedTransfer!=null && !checkHostedTransfer(clock.getAsLong())) {
             if (hostedTransfer!=null) return CoopFleetInteractionDialogWrapper.DeferredEngageState.WAITING;
             battleEntryState.takePursuit(dialog);
             return CoopFleetInteractionDialogWrapper.DeferredEngageState.CANCELLED;
         }
+        if (hostedTransfer!=null && sharedBattleTransition!=null
+                && hostedTransfer.child.equals(sharedBattleTransition.battleId()) && !hostMayDispatch(hostedTransfer,sharedBattleTransition))
+            return CoopFleetInteractionDialogWrapper.DeferredEngageState.WAITING;
         if (held != null) {
             if (sharedTransitionActive() || waitingForPursuitGuests(dialog))
                 return CoopFleetInteractionDialogWrapper.DeferredEngageState.WAITING;
@@ -5635,7 +8446,7 @@ public final class CoopBattleBridge implements AutoCloseable {
         return switch (sharedBattleTransition.phase()) {
             case OFFERED, ACCEPTED -> CoopFleetInteractionDialogWrapper.DeferredEngageState.WAITING;
             case STARTING, SCENE_READY, ACTIVE -> CoopFleetInteractionDialogWrapper.DeferredEngageState.READY;
-            case ABORTED -> hostSoloDeclinedBattleId.equals(sharedBattleTransition.battleId())
+            case ABORTED -> !controlMode() && hostSoloDeclinedBattleId.equals(sharedBattleTransition.battleId())
                     ? CoopFleetInteractionDialogWrapper.DeferredEngageState.READY
                     : CoopFleetInteractionDialogWrapper.DeferredEngageState.CANCELLED;
             default -> CoopFleetInteractionDialogWrapper.DeferredEngageState.CANCELLED;
@@ -5645,6 +8456,13 @@ public final class CoopBattleBridge implements AutoCloseable {
     /** Guest Engage is held after ACCEPT until a matching authority START is received. */
     public CoopFleetInteractionDialogWrapper.DeferredEngageState guestNativeEngageGateState(
             InteractionDialogAPI dialog) {
+        if(controlMode() && sharedTransitionActive()) {
+            if(controls!=null && controls.round==sharedBattleTransition && (controls.retired || controls.localExpired)
+                    || sharedBattleTransition.phase().returnPending())
+                return CoopFleetInteractionDialogWrapper.DeferredEngageState.CANCELLED;
+            return CoopFleetInteractionDialogWrapper.DeferredEngageState.WAITING;
+        }
+        if(freeWaiting && freeDialog==dialog)return freeGate(dialog);
         if(soloWaiting&&soloDialog==dialog)return soloGate(dialog);
         if(delegated!=null&&delegated.authority())return rewardPermit(dialog).isEmpty()?CoopFleetInteractionDialogWrapper.DeferredEngageState.WAITING:hostNativeEngageGateState(dialog);
         if(service.role()==CoopConnectionRole.GUEST && isSessionActive() && service.isConnected()
@@ -5667,6 +8485,9 @@ public final class CoopBattleBridge implements AutoCloseable {
                 || !sharedTransitionNpcFleetIds.contains(CoopBattleEngineReadings.mirrorCoopFleetId(fleet))) {
             return CoopFleetInteractionDialogWrapper.DeferredEngageState.CANCELLED;
         }
+        if (orderedReplica!=null && orderedReplica.scene==sharedBattleTransition
+                && sharedBattleTransition.phase().admittingNativeScene() && !orderedReplica.released(session))
+            return CoopFleetInteractionDialogWrapper.DeferredEngageState.WAITING;
         return switch (sharedBattleTransition.phase()) {
             case ACCEPTED -> CoopFleetInteractionDialogWrapper.DeferredEngageState.WAITING;
             case STARTING, SCENE_READY, ACTIVE -> CoopFleetInteractionDialogWrapper.DeferredEngageState.READY;
@@ -5773,6 +8594,10 @@ public final class CoopBattleBridge implements AutoCloseable {
                     &&ownsSharedCampaignBattle(dialogBattle(dialog))){
                 return requestGuestDelegatedPursuit(dialog);
             }
+            if (manualPursuit(optionData) && ordinarySolo(dialog))return selectFree(dialog);
+            // The existing delegated pursuit above continues the original
+            // encounter. A new consent would retire its only writer.
+            if (pendingOriginalSubmission())return false;
             if(service.role()==CoopConnectionRole.GUEST&&guestNativeEngageGateState(dialog)==CoopFleetInteractionDialogWrapper.DeferredEngageState.READY
                     && !sharedTransitionActive())return false;
             // Joining the consent dialog already sent ACCEPT; the native menu must only wait
@@ -6004,6 +8829,8 @@ public final class CoopBattleBridge implements AutoCloseable {
         if (requestedGuestFleetId.isBlank()) {
             if(delegated!=null)delegated.retireLocal();delegatedAnchor=null;
             requestedGuestFleetId=CoopBattleEngineReadings.mirrorCoopFleetId(target); requestedGuestInviteSeq=service.nextSeq();
+            requestedGuestLease=Objects.toString(session.peerSessionId(),"");
+            permittedGuestSoloFleetId="";permittedGuestSoloPermit="";permittedGuestSoloUntil=0;
             requestedGuestInviteAt=clock.getAsLong();
             var offer=CoopMessages.battleInvite(session.sessionId(),requestedGuestInviteSeq,
                     requestedGuestInviteAt,false,requestedGuestFleetId,requestedGuestInviteSeq);
@@ -6242,6 +9069,15 @@ public final class CoopBattleBridge implements AutoCloseable {
      * stale click start a one-sided local battle after the host has cancelled its held Engage.
      */
     public boolean shouldBlockStaleGuestEngage(InteractionDialogAPI dialog, Object optionData) {
+        if (pendingContact!=null && session.remoteControlEnabled() && CoopNexerelinCompat.isBattleStartOption(optionData)) {
+            queueBanner("联机：原接触仍在返回，请等待原场确认后再交战。");
+            return true;
+        }
+        if (manualPursuit(optionData) && ordinarySolo(dialog))return true;
+        if (pendingOriginalSubmission() && CoopNexerelinCompat.isBattleStartOption(optionData)) {
+            queueBanner("联机：上一场战果尚未登记，请等待同步后再接战。");
+            return true;
+        }
         var restored=restoredPursuitAttempt;
         if(restored!=null&&restored.dialog()==dialog&&CoopNexerelinCompat.isBattleStartOption(optionData)
                 &&(!manualPursuit(optionData)||!matchesRestoredAttempt(restored.target(),restored.parent().scene()))){
@@ -6261,7 +9097,7 @@ public final class CoopBattleBridge implements AutoCloseable {
         if (service.role() == CoopConnectionRole.HOST && dialog != null
                 && CoopNexerelinCompat.isBattleStartOption(optionData)
                 && CoopStationFleetIdentity.encounterTarget(dialog) instanceof CampaignFleetAPI fleet
-                && (holdsEncounterTarget(fleet) || blockedByDelegation(preEngageFleetId(fleet),Set.of()))
+                && (holdsEncounterTarget(fleet) || hostedFleets(dialog,preEngageFleetId(fleet)).stream().anyMatch(id->blockedByDelegation(id,availableBattleGuests())))
                 && (!ownsHostPatrol(dialog, fleet) || hostPatrol.entered)) {
             queueBanner("联机：该目标正在其他玩家的遭遇中，请等结算完成。");
             return true;
@@ -6291,6 +9127,10 @@ public final class CoopBattleBridge implements AutoCloseable {
     public void onGuestPreBattleCancellationSelected(InteractionDialogAPI dialog, String optionId,
                                                       Object optionData, String nativePluginClassName) {
         try {
+            if(freeWaiting && dialog==freeDialog && CoopNexerelinCompat.isPreBattleCancellationOption(optionData)) {
+                freeStopped=true;
+                freeWaiting=false;
+            }
             if (service.role()==CoopConnectionRole.GUEST && !requestedGuestFleetId.isBlank()
                     && CoopNexerelinCompat.isPreBattleCancellationOption(optionData) && dialog!=null
                     && CoopStationFleetIdentity.encounterTarget(dialog) instanceof CampaignFleetAPI target
@@ -6334,6 +9174,26 @@ public final class CoopBattleBridge implements AutoCloseable {
         try {
             if(service.role()!=CoopConnectionRole.HOST)return false;
             if (dialog == null || !CoopNexerelinCompat.isBattleStartOption(optionData)) return false;
+            if (pendingContact!=null && session.remoteControlEnabled()) return false;
+            if (CoopStationFleetIdentity.encounterTarget(dialog) instanceof CampaignFleetAPI candidate
+                    && blockedByDelegation(preEngageFleetId(candidate),Set.of())
+                    && !ownsHostPatrol(dialog,candidate)
+                    && !extendingReturnedPursuit(dialog,optionData,candidate)) {
+                queueBanner("联机：原场尚未核销，不能重复接敌。");
+                return false; // let the wrapper call shouldBlockStaleGuestEngage
+            }
+            // A declined offer only restores the menu. A fresh stock click
+            // on the very same unplayed encounter is the host's solo choice.
+            if (controlMode() && optionData==com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.ENGAGE
+                    && sharedBattleTransition.phase()==CoopBattleTransition.Phase.ABORTED
+                    && sharedBattleTransition.battleId().equals(hostSoloDeclinedBattleId)
+                    && sharedEncounterInitiator.equals(session.localPlayerId())
+                    && hostSoloAdmission!=null && hostSoloAdmission.nativeBattle()!=null
+                    && hostSoloAdmission.nativeBattle()==dialogBattle(dialog)
+                    && hostSoloAdmission.dialog()==dialog && hostSoloAdmission.session().equals(session.sessionId())
+                    && dialog.getInteractionTarget() instanceof CampaignFleetAPI enemy
+                    && hostSoloAdmission.targets().contains(preEngageFleetId(enemy))
+                    && CoopFleetInteractionDialogWrapper.unstartedContact(safeCurrentSector(),enemy)) return false;
             boolean forced=optionData==com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.FORCE_ENGAGE;
             if (forced && paidRound(dialog) && !forceReceipt(dialog)) return false;
             boolean selectedPursuit=manualPursuit(optionData) || forced && forceReceipt(dialog);
@@ -6342,10 +9202,18 @@ public final class CoopBattleBridge implements AutoCloseable {
                     && sharedBattleTransition.returnedVictory() && hostedTransfer==null) {
                 var inherited=previousPursuitGuests(dialog);
                 if (!inherited.isEmpty() && hostEngageTarget(dialog,true) instanceof CampaignFleetAPI target) {
+                    var panel=dialog.getOptionPanel();
+                    if (manualPursuit(optionData) && (panel==null || !panel.hasOption(optionData)))
+                        throw new IllegalStateException("original pursuit option no longer present");
                     String owner=encounterInitiatorOrLocal(encounterInitiator(dialog));
+                    if (unresolvedPursuitSeats(inherited,owner)) {
+                        battleEntryState.holdPursuit(dialog,optionData,dialogBattle(dialog));
+                        return true;
+                    }
+                    if(session.remoteControlEnabled() && !canStageRemoteSeats(inherited))
+                        throw new IllegalStateException("original pursuit seats not independently deployable");
                     String version=owner.equals(session.localPlayerId())?"H|"+sharedBattleTransition.transitionId()
                             :continuation().dispatchVersion();
-                    var panel=dialog.getOptionPanel();
                     if (version.isBlank() || !coop.compat.CoopNativeOptionConfirmation.canRelay(panel,optionData))
                         throw new IllegalStateException("pursuit requires current authenticated plain option");
                     if (ownsHostPatrol(dialog,target) && !prepareHostPatrolPursuit(hostPatrol))
@@ -6354,7 +9222,7 @@ public final class CoopBattleBridge implements AutoCloseable {
                             CoopBattleIdentity.createId(session.sessionId(),session.localPlayerId(),service.nextSeq());
                     hostedTransfer=new CoopHostedTransfer(session,sharedBattleTransition,child,preEngageFleetId(target),
                             owner,inherited,version,clock.getAsLong(),CoopHostPursuitWindow.configured());
-                    if(rewards!=null) hostedTransfer.stageParent(rewards,dialogBattle(dialog));
+                    hostedTransfer.stageParent(rewards,dialogBattle(dialog));
                 }
             }
             if (selectedPursuit && !localBattleActive
@@ -6391,6 +9259,26 @@ public final class CoopBattleBridge implements AutoCloseable {
         }
     }
 
+    private boolean extendingReturnedPursuit(InteractionDialogAPI dialog,Object option,CampaignFleetAPI candidate) {
+        var round=sharedBattleTransition;
+        if (round==null || hostedTransfer!=null || localBattleActive || !isSessionActive() || !service.isConnected()
+                || !round.returnedVictory() || !round.sessionId().equals(session.sessionId())
+                || !round.authorityPlayerId().equals(session.localPlayerId())
+                || !(manualPursuit(option) || option==com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.FORCE_ENGAGE
+                    && forceReceipt(dialog))
+                || dialog!=witnessedNativeReturnDialog || !round.battleId().equals(witnessedNativeReturnScene)
+                || witnessedNativeReturnBattle==null || witnessedNativeReturnBattle!=dialogBattle(dialog)
+                || !followsKnownEncounter(dialog) || !returnedNativeMenu(dialog)
+                || hostEngageTarget(dialog,true)!=candidate || previousPursuitGuests(dialog).isEmpty()) return false;
+        var sector=safeCurrentSector();
+        if (sector==null || sector.getCampaignUI()==null || sector.getCampaignUI().getCurrentInteractionDialog()!=dialog) return false;
+        var data=sector.getPersistentData();
+        String target=preEngageFleetId(candidate);
+        return !pendingDetachedTarget(target) && !CoopWorldEvidence.blocked(data,target)
+                && (delegated==null || !delegated.conflictsWithDelegation(target,Set.of()))
+                && CoopPursuitOrders.canExtendHosted(data,round.sessionId(),round.battleId(),encounterInitiator(dialog),target);
+    }
+
     private record HostEngageEntry(CampaignFleetAPI fleet,String targetId,boolean pursuit,
                                    Set<String> knownPursuitGuests) {}
 
@@ -6408,6 +9296,32 @@ public final class CoopBattleBridge implements AutoCloseable {
         return target;
     }
 
+    // The stock confirmation makes a neutral target hostile only after
+    // ENGAGE. Keep the native picker and bind only its initialized menu.
+    private boolean neutralHostMenu(InteractionDialogAPI dialog, CampaignFleetAPI fleet) {
+        if (closed || !session.remoteControlEnabled() || service.role()!=CoopConnectionRole.HOST
+                || !isSessionActive() || !service.isConnected() || localBattleActive || sharedTransitionActive()
+                || dialog == null || dialog.getInteractionTarget()!=fleet || fleet.isStationMode()) return false;
+        var sector=safeCurrentSector();
+        if (sector==null || sector.getCampaignUI()==null
+                || sector.getCampaignUI().getCurrentInteractionDialog()!=dialog) return false;
+        var plugin=dialog.getPlugin();
+        if (plugin instanceof CoopFleetInteractionDialogWrapper gate) {
+            if (!gate.ownsNativeDialog() || gate.hasRequestedNativeBattleEntry()) return false;
+            plugin=gate.nativeDelegate();
+        }
+        if (!(plugin instanceof com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl)
+                || !(plugin.getContext() instanceof com.fs.starfarer.api.impl.campaign.FleetEncounterContext c)
+                || c.getLastEngagementOutcome()!=null || c.isEngagedInActualBattle()
+                || c.isEngagedInHostilities() || c.isOtherFleetHarriedPlayer()) return false;
+        var player=sector.getPlayerFleet();
+        var battle=coop.compat.CoopEncounterBattleIdentity.original(c.getBattle());
+        return player!=null && player!=fleet && battle!=null && !battle.isDone()
+                && player.getBattle()==battle && fleet.getBattle()==battle && battle.isPlayerInvolved()
+                && battle.getPlayerSide()!=null && battle.getPlayerSide().stream().anyMatch(f->f==player)
+                && battle.getNonPlayerSide()!=null && battle.getNonPlayerSide().stream().anyMatch(f->f==fleet);
+    }
+
     private HostEngageEntry admitHostEngage(InteractionDialogAPI dialog,Object optionData,
                                            boolean pursuit,CampaignFleetAPI fleet) {
         boolean marketAttack="mktEngage".equals(optionData) && fleet.isStationMode()
@@ -6420,7 +9334,8 @@ public final class CoopBattleBridge implements AutoCloseable {
             var inherited=pursuitGuests(dialog);
             if(!inherited.isEmpty())knownRoster=inherited;
         }
-        if(!marketAttack&&!acceptedSupport&&knownRoster==null&&!shouldInterceptHostFleetInteraction(fleet))return null;
+        if(!marketAttack&&!acceptedSupport&&knownRoster==null&&!shouldInterceptHostFleetInteraction(fleet)
+                && !neutralHostMenu(dialog,fleet))return null;
         String targetId=preEngageFleetId(fleet);
         if(targetId.isBlank()||sharedTransitionActive())return null;
         return new HostEngageEntry(fleet,targetId,pursuit,knownRoster);
@@ -6464,8 +9379,10 @@ public final class CoopBattleBridge implements AutoCloseable {
                 ?(entry.knownPursuitGuests()!=null?entry.knownPursuitGuests():pursuitGuests(dialog)):availableBattleGuests();
         var staged=hostedFleets(dialog,targetId);
         Set<String> requested=guests;
-        if (staged.stream().anyMatch(id->blockedByDelegation(id,requested)))
-            throw new IllegalStateException("目标或参战舰队已由委托场次占用");
+        if (staged.stream().anyMatch(id->blockedByDelegation(id,requested))) {
+            queueBanner("联机：该目标或参战舰队仍有待核战果，请先完成原场复核。");
+            return false;
+        }
         if (hostedTransfer!=null) {
             guests=new LinkedHashSet<>(guests);
             if (!hostedTransfer.restrict(guests)) throw new IllegalStateException("changed pursuit roster");
@@ -6486,6 +9403,7 @@ public final class CoopBattleBridge implements AutoCloseable {
         }
         sharedBattleTransition=new CoopBattleTransition(session.sessionId(),transitionId,
                 candidateBattleId,cleanPlayerId(session.localPlayerId()),guests,now);
+        coop.rewards.CoopBattleAssetAudit.roster(session,sharedBattleTransition.battleId());
         sharedTransitionTimeoutReported=false;
         sharedTransitionEnemySummary=CoopBattleEngineReadings.safeName(fleet);
         sharedTransitionLocationName=CoopBattleEngineReadings.currentLocationName();
@@ -6495,12 +9413,24 @@ public final class CoopBattleBridge implements AutoCloseable {
         sharedTransitionNpcFleetIds.add(targetId);
         rememberPreEngageStationMarket(targetId);
         var encounterPlayers=new LinkedHashSet<>(guests);encounterPlayers.add(session.localPlayerId());rememberEncounterDialog(dialog,sharedEncounterInitiator,encounterPlayers);
-        rememberRewardParticipants(dialog,Set.of(session.localPlayerId()));
+        // The invitation and the completed parent share one native BattleAPI. Until the
+        // child's COMMIT, never replace the parent's sealed effective roster with H alone.
+        if (hostedTransfer==null || hostedTransfer.parentBattle()==null
+                || hostedTransfer.parentBattle()!=dialogBattle(dialog))
+            rememberRewardParticipants(dialog,Set.of(session.localPlayerId()));
         battleEntryState.stageOffer(candidateBattleId, targetId, dialog, now);
         if(!applyTransitionAction(CoopBattleTransition.Action.OFFER,session.localPlayerId(),
                 "host explicitly selected Engage before native fleet dialog starts battle",now,"pre-battle Engage hook")) {
             clearPendingPreEngage();sharedBattleTransition=null;return false;
         }
+        if (!pursuit && controlMode() && localInitiator && !fleet.isStationMode()) {
+            var preparation=entryPreparation();
+            if (preparation!=null) {
+                var contact=originalContact(safeCurrentSector(),dialog);
+                if (contact!=null && contact.canPrepare()) preparation.hostContact=contact;
+            }
+        }
+        if(!pursuit)rememberUndispatchedContact(dialog);
         sendTransitionAction(CoopMessages.BattleTransitionAction.OFFER,
                 pursuit?"pursuit:"+pursuitParent:"host selected Engage; native "+safeLogToken(nativePluginClassName));
         CoopLog.info(CoopBattleBridge.class,"Coop pre-battle OFFER sent before native Engage action"
@@ -6581,6 +9511,7 @@ public final class CoopBattleBridge implements AutoCloseable {
     }
 
     private void expirePendingPreEngageIfNeeded(long nowMillis) {
+        if(sealedDispatch())return;
         if(resolveUnansweredBattleInvitations(nowMillis))return;
         if (expireBattleEntryPreparation(nowMillis)) return;
         var offer = battleEntryState.offer();
@@ -6643,20 +9574,232 @@ public final class CoopBattleBridge implements AutoCloseable {
     }
 
     /** Called once per pump frame (including while paused). Never throws. */
+    // Only original terminal events rejected *before* admission. Never retry a
+    // successful recipient. No socket backlog or unrelated state is copied here.
+    private final java.util.Map<String,BattleDebts> pendingBattleEvents
+            = new java.util.LinkedHashMap<>();
+
+    // At most one refused return is in the transport per recipient. Keep its
+    // original until the exact socket drains, including a partially written frame.
+    private final java.util.Map<String,Long> returnWrites=new LinkedHashMap<>();
+    private final java.util.Set<String> retiredDeliveries=new java.util.HashSet<>();
+
+    private void offerReturn(String id, CoopMessages.Message message) {
+        if (pendingBattleEvents.containsKey(id) || !service.sendToPeerIfConnected(id,message))
+            retainBattleEvent(id,message);
+    }
+
+    private static boolean sameBattleDebt(CoopMessages.Message first, CoopMessages.Message retry) {
+        if(first.type()!=retry.type() || !java.util.Objects.equals(first.sessionId(),retry.sessionId())) return false;
+        if(first.payloadJson().equals(retry.payloadJson())) return true;
+        if(first.type()!=CoopMessages.Type.BATTLE_TRANSITION) return false;
+        var a=CoopMessages.parseBattleTransition(first);
+        var b=CoopMessages.parseBattleTransition(retry);
+        // A receipt replay can lack display and pilot fields. Preserve the first
+        // original and never substitute a replay for it or mix battles.
+        return a.transitionId().equals(b.transitionId()) && a.battleId().equals(b.battleId())
+                && a.action()==b.action() && (a.reason().equals(b.reason())
+                    || b.action()==CoopMessages.BattleTransitionAction.RETURN_COMMIT
+                    && ("campaign return confirmation replay".equals(b.reason())
+                        || "authenticated completed return replay".equals(b.reason())));
+    }
+
+    private java.util.function.BooleanSupplier mirrorPending=()->false;
+
+    public void mirrorDeliveryPending(java.util.function.BooleanSupplier pending) {
+        mirrorPending=Objects.requireNonNull(pending);
+    }
+
+    private record DebtKey(String session,CoopMessages.Type type,String payload) {}
+    private static DebtKey keyOf(CoopMessages.Message m) {
+        return new DebtKey(m.sessionId(),m.type(),m.payloadJson());
+    }
+
+    // Only exact payload equality for ordinary events. A transition replay
+    // has additional identity rules, so compare only against transitions.
+    private static final class BattleDebts extends java.util.ArrayDeque<CoopMessages.Message> {
+        private final java.util.Set<DebtKey> exact=new java.util.HashSet<>();
+        private final java.util.ArrayDeque<CoopMessages.Message> transitions=new java.util.ArrayDeque<>();
+        void retain(CoopMessages.Message m) {
+            if (m.type()==CoopMessages.Type.BATTLE_TRANSITION) {
+                if (transitions.stream().anyMatch(old->sameBattleDebt(old,m))) return;
+                transitions.addLast(m);
+            } else if (!exact.add(keyOf(m))) return;
+            addLast(m);
+        }
+        @Override public CoopMessages.Message removeFirst() {
+            var m=super.removeFirst();
+            if (m.type()==CoopMessages.Type.BATTLE_TRANSITION) transitions.removeFirst();
+            else exact.remove(keyOf(m));
+            return m;
+        }
+        @Override public void clear() {
+            super.clear(); exact.clear(); transitions.clear();
+        }
+    }
+
+    public record DeliveryDepth(int count,long payloadBytes,long oldestMillis,Map<CoopMessages.Type,Integer> types) {}
+    public DeliveryDepth battleDeliveryDepth(String player,long now) {
+        var counts=new java.util.EnumMap<CoopMessages.Type,Integer>(CoopMessages.Type.class);
+        var held=pendingBattleEvents.get(player);
+        long bytes=0,oldest=now;
+        if (held!=null) for (var m:held) {
+            bytes+=m.payloadJson().getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+            oldest=Math.min(oldest,m.sentAtMillis());
+            counts.merge(m.type(),1,Integer::sum);
+        }
+        return new DeliveryDepth(held==null?0:held.size(),bytes,now-oldest,Map.copyOf(counts));
+    }
+
+    private void retainBattleEvent(String id,CoopMessages.Message message) {
+        var held=pendingBattleEvents.computeIfAbsent(id,key->new BattleDebts());
+        held.retain(message);
+    }
+
+    // Shared rounds already have a sealed authority journal and an independent
+    // offline replay path. Preserve its original broadcast and retry contract.
+    private static boolean mirrorResult(CoopMessages.Message message) {
+        return message.type()==CoopMessages.Type.ALLY_BATTLE_RESULT
+                && !CoopMessages.parseAllyBattleResult(message).ledgerId().startsWith("shared:");
+    }
+
+    public boolean submitBattleEvent(CoopMessages.Message message) {
+        java.util.Set<String> missing;
+        if (mirrorResult(message)) {
+            String required=switch (service.role()) {
+                case GUEST -> session.remotePlayerId();
+                case HOST -> CoopMessages.parseAllyBattleResult(message).outcome().ownerPlayerId();
+                default -> null;
+            };
+            if (Objects.equals(required,session.localPlayerId())) required=null;
+            missing=service.transferBattleResult(message,pendingBattleEvents.keySet(),required,false);
+        } else missing=service.offerBattleEvent(message,pendingBattleEvents.keySet());
+        for (var id:missing) retainBattleEvent(id,message);
+        return missing.isEmpty();
+    }
+
+    private void retryBattleEvents() {
+        var it=pendingBattleEvents.entrySet().iterator();
+        while (it.hasNext()) {
+            var entry=it.next();
+            var held=entry.getValue();
+            String id=entry.getKey();
+            if (retiredDeliveries.contains(id)) {
+                if (java.util.Objects.equals(held.getFirst().sessionId(),session.sessionId())) continue;
+                retiredDeliveries.remove(id);
+            }
+            for (int count=0;count<16 && !held.isEmpty();count++) {
+                var next=held.peekFirst();
+                if (!java.util.Objects.equals(next.sessionId(),session.sessionId())) {
+                    CoopLog.warn(getClass(),"Coop previous session delivery isolated, type="+next.type());
+                    held.clear();
+                    returnWrites.remove(id);
+                    break;
+                }
+                if (session.peerRegistry().find(id).isEmpty()) {
+                    // Removal does not settle an outstanding outcome. Do not send
+                    // to a future occupant or unblock this session's checkpoint.
+                    retiredDeliveries.add(id);
+                    CoopLog.warn(getClass(),"Coop delivery held after member removal, type="+next.type());
+                    break;
+                }
+                if(next.type()==CoopMessages.Type.BATTLE_TRANSITION){
+                    Long gen=returnWrites.get(id);
+                    if(gen!=null){
+                        var state=service.returnWrite(id,gen,next);
+                        if(state==CoopNetService.ReturnWrite.QUEUED)break;
+                        returnWrites.remove(id);
+                        if(state==CoopNetService.ReturnWrite.DRAINED){held.removeFirst();continue;}
+                    }
+                    long current=service.retryReturn(id,next);
+                    if(current==0)break;
+                    returnWrites.put(id,current);
+                    break;
+                }
+                if (mirrorResult(next)) {
+                    if (!service.transferBattleResult(next,java.util.Set.of(),id,true).isEmpty()) break;
+                } else if (!service.trySendToMember(id,next)) break;
+                held.removeFirst();
+            }
+            if (held.isEmpty()) it.remove();
+        }
+    }
+
     public void tickCampaign(SectorAPI sector, boolean sessionActive, long nowMillis) {
         if (closed) return;
         try {
+            discardReplacedReturn();
+            if(sessionActive && !pendingBattleEvents.isEmpty()) retryBattleEvents();
+            if(sessionActive && session.remoteControlEnabled() && !boundForEntry())campaignWatch.observe(sector,nowMillis);
+            else campaignWatch.clear();
+            if(pendingAuthorityReturn!=null){
+                retryAuthorityReturn(sector);
+                return;
+            }
+            if(campaignReturn!=null){
+                if(resumeCampaignReturn(sector))localBattleSharesTransition=false;
+                return;
+            }
+            if(sealedCampaign!=null && sealedCampaign.round==sharedBattleTransition && !localBattleActive){
+                if(!originalCampaign(sealedCampaign,sector))return;
+                if(sharedBattleTransition.phase()==CoopBattleTransition.Phase.RETURN_READY){
+                    if(commitAuthorityReturn(sealedCampaign.local,"guest returned",nowMillis,"original campaign restored"))
+                        localBattleSharesTransition=false;
+                    return;
+                }
+            }
+            if(heldHostReturn!=null){
+                resumeHostReturn(sector,nowMillis);
+                if(heldHostReturn!=null)return;
+            }
+            // A transport outage after irreversible CONTINUE cannot retire the only scene proof.
+            if(!sessionActive && sealedDispatch() && controls.sector==sector && sector!=null
+                    && sector==safeCurrentSector() && (session.sessionId()==null
+                    || controls.round.sessionId().equals(session.sessionId())))return;
+            remoteCampaign(nowMillis,sessionActive);
+            if(!detachedPursuits.isEmpty() && sector!=null && sector==safeCurrentSector())
+                detachedPursuits.removeIf(tx -> retryDetachedReceipt(tx,sector));
+            if(sector!=null && service.role()==CoopConnectionRole.HOST) {
+                try {soloReturns.retryApplied(sector.getPersistentData());}
+                catch(RuntimeException | LinkageError ex) {
+                    CoopLog.debug(CoopBattleBridge.class,"Coop solo terminal index still pending");
+                }
+            }
+            if(delegated!=null)delegated.retryFiling(sector,nowMillis,false);
             try{if(sessionActive && service.isConnected() && CoopBattleEngineReadings.currentGameState()==GameState.CAMPAIGN && (service.role()==CoopConnectionRole.HOST || rewards!=null || sector!=null&&sector.getPersistentData()!=null&&sector.getPersistentData().containsKey("coop.sharedRewardPools.v1")))rewardService().tick();}
             catch(RuntimeException|LinkageError ex){CoopLog.debug(CoopBattleBridge.class,"Coop shared reward update deferred: "+ex.getClass().getSimpleName());}
+            if (pendingReplicaRelease!=null) {
+                retryReplicaRelease(sector);
+                if (pendingReplicaRelease!=null && sessionActive) return;
+            }
             resumeNativeReturnAfterSeal();
-            var cancelled=cancelledDelegatedScene;if(cancelled!=null&&!cancelled.returned&&cancelled.nativeBattle!=null&&cancelled.dialog!=null&&CoopBattleEngineReadings.currentGameState()==GameState.CAMPAIGN)suppressCancelledNativeSettlement(cancelled.dialog);
+            observeCancelledReturn(sector);
             updateRewardValidationNotice(sessionActive,nowMillis);
             if (!sessionActive) {
                 postBattleOverlap.clear();
+                // A campaign tick can run before native teardown. Generic
+                // session cleanup would drop ACTIVE, the original entry and
+                // the pending retry before either return witness exists.
+                var cut=cancelledDelegatedScene;
+                if(cut!=null && cut.linkEnded && !cut.returned && cancelledEndpoint(cut)
+                        && (cut.engine!=null || cut.nativeEntryRequested))return;
                 var proof=committedScene;
                 if(localBattleActive&&localBattleSharesTransition&&proof!=null&&isCommittedAuthorityScene(proof.engine())){
                     if(CoopBattleEngineReadings.currentGameState()!=GameState.CAMPAIGN)return; // native host combat still owns this journal
                     finishRetainedAuthorityCampaignReturn(nowMillis);
+                    if (localBattleActive && isCommittedAuthorityScene(proof.engine())) {
+                        // RC8 can report the engagement after the first campaign
+                        // tick. Keep this exact writer and its loss journal only.
+                        if (awaitingOriginalReturn!=proof) {
+                            awaitingOriginalReturn=proof;originalReturnAt=nowMillis;
+                        }
+                        if(remoteControlAuthority!=null && remoteControlAuthority.unresolved())return;
+                        if(nowMillis-originalReturnAt<PENDING_ACTION_TIMEOUT_MILLIS)return;
+                        var data=sector==null?null:sector.getPersistentData();
+                        if(data!=null)for(String target:List.copyOf(sharedTransitionNpcFleetIds))
+                            CoopPursuitOrders.isolate(data,proof.session(),proof.battle(),target,"NO_NATIVE_RETURN");
+                        queueBanner("联机：原战斗缺少原生战果，目标待核。请保留原档和日志。");
+                    }
                 }
                 // Not a pure edge: a battle can be opened from the combat frame without this method
                 // ever having seen an active session, and that battle still has to be released.
@@ -6672,6 +9815,7 @@ public final class CoopBattleBridge implements AutoCloseable {
             sessionWasActive = true;
             if (hostedTransfer!=null) checkHostedTransfer(clock.getAsLong());
             if(delegated!=null)delegated.tick(sector);
+            resumeCompetingOffer(nowMillis);
             if (service.role()==CoopConnectionRole.GUEST && sector!=null && sector.getPersistentData()!=null
                     && sector.getPersistentData().containsKey(CoopDelegatedReceipt.WAIT))
                 delegation().queryWorldReceipts(nowMillis);
@@ -6747,6 +9891,8 @@ public final class CoopBattleBridge implements AutoCloseable {
         } catch (RuntimeException | LinkageError ex) {
             return;
         }
+        if(earlyLossReturn!=null && (dialog==null || !(dialog.getPlugin() instanceof coop.compat.CoopRewardUiGuard.ProtectedRewardDialog)))
+            checkEarlyLossContext(dialog);
         if (dialog == null) {
             clearObservedInteractionDialog("dialog closed");
             return;
@@ -6909,20 +10055,73 @@ public final class CoopBattleBridge implements AutoCloseable {
     }
 
     /** Ordinary saves cannot manufacture a resumable tactical scene or abandon a pending choice. */
-    public boolean needsOriginalSceneForSave() { return !saveHold("","").isEmpty(); }
+    private String lastSceneHold="";
+    public boolean needsOriginalSceneForSave() {
+        String reason=saveHold("","");
+        if (!reason.equals(lastSceneHold)) {
+            lastSceneHold=reason;
+            CoopLog.info(CoopBattleBridge.class,"Coop local save hold="+(reason.isEmpty() ? "released" : reason)
+                    +" role="+service.role()+" local="+localBattleActive+" remote="+remoteBattleActive
+                    +" round="+(sharedBattleTransition==null ? "-" : sharedBattleTransition.battleId()));
+        }
+        return !reason.isEmpty();
+    }
     public String appliedReturnProof(String player,String binding) {
         return delegated==null?"":delegated.saveProof(player,binding);
     }
     public String saveHold(String binding,String proof) {
+        String reason=pendingBattleEvents.isEmpty() && !mirrorPending.getAsBoolean()?computeSaveHold(binding,proof):"BATTLE_DELIVERY";
+        try{
+            var round=sharedBattleTransition;
+            var cancelled=cancelledDelegatedScene;
+            CoopCutTrace.change("SAVE_HOLD",round==null?Objects.toString(localBattleId,""):round.battleId(),
+                    ()->"reason="+(reason.isEmpty()?"NONE":reason)+" local="+localBattleActive
+                    +" localId="+localBattleId+" remote="+remoteBattleActive
+                    +" seats="+activeRemotePlayers().stream().map(id->CoopCutTrace.tag(id)).toList()
+                    +" phase="+(round==null?"NONE":round.phase())+" contact="+(pendingContact!=null)
+                    +" replica="+(pendingReplicaRelease!=null)+" cancelled="+(cancelled==null?"NONE":
+                        cancelled.battle+" callback="+cancelled.callbackSeen+" detached="+cancelled.released
+                        +" dismissed="+cancelled.dismissed+" returned="+cancelled.returned));
+        }catch(RuntimeException | LinkageError unavailable){ /* Keep the original refusal. */ }
+        return reason;
+    }
+    private String computeSaveHold(String binding,String proof) {
+        discardReplacedReturn();
+        if(heldHostReturn!=null || pendingAuthorityReturn!=null || campaignReturn!=null || sealedCampaign!=null)return "REMOTE_RETURN";
+        if(pendingContact!=null)return "REPLICA_RETURN";
+        if(sealedDispatch())return "NATIVE_RETURN";
+        if(controlling() && controls.entered && controls.round.phase()==CoopBattleTransition.Phase.ACTIVE)return "ACTIVE";
+        if (remoteControlAuthority!=null && remoteControlAuthority.unresolved())return "REMOTE_DEPLOYMENT";
+        if (pendingDetachedTarget(null)) return "TRANSITION";
+        if (service.role()==CoopConnectionRole.HOST && Global.getSector()!=null) {
+            try { soloReturns.verifySelections(Global.getSector().getPersistentData()); }
+            catch (RuntimeException invalid) {return "SOLO";}
+        }
+        if (pendingReplicaRelease!=null) return "REPLICA_RETURN";
+        if(pendingOriginalSubmission())return delegatedSaveReason(
+                delegated!=null && delegated.filingPending()?"LOCAL_FILING":"LOCAL_RESULT");
+        var c=cancelledDelegatedScene;
+        // START alone does not imply a native call. An observed dispatch does
+        // own this cut even in the interval before its engine is published.
+        if (c!=null && !c.returned && (c.engine!=null || c.nativeEntryRequested) && c.session.equals(session.sessionId())
+                && c.player.equals(session.localPlayerId())) return "NATIVE_RETURN";
         if (isAnyCoopBattleActive())return "ACTIVE";
+        if (c!=null && !c.returned && c.linkEnded && (c.engine!=null || c.nativeEntryRequested)
+                && cancelledEndpoint(c))return "NATIVE_RETURN";
         if (hostedTransfer!=null || sharedTransitionActive())return "TRANSITION";
-        if (soloReturns.pending(clock.getAsLong()) || (soloWaiting || soloDispatched) && clock.getAsLong()<soloUntil)
+        if (soloReturns.pending(clock.getAsLong()) || (freeWaiting || soloWaiting || soloDispatched) && clock.getAsLong()<soloUntil)
             return "SOLO";
         if (continuation!=null && continuation.needsOriginalMenu())return "MENU";
-        if (delegated!=null && delegated.needsOriginalScene(binding,proof))return "DELEGATED";
+        if (delegated!=null && delegated.needsOriginalScene(binding,proof))return delegatedSaveReason("RETURN_PROOF");
         return "";
     }
 
+    private String delegatedSaveReason(String reason) {
+        if(Boolean.getBoolean("coop.cutAudit"))
+            CoopLog.info(getClass(),"Coop delegated save hold cause="+reason+" round="
+                    +safeLogToken(originalReturn==null?localBattleId:originalReturn.round));
+        return "DELEGATED";
+    }
     public boolean isAnyCoopBattleActive() {
         return localBattleActive || remoteBattleActive || !activeRemotePlayers().isEmpty();
     }
@@ -6978,16 +10177,19 @@ public final class CoopBattleBridge implements AutoCloseable {
         routes.put(CoopMessages.Type.BATTLE_BEGIN, new InboundHandler(this::handleInboundBattleBegin, false));
         routes.put(CoopMessages.Type.BATTLE_STATUS, new InboundHandler(message -> handleRemoteBattle(message, this::handleBattleStatus), false));
         routes.put(CoopMessages.Type.BATTLE_END, new InboundHandler(message -> handleRemoteBattle(message, this::handleBattleEnd), false));
-        routes.put(CoopMessages.Type.DEPLOYMENT_POOL, new InboundHandler(this::handleInboundDeployment, false));
-        routes.put(CoopMessages.Type.ENCOUNTER_CONTINUATION, new InboundHandler(this::handleInboundContinuation, false));
+        // These controls are connection-scoped. A receipt deferred across a
+        // resume must prove its own transport generation, before direct or delegated dispatch.
+        routes.put(CoopMessages.Type.DEPLOYMENT_POOL, new InboundHandler(this::handleInboundDeployment, true));
+        routes.put(CoopMessages.Type.ENCOUNTER_CONTINUATION, new InboundHandler(this::handleInboundContinuation, true));
         routes.put(CoopMessages.Type.DELEGATED_BATTLE, new InboundHandler(this::handleInboundDelegation, true));
         routes.put(CoopMessages.Type.STATION_STATE, new InboundHandler(this::handleInboundStation, false));
-        routes.put(CoopMessages.Type.BATTLE_TRANSITION, new InboundHandler(this::handleSharedBattleTransition, false));
+        routes.put(CoopMessages.Type.BATTLE_TRANSITION, new InboundHandler(this::handleSharedBattleTransition, true));
+        routes.put(CoopMessages.Type.REMOTE_CONTROL, new InboundHandler(this::receiveRemoteControl, true));
         routes.put(CoopMessages.Type.BATTLE_ENTRY, new InboundHandler(this::handleBattleEntry, true));
         routes.put(CoopMessages.Type.ENGAGE_GUEST, new InboundHandler(this::handleEngageGuest, false));
         routes.put(CoopMessages.Type.DIALOG_BEGIN, new InboundHandler(this::handleDialogBegin, false));
-        routes.put(CoopMessages.Type.FLEET_COMMAND_REQUEST, new InboundHandler(this::handleFleetCommandRequest, false));
-        routes.put(CoopMessages.Type.FLEET_COMMAND_RESULT, new InboundHandler(this::handleFleetCommandResult, false));
+        routes.put(CoopMessages.Type.FLEET_COMMAND_REQUEST, new InboundHandler(this::handleFleetCommandRequest, true));
+        routes.put(CoopMessages.Type.FLEET_COMMAND_RESULT, new InboundHandler(this::handleFleetCommandResult, true));
         routes.put(CoopMessages.Type.BATTLE_INVITE_REQUEST, new InboundHandler(this::handleBattleInvite, true));
         routes.put(CoopMessages.Type.BATTLE_INVITE_DECLINE, new InboundHandler(this::handleBattleInvite, true));
         routes.put(CoopMessages.Type.REWARD_POOL, new InboundHandler(this::handleInboundReward, false));
@@ -7012,6 +10214,9 @@ public final class CoopBattleBridge implements AutoCloseable {
         try {
             String action = CoopMessages.payload(message).requiredString("action");
             if (isBattleAuthority() && ("PLAN".equals(action) || "REQUEST".equals(action))) {
+                if(remoteHostMode())return; // only the explicit per-seat desk may spend DP
+                // A live socket is not permission to spawn during admission or native return.
+                if (sharedBattleTransition.phase() != CoopBattleTransition.Phase.ACTIVE) return;
                 String sender = message.senderId();
                 var peer = session.localPlayerId().equals(sender) ? null : readyFleetCommandPeer(sender);
                 if (peer == null || !combatPeerInputReady(sender, peer.peerSessionId())) return;
@@ -7035,9 +10240,6 @@ public final class CoopBattleBridge implements AutoCloseable {
         if (!isSessionActive()) return;
         try {
             delegation().handle(message);
-            if (!requestedGuestFleetId.isBlank() && "PENDING".equals(CoopMessages.payload(message).optionalString("action", ""))) {
-                requestedGuestInviteAt = clock.getAsLong();
-            }
         } catch (RuntimeException ex) {
             CoopLog.warn(CoopBattleBridge.class, "Coop delegated control rejected", ex);
         }
@@ -7052,9 +10254,16 @@ public final class CoopBattleBridge implements AutoCloseable {
             if (!stationState.alreadyApplied(market, message.seq()) && (previous == null || message.seq() > previous.seq())) {
                 pendingStationStates.put(market, message);
             }
-            while (pendingStationStates.size() > 32) pendingStationStates.remove(pendingStationStates.keySet().iterator().next());
+            trimStationInbox(pendingStationStates,this::stationReturnOwnsGuestDisplay);
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopBattleBridge.class, "Coop rejected station state", ex);
+        }
+    }
+    static <T> void trimStationInbox(Map<String,T> pending,java.util.function.Predicate<String> held){
+        while(pending.size()>32){
+            // One control panel, one contact awaiting release and one native return at most.
+            String next=pending.keySet().stream().filter(id->!held.test(id)).findFirst().orElseThrow();
+            pending.remove(next);
         }
     }
 
@@ -7069,6 +10278,9 @@ public final class CoopBattleBridge implements AutoCloseable {
     }
 
     private void handleFleetCommandRequest(CoopMessages.Message message) {
+        handleFleetCommandRequest(message,false);
+    }
+    private void handleFleetCommandRequest(CoopMessages.Message message,boolean deskEnvelope) {
         if (!isBattleAuthority() || message == null || !isSessionActive()
                 || !session.sessionId().equals(message.sessionId())) return;
         CoopFleetCommand.Request request;
@@ -7079,6 +10291,8 @@ public final class CoopBattleBridge implements AutoCloseable {
         // Check identity before looking in the idempotence cache or constructing a response.
         // A forged body must never retrieve another player's result or choose its recipient.
         if (peer == null || !sender.equals(request.playerId())) return;
+        if (remoteHostMode() && (!deskEnvelope || !combatPeerInputReady(sender,peer.peerSessionId())
+                || initialDeploymentActive(Global.getCombatEngine())))return;
         if (service.role() == CoopConnectionRole.GUEST && (!delegatedDispatch
                 || !peer.peerSessionId().equals(CoopMessages.payload(message).optionalString("lease", "")))) return;
         String expectedBattle = sharedBattleTransition == null ? "" : sharedBattleTransition.battleId();
@@ -7106,6 +10320,11 @@ public final class CoopBattleBridge implements AutoCloseable {
         }
         refreshFleetCommandScope(expectedBattle.equals(fleetCommandEngineBattleId) ? fleetCommandEngine : null);
         List<CoopFleetCommandScope.Binding> selected = fleetExecutor.select(request);
+        if(remoteHostMode() && (remoteControlAuthority==null || !remoteControlAuthority.owns(sharedBattleTransition,Global.getCombatEngine())
+                || selected.stream().anyMatch(row->!remoteControlAuthority.hasLaunch(row.entityId(),row.ship())))) {
+            sendFleetCommandRejection(request,CoopFleetCommand.Code.UNAUTHORIZED,"not a verified remote deployment");
+            return;
+        }
         if (request.action()==CoopFleetCommand.Action.FULL_RETREAT) {
             var member=request.controlledEntityId();
             boolean mine=!member.isEmpty() && CoopBattleEntityId.belongsToPlayer(member,sender);
@@ -7192,12 +10411,37 @@ public final class CoopBattleBridge implements AutoCloseable {
         return ids.stream().anyMatch(target->blockedByDelegation(target,sharedBattleTransition.participantPlayerIds()));
     }
 
+    // Votes on a different initial target do not grant custody of a fleet.
+    // A dispatched scene, pursuit or a handover is never provisional.
+    boolean provisionalOfferSeat(String id) {
+        var t=sharedBattleTransition;
+        return service.role()==CoopConnectionRole.HOST && t!=null && t.isParticipant(id)
+                && t.authorityPlayerId().equals(session.localPlayerId())
+                && (t.phase()==CoopBattleTransition.Phase.OFFERED || t.phase()==CoopBattleTransition.Phase.ACCEPTED)
+                && !id.equals(pendingEncounterInitiator) && !localBattleActive && nativeDispatch==null
+                && hostedTransfer==null && pursuitParent.isBlank() && !pendingOriginalSubmission();
+    }
+
+    boolean hostPreparingSeat(String id) {
+        var t=sharedBattleTransition;
+        return t!=null && t!=waitingForDelegation && t.isParticipant(id)
+                && t.authorityPlayerId().equals(session.localPlayerId()) && hostedTransfer==null
+                && pursuitParent.isBlank() && (t.phase().admittingNativeScene()
+                    || provisionalOfferSeat(id) && t.phase()==CoopBattleTransition.Phase.ACCEPTED);
+    }
+
+    void retireCompetingOffer(Set<String> players) {
+        if (players.stream().anyMatch(this::provisionalOfferSeat))
+            abortSharedTransition("同一舰队已提交另一场，本次邀请撤销");
+    }
+
     boolean hostedClaim(String target,Set<String> players) {
+        if (pendingDetachedTarget(target)) return true;
         if (service.role()!=CoopConnectionRole.HOST) return false;
         if (sharedTransitionActive() && sharedBattleTransition.authorityPlayerId().equals(session.localPlayerId())) {
             if (sharedTransitionNpcFleetIds.contains(target)
                     || stagedEncounterId.equals(sharedBattleTransition.battleId()) && stagedNpcFleets.contains(target)) return true;
-            if (players.stream().anyMatch(sharedBattleTransition::isParticipant)) return true;
+            if (players.stream().anyMatch(id->sharedBattleTransition.isParticipant(id) && !provisionalOfferSeat(id))) return true;
         }
         if (!initialInitiatorTarget.isBlank() && (initialInitiatorTarget.equals(target)
                 || players.contains(pendingEncounterInitiator))) return true;
@@ -7205,12 +10449,21 @@ public final class CoopBattleBridge implements AutoCloseable {
     }
 
     private boolean blockedByDelegation(String target,Set<String> seats) {
-        return service.role()==CoopConnectionRole.HOST && delegated!=null
-                && delegated.conflictsWithDelegation(target,seats);
+        if (service.role()!=CoopConnectionRole.HOST) return false;
+        // A cold session has no live rooms yet. The campaign journal is
+        // authoritative at selection, reservation and the final COMMIT.
+        var sector=safeCurrentSector();
+        var data=sector==null?null:sector.getPersistentData();
+        return pendingDetachedTarget(target) || CoopWorldEvidence.blocked(data,target)
+                || delegated==null && CoopDelegatedBattleCoordinator.pendingCommit(data,target,seats)
+                || CoopPursuitOrders.blockedExcept(data,target,hostedTransfer)
+                || delegated!=null && delegated.conflictsWithDelegation(target,seats);
     }
     private Set<String> availableBattleGuests() {
         var guests = battleGuestIds();
-        if (delegated != null) guests.removeIf(delegated::engaged);
+        if (delegated != null) guests.removeIf(delegated::seatOccupied);
+        else if(safeCurrentSector()!=null)guests.removeIf(id->CoopDelegatedBattleCoordinator.pendingCommit(
+                safeCurrentSector().getPersistentData(),null,Set.of(id)));
         return guests;
     }
 
@@ -7244,6 +10497,10 @@ public final class CoopBattleBridge implements AutoCloseable {
     }
 
     private void handleFleetCommandResult(CoopMessages.Message message) {
+        handleFleetCommandResult(message,false);
+    }
+    private void handleFleetCommandResult(CoopMessages.Message message,boolean deskEnvelope) {
+        if(controlMode() && remotePilotActive() && !deskEnvelope)return;
         if (service.role() != CoopConnectionRole.GUEST || message == null || !isSessionActive()
                 || !session.sessionId().equals(message.sessionId())) return;
         try {
@@ -7265,6 +10522,10 @@ public final class CoopBattleBridge implements AutoCloseable {
                 if (!matchesPending && !result.battleId().equals(currentBattle)) return;
                 if (!result.terminal() && !matchesPending) return;
                 if (matchesPending) {
+                    if(deskEnvelope && remotePilotView()!=null)
+                        remotePilotView().notice(result.terminal() ? (result.applied()?"指令已执行":"指令结果 "+result.code())
+                                : "权威战场已收到指令",result.terminal() ? (result.applied()?"Order applied":"Order result "+result.code())
+                                : "Order received by authority");
                     if (result.terminal()) {
                         if (pendingTacticalSubmission) {
                             if (!tacticalInput.result(pendingFleetCommand, result)) showTacticalResult(pendingFleetCommand,result);
@@ -7344,7 +10605,8 @@ public final class CoopBattleBridge implements AutoCloseable {
         if (!request.sessionId().equals(session.sessionId()) || sharedBattleTransition == null
                 || !request.battleId().equals(sharedBattleTransition.battleId())) return FleetCommandRefusal.BATTLE;
         if (!isFleetCommandParticipant(request.playerId()) || peer == null || lease == null
-                || !lease.equals(peer.peerSessionId())) return FleetCommandRefusal.PARTICIPANT;
+                || !lease.equals(peer.peerSessionId())
+                || remoteHostMode() && !combatPeerInputReady(request.playerId(),lease)) return FleetCommandRefusal.PARTICIPANT;
         if (!fleetCommandChannel.isCurrentRevision(request)) return FleetCommandRefusal.REVISION;
         return null;
     }
@@ -7389,6 +10651,11 @@ public final class CoopBattleBridge implements AutoCloseable {
         coop.session.CoopPeerSessionRegistry.PeerSnapshot recipient = readyFleetCommandPeer(result.playerId());
         if (recipient == null || (acceptedLease != null && !acceptedLease.equals(recipient.peerSessionId()))) return;
         try {
+            if(remoteHostMode()) {
+                if(remotePilotSeat(result.playerId(),recipient.peerSessionId()))
+                    sendPilot(result.playerId(),"PILOT_RESULT",result.encodeBody());
+                return;
+            }
             // A disappeared peer must never turn a private command result into a broadcast.
             if (service.role() == CoopConnectionRole.GUEST && isBattleAuthority()) {
                 service.send(CoopMessages.fleetCommandResult(session.sessionId(), service.nextSeq(), clock.getAsLong(),
@@ -7401,17 +10668,22 @@ public final class CoopBattleBridge implements AutoCloseable {
         } catch (RuntimeException | LinkageError ex) { CoopLog.warn(CoopBattleBridge.class, "Could not send fleet command result", ex); }
     }
 
+    private void retirePendingFleetCommand() {
+        lastFleetCommandResult = new CoopFleetCommand.Result(pendingFleetCommand.sessionId(),
+                pendingFleetCommand.battleId(), pendingFleetCommand.playerId(), pendingFleetCommand.sequence(),
+                fleetCommandClientRevision, CoopFleetCommand.Code.WRONG_BATTLE,
+                "shared battle ended before ACK arrived");
+        pendingFleetCommand = null;
+        pendingFleetCommandAcknowledged = false;
+        pendingTacticalSubmission = false;
+    }
+
     private void retryPendingFleetCommand(long nowMillis) {
         if (service.role() != CoopConnectionRole.GUEST || !service.isConnected()) return;
         synchronized (this) {
             if (pendingFleetCommand == null) return;
             if (!pendingFleetCommand.battleId().equals(fleetCommandReplicaBattle())) {
-                lastFleetCommandResult = new CoopFleetCommand.Result(pendingFleetCommand.sessionId(),
-                        pendingFleetCommand.battleId(), pendingFleetCommand.playerId(), pendingFleetCommand.sequence(),
-                        fleetCommandClientRevision, CoopFleetCommand.Code.WRONG_BATTLE,
-                        "shared battle ended before ACK arrived");
-                pendingFleetCommand = null;
-                pendingFleetCommandAcknowledged = false;
+                retirePendingFleetCommand();
                 return;
             }
             if (nowMillis < nextFleetCommandRetryAtMillis) return;
@@ -7507,7 +10779,7 @@ public final class CoopBattleBridge implements AutoCloseable {
 
     private void sendBattleEntryPreparation(String guest) {
         var entry = entryPreparation();
-        if (entry == null) return;
+        if (entry == null) {traceEntry("ROSTER_SENDER_UNAVAILABLE",guest);return;}
         var contact = hostPatrol;
         String target = "", scene = "";
         if (contact != null && contact.prepared && contact.round.equals(sharedBattleTransition.battleId())) {
@@ -7520,9 +10792,10 @@ public final class CoopBattleBridge implements AutoCloseable {
         }
         if (entry.sendRoster(guest, clock.getAsLong(), battleEntrySampleClock.getAsLong(),
                 this::captureBattleEntryTargets, target, scene)) {
+            traceEntry("PREPARE_SENT",guest);
             CoopLog.info(CoopBattleBridge.class, "Coop sent battle entry fleet preparation to " + guest
                     + " battle=" + sharedBattleTransition.battleId() + " targets=" + sharedTransitionNpcFleetIds);
-        }
+        }else traceEntry("PREPARE_SEND_WAIT",guest);
     }
 
     private CoopNpcFleetSetSnapshot captureBattleEntryTargets() {
@@ -7558,6 +10831,76 @@ public final class CoopBattleBridge implements AutoCloseable {
         return CoopNpcFleetSetSnapshot.create(targets);
     }
 
+    // Record the first missing proof without writing payloads or lease material.
+    private final CoopRemoteCampaignRelease.CampaignWatch campaignWatch=new CoopRemoteCampaignRelease.CampaignWatch(this::boundForEntry);
+    private boolean soloEngineAvailable(SectorAPI sector,InteractionDialogAPI dialog){
+        if(CoopRemoteCampaignRelease.engineAvailable())return true;
+        var contact=originalContact(sector,dialog);
+        return contact!=null && contact.clockWitness() && contact.canOperate();
+    }
+    private boolean boundForEntry(){
+        return localBattleActive || deploymentEntryEngine!=null || committedScene!=null
+                || pendingAuthorityReturn!=null || campaignReturn!=null || sealedCampaign!=null || heldHostReturn!=null
+                || pendingReplicaRelease!=null || cancelledDelegatedScene!=null && !cancelledDelegatedScene.returned
+                || nativeDispatch!=null && nativeDispatch.wrapper().hasRequestedNativeBattleEntry()
+                || controlEngineBound();
+    }
+    private boolean controlEngineBound(){
+        var prior=controls;
+        if(prior==null || !prior.dispatched && prior.engine==null)return false;
+        // CLOSED retains a replay tombstone. It owns its original engine,
+        // not the next campaign's unrelated empty reference. Other return
+        // obligations are checked independently in boundForEntry().
+        return !prior.retired || prior.round.phase()!=CoopBattleTransition.Phase.CLOSED
+                || prior.engine==null || prior.engine==Global.getCombatEngine();
+    }
+    private CoopRemoteCampaignRelease originalContact(SectorAPI sector,InteractionDialogAPI dialog){
+        return CoopRemoteCampaignRelease.capture(sector,dialog,boundForEntry()?null:campaignWatch);
+    }
+    private CoopRemoteCampaignRelease checkedContact(SectorAPI sector,InteractionDialogAPI dialog,String stage){
+        var observation=new CoopRemoteCampaignRelease.Observation();
+        var token=CoopRemoteCampaignRelease.capture(sector,dialog,boundForEntry()?null:campaignWatch,observation);
+        if(token==null)traceEntry(stage,"",observation);
+        return token;
+    }
+    private boolean checkedOperation(CoopRemoteCampaignRelease token,String stage){
+        var observation=new CoopRemoteCampaignRelease.Observation();
+        if(token.canOperate(observation))return true;
+        traceEntry(stage,"",observation);
+        return false;
+    }
+    private boolean checkedPreparation(CoopRemoteCampaignRelease token,String stage){
+        var observation=new CoopRemoteCampaignRelease.Observation();
+        if(token.canPrepare(observation))return true;
+        traceEntry(stage,"",observation);
+        return false;
+    }
+    private String lastEntryTrace="";
+    private CoopBattleTransition tracedAdmission;
+    private final Set<String> admissionEvidence=new LinkedHashSet<>();
+    private void traceEntry(String step,String peer){traceEntry(step,peer,null);}
+    private void traceEntry(String step,String peer,CoopRemoteCampaignRelease.Observation observation){
+        try{
+            var t=sharedBattleTransition;
+            if(t==null)return;
+            String tag=peer==null || peer.isBlank()?"local":CoopCutTrace.tag(peer);
+            String key=t.battleId()+" "+t.phase()+" "+step+" "+tag+" trend="+campaignWatch.trend();
+            if(observation!=null)key+=" cause="+observation.reason;
+            if(key.equals(lastEntryTrace))return;
+            lastEntryTrace=key;
+            if(t!=tracedAdmission){tracedAdmission=t;admissionEvidence.clear();}
+            if(admissionEvidence.size()>=48 || !admissionEvidence.add(key))return;
+            CoopLog.info(getClass(),"Coop admission "+key+" engine="+(observation==null?CoopRemoteCampaignRelease.engineStatus():observation.engine)+" mode="+controlMode()
+                    +" configured="+session.remoteControlEnabled()+" delegated="+delegatedDispatch
+                    +" role="+service.role()+" local="+CoopCutTrace.tag(session.localPlayerId())
+                    +" transition="+t.transitionId()+" at="+clock.getAsLong()
+                    +(observation==null?" bound="+boundForEntry()+" controlBound="+controlEngineBound():"")+" active="+localBattleActive+" dispatch="+(nativeDispatch!=null)
+                    +" deployed="+(deploymentEntryEngine!=null)+" returning="+(pendingAuthorityReturn!=null || campaignReturn!=null)
+                    +(observation==null?" observation=live"+CoopRemoteCampaignRelease.evidence(campaignWatch,safeCurrentSector())
+                            :observation.details()));
+        }catch(RuntimeException | LinkageError unavailable){ /* Observation cannot decide admission. */ }
+    }
+
     private void handleBattleEntry(CoopMessages.Message message) {
         if (!isSessionActive() || !service.isConnected()) {
             return;
@@ -7569,16 +10912,22 @@ public final class CoopBattleBridge implements AutoCloseable {
         try {
             var payload = CoopMessages.payload(message);
             if (!entry.matches(message, payload)) {
+                traceEntry("ENTRY_SCOPE_REJECTED",message.senderId());
                 return;
             }
             String sender = message.senderId();
             String action = payload.requiredString("action");
             if (service.role() == CoopConnectionRole.HOST && "READY".equals(action)) {
-                if (readyFleetCommandPeer(sender) == null || !sharedBattleTransition.isParticipant(sender)
-                        || !sharedTransitionNpcFleetIds.contains(payload.requiredString("target"))
-                        || !entry.confirmGuest(sender, clock.getAsLong(), payload.optionalString("patrolReceipt", ""))) {
-                    return;
+                if (readyFleetCommandPeer(sender)==null || !sharedBattleTransition.isParticipant(sender)){
+                    traceEntry("READY_PEER_REJECTED",sender);return;
                 }
+                if(!sharedTransitionNpcFleetIds.contains(payload.requiredString("target"))){
+                    traceEntry("READY_TARGET_REJECTED",sender);return;
+                }
+                if(!entry.confirmGuest(sender,clock.getAsLong(),payload.optionalString("patrolReceipt",""))){
+                    traceEntry("READY_CONFIRM_REJECTED",sender);return;
+                }
+                traceEntry(entry.allGuestsReady()?"READY_ALL":"READY_PARTIAL",sender);
                 CoopLog.info(CoopBattleBridge.class, "Coop confirmed native encounter ready player=" + sender
                         + " battle=" + sharedBattleTransition.battleId());
                 if (sharedBattleTransition.phase() == CoopBattleTransition.Phase.ACCEPTED && entry.allGuestsReady()) {
@@ -7587,14 +10936,58 @@ public final class CoopBattleBridge implements AutoCloseable {
             } else if (service.role() == CoopConnectionRole.GUEST && "PREPARE".equals(action)
                     && sharedBattleTransition.authorityPlayerId().equals(sender) && !entry.receivedRoster()
                     && sharedBattleTransition.phase() == CoopBattleTransition.Phase.ACCEPTED) {
-                receiveBattleEntryRoster(entry, payload);
+                traceEntry("PREPARE_RECEIVED",sender);
+                if(!controlMode())receiveBattleEntryRoster(entry, payload);
+                else if(!applyingEntryRoster){
+                    var prior=waitingRoster;
+                    if(prior!=null && prior.entry()==entry && prior.generation()==service.connectionGeneration()
+                            && !prior.message().payloadJson().equals(message.payloadJson())){
+                        traceEntry("PREPARE_CONFLICT",sender);
+                        return;
+                    }
+                    applyOriginalRoster(entry,message,clock.getAsLong());
+                }
             }
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopBattleBridge.class, "Coop failed to process battle entry preparation", ex);
         }
     }
 
-    private void receiveBattleEntryRoster(CoopBattleEntryPreparation entry, CoopMessages.Payload payload) {
+    private record WaitingRoster(CoopBattleEntryPreparation entry,CoopMessages.Message message,
+                                 long generation,long retryAt) {}
+    private WaitingRoster waitingRoster;
+    private boolean applyingEntryRoster;
+
+    // A mirror update may decline to apply on the UI tick that installs the
+    // original dialog. Never rebuild the snapshot, extend the deadline, adopt a
+    // new connection or repeat the patrol side effects after successful apply.
+    private void applyOriginalRoster(CoopBattleEntryPreparation entry,CoopMessages.Message message,long now){
+        var round=sharedBattleTransition;
+        long generation=service.connectionGeneration();
+        if(applyingEntryRoster || entry!=battleEntryPreparation || !controlMode() || !entry.belongsTo(round)
+                || !isSessionActive() || !service.isConnected() || entry.receivedRoster()
+                || round.phase()!=CoopBattleTransition.Phase.ACCEPTED || round.isTimedOut(now)
+                || !round.sessionId().equals(session.sessionId()) || !round.authorityPlayerId().equals(message.senderId())
+                || !round.transitionId().equals(consentGrantedTransitionId))return;
+        var payload=CoopMessages.payload(message);
+        if(!entry.matches(message,payload) || !"PREPARE".equals(payload.requiredString("action")))return;
+        applyingEntryRoster=true;
+        waitingRoster=null;
+        try {
+            if(!receiveBattleEntryRoster(entry,payload) && entry==battleEntryPreparation
+                    && sharedBattleTransition==round && generation==service.connectionGeneration()
+                    && round.phase()==CoopBattleTransition.Phase.ACCEPTED && !entry.receivedRoster()){
+                waitingRoster=new WaitingRoster(entry,message,generation,now+250);
+                traceEntry("ROSTER_NOT_APPLIED",message.senderId());
+            }
+        } finally { applyingEntryRoster=false; }
+    }
+
+    // False is reserved for a validated snapshot refused by the mirror
+    // installer. Malformed payloads and uncertain side effects are not retried.
+    private boolean receiveBattleEntryRoster(CoopBattleEntryPreparation entry, CoopMessages.Payload payload) {
+        long generation=service.connectionGeneration();
+        var original=sharedBattleTransition;
         var targets = CoopNpcFleetSetSnapshot.decode(payload.requiredString("set"));
         String patrol = payload.optionalString("patrolTarget", "");
         String scene = payload.optionalString("patrolBaselineV1", "");
@@ -7606,21 +10999,28 @@ public final class CoopBattleBridge implements AutoCloseable {
                 throw new IllegalArgumentException("Battle entry roster contains a non-matching mirror");
             }
         }
-        if (patrol.isEmpty() != scene.isEmpty() || !patrol.isEmpty() && !seen.contains(patrol)) return;
+        if (patrol.isEmpty() != scene.isEmpty() || !patrol.isEmpty() && !seen.contains(patrol)) return true;
         if (applyBattleEntryFleets.test(targets, payload.requiredLong("gameTimeMillis"))) {
+            if(entry!=battleEntryPreparation || original!=sharedBattleTransition || generation!=service.connectionGeneration()
+                    || original.phase()!=CoopBattleTransition.Phase.ACCEPTED || entry.receivedRoster())return true;
             if (!scene.isEmpty()) {
                 String round = sharedBattleTransition.battleId();
                 if (!installPatrolScene(patrol, round, sharedBattleTransition.authorityPlayerId(), scene)) {
                     abortSharedTransition("native patrol members or captain do not match the authority");
-                    return;
+                    return true;
                 }
                 sharedGuestPatrolRound = round;
                 reopenPreparedPatrol(round);
             }
+            if(entry!=battleEntryPreparation || original!=sharedBattleTransition || generation!=service.connectionGeneration()
+                    || original.phase()!=CoopBattleTransition.Phase.ACCEPTED || entry.receivedRoster())return true;
+            if(controlMode())entry.installedRemoteSnapshot(session.localPlayerId(),payload.requiredString("set"));
             entry.rosterReceived(scene);
             CoopLog.info(CoopBattleBridge.class, "Coop applied battle entry target fleets=" + seen
                     + " battle=" + sharedBattleTransition.battleId());
+            return true;
         }
+        return false;
     }
 
     private boolean expireBattleEntryPreparation(long now) {
@@ -7630,10 +11030,12 @@ public final class CoopBattleBridge implements AutoCloseable {
                     && sharedBattleTransition.phase() != CoopBattleTransition.Phase.ACCEPTED)) {
             return false;
         }
-        String guest = battleEntryPreparation.unavailableGuest(now);
+        boolean pursuit = hostedTransfer!=null && hostedTransfer.child.equals(sharedBattleTransition.battleId());
+        String guest = battleEntryPreparation.unavailableGuest(now,pursuit);
         if (guest.isEmpty()) {
             return false;
         }
+        traceEntry("PREPARATION_EXPIRED",guest);
         abortSharedTransition("native encounter preparation timed out or connection changed for " + guest);
         clearPendingPreEngage();
         queueBanner("联机：" + playerName(guest) + " 未能准备遭遇界面，本次战斗已取消，可重新邀请。");
@@ -7646,29 +11048,109 @@ public final class CoopBattleBridge implements AutoCloseable {
             return;
         }
         var entry = entryPreparation();
-        if (entry == null || !entry.receivedRoster()) {
+        if(entry==null){traceEntry("ENTRY_NOT_INSTALLED","");return;}
+        if(controlMode()){
+            if(!entry.sameSurfaceOwner(sector)){traceEntry("ENTRY_OWNER_CHANGED","");return;}
+            if(!CoopRemoteCampaignRelease.unobscured(sector)){
+                entry.waitForSurface(sector);
+                traceEntry("ENTRY_UI_BLOCKED","");return;
+            }
+        }
+        var retry=waitingRoster;
+        if(retry!=null){
+            if(retry.entry()!=entry || retry.generation()!=service.connectionGeneration()
+                    || entry.receivedRoster() || !controlMode())waitingRoster=null;
+            else if(now>=retry.retryAt())applyOriginalRoster(entry,retry.message(),now);
+        }
+        if(entry!=battleEntryPreparation || !entry.belongsTo(sharedBattleTransition) || !entry.receivedRoster()){
+            if(waitingRoster==null)traceEntry("AWAIT_ROSTER","");
             return;
+        }
+        if(controlMode() && (!isSessionActive() || !service.isConnected()
+                || !session.remoteControlAgreed(sharedBattleTransition.authorityPlayerId())
+                || !sharedBattleTransition.transitionId().equals(consentGrantedTransitionId))){
+            traceEntry("CAPABILITY_OR_CONSENT","");return;
         }
         var ui = sector.getCampaignUI();
         var dialog = ui == null ? null : ui.getCurrentInteractionDialog();
         String target = battleEntryDialogTarget(dialog);
         if (entry.locallyReady()) {
+            var recheck=new CoopRemoteCampaignRelease.Observation();
+            if(controlMode() && (entry.contact==null || !entry.contact.valid(recheck))){
+                traceEntry("READY_CONTACT_CHANGED","",recheck);
+                abortSharedTransition("original contact changed after READY");return;
+            }
+            if (inheritedEntry() && entry.sameEncounter(dialog,target)) {
+                if(controlMode() && entry.resumePending())entry.sendReady(dialog,target,now);
+                return;
+            }
             if (!entry.stillPrepared(dialog, target)) {
                 abortSharedTransition("prepared encounter was closed before authority START");
             }
             return;
         }
         if (target.isBlank()) {
+            var gate=battleEntryWrapper(dialog);
+            traceEntry(dialog==null?"NO_DIALOG":gate==null?"NO_GATE":!gate.ownsNativeDialog()
+                    ?"FOREIGN_DIALOG":"TARGET_OR_LOCATION","");
             return;
         }
         var wrapper = battleEntryWrapper(dialog);
         boolean initiatorMenu = session.localPlayerId().equals(sharedEncounterInitiator)
                 && continuation().initialPresented(dialog);
-        if ((wrapper.hasDeferredEngage() || wrapper.acceptedFleetEntryOption() != null || initiatorMenu)
-                && entry.sendReady(dialog, target, now)) {
+        if(!wrapper.hasDeferredEngage() && wrapper.acceptedFleetEntryOption()==null && !initiatorMenu){
+            traceEntry("NO_ENTRY_OPTION","");return;
+        }
+        if(controlMode()){
+            if(pendingContact!=null){traceEntry("PRIOR_CONTACT","");return;}
+            if (entry.contact == null) {
+                var token=checkedContact(sector,dialog,"CONTACT_REJECTED");
+                if(token==null || !checkedPreparation(token,"CONTACT_REJECTED"))return;
+                entry.contact=token;
+            }
+            if (!checkedPreparation(entry.contact,"READY_RECHECK")) {
+                abortSharedTransition("original contact changed before READY");
+                return;
+            }
+        }
+        if(entry.sendReady(dialog, target, now)) {
+            traceEntry("READY_SENT",sharedBattleTransition.authorityPlayerId());
             CoopLog.info(CoopBattleBridge.class, "Coop native encounter ready target=" + target
                     + " battle=" + sharedBattleTransition.battleId());
+        }else traceEntry("READY_SEND_WAIT",sharedBattleTransition.authorityPlayerId());
+    }
+
+    private boolean inheritedEntry() {
+        return sharedTransitionActive() && (sharedBattleTransition==stagedPursuit
+                || sharedBattleTransition.transitionId().equals(inheritedPursuitEntry))
+                && sharedBattleTransition.transitionId().equals(consentGrantedTransitionId);
+    }
+
+    /** Called by the validated guest resume callback, before draining the new connection. */
+    public void resumePursuitEntry() {
+        if (service.role()!=CoopConnectionRole.GUEST || !isSessionActive() || !service.isConnected()
+                || !sharedTransitionActive() || !session.sessionId().equals(sharedBattleTransition.sessionId())
+                || !sharedBattleTransition.authorityPlayerId().equals(session.remotePlayerId())) return;
+        if (sharedBattleTransition.phase()==CoopBattleTransition.Phase.SCENE_READY && localBattleActive
+                && sawCombatFrame && localBattleSharesTransition && matchesSharedTransitionScene()
+                && currentDispatchedReplica(false)) {
+            sendTransitionAction(CoopMessages.BattleTransitionAction.SCENE_READY,"same native scene after resume");
+            return;
         }
+        if (!inheritedEntry() || sharedBattleTransition.phase()!=CoopBattleTransition.Phase.ACCEPTED) return;
+        var entry=entryPreparation();
+        if (entry==null || !entry.locallyReady()) return;
+        var sector=safeCurrentSector();
+        if(controlMode()){
+            entry.deferResume();
+            if(!entry.sameSurfaceOwner(sector) || !CoopRemoteCampaignRelease.unobscured(sector))return;
+        }
+        var ui=sector==null ? null : sector.getCampaignUI();
+        var dialog=ui==null ? null : ui.getCurrentInteractionDialog();
+        String target=battleEntryDialogTarget(dialog);
+        if (entry.sameEncounter(dialog,target) && (!controlMode() || entry.contact!=null
+                && entry.contact.valid() && session.remoteControlAgreed(sharedBattleTransition.authorityPlayerId())))
+            entry.sendReady(dialog,target,clock.getAsLong());
     }
 
     private boolean acceptPreparedBattleStart() {
@@ -7679,6 +11161,13 @@ public final class CoopBattleBridge implements AutoCloseable {
         var sector = safeCurrentSector();
         var ui = sector == null ? null : sector.getCampaignUI();
         var dialog = ui == null ? null : ui.getCurrentInteractionDialog();
+        if(controlMode()){
+            if(sharedBattleTransition.isTimedOut(clock.getAsLong()) || entry.contact==null){
+                traceEntry("START_PROOF_EXPIRED","");
+                return false;
+            }
+            if(!checkedOperation(entry.contact,"START_PROOF_EXPIRED"))return false;
+        }
         return entry.stillPrepared(dialog, battleEntryDialogTarget(dialog));
     }
 
@@ -7736,6 +11225,31 @@ public final class CoopBattleBridge implements AutoCloseable {
                     + data.action() + " transitionId=" + data.transitionId() + " battleId=" + data.battleId());
             return;
         }
+        if (controlMode() && (data.action()==CoopMessages.BattleTransitionAction.START
+                || data.action()==CoopMessages.BattleTransitionAction.SCENE_READY
+                || data.action()==CoopMessages.BattleTransitionAction.COMMIT
+                || data.action()==CoopMessages.BattleTransitionAction.ABORT && sealedDispatch()))return;
+        if (data.action()==CoopMessages.BattleTransitionAction.SCENE_READY && orderedReceipt!=null
+                && orderedReceipt.round==sharedBattleTransition) {
+            try {
+                var engine=Global.getCombatEngine();
+                if (readyFleetCommandPeer(sender)!=null && isCommittedAuthorityScene(engine)
+                        && localBattleActive && localBattleSharesTransition && sawCombatFrame
+                        && isCampaignBattle(engine) && !engine.isCombatOver() && matchesSharedTransitionScene())
+                    orderedReceipt.deliver(session,service,participation,sender,message,clock.getAsLong());
+            } catch (RuntimeException | LinkageError unavailable) {
+                CoopLog.warn(getClass(),"Unable to confirm original scene for receipt replay",unavailable);
+            }
+            return;
+        }
+        if (data.action()==CoopMessages.BattleTransitionAction.COMMIT && orderedReplica!=null
+                && orderedReplica.scene==sharedBattleTransition
+                && (sharedBattleTransition.phase()!=CoopBattleTransition.Phase.SCENE_READY
+                    || !orderedReplica.acceptsCommit(message,session) || !orderedReplicaLive(true))) return;
+        if (data.action()==CoopMessages.BattleTransitionAction.SCENE_READY && stagedAdmission()!=null
+                && !stagedAdmission().acceptsReady(message,session,sharedBattleTransition,sender)) return;
+        if (data.action()==CoopMessages.BattleTransitionAction.START && orderedReplica!=null && orderedReplica.scene==sharedBattleTransition
+                && !orderedReplica.authorize(message,session)) return;
         receiveCurrentTransitionAction(data, sender, localPlayer);
     }
 
@@ -7769,6 +11283,9 @@ public final class CoopBattleBridge implements AutoCloseable {
             CoopLog.warn(CoopBattleBridge.class, "Coop rejected transition authority action from=" + sender);
             return;
         }
+        if (!authority && data.action()==CoopMessages.BattleTransitionAction.COMMIT
+                && sharedBattleTransition.phase()==CoopBattleTransition.Phase.SCENE_READY
+                && !currentDispatchedReplica(true)) return;
         if (!authority && data.action() == CoopMessages.BattleTransitionAction.COMMIT
                 && !(localBattleActive && sawCombatFrame && localBattleSharesTransition && matchesSharedTransitionScene())) {
             abortSharedTransition("host commit arrived after the guest scene left or changed");
@@ -7789,6 +11306,15 @@ public final class CoopBattleBridge implements AutoCloseable {
                                          boolean authority, boolean explicitDecline) {
         try {
             var action = CoopBattleTransition.Action.valueOf(data.action().name());
+            // A lost ACTIVE cannot prevent an exact, authenticated terminal return.
+            // Adopt H's original decision and return atomically, never enabling input.
+            if(!authority && action==CoopBattleTransition.Action.RETURN_BEGIN && controlling()
+                    && controls.awaitingDecision(localPlayer)){
+                if(!session.remoteControlAgreed(sender) || !service.isConnected()
+                        || !sharedBattleTransition.returnRemote(controls,localPlayer,sender,data.reason(),clock.getAsLong()))return;
+                receiveReplicaReturnBegin("remote final decision");
+                return;
+            }
             boolean changed = authority && hostedTransfer!=null && hostedTransfer.child.equals(sharedBattleTransition.battleId())
                     ? hostedTransfer.apply(session,service::isPeerConnected,sharedBattleTransition,action,sender,data.reason(),clock.getAsLong())
                     : sharedBattleTransition.apply(action, sender, data.reason(), clock.getAsLong());
@@ -7797,6 +11323,30 @@ public final class CoopBattleBridge implements AutoCloseable {
                     + " changed=" + changed + " phase=" + sharedBattleTransition.phase()
                     + " transitionId=" + data.transitionId() + " battleId=" + data.battleId());
             if (!changed) {
+                if (authority && !delegatedDispatch && action==CoopBattleTransition.Action.SCENE_READY
+                        && participation!=null && participation.owns(sharedBattleTransition)
+                        && localBattleActive && localBattleSharesTransition && sawCombatFrame) {
+                    try {
+                        var peer=readyFleetCommandPeer(sender);
+                        var engine=Global.getCombatEngine();
+                        if(peer!=null && isCommittedAuthorityScene(engine) && isCampaignBattle(engine)
+                                && !engine.isCombatOver() && matchesSharedTransitionScene())
+                            participation.repeatDecision(sharedBattleTransition,sender,peer.peerSessionId(),service,clock.getAsLong());
+                    } catch (RuntimeException | LinkageError unavailable) {
+                        CoopLog.warn(getClass(),"Waiting for original authority scene to repeat pursuit receipt",unavailable);
+                    }
+                }
+                // A support lease may rotate after A sends COMMIT but before H
+                // accepts it. Re-send only from that same, still active scene.
+                if (authority && delegatedDispatch && delegated!=null && delegated.authority()
+                        && action==CoopBattleTransition.Action.SCENE_READY
+                        && sharedBattleTransition.phase()==CoopBattleTransition.Phase.ACTIVE
+                        && localBattleActive && localBattleSharesTransition && sawCombatFrame
+                        && delegated.localReady() && delegated.replicaLeases().containsKey(sender)) {
+                    var engine=Global.getCombatEngine();
+                    if (isCommittedAuthorityScene(engine) && isCampaignBattle(engine) && !engine.isCombatOver())
+                        sendTransitionAction(CoopMessages.BattleTransitionAction.COMMIT,"original authority scene still committed");
+                }
                 if (!authority && action == CoopBattleTransition.Action.RETURN_BEGIN)
                     receiveReplicaReturnBegin("terminal replay after campaign return");
                 return;
@@ -7817,8 +11367,14 @@ public final class CoopBattleBridge implements AutoCloseable {
                     + " sender=" + sender + " battleId=" + data.battleId());
             return;
         }
+        String scope="direct";
+        if (session.reversibleRemoteBattleEnabled() && sender.equals(session.remotePlayerId())
+                && data.reason().startsWith("pursuit:")) {
+            scope=CoopRemotePursuitAdmission.scope(message,session,data);
+            if (scope.isEmpty()) return;
+        }
         receiveSharedTransitionOffer(CoopBattleInvitation.from(data, CoopMessages.payload(message), sender, localPlayer,
-                splitIds(data.npcFleetIds())));
+                splitIds(data.npcFleetIds())),scope);
     }
 
     /** The already-authenticated authority route; partial participant barriers stay pending. */
@@ -7843,7 +11399,7 @@ public final class CoopBattleBridge implements AutoCloseable {
             }
             case RETURN_READY -> {
                 if(sharedBattleTransition.phase()!=CoopBattleTransition.Phase.RETURN_READY||localBattleActive)return;
-                commitAuthorityReturn(localId,"guest returned",clock.getAsLong(),"host return commit");
+                if(!commitAuthorityReturn(localId,"guest returned",clock.getAsLong(),"host return commit"))return;
                 localBattleSharesTransition=false;
                 CoopLog.info(CoopBattleBridge.class,"Coop shared battle return committed battleId="+data.battleId());
             }
@@ -7851,20 +11407,81 @@ public final class CoopBattleBridge implements AutoCloseable {
         }
     }
 
+    private CoopBattleTransition waitingForDelegation;
+    private void resumeCompetingOffer(long now) {
+        var t=waitingForDelegation;
+        if(t==null)return;
+        if(t!=sharedBattleTransition || t.phase()!=CoopBattleTransition.Phase.ACCEPTED || t.isTimedOut(now)){
+            waitingForDelegation=null;
+            return;
+        }
+        var offer=battleEntryState.offer();
+        if(t.battleId().equals(offer.battle()) && now-offer.renewedAt()>=offer.window(t))return;
+        if(delegated!=null && delegated.preparingOther(t.participantPlayerIds()))return;
+        waitingForDelegation=null;
+        releaseAcceptedParticipants(session.localPlayerId());
+    }
     private void releaseAcceptedParticipants(String localId) {
-        battleEntryState.renewOffer(sharedBattleTransition, clock.getAsLong());
+        var t=sharedBattleTransition;
+        if(t!=null && t.phase()==CoopBattleTransition.Phase.ACCEPTED && delegated!=null
+                && hostedTransfer==null && pursuitParent.isBlank() && !localBattleActive
+                && delegated.preparingOther(t.participantPlayerIds())){
+            waitingForDelegation=t;
+            return;
+        }
+        if (hostedSetConflicts()) {
+            abortSharedTransition("无法取得原名单全部舰队，本次准备撤销");
+            return;
+        }
         var entry = entryPreparation();
+        // Wait on the existing offer. A menu must not renew a deadline or
+        // turn an unrelated foreground page into a native start decision.
+        if(controlMode() && entry!=null && entry.allGuestsReady()){
+            var sector=safeCurrentSector();
+            if(!entry.sameSurfaceOwner(sector)){traceEntry("HOST_OWNER_CHANGED","");return;}
+            if(!CoopRemoteCampaignRelease.unobscured(sector)){
+                entry.waitForSurface(sector);
+                waitingForDelegation=t;
+                traceEntry("HOST_UI_BLOCKED","");return;
+            }
+            // A previous return can finish in the first campaign tick.
+            // Retry on the unchanged offer, without granting a fresh window.
+            if(entry.hostContact==null && campaignWatch.awaitingSecond(sector)){
+                entry.waitForSurface(sector);
+                waitingForDelegation=t;
+                traceEntry("HOST_CLOCK_SAMPLE","");return;
+            }
+        }
+        battleEntryState.renewOffer(sharedBattleTransition, clock.getAsLong());
         if (entry != null && !entry.allGuestsReady()) {
             queueBanner("联机：参战玩家已确认，正在等待客机准备遭遇界面。");
             return;
         }
         // Stage and flush START before the wrapper can invoke either held native Engage.
-        if(awaitInitiatorStart()){queueBanner("联机：参战者已就绪，等待战斗发起者继续交战。");return;}
+        if(awaitInitiatorStart()){
+            traceEntry("WAIT_INITIATOR",sharedEncounterInitiator);
+            queueBanner("联机：参战者已就绪，等待战斗发起者继续交战。");return;
+        }
+        if(controlMode()) {
+            try {
+                if(!prepareRemoteHost(entry)){
+                    traceEntry("REMOTE_HOST_PROOF_REJECTED","");
+                    abortSharedTransition("remote control proof unavailable");return;
+                }
+            }catch(RuntimeException|LinkageError unavailable){
+                CoopLog.warn(getClass(),"Cannot establish verified remote roster",unavailable);
+                abortSharedTransition("remote control preparation failed");return;
+            }
+        }
         queueBanner("联机：参战玩家已确认加入，正在进入战斗。");
         if(applyTransitionAction(CoopBattleTransition.Action.START,localId,
                 "participant accepted; authority releases both native Engage callbacks",
                 clock.getAsLong(),"host release after guest consent")) {
-            sendTransitionAction(CoopMessages.BattleTransitionAction.START,"guest accepted; authority start gate released");
+            if(controlMode()){
+                traceEntry("HOST_LOCAL_START","");
+                pollRemoteHost(clock.getAsLong(),true);
+            }
+            else sendTransitionAction(CoopMessages.BattleTransitionAction.START,"guest accepted; authority start gate released");
             service.flushOutbound();
             battleEntryPreparation = null;
             CoopLog.info(CoopBattleBridge.class,"Coop shared battle START released after guest preparation"
@@ -7905,7 +11522,9 @@ public final class CoopBattleBridge implements AutoCloseable {
             case RETURN_COMMIT -> {
                 localBattleSharesTransition=false;
                 if(delegated!=null&&delegated.binding()!=null)delegated.localClosed();
-                CoopLog.info(CoopBattleBridge.class,"Coop shared battle return committed on guest battleId="+data.battleId());
+                CoopLog.info(CoopBattleBridge.class,"Coop shared battle return committed on guest battleId="+data.battleId()
+                        +" remoteBegin="+remoteBattleActive+" remoteSeats="+activeRemotePlayers().size()
+                        +" contact="+(pendingContact!=null)+" localNative="+localBattleActive);
             }
             case ABORT -> finishTransitionAbort(data,false);
             default -> { }
@@ -7913,50 +11532,196 @@ public final class CoopBattleBridge implements AutoCloseable {
     }
 
     private void receiveReplicaReturnBegin(String reason) {
+        if(controlling() && !controls.host && controls.entered) {
+            if(releaseOriginalDesk(controls))
+                sendReturnReady("original campaign desk released");
+            return;
+        }
         finishConfirmedReplicaScene(null);
         if(!localBattleActive&&CoopBattleEngineReadings.currentGameState()==GameState.CAMPAIGN)sendReturnReady(reason);
     }
 
     private void finishTransitionAbort(CoopMessages.BattleTransitionData data,boolean explicitDecline) {
         // Only an explicit refusal leaves the initiator's native solo menu available.
-        if(explicitDecline)allowHostSoloEncounter(data.battleId(),battleEntryState.offer().dialog(),sharedTransitionNpcFleetIds);
+        var original=sharedBattleTransition;
+        var offer=battleEntryState.offer();
+        boolean choose=explicitDecline && controlMode() && service.role()==CoopConnectionRole.HOST
+                && !localBattleActive && !original.acceptedActions().containsKey(CoopBattleTransition.Action.START);
+        if(explicitDecline && !controlMode())allowHostSoloEncounter(data.battleId(),offer.dialog(),sharedTransitionNpcFleetIds);
         cancelPendingSharedEngage(!explicitDecline);
-        if(!explicitDecline&&data.battleId().equals(battleEntryState.offer().battle()))clearPendingPreEngage();
+        if(original!=sharedBattleTransition)return;
+        if((choose || !explicitDecline) && data.battleId().equals(battleEntryState.offer().battle()))clearPendingPreEngage();
+        if(choose && data.battleId().equals(offer.battle()) && session.localPlayerId().equals(sharedEncounterInitiator)){
+            var dialog=offer.dialog();
+            var wrapper=battleEntryWrapper(dialog);
+            var battle=dialogBattle(dialog);
+            var sector=safeCurrentSector();
+            if(wrapper!=null && battle!=null && !battle.isDone() && sector!=null
+                    && CoopStationFleetIdentity.encounterTarget(dialog) instanceof CampaignFleetAPI target
+                    && offer.target().equals(preEngageFleetId(target))){
+                wrapper.offerSoloAfterDecline(dialog,()->{
+                    if(closed || original!=sharedBattleTransition || !controlMode() || sector!=safeCurrentSector()
+                            || original.phase()!=CoopBattleTransition.Phase.ABORTED || hostedTransfer!=null
+                            || !isSessionActive() || !service.isConnected() || localBattleActive
+                            || !session.sessionId().equals(original.sessionId()) || !soloEngineAvailable(sector,dialog)
+                            || !CoopRemoteCampaignRelease.foreground(sector,dialog)
+                            || battle!=dialogBattle(dialog) || battle.isDone() || battleEntryWrapper(dialog)!=wrapper
+                            || target!=CoopStationFleetIdentity.encounterTarget(dialog)
+                            || !offer.target().equals(preEngageFleetId(target))
+                            || sector.getPlayerFleet()==null || !battle.isInvolved(sector.getPlayerFleet())
+                            || !battle.isInvolved(target) || pendingContact!=null || pendingOriginalSubmission())return false;
+                    allowHostSoloEncounter(original.battleId(),dialog,Set.of(offer.target()));
+                    return true;
+                });
+            }
+        }
+        if (choose && original==sharedBattleTransition && offer.dialog()!=null) {
+            var gate=battleEntryWrapper(offer.dialog());
+            if (gate!=null && gate.hasDeferredEngage()) gate.releaseRemoteEntry(offer.dialog());
+        }
         localBattleSharesTransition=false;
         CoopLog.warn(CoopBattleBridge.class,"Coop shared transition aborted reason="
                 +sharedBattleTransition.abortReason()+" battleId="+data.battleId());
     }
 
-    private void commitAuthorityReturn(String actor,String reason,long now,String context) {
-        applyTransitionAction(CoopBattleTransition.Action.RETURN_COMMIT,actor,reason,now,context);
+    // RETURN_COMMIT is irreversible. Keep a separate cursor for the original
+    // campaign writes, including the late READY path after local combat ended.
+    private static final class CampaignReturn {
+        final CoopBattleTransition round;
+        final SectorAPI sector;
+        final String local;
+        final long epoch;
+        final Set<String> casualties=new HashSet<>(), defeats=new HashSet<>(), bounties=new HashSet<>();
+        coop.career.CoopEncounterRounds.Round original;
+        boolean milestones, capturedRound;
+        CampaignReturn(CoopBattleTransition round,SectorAPI sector,String local,long epoch){
+            this.round=round;this.sector=sector;this.local=local;this.epoch=epoch;
+        }
+    }
+    private CampaignReturn campaignReturn;
+    // The last READY can arrive after engine retirement. It cannot choose
+    // the destination campaign, even if the new campaign reused the battle id.
+    private CampaignReturn sealedCampaign;
+    private boolean originalCampaign(CampaignReturn cursor,SectorAPI sector) {
+        return cursor.round==sharedBattleTransition && cursor.sector==sector && sector==safeCurrentSector()
+                && session.lifecycleEpoch()==cursor.epoch && Objects.equals(cursor.local,session.localPlayerId())
+                && (session.sessionId()==null || cursor.round.sessionId().equals(session.sessionId()));
+    }
+
+    private void discardReplacedReturn(){
+        long epoch=session.lifecycleEpoch();
+        boolean replaced=sealedCampaign!=null && sealedCampaign.epoch!=epoch
+                || campaignReturn!=null && campaignReturn.epoch!=epoch
+                || pendingAuthorityReturn!=null && pendingAuthorityReturn.epoch()!=epoch;
+        if(!replaced)return;
+        var old=sealedCampaign!=null?sealedCampaign.round:campaignReturn!=null?campaignReturn.round:pendingAuthorityReturn.round();
+        if(sharedBattleTransition==old){
+            if(pendingAuthorityReturn!=null && committedScene==pendingAuthorityReturn.scene()
+                    && pendingAuthorityReturn.context().battleId().equals(localBattleId)){
+                localBattleActive=false;
+                committedScene=null;
+                recoveryBattle=null;recoveryRound="";
+                participantJournal.clear();
+            }
+            sharedBattleTransition=null;
+            localBattleSharesTransition=false;
+        }
+        sealedCampaign=null;campaignReturn=null;pendingAuthorityReturn=null;
+    }
+
+    private boolean commitAuthorityReturn(String actor,String reason,long now,String context) {
+        var round=sharedBattleTransition;
+        var origin=sealedCampaign;
+        var sector=safeCurrentSector();
+        if(origin!=null && (service.role()!=CoopConnectionRole.HOST || !originalCampaign(origin,sector)))return false;
+        if(pendingAuthorityReturn!=null && returnStep==ReturnStep.SEAL)return false;
+        if(origin!=null && origin.capturedRound){
+            try{
+                var data=sector.getPersistentData();
+                if(data==null || !Objects.equals(origin.original,
+                        coop.career.CoopEncounterRounds.get(data,round.battleId())))return false;
+            }catch(RuntimeException|LinkageError failure){
+                CoopLog.warn(getClass(),"Cannot verify original return round "+round.battleId(),failure);
+                return false;
+            }
+        }
+        if(round==null || campaignReturn!=null || round.phase()!=CoopBattleTransition.Phase.RETURN_READY
+                || !round.authorityPlayerId().equals(actor)
+                || !applyTransitionAction(CoopBattleTransition.Action.RETURN_COMMIT,actor,reason,now,context)
+                || round!=sharedBattleTransition || round.phase()!=CoopBattleTransition.Phase.CLOSED)return false;
+        if(service.role()==CoopConnectionRole.HOST && sector!=null)
+            campaignReturn=origin!=null?origin:new CampaignReturn(round,sector,session.localPlayerId(),session.lifecycleEpoch());
+        sealedCampaign=null;
+        if(campaignReturn!=null && pendingAuthorityReturn!=null && pendingAuthorityReturn.round()==round)
+            returnStep=ReturnStep.CAMPAIGN;
         sendTransitionAction(CoopMessages.BattleTransitionAction.RETURN_COMMIT,reason);
-        var sector=Global.getSector();
-        if(service.role()==CoopConnectionRole.HOST&&sector!=null&&sharedBattleTransition!=null
-                &&sharedBattleTransition.phase()==CoopBattleTransition.Phase.CLOSED){
+        return resumeCampaignReturn(sector);
+    }
+
+    private boolean resumeCampaignReturn(SectorAPI sector){
+        var cursor=campaignReturn;
+        if(cursor==null)return true;
+        var transition=cursor.round;
+        String actor=transition.authorityPlayerId();
+        if(transition!=sharedBattleTransition || transition.phase()!=CoopBattleTransition.Phase.CLOSED
+                || sector!=cursor.sector || sector!=safeCurrentSector() || service.role()!=CoopConnectionRole.HOST
+                || session.lifecycleEpoch()!=cursor.epoch || !Objects.equals(cursor.local,session.localPlayerId())
+                || session.sessionId()!=null && !transition.sessionId().equals(session.sessionId()))return false;
+        try {
             var data=sector.getPersistentData();
-            var round=coop.career.CoopEncounterRounds.get(data,sharedBattleTransition.battleId());
-            if(round!=null&&round.authority().equals(actor)){
-                boolean victory = "WIN".equals(sharedBattleTransition.outcome());
-                for(String target:round.targets()) {
-                    coop.career.CoopEncounterRounds.settleCasualtyReturn(data,round.id(),actor,target);
-                    coop.career.CoopEncounterRounds.settleDefeatReturn(data,round.id(),actor,target);
-                    if (victory) coop.career.CoopGuestMilitaryBounty.confirmWinningReturn(sector,session.localPlayerId(),round.id(),actor,target);
+            if(data==null)return false;
+            var round=coop.career.CoopEncounterRounds.get(data,transition.battleId());
+            if((cursor.capturedRound || cursor.original!=null) && !Objects.equals(cursor.original,round))return false;
+            if(round!=null){
+                if(!round.authority().equals(actor))return false;
+                cursor.original=round;
+                boolean victory="WIN".equals(transition.outcome());
+                for(String target:round.targets()){
+                    if(!cursor.casualties.contains(target)){
+                        var row=coop.career.CoopEncounterRounds.settleCasualtyReturn(data,round.id(),actor,target);
+                        if(row!=null && !row.equals(coop.career.CoopEncounterRounds.casualties(data,round.id(),target)))return false;
+                        cursor.casualties.add(target);
+                    }
+                    if(!cursor.defeats.contains(target)){
+                        var row=coop.career.CoopEncounterRounds.settleDefeatReturn(data,round.id(),actor,target);
+                        if(row!=null && !row.equals(coop.career.CoopEncounterRounds.defeat(data,round.id(),target)))return false;
+                        cursor.defeats.add(target);
+                    }
+                    if(victory && !cursor.bounties.contains(target)){
+                        coop.career.CoopGuestMilitaryBounty.confirmWinningReturn(sector,cursor.local,round.id(),actor,target);
+                        cursor.bounties.add(target);
+                    }
                 }
-                if (victory || "LOSS".equals(sharedBattleTransition.outcome())) {
-                    settleCampaignReturn(sector,round.id(),actor,victory);
-                    if (!round.parent().isBlank() && coop.career.CoopEncounterRounds.confirmedReturn(data,round.id(),actor,victory))
-                        for (String target:round.targets())
-                        CoopPursuitOrders.settled(data,session.sessionId(),target,round.parent(),round.id());
+                if(victory || "LOSS".equals(transition.outcome())){
+                    if(!coop.career.CoopEncounterRounds.confirmedReturn(data,round.id(),actor,victory)){
+                        coop.career.CoopEncounterRounds.recordReturnOutcome(data,round.id(),actor,victory);
+                        if(!coop.career.CoopEncounterRounds.confirmedReturn(data,round.id(),actor,victory))return false;
+                    }
+                    if(!cursor.milestones){
+                        coop.career.NexBattleMilestones.returnSettled(sector,round.id(),actor,victory);
+                        cursor.milestones=true;
+                    }
+                    if(!round.parent().isBlank())for(String target:round.targets())
+                        CoopPursuitOrders.settled(data,transition.sessionId(),target,round.parent(),round.id());
                 }
             }
+            campaignReturn=null;
+            return true;
+        }catch(RuntimeException|LinkageError failure){
+            CoopLog.warn(getClass(),"Original campaign return pending "+transition.battleId(),failure);
+            return false;
         }
     }
 
-    private void receiveSharedTransitionOffer(CoopBattleInvitation offer) {
+    private void receiveSharedTransitionOffer(CoopBattleInvitation offer,String scope) {
         var origin = offer.origin(sharedBattleTransition, sharedTransitionNpcFleetIds);
         if (origin == CoopBattleInvitation.Origin.INVALID_PURSUIT) {
             CoopLog.warn(CoopBattleBridge.class, "Coop rejected pursuit without completed participant encounter battleId="
                     + offer.data().battleId());
+            return;
+        }
+        if (origin==CoopBattleInvitation.Origin.NEW_ENCOUNTER && pendingOriginalSubmission()) {
+            CoopLog.warn(CoopBattleBridge.class,"Coop held new encounter until the original result is journaled battle="+offer.data().battleId());
             return;
         }
         if (sharedTransitionActive()) {
@@ -7965,6 +11730,8 @@ public final class CoopBattleBridge implements AutoCloseable {
         }
 
         installGuestOffer(offer);
+        orderedReplica = origin==CoopBattleInvitation.Origin.INHERITED_PURSUIT && !"direct".equals(scope)
+                ? new CoopRemotePursuitAdmission.Replica(sharedBattleTransition,scope) : null;
         if (offer.targets().isEmpty()) {
             abortSharedTransition("host offered a battle without a resolvable NPC fleet id");
             return;
@@ -7987,10 +11754,13 @@ public final class CoopBattleBridge implements AutoCloseable {
 
     private void installGuestOffer(CoopBattleInvitation offer) {
         var data = offer.data();
+        waitingRoster=null;
+        stagedContact=null;
         sharedEncounterInitiator = offer.initiator();
         sharedEncounterInitiatorName = offer.initiatorName();
         sharedBattleTransition = new CoopBattleTransition(messageSessionId(), data.transitionId(), data.battleId(),
                 offer.authority(), offer.participant(), clock.getAsLong());
+        coop.rewards.CoopBattleAssetAudit.roster(session,sharedBattleTransition.battleId());
         sharedTransitionTimeoutReported = false;
         sharedTransitionEnemySummary = data.enemySummary();
         sharedTransitionLocationName = data.locationName();
@@ -8089,7 +11859,7 @@ public final class CoopBattleBridge implements AutoCloseable {
         var sector=Global.getSector();var player=sector==null?null:sector.getPlayerFleet();
         try{
             if(battle!=null&&player!=null&&battle.isInvolved(player)&&!cancelledNativeBattles.contains(battle)){
-                battle.leave(player,false);battle.finish(BattleAPI.BattleSide.NO_JOIN,false);cancelledNativeBattles.add(battle);
+                releaseNeutral(battle,player);cancelledNativeBattles.add(battle);
             }
         }finally{dialog.dismiss();}
         CoopEngageDialogStaging.clear(target);
@@ -8098,11 +11868,16 @@ public final class CoopBattleBridge implements AutoCloseable {
     }
 
     private void handleBattleInvite(CoopMessages.Message message) {
+        if(coop.presence.Flight.on()&&message!=null)coop.presence.Flight.log("BATTLE","INVITE_IN","RECEIVE","INFO","LOCAL_ONLY","","",message.senderId(),"","msgSeq",message.seq(),"room",coop.presence.Flight.hash("room",message.sessionId()));
         if (!isSessionActive() || !service.isConnected() || !session.sessionId().equals(message.sessionId())
                 || !(service.role()==CoopConnectionRole.HOST ? readyFleetCommandPeer(message.senderId())!=null
                     : session.remotePlayerId().equals(message.senderId()))) return;
         try {
             var payload=CoopMessages.payload(message);
+            if(payload.raw().containsKey(CoopFreeSoloChoice.CAP)) {
+                answerFree(message,payload);
+                return;
+            }
             String fleetId=payload.requiredString("fleetId"); long request=payload.requiredLong("requestSeq");
             if (fleetId.isBlank() || fleetId.length()>512 || request<0) return;
             if(payload.raw().containsKey("soloForce")) {
@@ -8169,7 +11944,10 @@ public final class CoopBattleBridge implements AutoCloseable {
         }
         if (service.role()==CoopConnectionRole.GUEST && request==requestedGuestInviteSeq
                 && fleetId.equals(requestedGuestFleetId)) {
-            boolean allowSolo=payload.optionalLong("allowSolo",0)==1;
+            long elapsed=clock.getAsLong()-requestedGuestInviteAt;
+            if(elapsed<0 || elapsed>=PENDING_ACTION_TIMEOUT_MILLIS || session.remoteControlEnabled()
+                    && (requestedGuestLease.isBlank() || !requestedGuestLease.equals(session.peerSessionId())))return;
+            boolean allowSolo=payload.optionalLong("allowSolo",0)==1 && !payload.optionalString("rewardPermit","").isBlank();
             if(allowSolo) {
                 permittedGuestSoloFleetId=requestedGuestFleetId;
                 permittedGuestSoloPermit=payload.optionalString("rewardPermit","");
@@ -8207,6 +11985,20 @@ public final class CoopBattleBridge implements AutoCloseable {
                     || !nearRestoredTarget(CoopGuestMirrorHandle.current(message.senderId()), lookUpBattleFleet(sector,fleetId).fleet());
         }
         boolean stagingHostJoin = !initialInitiatorTarget.isBlank() && !pendingEncounterInitiator.isBlank();
+        // H already chose a different target. Forward only an ordinary, authenticated
+        // request to the other guests. There is no implicit solo fallback on refusal.
+        if(!occupied && !stagingHostJoin && archivePursuit==null && requestedHostFleetId.isBlank()
+                && provisionalOfferSeat(requester) && !hostedClaim(fleetId,Set.of(requester))
+                && !fleetId.startsWith(coop.campaign.CoopExplorationDefenders.PREFIX)
+                && !fleetId.startsWith(CoopStationFleetIdentity.PREFIX)
+                && !holdsDiktatHandoverTarget(fleetId)){
+            var target=invitedFleet(Global.getSector(),fleetId);
+            if(target!=null && target.isAlive() && !target.isDespawning() && !target.isPlayerFleet()
+                    && coop.career.CoopZigguratEncounter.admitGuestEngage(Global.getSector(),fleetId,
+                        requester,peer.peerSessionId()+"|"+request)
+                    && delegation().offer(fleetId,requester,request,CoopBattleEngineReadings.safeName(target),
+                        CoopBattleEngineReadings.fleetLocationName(target)))return;
+        }
         if (occupied || localBattleActive || stagingHostJoin || delegated!=null && delegated.engaged(requester)
                 || sharedTransitionActive() || !requestedHostFleetId.isBlank()) {
             if (sameHostInviteRequest(message.senderId(), fleetId, request)
@@ -8276,7 +12068,7 @@ public final class CoopBattleBridge implements AutoCloseable {
         if (!currentRequest(key)) { declineHostInvitation(false);return; }
         CoopBattleJoinDialog prompt=new CoopBattleJoinDialog(playerName(requestedHostInvitePlayerId),CoopBattleEngineReadings.safeName(target), () -> {
             if (!currentRequest(key)) return;
-            queueBanner("联机：你已选择加入 "+playerName(requestedHostInvitePlayerId)+" 的战斗，正在准备共享场景。");
+            queueBanner("联机：你已选择加入 "+playerName(requestedHostInvitePlayerId)+" 的战斗。");
             CoopLog.info(CoopBattleBridge.class,"Coop host battle invitation decision=JOIN player="+requestedHostInvitePlayerId+" request="+request+" fleetId="+fleetId);
             pendingEncounterInitiator=requestedHostInvitePlayerId;
             initialInitiatorTarget=fleetId;
@@ -8325,6 +12117,7 @@ public final class CoopBattleBridge implements AutoCloseable {
     }
 
     boolean declineBattleInvitation(String offered) {
+        coop.presence.Flight.log("INPUT","INVITATION_DECLINE","CALLBACK","INFO","ORIGIN_UNKNOWN",offered,"","","","control","DECLINE");
         if (!sharedTransitionActive() || !offered.equals(sharedBattleTransition.transitionId())
                 || !offered.equals(consentTransitionId)) return false;
         consentTransitionId=""; consentDialogVisible=false;
@@ -8333,12 +12126,15 @@ public final class CoopBattleBridge implements AutoCloseable {
     }
 
     boolean acceptBattleInvitation(String offered) {
+        coop.presence.Flight.log("INPUT","INVITATION_JOIN","CALLBACK","INFO","REQUEST_ONLY",offered,"","","","control","JOIN");
         if (!isSessionActive() || !service.isConnected() || !sharedTransitionActive()
                 || !offered.equals(consentTransitionId) || !offered.equals(sharedBattleTransition.transitionId())) return false;
         if(coop.time.CoopMarketTradePolicy.localDeclinesBattleInvitation()){
-            declineBattleInvitation(offered);return false;
+            coop.presence.Flight.log("BATTLE","INVITE_MARKET","CHECK","SKIP","AUTOMATIC",offered,"","","","automatic",true);
+        declineBattleInvitation(offered);return false;
         }
         consentGrantedTransitionId=offered; consentTransitionId=""; consentDialogVisible=false;
+        coop.presence.Flight.log("BATTLE","INVITE_GRANTED","WRITE","OK","CONSENT_ONLY",offered,"","","");
         if(session.localPlayerId().equals(sharedEncounterInitiator)&&!sharedTransitionNpcFleetIds.isEmpty())
             initiatorGuestTarget=sharedTransitionNpcFleetIds.get(0);
         queueSharedTransitionEngage();
@@ -8358,13 +12154,13 @@ public final class CoopBattleBridge implements AutoCloseable {
             String target=requestedGuestFleetId;
             service.sendToPeerIfConnected(session.remotePlayerId(),CoopMessages.battleInvite(session.sessionId(),service.nextSeq(),clock.getAsLong(),
                     true,target,requestedGuestInviteSeq,false,""));
-            cancelPendingSharedEngage();
-            requestedGuestFleetId=""; queueBanner("联机：战斗邀请等待超时，本次开战已取消。");
+            finishGuestInvitationTimeout();
         }
         if (sector == null || consentTransitionId.isBlank() || consentDialogVisible
                 || !sharedTransitionActive() || localBattleActive) return;
         if (!consentTransitionId.equals(sharedBattleTransition.transitionId())) return;
         if(coop.time.CoopMarketTradePolicy.localDeclinesBattleInvitation()) {
+            coop.presence.Flight.log("BATTLE","INVITE_MARKET","CHECK","SKIP","MARKET_AUTOMATIC",consentTransitionId,"","","","automatic",true);
             declineBattleInvitation(consentTransitionId);return;
         }
         CampaignUIAPI ui = sector.getCampaignUI();
@@ -8381,17 +12177,21 @@ public final class CoopBattleBridge implements AutoCloseable {
         String offered = consentTransitionId;
         CoopBattleJoinDialog prompt = new CoopBattleJoinDialog(sharedEncounterInitiatorName.isBlank()?playerName(sharedEncounterInitiator.isBlank()?session.remotePlayerId():sharedEncounterInitiator):sharedEncounterInitiatorName,
                 sharedTransitionEnemySummary, () -> {
+                    coop.presence.Flight.log("INPUT","INVITE_ORIGIN","CALLBACK","INFO","ACCEPT_CALLBACK",offered,"","","","control","JOIN");
                     acceptBattleInvitation(offered);
                 }, () -> {
+                    coop.presence.Flight.log("INPUT","INVITE_ORIGIN","CALLBACK","INFO","DECLINE_CALLBACK",offered,"","","","control","DECLINE");
                     declineBattleInvitation(offered);
                 }, () -> isSessionActive() && service.isConnected() && sharedTransitionActive()
                         && offered.equals(sharedBattleTransition.transitionId()));
         consentDialogVisible = ui.showInteractionDialog(prompt, null);
+        coop.presence.Flight.log("BATTLE","INVITE_DISPLAY","RETURN",consentDialogVisible?"INFO":"HOLD","SHOW_RETURN",offered,"","","","actual",consentDialogVisible);
         if(consentDialogVisible)CoopLog.info(CoopBattleBridge.class,"Coop explicit battle invitation displayed transitionId="+offered
                 +" initiator="+sharedEncounterInitiator);
     }
 
     private void offerSharedTransitionForLocalBattle() {
+        coop.presence.Flight.log("BATTLE","OFFER_INTENT","BEFORE","INFO","BEFORE_GATE","",localBattleId,"","");
         if (service.role() != CoopConnectionRole.HOST || !isSessionActive() || !service.isConnected()) {
             return;
         }
@@ -8408,6 +12208,8 @@ public final class CoopBattleBridge implements AutoCloseable {
             return;
         }
         var guests = availableBattleGuests();
+        // Native combat is already underway here. Do not start a new competition.
+        if (delegated!=null)guests.removeIf(delegated::engaged);
         if (guests.isEmpty()) {
             allowHostSoloEncounter(localBattleId, null, localBattleNpcFleetIds);
             return;
@@ -8418,6 +12220,7 @@ public final class CoopBattleBridge implements AutoCloseable {
         if(sharedEncounterInitiator.equals(session.localPlayerId()))retireUnacceptedHostInvitation();
         sharedBattleTransition = new CoopBattleTransition(session.sessionId(), transitionId, localBattleId,
                 cleanPlayerId(session.localPlayerId()), guests, clock.getAsLong());
+        coop.rewards.CoopBattleAssetAudit.roster(session,sharedBattleTransition.battleId());
         sharedTransitionTimeoutReported = false;
         sharedTransitionEnemySummary = localEnemySummary;
         sharedTransitionLocationName = localBattleLocationName;
@@ -8436,6 +12239,7 @@ public final class CoopBattleBridge implements AutoCloseable {
     }
 
     private void queueSharedTransitionEngage() {
+        coop.presence.Flight.log("BATTLE","QUEUE_ENGAGE","BEFORE","INFO","LOCAL_ONLY","",localBattleId,"","");
         if (service.role() != CoopConnectionRole.GUEST || sharedBattleTransition == null
                 || !sharedBattleTransition.transitionId().equals(consentGrantedTransitionId)
                 || sharedTransitionNpcFleetIds.isEmpty()) {
@@ -8479,6 +12283,7 @@ public final class CoopBattleBridge implements AutoCloseable {
             return;
         }
         CoopBattleTransition.Phase phase = sharedBattleTransition.phase();
+        if (phase.admittingNativeScene() && !currentDispatchedReplica(false)) return;
         if (phase==CoopBattleTransition.Phase.SCENE_READY && isSessionActive() && service.isConnected()
                 && sharedBattleTransition.sessionId().equals(session.sessionId()) && localBattleSharesTransition
                 && session.peerSessionId()!=null && matchesSharedTransitionScene()
@@ -8496,7 +12301,8 @@ public final class CoopBattleBridge implements AutoCloseable {
             return;
         }
         if (!matchesSharedTransitionScene()) {
-            CoopLog.warn(CoopBattleBridge.class, "Coop shared battle scene mismatch; refusing SCENE_READY"
+            coop.presence.Flight.log("BATTLE","SCENE_REFUSED","CHECK","HOLD","SCENE_MISMATCH","",localBattleId,"","");
+        CoopLog.warn(CoopBattleBridge.class, "Coop shared battle scene mismatch; refusing SCENE_READY"
                     + " transitionId=" + sharedBattleTransition.transitionId()
                     + " expectedLocation=" + sharedTransitionLocationName
                     + " actualLocation=" + localBattleLocationName
@@ -8513,6 +12319,7 @@ public final class CoopBattleBridge implements AutoCloseable {
         localBattleSharesTransition = true;
         sceneReadyLease=session.peerSessionId(); sceneReadyRetryAt=nowMillis+2000;
         sendTransitionAction(CoopMessages.BattleTransitionAction.SCENE_READY, "guest local combat frame exists");
+        coop.presence.Flight.log("BATTLE","SCENE_LOCAL","RETURN","INFO","FRAME_EXISTS",sharedBattleTransition.transitionId(),sharedBattleTransition.battleId(),"","");
         CoopLog.info(CoopBattleBridge.class, "Coop shared battle guest scene ready transitionId="
                 + sharedBattleTransition.transitionId() + " localBattleId=" + localBattleId
                 + " sharedBattleId=" + sharedBattleTransition.battleId()
@@ -8534,8 +12341,49 @@ public final class CoopBattleBridge implements AutoCloseable {
         return false;
     }
 
+    // An in-flight last READY is not evidence that the local engine observed
+    // at START is still installed. A missing reading must not transfer or
+    // destroy the parent order. Retry only against the original live frame.
+    private boolean currentHostedFrame(CoopHostedTransfer tx,CoopBattleTransition scene) {
+        try {
+            var engine=deploymentEntryEngine;
+            var sector=Global.getSector();
+            var fleet=sector==null?null:sector.getPlayerFleet();
+            var battle=tx.parentBattle();
+            if (engine==null || engine!=Global.getCombatEngine() || engine!=fleetCommandEngine
+                    || !isCampaignBattle(engine) || engine.isCombatOver() || fleet==null
+                    || battle==null || battle!=deploymentEntryNativeBattle || battle.isDone()
+                    || coop.compat.CoopEncounterBattleIdentity.original(fleet.getBattle())!=battle
+                    || !tx.ownsCampaign(sector) || !tx.session.equals(session.sessionId())
+                    || !tx.session.equals(deploymentEntrySession) || !tx.child.equals(deploymentEntryBattle)
+                    || !tx.child.equals(scene.battleId()) || !tx.child.equals(localBattleId)
+                    || !scene.authorityPlayerId().equals(session.localPlayerId())
+                    || !scene.authorityPlayerId().equals(deploymentEntryOwner)
+                    || !normalizeContext(sharedTransitionLocationName).equals(normalizeContext(
+                            CoopBattleEngineReadings.fleetLocationName(fleet)))) return false;
+            var context=engine.getContext();
+            if (context==null) return false;
+            var player=context.getPlayerFleet();
+            var enemy=context.getOtherFleet();
+            return player!=null && enemy!=null && player!=enemy
+                    && (player==fleet || player==battle.getPlayerCombined() || player==battle.getCombinedFor(fleet))
+                    && (enemy==battle.getNonPlayerCombined()
+                        || coop.compat.CoopEncounterBattleIdentity.original(enemy.getBattle())==battle
+                           && opponentCoopFleetIds(engine,true).contains(tx.target));
+        } catch (RuntimeException | LinkageError unreadable) {
+            CoopLog.debug(getClass(),"Original pursuit scene unavailable before COMMIT "+tx.child);
+            return false;
+        }
+    }
+
     /** COMMIT is legal only after both clients have a matching, live local battle scene. */
     private void tryCommitHostSharedTransitionWhenReady(String reason) {
+        if(controlMode() && sharedTransitionActive()) {
+            if(sealedDispatch())commitControlEngine(clock.getAsLong());
+            return;
+        }
+        if (stagedAdmission()!=null && sharedBattleTransition.phase()==CoopBattleTransition.Phase.STARTING
+                && authoritySceneLive()) releaseNativeSeats(null);
         if (!isBattleAuthority() || !sharedTransitionActive()
                 || sharedBattleTransition.phase() != CoopBattleTransition.Phase.SCENE_READY) {
             return;
@@ -8548,9 +12396,11 @@ public final class CoopBattleBridge implements AutoCloseable {
             abortSharedTransition("host local combat scene did not match the offered target/location");
             return;
         }
+        boolean hostedPursuit=hostedTransfer!=null;
+        if (hostedPursuit && !currentHostedFrame(hostedTransfer,sharedBattleTransition)) return;
         if (applyTransitionAction(CoopBattleTransition.Action.COMMIT, session.localPlayerId(), reason,
                 clock.getAsLong(), "host commit after local scene readiness")) {
-            sendTransitionAction(CoopMessages.BattleTransitionAction.COMMIT, reason);
+            sendTransitionAction(CoopMessages.BattleTransitionAction.COMMIT, reason, hostedPursuit);
             localBattleSharesTransition = true;
             rememberSharedCampaignBattle();
             CoopLog.info(CoopBattleBridge.class, "Coop shared battle committed after host and guest scenes ready"
@@ -8562,11 +12412,17 @@ public final class CoopBattleBridge implements AutoCloseable {
     // One COMMIT-owned native scene. It proves local cleanup, never admission to a new session.
     private record CommittedScene(String session,String transition,String battle,String authority,String local,String localBattle,CombatEngineAPI engine,boolean delegatedWriter){}
     private CommittedScene committedScene;
+    private CommittedScene awaitingOriginalReturn;
+    private long originalReturnAt;
     private void rememberCommittedScene(CombatEngineAPI engine,String local){
         if(sharedBattleTransition==null||engine==null||local==null||local.isBlank())return;
         if (service.role()==CoopConnectionRole.HOST && sharedBattleTransition.phase()==CoopBattleTransition.Phase.ACTIVE
-                && local.equals(sharedBattleTransition.authorityPlayerId()) && (participation==null || !participation.owns(sharedBattleTransition)))
-            participation=new CoopHostedParticipation(sharedBattleTransition,session);
+                && local.equals(sharedBattleTransition.authorityPlayerId()) && (participation==null || !participation.owns(sharedBattleTransition))) {
+            firstAuthorityFrame=true;
+            participation=controlling() && controls.host && controls.entered
+                    ? new CoopHostedParticipation(controls):new CoopHostedParticipation(sharedBattleTransition,session);
+        }
+        nativeDispatch=null;
         committedScene=new CommittedScene(sharedBattleTransition.sessionId(),sharedBattleTransition.transitionId(),
                 sharedBattleTransition.battleId(),sharedBattleTransition.authorityPlayerId(),local,localBattleId,engine,
                 service.role()==CoopConnectionRole.GUEST && delegated!=null && delegated.authority()
@@ -8612,7 +12468,11 @@ public final class CoopBattleBridge implements AutoCloseable {
     private void finishRetainedAuthorityCampaignReturn(long now){
         var proof=committedScene;
         if(!localBattleActive||!localBattleSharesTransition||proof==null||!isCommittedAuthorityScene(proof.engine()))return;
-        publishAuthorityCombatTerminal(proof.engine(),now);
+        // The campaign can deliver reportPlayerEngagement after the first tick but
+        // before the final engine sample. Once that disposition is known, sampling
+        // the retained engine again could invert the original round's journal.
+        if (!"WIN".equals(pendingOutcome) && !"LOSS".equals(pendingOutcome)
+                && !"DISENGAGED".equals(pendingOutcome)) publishAuthorityCombatTerminal(proof.engine(),now);
         if("WIN".equals(pendingOutcome)||"LOSS".equals(pendingOutcome)
                 ||"DISENGAGED".equals(pendingOutcome))endLocalBattle(pendingOutcome);
     }
@@ -8649,7 +12509,8 @@ public final class CoopBattleBridge implements AutoCloseable {
             if(phase==CoopBattleTransition.Phase.RETURNING)replay=CoopMessages.BattleTransitionAction.RETURN_BEGIN;
             else if(phase==CoopBattleTransition.Phase.CLOSED&&!localBattleActive)replay=CoopMessages.BattleTransitionAction.RETURN_COMMIT;
         }else if(isBattleReplica()&&!localBattleActive&&CoopBattleEngineReadings.currentGameState()==GameState.CAMPAIGN
-                &&phase.returnPending())
+                &&phase.returnPending() && (controls==null || controls.round!=sharedBattleTransition
+                        || phase==CoopBattleTransition.Phase.RETURN_READY && releaseOriginalDesk(controls)))
             replay=CoopMessages.BattleTransitionAction.RETURN_READY;
         if(replay!=null&&returnRetry.due(sharedBattleTransition.transitionId(),replay,now))
             sendTransitionAction(replay,replay==CoopMessages.BattleTransitionAction.RETURN_BEGIN?sharedBattleTransition.outcome():"campaign return confirmation replay");
@@ -8662,6 +12523,11 @@ public final class CoopBattleBridge implements AutoCloseable {
         if(resolveUnansweredBattleInvitations(nowMillis))return;
         if (localBattleActive && expireBattleEntryPreparation(nowMillis)) return;
         tryCommitHostSharedTransitionWhenReady("combat-frame readiness poll");
+        if(sealedDispatch())return;
+        if(controlling() && controls.host)pollRemoteHost(nowMillis,false);
+        // A sent receipt may already have crossed CONTINUE. Only H can decide
+        // whether this exact dispatch was abandoned or committed.
+        if(controlling() && !controls.host && controls.awaitingDecision(session.localPlayerId()))return;
         if (!sharedTransitionActive() || !sharedBattleTransition.isTimedOut(nowMillis)) {
             return;
         }
@@ -8687,11 +12553,16 @@ public final class CoopBattleBridge implements AutoCloseable {
             sharedTransitionTimeoutReported = true;
             CoopLog.warn(CoopBattleBridge.class, "Coop shared battle return handshake timed out phase=" + phase
                     + " transitionId=" + sharedBattleTransition.transitionId()
-                    + "; waiting for campaign return confirmation rather than force-closing the scene");
+                    + " localNative="+localBattleActive+" contact="+(pendingContact!=null)
+                    + " remoteBegin="+remoteBattleActive+" remoteSeats="+activeRemotePlayers().size()
+                    + " desk="+(controls!=null && !controls.host)+" role="+service.role()
+                    + " campaign="+(CoopBattleEngineReadings.currentGameState()==GameState.CAMPAIGN));
         }
     }
 
     private void sendReturnReady(String reason) {
+        if(controls!=null && !controls.host && controls.round==sharedBattleTransition
+                && (!controlling() || !releaseOriginalDesk(controls)))return;
         if (!isBattleReplica() || !sharedTransitionActive()
                 || !sharedBattleTransition.phase().returnPending()) {
             return;
@@ -8704,6 +12575,7 @@ public final class CoopBattleBridge implements AutoCloseable {
         if (applyTransitionAction(CoopBattleTransition.Action.RETURN_READY, session.localPlayerId(), reason,
                 clock.getAsLong(), "guest return ready")) {
             sendTransitionAction(CoopMessages.BattleTransitionAction.RETURN_READY, reason);
+        coop.presence.Flight.log("BATTLE","RETURN_LOCAL","RETURN","INFO","GUEST_READY","",localBattleId,"","");
             CoopLog.info(CoopBattleBridge.class, "Coop guest returned to campaign for shared battle="
                     + sharedBattleTransition.battleId() + " reason=" + reason);
         }
@@ -8711,9 +12583,67 @@ public final class CoopBattleBridge implements AutoCloseable {
 
     private void cancelPendingSharedEngage() { cancelPendingSharedEngage(true); }
 
+    // This reference is for retiring an unopened choice only. It cannot
+    // authorize a READY, replace the committed proof, or identify another FID.
+    private record StagedContact(CoopBattleTransition round,CoopRemoteCampaignRelease proof){}
+    private StagedContact stagedContact;
+    private void rememberUndispatchedContact(InteractionDialogAPI dialog){
+        if(!controlMode() || localBattleActive || hostedTransfer!=null || pendingContact!=null
+                || !sharedBattleTransition.phase().entryPending() || dialog==null
+                || stagedContact!=null && stagedContact.round()==sharedBattleTransition)return;
+        var token=originalContact(safeCurrentSector(),dialog);
+        if(token!=null)stagedContact=new StagedContact(sharedBattleTransition,token);
+    }
+    private CoopRemoteCampaignRelease pendingContact;
+    private void retireContact(CoopRemoteCampaignRelease token){
+        if(token!=null && !token.release())pendingContact=token;
+    }
+    private void finishGuestInvitationTimeout() {
+        cancelPendingSharedEngage(true, true);
+        requestedGuestFleetId="";
+        queueBanner("联机：邀请已超时，本次未开战。");
+    }
+
     private void cancelPendingSharedEngage(boolean dismissEncounter) {
+        cancelPendingSharedEngage(dismissEncounter, false);
+    }
+
+    private void cancelPendingSharedEngage(boolean dismissEncounter, boolean hasTimeoutNotice) {
+        boolean invitedHost = !initialInitiatorTarget.isBlank() && !pendingEncounterInitiator.isBlank()
+                && pendingEncounterInitiator.equals(requestedHostInvitePlayerId)
+                && service.role()==CoopConnectionRole.HOST;
+        boolean deskOwned=false;
+        // Capture before clearing entry/desk state. A campaign token belongs
+        // to the exact first-menu BattleAPI, never a replacement on the same UI.
+        var hostContact=battleEntryPreparation!=null && battleEntryPreparation.belongsTo(sharedBattleTransition)
+                ? battleEntryPreparation.hostContact : null;
+        if(controls!=null && controls.round==sharedBattleTransition){
+            deskOwned=!controls.host;
+            if(controls.host)hostContact=controls.dispatched ? null : controls.release;
+            if(controls.host && !controls.dispatched && controls.round.phase()==CoopBattleTransition.Phase.ABORTED)
+                for (String player:controls.original)remoteRevocations.put(player,controls.round);
+            dropDesk(controls,true);
+            if(deskOwned && dismissEncounter)retireContact(controls.release);
+        }else if(battleEntryPreparation!=null && battleEntryPreparation.belongsTo(sharedBattleTransition)
+                && battleEntryPreparation.contact!=null){
+            deskOwned=true;
+            if(dismissEncounter)retireContact(battleEntryPreparation.contact);
+        }
+        var staged=stagedContact;
+        if(staged!=null && staged.round()==sharedBattleTransition){
+            stagedContact=null;
+            if(dismissEncounter && !deskOwned && !localBattleActive && controlMode()
+                    && sharedBattleTransition.phase()==CoopBattleTransition.Phase.ABORTED
+                    && !sharedBattleTransition.acceptedActions().containsKey(CoopBattleTransition.Action.START)
+                    && nativeDispatch==null && !sharedBattleTransition.battleId().equals(deploymentEntryBattle)){
+                deskOwned=true;
+                retireContact(staged.proof());
+            }
+        }
+        waitingRoster=null;
         battleEntryPreparation = null;
-        if(dismissEncounter)captureCancelledUncommittedSharedScene();
+        if(dismissEncounter && !deskOwned)captureCancelledUncommittedSharedScene();
+        nativeDispatch=null;
         boolean awaitingNativeReturn=cancelledDelegatedScene!=null&&sharedBattleTransition!=null
                 &&cancelledDelegatedScene.session.equals(sharedBattleTransition.sessionId())
                 &&cancelledDelegatedScene.battle.equals(sharedBattleTransition.battleId())&&!cancelledDelegatedScene.returned;
@@ -8721,31 +12651,56 @@ public final class CoopBattleBridge implements AutoCloseable {
         for(String target:List.of(requestedHostFleetId,requestedGuestFleetId,initialInitiatorTarget,battleEntryState.offer().target()))
             if(!target.isBlank())targets.add(target);
         var pendingDialog=battleEntryState.offer().dialog();var acceptedDialog=acceptedHostEntryDialog;
+        if (!deskOwned && pendingDialog!=null && controlMode() && isBattleAuthority() && !localBattleActive
+                && !awaitingNativeReturn && hostedTransfer==null
+                && sharedBattleTransition.phase()==CoopBattleTransition.Phase.ABORTED
+                && sharedBattleTransition.battleId().equals(battleEntryState.offer().battle())) {
+            var gate=battleEntryWrapper(pendingDialog);
+            if (hostContact!=null && dismissEncounter) {
+                deskOwned=true;
+                retireContact(hostContact);
+            } else if (dismissEncounter && gate!=null && gate.hasDeferredEngage()) gate.releaseRemoteEntry(pendingDialog);
+        }
         battleEntryState.releaseInitialStart();initiatorGuestTarget="";
         battleEntryState.clearNativeApproval();
         initialInitiatorTarget="";pendingEncounterInitiator="";
         clearAcceptedHostEntry();if(continuation!=null)continuation.clear();
+        stagedPursuit=null;
         inheritedPursuitEntry="";
-        if(!localBattleActive&&!awaitingNativeReturn)restoreSharedJoinAnchor();
+        if(!localBattleActive&&!awaitingNativeReturn && pendingContact==null)restoreSharedJoinAnchor();
         consentTransitionId="";consentGrantedTransitionId="";consentDialogVisible=false;
-        if (dismissEncounter && !localBattleActive&&!awaitingNativeReturn) {
+        if (dismissEncounter && !deskOwned && !localBattleActive&&!awaitingNativeReturn) {
             SectorAPI sector=Global.getSector();
             try {
                 var ui=sector==null?null:sector.getCampaignUI();
                 var dialog=ui==null?null:ui.getCurrentInteractionDialog();
-                if (matchesCancelledDialog(dialog, pendingDialog, acceptedDialog, targets))
+                // A declined preparation owns only the proposed child. Neutral release
+                // here would also consume the existing native victory / salvage menu.
+                boolean keepParent=retainsSoloSettlement(dialog);
+                if (keepParent) {
+                    queueBanner("联机：下一轮未获授权。原战果仍保留，请从原菜单继续结算，勿重复付费。");
+                } else if (matchesCancelledDialog(dialog, pendingDialog, acceptedDialog, targets)) {
                     dismissCancelledDialog(sector, dialog);
-                if(targets.contains(engageDialogFleetId)) {
+                }
+                if(!keepParent && targets.contains(engageDialogFleetId)) {
                     CoopEngageDialogStaging.clear(findNpcMirror(sector,engageDialogFleetId));
                     engageDialogFleetId="";engageDialogFleetName="";engageDialogBecameBattle=false;
                 }
             }catch(RuntimeException|LinkageError ex){CoopLog.warn(CoopBattleBridge.class,"Coop cancelled encounter UI cleanup failed",ex);}
-            queueBanner("联机：参战准备已取消或超时，已解除本次加入等待；可重新邀请。");
+            if (!hasTimeoutNotice)
+                queueBanner(invitedHost ? "联机：本次参战准备已结束，无需继续等待。" : "联机：本次加入等待已结束。");
         }
         if (pendingEngage != null && targets.contains(pendingEngage.coopFleetId())) {
             pendingEngage = null;autosave.cancel();
         }
         if (!awaitingNativeReturn) closeAbortedDelegatedAdmission();
+    }
+
+    private boolean retainsSoloSettlement(InteractionDialogAPI dialog) {
+        // The invitation deadline governs entry, never the right to settle a played round.
+        return soloOrigin!=null && soloBattle!=null && service.role()==CoopConnectionRole.GUEST
+                && soloOrigin.owner().equals(session.localPlayerId()) && soloOrigin.session().equals(session.sessionId())
+                && soloOrigin.permit().equals(soloRewardPermits.get(soloBattle)) && dialogBattle(dialog)==soloBattle;
     }
 
     private boolean matchesCancelledDialog(InteractionDialogAPI dialog, InteractionDialogAPI pending,
@@ -8761,8 +12716,7 @@ public final class CoopBattleBridge implements AutoCloseable {
         var player = sector == null ? null : sector.getPlayerFleet();
         try {
             if (battle == null || player == null || !battle.isInvolved(player) || cancelledNativeBattles.contains(battle)) return;
-            battle.leave(player, false);
-            battle.finish(BattleAPI.BattleSide.NO_JOIN, false);
+            releaseNeutral(battle,player);
             cancelledNativeBattles.add(battle);
         } finally {
             dialog.dismiss();
@@ -8778,7 +12732,50 @@ public final class CoopBattleBridge implements AutoCloseable {
         delegated.localClosed();
     }
 
+    // No callback was dispatched. Finishing this BattleAPI neutrally would also destroy
+    // the original victory screen and skip its native receipts. A mere ABORT is not proof
+    // of this case: require the exact held option, matching journal, and no native handoff.
+    // This is a parent result screen, not a fresh FID. A clock sample cannot
+    // substitute for proof that RC8 has relinquished the first battle.
+    private boolean keepUndispatchedParent(CoopHostedTransfer tx,CoopBattleEntryState.Offer<InteractionDialogAPI> offer) {
+        if (tx==null || service.role()!=CoopConnectionRole.HOST || localBattleActive
+                || !tx.session.equals(session.sessionId()) || !tx.child.equals(sharedBattleTransition.battleId())
+                || !tx.child.equals(offer.battle()) || !tx.target.equals(offer.target())
+                || tx.parentBattle()==null || tx.child.equals(deploymentEntryBattle) || Global.getCombatEngine()!=null)
+            return false;
+        var dialog=offer.dialog();
+        var wrapper=battleEntryWrapper(dialog);
+        if (wrapper==null || !wrapper.hasDeferredEngage() || wrapper.hasRequestedNativeBattleEntry()) return false;
+        if (tx==hostedTransfer && tx.pendingParent==null
+                && sharedBattleTransition.phase()==CoopBattleTransition.Phase.ABORTED) {
+            // Do not finish the parent's BattleAPI, or release its native choice,
+            // until the original cancellation and parent receipts have persisted.
+            tx.pendingParent=offer;
+            return true;
+        }
+        var data=CoopPursuitOrders.data();
+        var row=CoopPursuitOrders.read(data,tx.target,tx.parent);
+        if (!tx.sameOrder(row) || !tx.parent.equals(row.get("holder")) || row.containsKey("nativeDispatch")
+                || row.containsKey("parentClosed") || coop.career.CoopEncounterRounds.get(data,tx.child)!=null) return false;
+        if (!CoopPursuitOrders.REVIEW.equals(row.get("phase")) || !List.of().equals(row.get("occupied"))) return false;
+        if (dialogBattle(dialog)!=tx.parentBattle() || tx.parentBattle().isDone()) {
+            // The held child owns neither this replacement UI nor its new battle.
+            // Preserve both without granting any settlement rights on the replacement.
+            queueBanner("追击准备已停止。原战场已变化，请核对首轮结算。");
+            return true;
+        }
+        if (!wrapper.preserveHeldSettlement()) return false;
+        queueBanner("追击未派发，首轮结算仍保留。请核对原单，勿重复追击或付费。");
+        return true;
+    }
+
     private void abortSharedTransition(String reason) {
+        if(sealedDispatch()) {
+            // Uncertain native publication is not a negative receipt. Retain all
+            // evidence for a late original engine, never revoke a different one.
+            CoopLog.warn(getClass(),"Remote native dispatch still pending: "+reason);
+            return;
+        }
         if (!sharedTransitionActive()) {
             return;
         }
@@ -8788,11 +12785,19 @@ public final class CoopBattleBridge implements AutoCloseable {
                     + " phase=" + phase + " transitionId=" + sharedBattleTransition.transitionId());
             return;
         }
-        if (applyTransitionAction(CoopBattleTransition.Action.ABORT, session.localPlayerId(), reason,
-                clock.getAsLong(), "local transition abort")) {
+        var cancelledTransfer=hostedTransfer;
+        var original=sharedBattleTransition;
+        boolean applied=applyTransitionAction(CoopBattleTransition.Action.ABORT, session.localPlayerId(), reason,
+                clock.getAsLong(), "local transition abort");
+        // The authority may already have revoked entry when an independent parent
+        // repair or order write fails. Revoke controls and notify peers now.
+        // The still-bound transfer holds saving and retries only its own receipt.
+        if (applied || cancelledTransfer!=null && cancelledTransfer==hostedTransfer
+                && original==sharedBattleTransition && original.phase()==CoopBattleTransition.Phase.ABORTED
+                && cancelledTransfer.child.equals(original.battleId()) && cancelledTransfer.session.equals(original.sessionId())) {
             CoopMessages.BattleTransitionAction wireAction = CoopMessages.BattleTransitionAction.ABORT;
             sendTransitionAction(wireAction, reason);
-            cancelPendingSharedEngage();
+            cancelPendingSharedEngage(!keepUndispatchedParent(cancelledTransfer,battleEntryState.offer()));
             localBattleSharesTransition = false;
             CoopLog.warn(CoopBattleBridge.class, "Coop shared battle transition aborted phase=" + phase
                     + " transitionId=" + sharedBattleTransition.transitionId() + " reason=" + reason);
@@ -8802,10 +12807,12 @@ public final class CoopBattleBridge implements AutoCloseable {
     private boolean applyTransitionAction(CoopBattleTransition.Action action, String actor,
                                           String reason, long nowMillis, String logContext) {
         if (sharedBattleTransition == null) {
+        coop.presence.Flight.log("BATTLE","TRANSITION_MISSING","APPLY","SKIP","NO_ROUND","","",actor,"","action",action);
             return false;
         }
         try {
-            if (action==CoopBattleTransition.Action.COMMIT && sharedBattleTransition.phase().entryPending()
+            if(coop.presence.Flight.on()) coop.presence.Flight.log("BATTLE","TRANSITION_IN","BEFORE","INFO","CALLBACK",sharedBattleTransition.transitionId(),sharedBattleTransition.battleId(),actor,"","action",action,"phase",sharedBattleTransition.phase(),"nowMs",nowMillis);
+        if (action==CoopBattleTransition.Action.COMMIT && sharedBattleTransition.phase().entryPending()
                     && hostedSetConflicts()) {
                 abortSharedTransition("目标或参战舰队已被其他场次占用，取消本次准备");
                 return false;
@@ -8813,16 +12820,28 @@ public final class CoopBattleBridge implements AutoCloseable {
             if (hostedTransfer!=null && hostedTransfer.child.equals(sharedBattleTransition.battleId())) {
                 if (!hostedTransfer.apply(session,service::isPeerConnected,sharedBattleTransition,action,
                         cleanPlayerId(actor),reason,nowMillis)) return false;
+                if (action==CoopBattleTransition.Action.COMMIT && hostedTransfer.staged!=null)
+                    orderedReceipt=hostedTransfer.staged.new Receipt(sharedBattleTransition);
                 if (action==CoopBattleTransition.Action.COMMIT || action==CoopBattleTransition.Action.ABORT)
                     hostedTransfer=null;
-            } else if (!sharedBattleTransition.apply(action, cleanPlayerId(actor), reason, nowMillis)) return false;
+            } else if (!sharedBattleTransition.apply(action, cleanPlayerId(actor), reason, nowMillis)) {
+                coop.presence.Flight.log("BATTLE","TRANSITION_FILTER","APPLY","SKIP","UNACCEPTED",sharedBattleTransition.transitionId(),sharedBattleTransition.battleId(),actor,"","action",action);
+                return false;
+            }
+            if(action==CoopBattleTransition.Action.COMMIT || action==CoopBattleTransition.Action.ABORT
+                    || action==CoopBattleTransition.Action.RETURN_BEGIN && !"LOSS".equals(sharedBattleTransition.outcome()))
+                earlyLossReturn=null;
             if (action == CoopBattleTransition.Action.COMMIT) {
                 upgradeSharedReplicaNotices();
                 if (isBattleAuthority()) rememberCommittedScene(fleetCommandEngine, cleanPlayerId(session.localPlayerId()));
+                if(delegated!=null && service.role()==CoopConnectionRole.HOST
+                        && sharedBattleTransition.authorityPlayerId().equals(session.localPlayerId()))
+                    delegated.cancelCompeting(sharedBattleTransition.battleId(),sharedBattleTransition.committedParticipantPlayerIds());
             }
             if (action == CoopBattleTransition.Action.RETURN_COMMIT) finishDelegatedReturn();
             sharedTransitionTimeoutReported = false;
-            CoopLog.info(CoopBattleBridge.class, "Coop shared transition action=" + action
+            if(coop.presence.Flight.on())coop.presence.Flight.log("BATTLE","TRANSITION_OUT","AFTER","OK","APPLIED",sharedBattleTransition.transitionId(),sharedBattleTransition.battleId(),actor,"","action",action,"phase",sharedBattleTransition.phase(),"committed",sharedBattleTransition.committedParticipantPlayerIds().size());
+        CoopLog.info(CoopBattleBridge.class, "Coop shared transition action=" + action
                     + " phase=" + sharedBattleTransition.phase() + " context=" + logContext
                     + " transitionId=" + sharedBattleTransition.transitionId());
             return true;
@@ -8854,17 +12873,59 @@ public final class CoopBattleBridge implements AutoCloseable {
 
     private final CoopBattleReturnJournal returnJournal = new CoopBattleReturnJournal();
 
+    private void replayPendingPursuit(String player) {
+        var tx=hostedTransfer;
+        var round=sharedBattleTransition;
+        if (tx==null || round==null || !round.battleId().equals(tx.child) || !round.isParticipant(player)
+                || !session.sessionId().equals(round.sessionId()) || !round.authorityPlayerId().equals(session.localPlayerId())
+                || !round.phase().entryPending()) return;
+        long now=clock.getAsLong();
+        if (round.isTimedOut(now) || tx.status(session,service::isPeerConnected,now)==CoopHostedTransfer.Status.EXPIRED)
+            return;
+        var prep=entryPreparation();
+        if (prep!=null) prep.resumeGuest(player,now);
+        if (controlMode()) return;
+        if (tx.staged!=null) {
+            if (round.phase().admittingNativeScene()) releaseNativeSeats(player);
+            return;
+        }
+        // START has no campaign side effect on replay. It belongs only to a missing
+        // replica. Never repeat an Engage callback or issue a second selection.
+        if (round.waitingForScene().contains(player)) {
+            service.sendToPeerIfConnected(player,CoopMessages.battleTransition(session.sessionId(),service.nextSeq(),
+                    now,round.transitionId(),round.battleId(),CoopMessages.BattleTransitionAction.START,
+                    "authenticated pursuit resume",sharedTransitionEnemySummary,sharedTransitionLocationName,
+                    joinIds(sharedTransitionNpcFleetIds)));
+        }
+    }
+
+    // The last uplink may have failed before H could send ABORT. A sent
+    // DESK_READY is ambiguous to the guest until H confirms this disposition.
+    // Retain no UI, economic data or authority to open another engagement.
+    private final Map<String,CoopBattleTransition> remoteRevocations=new LinkedHashMap<>();
+    private void replayRevocation(String player) {
+        var t=remoteRevocations.get(player);
+        if(t==null || t.phase()!=CoopBattleTransition.Phase.ABORTED
+                || !t.sessionId().equals(session.sessionId()) || !t.authorityPlayerId().equals(session.localPlayerId())
+                || !session.remoteControlAgreed(player) || !service.isPeerConnected(player))return;
+        service.sendToPeerIfConnected(player,CoopMessages.battleTransition(t.sessionId(),service.nextSeq(),
+                clock.getAsLong(),t.transitionId(),t.battleId(),CoopMessages.BattleTransitionAction.ABORT,
+                "revoked before host dispatch","","",""));
+    }
+
     public void replayConfirmedReturn(String player) {
         if (delegated != null) delegated.replayConfirmedReturn(player);
         if (service.role() != CoopConnectionRole.HOST || !isSessionActive() || readyFleetCommandPeer(player) == null)
             return;
+        replayRevocation(player);
+        replayPendingPursuit(player);
         returnJournal.forPlayer(session.sessionId(), player, entry ->
                 sendReturnReceipt(player, entry, CoopMessages.BattleTransitionAction.RETURN_BEGIN, entry.outcome()));
     }
 
     private void sendReturnReceipt(String peer, CoopBattleReturnJournal.Entry entry,
                                    CoopMessages.BattleTransitionAction action, String reason) {
-        service.sendToPeerIfConnected(peer, entry.message(service.nextSeq(), clock.getAsLong(), action, reason));
+        offerReturn(peer, entry.message(service.nextSeq(), clock.getAsLong(), action, reason));
     }
 
     private boolean completeSealedReturn(String sender, CoopMessages.BattleTransitionData data) {
@@ -8882,7 +12943,56 @@ public final class CoopBattleBridge implements AutoCloseable {
                 && !sharedBattleTransition.isParticipant(sender);
     }
 
+    // Not a scene receipt. The original, reversible support dialog stays held
+    // until the remote decision maker AND the authority have real first frames.
+    private CoopRemotePursuitAdmission.Replica orderedReplica;
+    private CoopRemotePursuitAdmission.Receipt orderedReceipt;
+    private CoopRemotePursuitAdmission stagedAdmission() {
+        return hostedTransfer!=null && sharedBattleTransition!=null
+                && hostedTransfer.child.equals(sharedBattleTransition.battleId())
+                && hostedTransfer.session.equals(sharedBattleTransition.sessionId()) ? hostedTransfer.staged : null;
+    }
+
+    private boolean orderedReplicaLive(boolean commit) {
+        return orderedReplica!=null && orderedReplica.scene==sharedBattleTransition
+                && orderedReplica.admitted(session) && stagedPursuit==sharedBattleTransition
+                && nativeDispatch!=null && nativeDispatch.round()==sharedBattleTransition
+                && nativeDispatch.wrapper().hasRequestedNativeBattleEntry() && currentDispatchedReplica(commit);
+    }
+
+    private boolean authoritySceneLive() {
+        return isBattleAuthority() && localBattleActive && sawCombatFrame && hostedTransfer!=null
+                && currentHostedFrame(hostedTransfer,sharedBattleTransition) && matchesSharedTransitionScene();
+    }
+
+    private void releaseNativeSeats(String replaySeat) {
+        var admission=stagedAdmission();
+        var scene=sharedBattleTransition;
+        long now=clock.getAsLong();
+        if (admission==null || !scene.phase().admittingNativeScene() || scene.isTimedOut(now)
+                || hostedTransfer.status(session,service::isPeerConnected,now)!=CoopHostedTransfer.Status.READY) return;
+        boolean live=authoritySceneLive();
+        boolean sent=false;
+        for (var id:scene.waitingForScene()) {
+            if (replaySeat!=null && !id.equals(replaySeat) || replaySeat==null && admission.current(session,scene,id)) continue;
+            if (!id.equals(hostedTransfer.owner) && (!live || !admission.ownerPresent(session,scene))) continue;
+            var message=CoopMessages.battleTransition(session.sessionId(),service.nextSeq(),now,scene.transitionId(),
+                    scene.battleId(),CoopMessages.BattleTransitionAction.START,"released original pursuit seat",
+                    sharedTransitionEnemySummary,sharedTransitionLocationName,joinIds(sharedTransitionNpcFleetIds));
+            if (admission.offer(session,service,scene,id,live,message,replaySeat!=null)) {
+                sent=true;
+                CoopLog.info(getClass(),"Coop released original pursuit seat="+id+" authorityFrame="+live+" battle="+scene.battleId());
+            }
+        }
+        if (sent) service.flushOutbound();
+    }
+
     private void sendTransitionAction(CoopMessages.BattleTransitionAction action, String reason) {
+        sendTransitionAction(action,reason,false);
+    }
+    private void sendTransitionAction(CoopMessages.BattleTransitionAction action, String reason,boolean issuingHostedDecision) {
+        if(controlMode() && (action==CoopMessages.BattleTransitionAction.START
+                || action==CoopMessages.BattleTransitionAction.SCENE_READY || action==CoopMessages.BattleTransitionAction.COMMIT))return;
         if(sharedBattleTransition==null)return;
         boolean activeSession=isSessionActive()&&sharedBattleTransition.sessionId().equals(session.sessionId());
         var proof=committedScene;
@@ -8891,18 +13001,31 @@ public final class CoopBattleBridge implements AutoCloseable {
         // Seal locally even if the final participant just disconnected. Transport delivery
         // is retried after authentication; losing this record strands RETURN_READY forever.
         if (isBattleAuthority() && service.role() == CoopConnectionRole.HOST) {
-            if (action == CoopMessages.BattleTransitionAction.RETURN_BEGIN && ("WIN".equals(reason) || "LOSS".equals(reason)))
+            if (action == CoopMessages.BattleTransitionAction.RETURN_BEGIN
+                    && ("WIN".equals(reason) || "LOSS".equals(reason) || "DISENGAGED".equals(reason)))
                 returnJournal.begin(sharedBattleTransition, reason, new CoopBattleReturnJournal.Encounter(
                         sharedTransitionEnemySummary, sharedTransitionLocationName, joinIds(sharedTransitionNpcFleetIds)));
             if (action == CoopMessages.BattleTransitionAction.RETURN_COMMIT)
                 returnJournal.closeRound(sharedBattleTransition.battleId());
         }
-        if(!activeSession||!service.isConnected())return;
+        boolean terminal=action==CoopMessages.BattleTransitionAction.RETURN_BEGIN
+                ||action==CoopMessages.BattleTransitionAction.RETURN_COMMIT;
+        boolean delegatedReturn=terminal && service.role()==CoopConnectionRole.GUEST
+                && delegated!=null && delegated.authority();
+        if(!activeSession || !service.isConnected() && !delegatedReturn)return;
+        if (action==CoopMessages.BattleTransitionAction.START && stagedAdmission()!=null) {
+            releaseNativeSeats(null);
+            return;
+        }
         returnRetry.sent(sharedBattleTransition.transitionId(),action,clock.getAsLong());
         CoopMessages.Message message = CoopMessages.battleTransition(session.sessionId(), service.nextSeq(),
                 clock.getAsLong(), sharedBattleTransition.transitionId(), sharedBattleTransition.battleId(),
                 action, reason, sharedTransitionEnemySummary, sharedTransitionLocationName,
                 joinIds(sharedTransitionNpcFleetIds));
+        if (action==CoopMessages.BattleTransitionAction.SCENE_READY && orderedReplica!=null && orderedReplica.scene==sharedBattleTransition) {
+            if (!orderedReplicaLive(false)) return;
+            message=orderedReplica.ready(message,session);
+        }
         if(isBattleAuthority()&&!sharedEncounterInitiator.isBlank()){
             try {
                 var payload=new org.json.JSONObject(message.payloadJson()).put("encounterInitiator",sharedEncounterInitiator).put("encounterInitiatorName",sharedEncounterInitiatorName);
@@ -8915,25 +13038,38 @@ public final class CoopBattleBridge implements AutoCloseable {
                 && delegated.authority() && delegated.inheritedScene() && service.role()==CoopConnectionRole.GUEST)
             message=guestForce.attach(message,delegated.parentBattle(),delegated.binding().target(),
                     session.localPlayerId(),session.peerSessionId());
-        boolean terminal=action==CoopMessages.BattleTransitionAction.RETURN_BEGIN
-                ||action==CoopMessages.BattleTransitionAction.RETURN_COMMIT;
         if (terminal && isBattleAuthority() && delegated!=null && delegated.authority()) {
             var fields=new LinkedHashMap<>(coop.net.CoopJson.parseObject(message.payloadJson()));
             fields.put("pilotMember",sharedBattleTransition.battleId().equals(pilotRound)?pilotMember:"");
             message=new CoopMessages.Message(message.type(),message.sessionId(),message.seq(),message.sentAtMillis(),
                     coop.compat.CoopNexCommandLedger.json(fields),message.senderId());
         }
-        if(service.role()==CoopConnectionRole.HOST && terminal){
+        if (issuingHostedDecision && action==CoopMessages.BattleTransitionAction.COMMIT
+                && (orderedReceipt==null || orderedReceipt.round!=sharedBattleTransition)
+                && participation!=null && participation.owns(sharedBattleTransition)) participation.rememberDecision(message);
+        if (service.role()==CoopConnectionRole.HOST && session.reversibleRemoteBattleEnabled()
+                && action==CoopMessages.BattleTransitionAction.OFFER && reason.startsWith("pursuit:")) {
+            for (String id:sharedBattleTransition.participantPlayerIds())
+                CoopRemotePursuitAdmission.send(service,id,CoopRemotePursuitAdmission.offerFor(message,session,id,stagedAdmission(),sharedEncounterInitiator));
+        } else if (action==CoopMessages.BattleTransitionAction.COMMIT && orderedReceipt!=null
+                && orderedReceipt.round==sharedBattleTransition) {
+            orderedReceipt.publish(session,service,participation,message);
+        } else if(service.role()==CoopConnectionRole.HOST && terminal){
             var recipients=sharedBattleTransition.committedParticipantPlayerIds();
             if(service.peerCapacity()<=1&&session.peerRegistry().snapshot().size()<=1
                     &&recipients.size()==1&&recipients.contains(session.remotePlayerId())
-                    &&readyFleetCommandPeer(session.remotePlayerId())!=null)service.send(message);
+                    &&readyFleetCommandPeer(session.remotePlayerId())!=null)submitBattleEvent(message);
             else for(String id:recipients)
-                if(readyFleetCommandPeer(id)!=null)service.sendToPeerIfConnected(id,message);
+                if(readyFleetCommandPeer(id)!=null) offerReturn(id,message);
+        } else if(terminal && service.role()==CoopConnectionRole.GUEST) {
+            // A delegated authority has exactly one transport peer, the host.
+            String host=session.remotePlayerId();
+            if(host!=null && (!service.isConnected() || pendingBattleEvents.containsKey(host) || !service.tryBroadcastEvent(message)))
+                retainBattleEvent(host,message);
         } else if(service.role()==CoopConnectionRole.HOST && session.peerRegistry().snapshot().size()>1) {
             for(String id:sharedBattleTransition.participantPlayerIds())service.sendToPeerIfConnected(id,message);
         } else service.send(message);
-        CoopLog.info(CoopBattleBridge.class, "Coop BATTLE_TRANSITION sent action=" + action
+        CoopLog.info(CoopBattleBridge.class, "Coop BATTLE_TRANSITION submitted action=" + action
                 + " phase=" + sharedBattleTransition.phase() + " transitionId="
                 + sharedBattleTransition.transitionId() + " battleId=" + sharedBattleTransition.battleId());
     }
@@ -9013,14 +13149,24 @@ public final class CoopBattleBridge implements AutoCloseable {
         }
         if (service.role()==CoopConnectionRole.HOST && !replicaNotice) {
             String permit=payload.optionalString("soloRewardPermit","");
+            var chosen=soloReturns.reservedFree(battleId);
+            var store=Global.getSector()==null?null:Global.getSector().getPersistentData();
+            if (chosen==null && (payload.raw().containsKey("soloFreeEntry") || CoopFreeSoloLedger.recorded(store,battleId))) return;
             if(soloReturns.reserved(battleId,permit)) {
                 var peer=readyFleetCommandPeer(ownerPlayerId);
                 var opponents=splitIds(payload.requiredString("npcFleetIds"));
                 if(peer==null || opponents.size()!=1 || !ownerPlayerId.equals(message.senderId()) || rewards==null)return;
                 String target=opponents.iterator().next();
                 var scope=new CoopGuestForce.Scope(message.sessionId(),battleId,ownerPlayerId,peer.peerSessionId(),target,permit);
-                if(!soloReturns.begin(scope,rewards.verifiedBattlePermit(permit,"",target,ownerPlayerId,Set.of(ownerPlayerId),true),
+                if(chosen!=null) {
+                    if(!soloReturns.enterFree(scope,payload,freeVersion(soloReturns.origin(chosen.parent())),
+                            clock.getAsLong(),CoopPursuitOrders.data()))return;
+                } else if(!soloReturns.begin(scope,rewards.verifiedBattlePermit(permit,"",target,ownerPlayerId,Set.of(ownerPlayerId),true),
                         clock.getAsLong(),CoopPursuitOrders.data()))return;
+            } else if (splitIds(payload.requiredString("npcFleetIds")).stream().anyMatch(this::unsettledSoloTarget)) {
+                // A late BEGIN cannot reconstruct a live admission from a saved payment.
+                // The exact current child, if any, was checked above.
+                return;
             }
         }
         if (remoteBattleActive && battleId.equals(remoteBattleId)) {
@@ -9083,6 +13229,15 @@ public final class CoopBattleBridge implements AutoCloseable {
                 }
                 if (permit.length() <= 80) rewards.startedSoloStockRound(permit,ownerPlayerId,battleId,opponents,
                         this::eligibleSoloStockWing,remoteBattleSignalAtMillis);
+                if("1".equals(payload.optionalString(CoopFreeSoloChoice.CAP,"")) && CoopFreeSoloChoice.enabled()
+                        && opponents.size()==1 && !soloReturns.reserved(battleId,permit)) {
+                    var origin=soloReturns.origin(battleId);
+                    if(origin!=null) {
+                        var offer=soloReturns.offer(origin,freeVersion(origin));
+                        if(offer!=null)service.sendToPeerIfConnected(ownerPlayerId,offer.wire(message.sessionId(),
+                                "OFFER",noticePeer.peerSessionId(),service.nextSeq(),clock.getAsLong()));
+                    }
+                }
             } else rewards.startedSoloStockRound(ownerPlayerId,battleId,opponents,remoteBattleSignalAtMillis);
         }
         // The pre-engage offer may list only a station; native combat also pulls in defenders.
@@ -9104,6 +13259,9 @@ public final class CoopBattleBridge implements AutoCloseable {
     private void handleBattleStatus(CoopMessages.Message message) {
         CoopMessages.Payload payload = CoopMessages.payload(message);
         String battleId = payload.requiredString("battleId");
+        if(service.role()==CoopConnectionRole.HOST && (soloReturns.pendingFreeBegin(battleId)
+                || soloReturns.origin(battleId)==null && Global.getSector()!=null
+                && CoopFreeSoloLedger.recorded(Global.getSector().getPersistentData(),battleId)))return;
         String senderId = cleanPlayerId(message.senderId());
         String statusOwner = !senderId.isEmpty() ? senderId
                 : (battleId.equals(remoteBattleId) ? remoteBattleOwnerId : session.remotePlayerId());
@@ -9157,7 +13315,7 @@ public final class CoopBattleBridge implements AutoCloseable {
                 && battleId.equals(sharedBattleTransition.battleId())
                 && statusOwner.equals(sharedBattleTransition.authorityPlayerId())) {
             for(var notice:hostNotices.receive(incomingStatus)) {
-                queueBanner(CoopCasualtyNotices.forHud(notice));
+                queueBanner(hostNotices.labels.render(battleId,notice));
                 CoopLog.info(getClass(),"Coop host casualty received battle="+battleId+" notice="+notice);
             }
         }
@@ -9266,12 +13424,7 @@ public final class CoopBattleBridge implements AutoCloseable {
         videoSession.resetRemoteSequence();
         synchronized (this) {
             if (pendingFleetCommand != null) {
-                lastFleetCommandResult = new CoopFleetCommand.Result(pendingFleetCommand.sessionId(),
-                        pendingFleetCommand.battleId(), pendingFleetCommand.playerId(), pendingFleetCommand.sequence(),
-                        fleetCommandClientRevision, CoopFleetCommand.Code.WRONG_BATTLE,
-                        "shared battle ended before ACK arrived");
-                pendingFleetCommand = null;
-                pendingFleetCommandAcknowledged = false;
+                retirePendingFleetCommand();
             }
             fleetCommandClientRevision = 0L;
         }
@@ -9371,6 +13524,11 @@ public final class CoopBattleBridge implements AutoCloseable {
 
     private void beginLocalBattle(CombatEngineAPI engine, CoopMessages.BattleKind kind,
                                   String enemySummary, List<String> npcFleetIds) {
+        if(freeChoice!=null && soloDispatched && Global.getSector()!=null
+                && Global.getSector().getPlayerFleet()!=null
+                && coop.compat.CoopEncounterBattleIdentity.original(Global.getSector().getPlayerFleet().getBattle())==soloBattle
+                && (engine==null || !freeContinued || !freeReadyLease.equals(session.peerSessionId())
+                    || !CoopFreeSoloChoice.enabled() || !List.of(freeChoice.target()).equals(npcFleetIds)))return;
         boolean admittedSolo=isBattleAuthority()&&consumeHostSoloAdmission(npcFleetIds);
         rewardService().rememberLocalRecoveryFleet();
         if(service.role()==CoopConnectionRole.GUEST && !permittedGuestSoloPermit.isEmpty()
@@ -9387,10 +13545,14 @@ public final class CoopBattleBridge implements AutoCloseable {
                 && npcFleetIds != null && npcFleetIds.contains(battleEntryState.offer().target());
         if (isBattleAuthority() && !battleEntryState.offer().battle().isBlank()
                 && !reusePreEngageOffer) {
+            if(coop.presence.Flight.on()) for(String target:sharedTransitionNpcFleetIds)
+                coop.presence.Flight.log("BATTLE","OPPONENT_COMPARE","CHECK","SKIP","OFFER_NOT_REUSED",target,"","","","engine",coop.presence.Flight.ref(engine));
             abortSharedTransition("started battle did not contain the fleet targeted by pre-battle OFFER");
             clearPendingPreEngage();
         }
+        var freeEntry=soloDispatched?freeChoice:null;
         commitLocalBattleState(engine,kind,enemySummary,npcFleetIds,reusePreEngageOffer);
+        if(coop.presence.Flight.on())coop.presence.Flight.log("BATTLE","SCENE_COMMIT","WRITE","INFO",reusePreEngageOffer?"INHERIT":"FIRST","",localBattleId,"","","engine",coop.presence.Flight.ref(engine),"count",localBattleNpcFleetIds.size());
         String soloStockPermit = "";
         if (service.role() == CoopConnectionRole.GUEST && !reusePreEngageOffer) {
             var sector = Global.getSector();
@@ -9410,7 +13572,7 @@ public final class CoopBattleBridge implements AutoCloseable {
             }
         }
         publishOriginalNativeWing();
-        publishLocalBattleBegin(soloStockPermit);
+        publishLocalBattleBegin(soloStockPermit,freeEntry);
         captureNativeAllyBaselines();
         if(delegated!=null&&delegated.authority())delegated.rememberEncounterTargets(session.localPlayerId(),delegated.binding().battleId(),localBattleNpcFleetIds);
         notifyBattleBegun(List.copyOf(localBattleNpcFleetIds));
@@ -9463,6 +13625,10 @@ public final class CoopBattleBridge implements AutoCloseable {
                 && npcFleetIds.equals(List.of(soloOrigin.target())) && Global.getSector()!=null
                 && coop.compat.CoopEncounterBattleIdentity.original(Global.getSector().getPlayerFleet().getBattle())==soloBattle)
             localBattleId=soloChild;
+        if(coop.presence.Flight.on())coop.presence.Flight.log("BATTLE","LOCAL_COMMIT","WRITE","INFO","SCENE_STATE","",localBattleId,"","","kind",kind,"engine",coop.presence.Flight.ref(engine),"entered",sawCombatFrame,"enemies",npcFleetIds==null?null:npcFleetIds.size());
+        if(coop.presence.Flight.on()&&npcFleetIds!=null)try {
+            for(String target:npcFleetIds)coop.presence.Flight.log("BATTLE","ENCOUNTER_TARGET","READ","INFO","LOCAL_TARGET",target,localBattleId,"","","enemies",npcFleetIds.size());
+        }catch(RuntimeException | LinkageError ex){coop.presence.Flight.caught("TARGET_READ","NO_METADATA",ex);}
         if (nativePatrol) {
             contact.battle = nativePatrolBattle;
             contact.entered = true;
@@ -9491,11 +13657,17 @@ public final class CoopBattleBridge implements AutoCloseable {
         }
     }
 
-    private void publishLocalBattleBegin(String soloStockPermit) {
+    private void publishLocalBattleBegin(String soloStockPermit,CoopFreeSoloChoice entry) {
         CoopMessages.Message message = CoopMessages.battleBegin(
                 session.sessionId(), service.nextSeq(), clock.getAsLong(),
                 localBattleId, session.localPlayerId(), localBattleLocationName,
                 localEnemySummary, joinIds(localBattleNpcFleetIds), localBattleKind, soloStockPermit);
+        if (!soloStockPermit.isEmpty() && soloOrigin!=null && localBattleId.equals(soloOrigin.round())) {
+            if (entry!=null && localBattleId.equals(entry.child()))
+                message=CoopFreeSoloChoice.mark(message,entry,session.peerSessionId());
+            else if (CoopFreeSoloChoice.enabled())
+                message=CoopFreeSoloChoice.mark(message,null,session.peerSessionId());
+        }
         service.send(message);
         service.flushOutbound();
         if (isBattleAuthority()) {
@@ -9514,6 +13686,20 @@ public final class CoopBattleBridge implements AutoCloseable {
         if (isBattleAuthority()) {
             if (reusePreEngageOffer && sharedTransitionActive()
                     && localBattleId.equals(sharedBattleTransition.battleId())) {
+                // The first frame is evidence to compare with the invitation, never
+                // a replacement for it. In particular an earlier guest READY may
+                // already describe a different location when H opens pursuit.
+                boolean sceneMatches=matchesSharedTransitionScene();
+                if(coop.presence.Flight.on()){
+                    for(String target:sharedTransitionNpcFleetIds)
+                        coop.presence.Flight.log("BATTLE","OPPONENT_COMPARE","CHECK",sceneMatches?"OK":"HOLD","OFFER_MEMBER",target,localBattleId,"","","matched",sceneMatches,"found",localBattleNpcFleetIds.contains(target));
+                    for(String target:localBattleNpcFleetIds) if(!sharedTransitionNpcFleetIds.contains(target))
+                        coop.presence.Flight.log("BATTLE","OPPONENT_COMPARE","CHECK","INFO","EXTRA_FLEET",target,localBattleId,"","","matched",sceneMatches);
+                }
+                if (!sceneMatches) {
+                    abortSharedTransition("first authority scene differed from its original offer");
+                    return;
+                }
                 sharedTransitionEnemySummary = localEnemySummary;
                 sharedTransitionLocationName = localBattleLocationName;
                 sharedTransitionNpcFleetIds.clear();
@@ -9541,6 +13727,7 @@ public final class CoopBattleBridge implements AutoCloseable {
 
     /** End presentation when the authority engine resolves the fight, before campaign UI settlement. */
     private void pruneDisconnectedBattleGuests(long now) {
+        if(sealedDispatch())return;
         if(service.role()!=CoopConnectionRole.HOST || sharedBattleTransition==null)return;
         if (hostedTransfer!=null && !checkHostedTransfer(now)) return;
         boolean returning=sharedBattleTransition.phase().returnPending();
@@ -9560,7 +13747,7 @@ public final class CoopBattleBridge implements AutoCloseable {
         }
         if(!changed)return;
         var phase=sharedBattleTransition.phase();
-        if(phase==CoopBattleTransition.Phase.ABORTED)hostSoloDeclinedBattleId=sharedBattleTransition.battleId();
+        if(phase==CoopBattleTransition.Phase.ABORTED && !controlMode())hostSoloDeclinedBattleId=sharedBattleTransition.battleId();
         if(phase==CoopBattleTransition.Phase.ACCEPTED) {
             releaseAcceptedParticipants(session.localPlayerId());
         } else if(phase==CoopBattleTransition.Phase.SCENE_READY)tryCommitHostSharedTransitionWhenReady("remaining scenes ready");
@@ -9603,10 +13790,14 @@ public final class CoopBattleBridge implements AutoCloseable {
     }
 
     private void publishAuthorityCombatTerminal(CombatEngineAPI engine,long now) {
+        // The campaign result can precede the retained engine's last sample after a disconnect.
+        if("DISENGAGED".equals(pendingOutcome))return;
         if(!isBattleAuthority() || !localBattleActive || !localBattleSharesTransition
                 || sharedBattleTransition==null || sharedBattleTransition.phase()!=CoopBattleTransition.Phase.ACTIVE
                 ||(isSessionActive()? !sharedBattleTransition.sessionId().equals(session.sessionId())
                     : !isCommittedAuthorityScene(engine)))return;
+        readRemoteBeforeDecision(engine,now);
+        if(heldHostReturn!=null || unresolvedRemote(engine))return;
         String battle=sharedBattleTransition.battleId();
         boolean nativeOver=engine.isCombatOver();
         int winner=nativeOver?engine.getWinningSideId():-1;
@@ -9633,6 +13824,8 @@ public final class CoopBattleBridge implements AutoCloseable {
             }
             CoopLog.info(CoopBattleBridge.class,"Coop authority spectator exit: no living local deployment; result="+outcome);
         }
+        if(isCommittedAuthorityScene(engine) && !captureFinalDeployments(engine,now))return;
+        observeLateHostedShips(engine,now);
         pendingOutcome=outcome;
         sendTransitionAction(CoopMessages.BattleTransitionAction.RETURN_BEGIN,outcome);
         applyTransitionAction(CoopBattleTransition.Action.RETURN_BEGIN,sharedBattleTransition.authorityPlayerId(),outcome,now,
@@ -9658,9 +13851,77 @@ public final class CoopBattleBridge implements AutoCloseable {
         }
     }
 
+    private record PendingAuthorityReturn(BattleReturnContext context,String outcome,SectorAPI sector,
+            CoopBattleTransition round,CommittedScene scene,BattleAPI battle,String recoveryId,
+            String local,long epoch) {}
+    private PendingAuthorityReturn pendingAuthorityReturn;
+    private enum ReturnStep { SEAL, COMMIT, CAMPAIGN, RETIRE, EXIT }
+    private ReturnStep returnStep;
+    private boolean publishingReturn;
+
+    // Resume only the persistence portion. Never replay the engine callback or deployment.
+    private void retryAuthorityReturn(SectorAPI sector) {
+        var pending=pendingAuthorityReturn;
+        if(pending==null || publishingReturn || sector!=pending.sector()
+                || sector!=safeCurrentSector() || pending.round()!=sharedBattleTransition
+                || pending.epoch()!=session.lifecycleEpoch() || !Objects.equals(pending.local(),session.localPlayerId())
+                || committedScene!=pending.scene() && !(committedScene==null
+                        && (returnStep==ReturnStep.EXIT || returnStep==ReturnStep.RETIRE))
+                || returnStep!=ReturnStep.EXIT && (!localBattleActive
+                        || recoveryBattle!=pending.battle() || !pending.recoveryId().equals(recoveryRound))
+                || !pending.context().battleId().equals(localBattleId)
+                || !isBattleAuthority() || !pending.round().phase().hasReturnMenu()
+                || session.sessionId()!=null && !session.sessionId().equals(pending.round().sessionId()))return;
+        publishingReturn=true;
+        try {
+            var round=pending.round();
+            if(returnStep==ReturnStep.SEAL){
+                if(!round.phase().returnPending() || !publishFinalParticipantResults())return;
+                returnStep=ReturnStep.COMMIT;
+            }
+            if(returnStep==ReturnStep.COMMIT){
+                if(round.phase()==CoopBattleTransition.Phase.RETURN_READY){
+                    boolean completed=commitAuthorityReturn(round.authorityPlayerId(),"both returned to campaign",
+                            clock.getAsLong(),"host completed campaign return");
+                    if(!completed){
+                        if(campaignReturn!=null && campaignReturn.round==round)returnStep=ReturnStep.CAMPAIGN;
+                        return;
+                    }
+                }else if(!round.phase().returnPending())return;
+                returnStep=ReturnStep.RETIRE;
+            }
+            if(returnStep==ReturnStep.CAMPAIGN){
+                if(campaignReturn==null || campaignReturn.round!=round || !resumeCampaignReturn(sector))return;
+                returnStep=ReturnStep.RETIRE;
+            }
+            if(returnStep==ReturnStep.RETIRE){
+                retireLocalBattleScene();
+                returnStep=ReturnStep.EXIT;
+            }
+            publishLocalCampaignReturn(pending.outcome(),pending.context());
+            pendingAuthorityReturn=null;
+        } finally { publishingReturn=false; }
+    }
+
     private void endLocalBattle(String outcome) {
-        if(cancelledDelegatedScene!=null&&!cancelledDelegatedScene.returned&&cancelledDelegatedScene.battle.equals(localBattleId)){finishCancelledDelegatedLocal();return;}
+        if(coop.presence.Flight.on())coop.presence.Flight.log("BATTLE","BATTLE_END","CHANGE","INFO","BEFORE_CLEANUP","",localBattleId,"","","outcome",coop.presence.Flight.code(outcome),"active",localBattleActive,"pending",pendingAuthorityReturn!=null);
+        if(pendingAuthorityReturn!=null){
+            if(pendingAuthorityReturn.outcome().equals(outcome))retryAuthorityReturn(safeCurrentSector());
+            return;
+        }
+        // The campaign may advance before backFromEngagement. The cancelled
+        // scene owns cleanup and must not emit an UNKNOWN combat result.
+        if(cancelledDelegatedScene!=null&&!cancelledDelegatedScene.returned&&cancelledDelegatedScene.ownsLocal(localBattleId))return;
         if(!localBattleActive)return;
+        if(committedScene!=null && isCommittedAuthorityScene(committedScene.engine())){
+            var engine=committedScene.engine();
+            readRemoteBeforeDecision(engine,clock.getAsLong());
+            if(heldHostReturn!=null || unresolvedRemote(engine) || !captureFinalDeployments(engine,clock.getAsLong())){
+                if(pendingOutcome.isEmpty() && ("WIN".equals(outcome)||"LOSS".equals(outcome)
+                        ||"DISENGAGED".equals(outcome)))pendingOutcome=outcome;
+                return;
+            }
+        }
         replicaVictoryScene=null;
         clearDeploymentEntry();
         var scene=committedScene;
@@ -9685,7 +13946,17 @@ public final class CoopBattleBridge implements AutoCloseable {
             CoopLog.info(getClass(),"Coop withdrawal native disposition round="+battleId+" result="+outcome);
             withdrawalRound="";
         }
-        finishAuthorityBattleReturn(outcome,authorityResult);
+        if(authorityResult && sharedBattleTransition!=null && sharedBattleTransition.phase().committedOpen()){
+            beginAuthorityBattleReturn(outcome);
+            if(!sharedBattleTransition.phase().returnPending())return;
+            var sector=safeCurrentSector();
+            returnStep=ReturnStep.SEAL;
+            pendingAuthorityReturn=new PendingAuthorityReturn(returned,outcome,sector,
+                    sharedBattleTransition,scene,recoveryBattle,recoveryRound,session.localPlayerId(),session.lifecycleEpoch());
+            retryAuthorityReturn(sector);
+            return;
+        }
+        if(rewards!=null && recoveryBattle!=null)rewards.finishRecoveryRound(recoveryBattle);
         retireLocalBattleScene();
         publishLocalCampaignReturn(outcome,returned);
     }
@@ -9693,51 +13964,80 @@ public final class CoopBattleBridge implements AutoCloseable {
     private record BattleReturnContext(String battleId,List<String> npcFleetIds,boolean sharedScene,
                                       boolean activeBattleSession,boolean retainedAuthority) {}
 
-    private void finishAuthorityBattleReturn(String outcome, boolean authorityResult) {
-        if (!authorityResult) return;
+    private void beginAuthorityBattleReturn(String outcome) {
+        openingDeployment=null;
         if (sharedBattleTransition != null && sharedBattleTransition.phase() == CoopBattleTransition.Phase.ACTIVE) {
             sendTransitionAction(CoopMessages.BattleTransitionAction.RETURN_BEGIN, outcome);
             applyTransitionAction(CoopBattleTransition.Action.RETURN_BEGIN, sharedBattleTransition.authorityPlayerId(),
                     outcome, clock.getAsLong(), "final journal return begin");
         }
         pruneDisconnectedBattleGuests(clock.getAsLong());
-        if (sharedBattleTransition != null && sharedBattleTransition.phase().committedOpen())
-            publishFinalParticipantResults();
-        if (sharedBattleTransition != null && sharedBattleTransition.phase() == CoopBattleTransition.Phase.RETURN_READY)
-            commitAuthorityReturn(sharedBattleTransition.authorityPlayerId(), "both returned to campaign",
-                    clock.getAsLong(), "host completed campaign return");
     }
 
     /** Capture the live fleet ledgers before clearing engine bindings, including original disconnected participants. */
-    private void publishFinalParticipantResults() {
+    private boolean publishFinalParticipantResults() {
         try {
+            boolean host=service.role()==CoopConnectionRole.HOST;
+            if(host && recoveryBattle!=null && (rewards==null || !recoveryRound.equals(sharedBattleTransition.battleId())
+                    || !rewards.hasRecoveryBinding(recoveryBattle)))return false;
+            if(host){
+                returnJournal.begin(sharedBattleTransition,sharedBattleTransition.outcome(),
+                        new CoopBattleReturnJournal.Encounter(sharedTransitionEnemySummary,
+                                sharedTransitionLocationName,joinIds(sharedTransitionNpcFleetIds)));
+                if(!returnJournal.original(sharedBattleTransition))return false;
+                if(sealedCampaign==null){
+                    var sector=pendingAuthorityReturn.sector();
+                    var origin=new CampaignReturn(sharedBattleTransition,sector,session.localPlayerId(),session.lifecycleEpoch());
+                    if(sector!=null){
+                        var data=sector.getPersistentData();
+                        if(data==null)return false;
+                        origin.original=coop.career.CoopEncounterRounds.get(data,sharedBattleTransition.battleId());
+                        origin.capturedRound=true;
+                    }
+                    sealedCampaign=origin;
+                }
+                if(!originalCampaign(sealedCampaign,safeCurrentSector()))return false;
+            }
             var captured = rewards != null && recoveryBattle != null
                     ? rewards.finishRecoveryRound(recoveryBattle) : participantJournal.finish();
             var players = delegated != null && delegated.authority()
                     ? sharedBattleTransition.committedParticipantPlayerIds() : Set.<String>of();
             if (service.role()==CoopConnectionRole.HOST && recoveryBattle!=null && rewards!=null
                     && recoveryRound.equals(sharedBattleTransition.battleId())) {
-                var roster=rewards.freezeHostedParticipation(recoveryBattle,recoveryRound,
-                        recoveryRound.equals(pilotRound) && !pilotMember.isEmpty());
+                var roster=freezeHostRoster(recoveryBattle,recoveryRound);
                 freezeMilestones(recoveryRound,roster);
                 rewardParticipants.put(recoveryBattle,roster);
                 for(var d:List.copyOf(encounterDialogPlayers.keySet()))
                     if(dialogBattle(d)==recoveryBattle)rememberRewardParticipants(d,roster);
             }
             var results = CoopBattleReturnJournal.withParticipants(captured, players);
-            for (var result : results) publishParticipantResult(result);
-            if (returnJournal.seal(sharedBattleTransition.battleId(), results))
+            // Seal the whole original list before the first transport callback. Losing
+            // one peer must not erase the other seat's final result or reopen capture.
+            if(host){
+                if(returnJournal.confirmed(sharedBattleTransition,results))return true;
+                if(!returnJournal.seal(sharedBattleTransition.battleId(),results)
+                        || !returnJournal.confirmed(sharedBattleTransition,results))return false;
                 CoopLog.info(CoopBattleBridge.class, "Coop authority final journal sealed battleId="
                         + sharedBattleTransition.battleId() + " owners=" + results.size() + " sessionActive=" + isSessionActive());
+            }
+            for (var result : results) {
+                try { publishParticipantResult(result); }
+                catch(RuntimeException | LinkageError unavailable){
+                    CoopLog.warn(getClass(),"Participant transport interrupted round="+sharedBattleTransition.battleId()
+                            +" owner="+result.ownerPlayerId(),unavailable);
+                }
+            }
+            return true;
         } catch (RuntimeException | LinkageError failure) {
-            CoopLog.warn(CoopBattleBridge.class, "Coop authority participant result unreadable; no inferred losses sent", failure);
+            CoopLog.warn(CoopBattleBridge.class, "Coop authority participant seal pending", failure);
+            return false;
         }
     }
 
     private void publishParticipantResult(CoopAllyBattleOutcome result) {
         if (isSessionActive()) {
             String ledger = "shared:" + sharedBattleTransition.battleId() + ":" + result.ownerPlayerId();
-            service.send(CoopMessages.allyBattleResult(session.sessionId(), service.nextSeq(),
+            submitBattleEvent(CoopMessages.allyBattleResult(session.sessionId(), service.nextSeq(),
                     clock.getAsLong(), ledger, sharedBattleTransition.authorityPlayerId(), result));
         }
         CoopLog.info(CoopBattleBridge.class, "Coop shared authority result owner=" + result.ownerPlayerId()
@@ -9745,12 +14045,12 @@ public final class CoopBattleBridge implements AutoCloseable {
     }
 
     private void retireLocalBattleScene() {
-        if(rewards!=null&&recoveryBattle!=null)rewards.finishRecoveryRound(recoveryBattle);
-        recoveryBattle=null;recoveryRound="";
+        openingDeployment=null;
+        crObservation.unboundEnd();
+        if(remoteControlAuthority!=null && !remoteControlAuthority.unresolved())remoteControlAuthority=null;
         participantJournal.clear();
         resetCombatInputState();
-        localBattleActive = false;
-        closeEncoder();terminalExit.clear();spectatorExit.clear();wipeExit.clear();
+        closeEncoder();terminalExit.clear();replicaReturnExit.clear();spectatorExit.clear();wipeExit.clear();
         // Keep remote campaign staging through pursuit and native loot; return after the encounter closes.
         if(delegatedAnchor!=null){delegatedAnchor.restore();refreshDelegatedAssets();}
         lastCombatEndedAtMillis = clock.getAsLong();
@@ -9760,6 +14060,8 @@ public final class CoopBattleBridge implements AutoCloseable {
         if (isBattleAuthority()) {
             pauseCoordinator.setEitherInCombat(false);
         }
+        recoveryBattle=null;recoveryRound="";
+        localBattleActive=false;
     }
 
     private void publishLocalCampaignReturn(String outcome,BattleReturnContext returned) {
@@ -9792,10 +14094,12 @@ public final class CoopBattleBridge implements AutoCloseable {
             message=new CoopMessages.Message(message.type(),message.sessionId(),message.seq(),message.sentAtMillis(),
                     coop.compat.CoopNexCommandLedger.json(fields));
         }
-        service.send(message);
+        if(!localBattleEndSent){
+            submitBattleEvent(message);
+            localBattleEndSent=true;
+        }
         service.flushOutbound();
-        localBattleEndSent = true;
-        CoopLog.info(CoopBattleBridge.class, "Coop BATTLE_END submitted to transport (host receipt pending) battleId=" + battleId
+        CoopLog.info(CoopBattleBridge.class, "Coop BATTLE_END submitted (host receipt pending) heldSeats="+pendingBattleEvents.size()+" battleId=" + battleId
                 + " outcome=" + outcome);
         if (isBattleAuthority() && sharedTransitionActive()
                 && !sharedBattleTransition.phase().returnPending()) {
@@ -9816,6 +14120,12 @@ public final class CoopBattleBridge implements AutoCloseable {
                     + sharedBattleTransition.battleId() + "; host result remains authoritative");
         } else {
             pendingResult = new PendingResult(battleId, outcome, npcFleetIds, clock.getAsLong());
+            originalReturn=service.role()==CoopConnectionRole.GUEST && delegated!=null && delegated.authority()
+                    && battleId.equals(delegated.binding().battleId())
+                    ? new OriginalReturn(session.sessionId(),session.remotePlayerId(),delegated.binding(),safeCurrentSector()) : null;
+            if(originalReturn!=null)CoopCutTrace.change("LOCAL_END",battleId,()->"actor="+CoopCutTrace.tag(session.localPlayerId())
+                    +" session="+CoopCutTrace.tag(session.sessionId())+" lease="+CoopCutTrace.tag(session.peerSessionId())
+                    +" target="+CoopCutTrace.tag(originalReturn.target)+" outcome="+outcome);
         }
         if (isBattleReplica() && sharedTransitionActive()
                 && sharedBattleTransition.phase() == CoopBattleTransition.Phase.RETURNING
@@ -9855,12 +14165,78 @@ public final class CoopBattleBridge implements AutoCloseable {
         rewards.sealSoloStockReturn(result.battleId(), involved);
     }
 
+    // A CLOSED tactical transition does not release the sole writer while
+    // its campaign result has yet to reach the original return journal.
+    private boolean pendingOriginalSubmission() {
+        if(delegated!=null && delegated.filingPending())return true;
+        var original=originalReturn;
+        return original!=null && pendingResult!=null && original.round.equals(pendingResult.battleId())
+                && original.session.equals(session.sessionId()) && original.actor.equals(session.localPlayerId())
+                && !submittedTerminal.equals(original.round);
+    }
+
+    private boolean sameOriginalReturn(OriginalReturn original,SectorAPI sector) {
+        if (sector==null || sector!=safeCurrentSector() || original.sector!=null && sector!=original.sector
+                || !isSessionActive() || !service.isConnected() || service.role()!=CoopConnectionRole.GUEST
+                || !original.session.equals(session.sessionId()) || !Objects.equals(original.host,session.remotePlayerId())
+                || !original.actor.equals(session.localPlayerId()) || delegated==null || !delegated.authority())return false;
+        var current=delegated.binding();
+        return original.round.equals(current.battleId()) && original.permit.equals(current.permit())
+                && original.target.equals(current.target()) && original.actor.equals(current.authority())
+                && sharedBattleTransition!=null && original.round.equals(sharedBattleTransition.battleId())
+                && original.session.equals(sharedBattleTransition.sessionId())
+                && sharedBattleTransition.phase()==CoopBattleTransition.Phase.CLOSED;
+    }
+
+    private boolean journalOriginalReturn(OriginalReturn original, SectorAPI sector, PendingResult parked,long now) {
+        if(now<original.retryAt || !sameOriginalReturn(original,sector))return false;
+        original.retryAt=now+1000;
+        try {
+            if(original.proof==null){
+                var candidate=buildResult(sector,parked);
+                var targets=Set.copyOf(parked.npcFleetIds());
+                if(!targets.contains(original.target) || !targets.equals(Set.copyOf(candidate.involvedFleetIds()))){
+                    if(!original.warned)CoopLog.warn(getClass(),"Holding incomplete delegated return round="+original.round);
+                    original.warned=true;
+                    return false;
+                }
+                original.proof=candidate;
+                CoopCutTrace.change("NATIVE_IMAGE",original.round,()->"targets="+targets.size()
+                        +" lost="+candidate.destroyedFleetIds().size()+" remaining="+candidate.survivingFleets().size());
+            }
+            var data=sector.getPersistentData();
+            if(original.recorded(data))return true;
+            if(battleResultSink==null)return false;
+            if(!original.prepared) {
+                finishDefeatedExplorationFleets(sector,original.proof);
+                if ("WIN".equals(original.proof.outcome()))finishSoloWin(sector,original.proof,parked);
+                original.prepared=true;
+            }
+            if(!sameOriginalReturn(original,sector))return false;
+            battleResultSink.accept(original.proof);
+            if(sameOriginalReturn(original,sector) && original.recorded(sector.getPersistentData()))return true;
+        } catch (RuntimeException | LinkageError failed) {
+            if(!original.warned)CoopLog.warn(getClass(),"Original delegated result dispatch interrupted round="+original.round,failed);
+            original.warned=true;
+        }
+        if(!original.warned)CoopLog.warn(getClass(),"Waiting for original delegated return journal round="+original.round);
+        original.warned=true;
+        return false;
+    }
+
     private void drivePendingResult(SectorAPI sector, long nowMillis) {
         if (pendingResult == null) {
             return;
         }
         if(delegated!=null&&delegated.authority()&&sharedBattleTransition!=null
                 &&sharedBattleTransition.phase()!=CoopBattleTransition.Phase.CLOSED)return;
+        var original=originalReturn;
+        boolean tracked=original!=null && original.round.equals(pendingResult.battleId());
+        if(tracked && !sameOriginalReturn(original,sector)){
+            CoopCutTrace.change("RETURN_GATE",original.round,()->"binding=false sector="+(sector!=null)
+                    +" connected="+service.isConnected()+" lease="+CoopCutTrace.tag(session.peerSessionId()));
+            return;
+        }
         if (sector == null) {
             // No world to read. Never build on the timeout path here: every fleet would look missing
             // and the host would despawn a set of live fleets on the strength of a null sector.
@@ -9873,6 +14249,15 @@ public final class CoopBattleBridge implements AutoCloseable {
         }
         PendingResultAction action = pendingResultAction(CoopBattleEngineReadings.isDialogOpen(sector), localBattleActive,
                 CoopBattleEngineReadings.currentGameState() == GameState.CAMPAIGN, pendingResult.queuedAtMillis(), nowMillis);
+        if(tracked){
+            var step=action;
+            CoopCutTrace.change("RETURN_GATE",original.round,()->"binding=true step="+step+" active="+localBattleActive);
+        }
+        if ((tracked || freeChoice!=null && freeChoice.parent().equals(pendingResult.battleId()))
+                && action==PendingResultAction.BUILD_TIMED_OUT) {
+            if (localBattleActive || CoopBattleEngineReadings.currentGameState()!=GameState.CAMPAIGN)return;
+            action=PendingResultAction.BUILD;
+        }
         switch (action) {
             case HOLD_AND_RENEW:
                 // The post-battle dialog is on screen — not a stuck state, however long the player
@@ -9899,7 +14284,21 @@ public final class CoopBattleBridge implements AutoCloseable {
                 break;
         }
         PendingResult parked = pendingResult;
+        if(tracked && !submittedTerminal.equals(parked.battleId())){
+            if(!journalOriginalReturn(original,sector,parked,nowMillis) || pendingResult!=parked)return;
+            if(Boolean.getBoolean("coop.cutAudit"))
+                CoopLog.info(getClass(),"Coop delegated return journaled battle="+parked.battleId());
+        }
         pendingResult = null;
+        originalReturn = null;
+        if (tracked || submittedTerminal.equals(parked.battleId())) {
+            // The original immutable report already exists. Finish only the
+            // local scene bookkeeping after the stock dialog has gone away.
+            if (guestStationRound!=null && guestStationRound.round.equals(parked.battleId())) guestStationRound=null;
+            if (service.role()==CoopConnectionRole.GUEST && action==PendingResultAction.BUILD)
+                coop.career.CoopRecoveryOnly.finish(sector.getPersistentData(),recoveryOnlyStage(parked.battleId()));
+            return;
+        }
         CoopBattleResult result = buildResult(sector, parked);
         CoopLog.info(CoopBattleBridge.class, "Coop battle result ready battleId=" + result.battleId()+" outcome="+result.outcome()
                 + " destroyed=" + result.destroyedFleetIds().size()
@@ -9961,8 +14360,14 @@ public final class CoopBattleBridge implements AutoCloseable {
                 continue;
             }
             CampaignFleetAPI fleet = lookup.fleet();
-            if (fleet == null || !coopFleetId.startsWith(coop.campaign.CoopExplorationDefenders.PREFIX)&&!isAlive(fleet)) {
-                destroyed.add(coopFleetId);
+            try {
+                if (fleet == null || !coopFleetId.startsWith(coop.campaign.CoopExplorationDefenders.PREFIX)
+                        && !fleet.isAlive()) {
+                    destroyed.add(coopFleetId);
+                    continue;
+                }
+            } catch (RuntimeException | LinkageError failure) {
+                CoopLog.warn(getClass(),"Coop cannot attest fleet liveness for "+coopFleetId, failure);
                 continue;
             }
             List<CoopFleetSnapshot.Member> members = safeMembers(fleet);
@@ -10260,6 +14665,7 @@ public final class CoopBattleBridge implements AutoCloseable {
     private void openPendingEngageDialog(SectorAPI sector,CampaignFleetAPI player,CampaignFleetAPI mirror,
                                          CampaignUIAPI ui,String fleetName,String coopFleetId,boolean acceptedRemoteJoin){
         String invalidContext = engagementContextBlockReason(sector, player, mirror);
+        if(coop.presence.Flight.on())coop.presence.Flight.log("BATTLE","CONTACT_GATE","CHECK",invalidContext.isEmpty()?"OK":"HOLD","LOCAL_ENCOUNTER",coopFleetId,"","","","mirror",coop.presence.Flight.ref(mirror),"local",coop.presence.Flight.ref(player));
         if (!invalidContext.isEmpty()) {
             CoopLog.warn(CoopBattleBridge.class,
                     "Coop ENGAGE_GUEST refused stale encounter context coopFleetId=" + coopFleetId
@@ -10306,8 +14712,10 @@ public final class CoopBattleBridge implements AutoCloseable {
             acceptedHostEntryDeadline=clock.getAsLong()+PENDING_ACTION_TIMEOUT_MILLIS;
             retryAcceptedHostEntry(acceptedHostEntryDialog);
         }
-        if(acceptedRemoteJoin&&service.role()==CoopConnectionRole.GUEST)
+        if(acceptedRemoteJoin&&service.role()==CoopConnectionRole.GUEST){
+            if(!inheritedEntry())rememberUndispatchedContact(ui.getCurrentInteractionDialog());
             dispatchAcceptedGuestEntry(ui.getCurrentInteractionDialog());
+        }
         dispatchInheritedPursuitEntry(ui.getCurrentInteractionDialog());
     }
 
@@ -10321,19 +14729,35 @@ public final class CoopBattleBridge implements AutoCloseable {
         if(!(CoopStationFleetIdentity.encounterTarget(dialog) instanceof CampaignFleetAPI target)
                 ||!sharedTransitionNpcFleetIds.contains(service.role()==CoopConnectionRole.HOST?preEngageFleetId(target):CoopBattleEngineReadings.mirrorCoopFleetId(target)))return true;
         var expected=sharedBattleTransition;
-        java.util.function.Consumer<com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId> choice=option->{
-            if(sharedBattleTransition!=expected||!battleEntryState.initialStartRequired()||expected.phase()!=CoopBattleTransition.Phase.ACCEPTED)return;
-            if (entry != null && !entry.allGuestsReady()) return;
+        CoopEncounterContinuation.InitialDecision choice=option->{
+            if(sharedBattleTransition!=expected || !battleEntryState.initialStartRequired()
+                    || expected.phase()!=CoopBattleTransition.Phase.ACCEPTED || !isSessionActive()
+                    || !service.isConnected() || !expected.sessionId().equals(session.sessionId())
+                    || entry!=null && (entry!=battleEntryPreparation || !entry.allGuestsReady()))return false;
+            if(controlMode() && (sector!=safeCurrentSector() || sector.getCampaignUI()==null
+                    || sector.getCampaignUI().getCurrentInteractionDialog()!=dialog
+                    || dialog!=battleEntryState.offer().dialog()
+                    || !expected.battleId().equals(battleEntryState.offer().battle())))return false;
+            if(controlMode() && option!=com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.LEAVE
+                    && (!CoopRemoteCampaignRelease.foreground(sector,dialog) || expected.isTimedOut(clock.getAsLong())))return false;
             String startOwner=battleEntryState.initialStartOwner();
             battleEntryState.releaseInitialStart();
-            if(option==com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.LEAVE){abortSharedTransition("encounter initiator cancelled before entry");return;}
-            battleEntryState.renewOffer(sharedBattleTransition, clock.getAsLong());
-            if(applyTransitionAction(CoopBattleTransition.Action.START,session.localPlayerId(),"encounter initiator explicitly continued",clock.getAsLong(),"initiator releases accepted participants")){
-                if (service.role() == CoopConnectionRole.GUEST) approveNativeEntry(dialog);
-                sendTransitionAction(CoopMessages.BattleTransitionAction.START,"encounter initiator explicitly continued");service.flushOutbound();
-                battleEntryPreparation = null;
-                CoopLog.info(CoopBattleBridge.class,"Coop encounter initiator released START player="+startOwner+" battle="+expected.battleId());
+            if(option==com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.LEAVE){
+                abortSharedTransition("encounter initiator cancelled before entry");
+                return expected.phase()==CoopBattleTransition.Phase.ABORTED;
             }
+            battleEntryState.renewOffer(sharedBattleTransition, clock.getAsLong());
+            if(controlMode() && service.role()==CoopConnectionRole.HOST){
+                releaseAcceptedParticipants(session.localPlayerId());
+                return sharedBattleTransition==expected && expected.phase()==CoopBattleTransition.Phase.STARTING
+                        && controlling() && !controls.fault;
+            }
+            if(!applyTransitionAction(CoopBattleTransition.Action.START,session.localPlayerId(),"encounter initiator explicitly continued",clock.getAsLong(),"initiator releases accepted participants"))return false;
+            if (service.role() == CoopConnectionRole.GUEST) approveNativeEntry(dialog);
+            sendTransitionAction(CoopMessages.BattleTransitionAction.START,"encounter initiator explicitly continued");service.flushOutbound();
+            battleEntryPreparation = null;
+            CoopLog.info(CoopBattleBridge.class,"Coop encounter initiator released START player="+startOwner+" battle="+expected.battleId());
+            return true;
         };
         String startOwner=battleEntryState.initialStartOwner();
         if(startOwner.equals(session.localPlayerId()))continuation().presentLocalStart(dialog,expected.battleId(),choice);
@@ -10408,6 +14832,7 @@ public final class CoopBattleBridge implements AutoCloseable {
         if(battleEntryState.approvedNativeDialog(dialog, sharedBattleTransition, nativeEntryConnection()))return false;
         var option=wrapper.acceptedFleetEntryOption();
         if(option==null)return false;
+        rememberUndispatchedContact(dialog);
         approveNativeEntry(dialog);
         try{wrapper.optionSelected("加入已同意的战斗",option);return true;}
         catch(RuntimeException|LinkageError ex){abortSharedTransition("accepted guest native entry failed");CoopLog.warn(CoopBattleBridge.class,"Coop accepted guest entry failed",ex);return false;}
@@ -10430,6 +14855,7 @@ public final class CoopBattleBridge implements AutoCloseable {
                 ||!inheritedPursuitEntry.equals(consentGrantedTransitionId))return false;
         // Consent is inherited only from the authenticated, completed parent encounter.
         // Still use the wrapper and START barrier, never call the combat engine directly.
+        stagedPursuit=sharedBattleTransition;
         inheritedPursuitEntry="";
         try{wrapper.prepareInheritedPursuit();wrapper.optionSelected("跟随本次交战继续追击",com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.ENGAGE);return true;}
         catch(RuntimeException|LinkageError ex){abortSharedTransition("inherited pursuit native entry failed");CoopLog.warn(CoopBattleBridge.class,"Coop inherited pursuit entry failed",ex);return false;}
@@ -10754,7 +15180,7 @@ public final class CoopBattleBridge implements AutoCloseable {
         if(!(CoopStationFleetIdentity.encounterTarget(dialog) instanceof CampaignFleetAPI target))return;
         boolean acceptedSupport=service.role()==CoopConnectionRole.HOST&&dialog==acceptedHostEntryDialog
                 &&acceptedHostEntryTarget.equals(preEngageFleetId(target));
-        if(!acceptedSupport && !shouldInterceptFleetInteraction(target) && !(dialog.getPlugin()!=null
+        if(!acceptedSupport && !shouldInterceptFleetInteraction(target) && !neutralHostMenu(dialog,target) && !(dialog.getPlugin()!=null
                 && dialog.getPlugin().getContext() instanceof com.fs.starfarer.api.campaign.FleetEncounterContextPlugin context
                 && ownsSharedCampaignBattle(context.getBattle())))return;
         try{
@@ -11072,23 +15498,71 @@ public final class CoopBattleBridge implements AutoCloseable {
 
     // ---- session lifecycle -----------------------------------------------------------------------
 
+    // Network teardown must release authority even when the original campaign
+    // receipt has gone missing. Only keep the same-sector write, never an input
+    // right, native callback, or permission to settle a replacement operation.
+    private final List<CoopHostedTransfer> detachedPursuits=new ArrayList<>();
+    private boolean pendingDetachedTarget(String target) {
+        for (var tx:detachedPursuits)
+            if ((target==null || tx.target.equals(target)) && tx.ownsCampaign(safeCurrentSector())) return true;
+        return false;
+    }
+    private boolean retryDetachedReceipt(CoopHostedTransfer tx,SectorAPI sector) {
+        try {
+            if (sector!=safeCurrentSector() || !tx.ownsCampaign(sector)) return false;
+            return tx.finishRevocation("SESSION_ENDED_BEFORE_ENTRY");
+        } catch (RuntimeException | LinkageError failed) {
+            if (!tx.warnedDetached) {
+                tx.warnedDetached=true;
+                CoopLog.warn(getClass(),"Interrupted pursuit receipt retained after disconnect "+tx.child,failed);
+            }
+            return false;
+        }
+    }
+
     private void onSessionEnded(SectorAPI sector) {
-        if (hostedTransfer!=null && sector!=null && sector==safeCurrentSector())
-            hostedTransfer.cancel(hostedTransfer.session,hostedTransfer.child,"SESSION_ENDED_BEFORE_ENTRY");
+        openingDeployment=null;
+        crObservation.reset();
+        if (!pendingBattleEvents.isEmpty() && session.sessionId()==null) {
+            CoopLog.warn(getClass(),"Coop session ended with unresolved battle deliveries seats="+pendingBattleEvents.size());
+            pendingBattleEvents.clear();
+            returnWrites.clear();
+            retiredDeliveries.clear();
+        }
+        waitingRoster=null;
+        remoteRevocations.clear();
+        dropDesk(controls,true);
+        if(delegated!=null)delegated.retryFiling(sector,clock.getAsLong(),true);
+        var parkedReturn=originalReturn;
+        if(parkedReturn!=null && pendingResult!=null && parkedReturn.round.equals(pendingResult.battleId())
+                && !parkedReturn.round.equals(submittedTerminal)){
+            CoopCutTrace.change("SESSION_END_RETURN",parkedReturn.round,()->"image="+(parkedReturn.proof!=null)
+                    +" prepared="+parkedReturn.prepared+" pendingLocalWrite="+(delegated!=null && delegated.filingPending())
+                    +" fact="+(parkedReturn.submittedFact!=null));
+        }
+        if (hostedTransfer!=null && !retryDetachedReceipt(hostedTransfer,sector)) {
+            hostedTransfer.pendingParent=null;
+            if (!detachedPursuits.contains(hostedTransfer)) detachedPursuits.add(hostedTransfer);
+        }
         if (hostPatrol != null) abandonPatrolContact(hostPatrol.dialog);
         releaseSharedPatrol();
+        awaitingOriginalReturn=null;
+        terminalReport=null;submittedTerminal="";
         pendingNativeSeal=null;
+        lastHostRoster=null;
         replicaVictoryScene=null;clearDeploymentEntry();
         wipeExit.clear();spectatorExit.clear();
         recoveryBattle=null;recoveryRound="";
-        witnessedNativeReturnDialog=null;witnessedNativeReturnScene="";
+        earlyLossReturn=null;
+        witnessedNativeReturnBattle=null;witnessedNativeReturnDialog=null;witnessedNativeReturnScene="";
         rewardValidationWaiting=false;repairEvidenceNotice=false;nextRewardValidationNoticeAt=0;
         restoreSharedJoinAnchor();
         sharedCampaignBattles.clear();settledGuestBattles.clear();rewardParticipants.clear();
         consentTransitionId=""; consentGrantedTransitionId=""; consentDialogVisible=false;
         if(deploymentRuntime!=null)deploymentRuntime.clear();
-        hostedTransfer=null;participation=null;pilotRound=pilotMember="";
-        initiatorGuestTarget="";battleEntryState.clear();sharedEncounterInitiator="";sharedEncounterInitiatorName="";permittedGuestSoloFleetId="";permittedGuestSoloPermit="";soloRewardPermits.clear();encounterInitiators.clear();encounterDialogInitiators.clear();encounterDialogPlayers.clear();encounterRewardPlayers.clear();guestStationRound=null;stationState.clear();pendingStationStates.clear();stationMarkets.clear();stationSent.clear();nextStationStateAt=lastStationRefresh=0;pendingEncounterInitiator="";initialInitiatorTarget="";pursuitParent="";inheritedPursuitEntry="";if(continuation!=null)continuation.clear();if(delegated!=null)delegated.clear();encounterTargetHolds.clear();delegatedAnchor=null;remoteBattles.clear();
+        nativeDispatch=null;
+        hostedTransfer=null;participation=null;orderedReceipt=null;orderedReplica=null;pilotRound=pilotMember="";
+        initiatorGuestTarget="";battleEntryState.clear();sharedEncounterInitiator="";sharedEncounterInitiatorName="";permittedGuestSoloFleetId="";permittedGuestSoloPermit="";soloRewardPermits.clear();encounterInitiators.clear();encounterDialogInitiators.clear();encounterDialogPlayers.clear();encounterRewardPlayers.clear();guestStationRound=null;stationState.clear();pendingStationStates.clear();stationMarkets.clear();stationSent.clear();nextStationStateAt=lastStationRefresh=0;pendingEncounterInitiator="";initialInitiatorTarget="";pursuitParent="";stagedPursuit=null;inheritedPursuitEntry="";if(continuation!=null)continuation.clear();if(delegated!=null)delegated.clear();encounterTargetHolds.clear();delegatedAnchor=null;remoteBattles.clear();
         requestedGuestFleetId=""; retireUnacceptedHostInvitation(); lastRequests.clear();
         clearHostSoloAdmission(); nextReplicaStatsAt=0;replicaPeakUs=replicaGapPeakMs=lastReplicaAdvanceAt=capturePeakUs=encodePeakUs=0;
         nativeAllyRound = null;
@@ -11111,6 +15585,7 @@ public final class CoopBattleBridge implements AutoCloseable {
         killFeed.clear();
         localBattleNpcFleetIds.clear();
         remoteBattleNpcFleetIds.clear();
+        originalReturn = null;
         if (pendingResult != null) {
             CoopLog.warn(CoopBattleBridge.class,"Coop session ended before BATTLE_RESULT confirmation battleId="
                     +pendingResult.battleId()+"; BATTLE_END transport and host commit are separate");
@@ -11212,21 +15687,26 @@ public final class CoopBattleBridge implements AutoCloseable {
             BattleCreationContext context = engine.getContext();
             CampaignFleetAPI other = context == null ? null : context.getOtherFleet();
             if (other == null) {
+                if(coop.presence.Flight.on())coop.presence.Flight.log("BATTLE","OPPONENT_SCAN","CHANGE","SKIP","NO_CONTEXT_FLEET","","","","","engine",coop.presence.Flight.ref(engine));
                 return List.of();
             }
             BattleAPI battle = null;
             try {
                 battle = other.getBattle();
             } catch (RuntimeException | LinkageError ignored) {
+                coop.presence.Flight.caught("OPPONENT_LOOKUP","SINGLE_CONTEXT",ignored);
                 // fall through to the single-fleet context
             }
             List<CampaignFleetAPI> nonPlayer = battle == null ? null : battle.getNonPlayerSide();
             if (nonPlayer != null && !nonPlayer.isEmpty()) {
                 side.addAll(nonPlayer);
+                if(coop.presence.Flight.on())coop.presence.Flight.log("BATTLE","OPPONENT_SCAN","CHANGE","INFO","NATIVE_SIDE","","","","","engine",coop.presence.Flight.ref(engine),"count",side.size());
             } else {
                 side.add(other);
+                if(coop.presence.Flight.on())coop.presence.Flight.log("BATTLE","OPPONENT_SCAN","CHANGE","INFO","SINGLE_CONTEXT","","","","","engine",coop.presence.Flight.ref(engine),"count",1);
             }
         } catch (RuntimeException | LinkageError ex) {
+            coop.presence.Flight.caught("OPPONENT_SCAN","NO_IDS",ex);
             CoopLog.warn(CoopBattleBridge.class, "Coop could not enumerate the battle's opposing"
                     + " fleets; its campaign result will report nothing", ex);
             return List.of();
@@ -11265,26 +15745,29 @@ public final class CoopBattleBridge implements AutoCloseable {
             try{return new FleetLookup(coop.campaign.CoopExplorationDefenders.resolve(sector,coopFleetId),false);}
             catch(RuntimeException | LinkageError ex){return new FleetLookup(null,true);}
         }
-        CampaignFleetAPI mirror = findNpcMirror(sector, coopFleetId);
-        if (mirror != null) {
-            return new FleetLookup(mirror, false);
-        }
+        // A best-effort UI lookup cannot prove destruction. Inspect both IDs
+        // in one scan and require a complete negative before reporting a loss.
         try {
+            var station=CoopStationFleetIdentity.resolve(sector,coopFleetId);
+            if(station!=null)return new FleetLookup(station,false);
             var locations=sector.getAllLocations();
             if(locations==null)return new FleetLookup(null,true);
             boolean incomplete=false;
+            CampaignFleetAPI byId=null;
             for (LocationAPI location : locations) {
-                if (location==null)continue;
+                if (location==null){incomplete=true;continue;}
                 var fleets=location.getFleets();
-                if(fleets==null){
-                    incomplete=true;
-                    continue;
-                }
+                if(fleets==null){incomplete=true;continue;}
                 for (CampaignFleetAPI fleet : fleets) {
-                    if (fleet != null && coopFleetId.equals(safeId(fleet))) return new FleetLookup(fleet,false);
+                    if (fleet==null){incomplete=true;continue;}
+                    if(coopFleetId.equals(CoopBattleEngineReadings.readMirrorId(fleet)))
+                        return new FleetLookup(fleet,false);
+                    var id=fleet.getId();
+                    if(id==null || id.isBlank())incomplete=true;
+                    else if(coopFleetId.equals(id))byId=fleet;
                 }
             }
-            return new FleetLookup(null,incomplete);
+            return new FleetLookup(byId,byId==null && incomplete);
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopBattleBridge.class, "Coop fleet lookup failed for " + coopFleetId, ex);
             return new FleetLookup(null, true);
@@ -11337,15 +15820,6 @@ public final class CoopBattleBridge implements AutoCloseable {
         }
         List<CoopFleetSnapshot.Member> members = capture.members();
         return members.isEmpty() && engineRoster != null && !engineRoster.isEmpty() ? null : members;
-    }
-
-    private static boolean isAlive(CampaignFleetAPI fleet) {
-        try {
-            return fleet.isAlive();
-        } catch (RuntimeException | LinkageError ex) {
-            // Unknown liveness must not report a live fleet as destroyed: the host would despawn it.
-            return true;
-        }
     }
 
     /**

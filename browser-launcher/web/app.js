@@ -100,10 +100,34 @@
   ['guestHost','guestPort','guestPassword','guestSeed','guestSize','guestAge'].forEach(id => $(id).addEventListener('input', () => invalidateWorldWait('连接或共享设置已改变，请重新解析房主邀请。',true)));
   ['steamPeer','steamRoomKey','connectionMode'].forEach(id => $(id)?.addEventListener(id === 'connectionMode' ? 'change' : 'input', () => invalidateWorldWait('连接通道已改变，请重新解析房主邀请。',true)));
   $('generateSeed').addEventListener('click', () => { const bytes = new Uint32Array(2); crypto.getRandomValues(bytes); $('hostSeed').value = 'MN-' + ((BigInt(bytes[0]) << 32n | BigInt(bytes[1])) & ((1n << 63n) - 1n)).toString(); state.lastInvite = ''; state.worldCode = ''; refreshFields(); toast('已生成新种子。邀请需按当前设置重新生成。'); });
-  async function clipboard(value, label) { if (!value) throw new Error('尚无可复制的内容。'); try { await navigator.clipboard.writeText(value); toast(label || '已复制。'); } catch (_) { throw new Error('浏览器未允许读取剪贴板，请手动选择内容复制。'); } }
-  async function createInvite() { if (!requireLive()) return null; if (!(['steam','sakura'].includes(connectionMode()) && state.status?.game?.running)) await saveSteamConfig(); const data = await api(connectionMode() === 'steam' ? '/steam/invite' : connectionMode() === 'sakura' ? '/sakura/invite' : '/room/invite', config()); state.lastInvite = data.invite; state.worldCode = data.worldCode || ''; $('invitePreview').value = data.invite || ''; text('inviteFeedback', '邀请已生成，伙伴可先解析并等待房主准备好。' + (data.nexWorldgenIncluded ? ' 已包含势力争霸共享开局设置。' : '') + '联机状态以游戏内显示为准。'); return data; }
+  async function clipboard(value, label, writeFailure) {
+    if (!value) throw new Error('尚无可复制的内容。');
+    try { await navigator.clipboard.writeText(value); }
+    catch (_) { throw new Error(writeFailure ? writeFailure(value) : '未能自动复制，请手动选择内容并复制。'); }
+    toast(label || '已复制。');
+  }
+  function inviteCopyFailure(value) {
+    // The preview can change while the browser is completing the write.
+    if (state.lastInvite !== value || $('invitePreview').value !== value) {
+      const message = '自动复制未完成。邀请预览已失效，请核对连接设置。';
+      text('inviteFeedback', message);
+      return message;
+    }
+    if (state.role !== 'host') return '自动复制未完成。';
+    return '邀请已生成，自动复制未完成。请打开“编辑连接”，在“完整邀请链接”框内全选并复制，无需重新生成。';
+  }
+  async function createInvite() {
+    if (!requireLive()) return null;
+    text('inviteFeedback', '请以本次生成结果为准，勿使用旧预览。');
+    if (!(['steam','sakura'].includes(connectionMode()) && state.status?.game?.running)) await saveSteamConfig();
+    const data = await api(connectionMode() === 'steam' ? '/steam/invite' : connectionMode() === 'sakura' ? '/sakura/invite' : '/room/invite', config());
+    state.lastInvite = data.invite; state.worldCode = data.worldCode || ''; $('invitePreview').value = data.invite || '';
+    if (!data.invite?.trim()) throw new Error('尚无可复制的内容。');
+    text('inviteFeedback', '邀请已生成，伙伴可先解析并等待房主准备好。' + (data.nexWorldgenIncluded ? ' 已包含势力争霸共享开局设置。' : '') + '联机状态以游戏内显示为准。');
+    return data;
+  }
   $('buildInvite').addEventListener('click', () => action('buildInvite', '生成中…', createInvite));
-  $('copyInvite').addEventListener('click', () => action('copyInvite', '正在生成…', async () => { const data = await createInvite(); if (data) await clipboard(data.invite, '已复制完整邀请链接。请分享给联机伙伴。'); }));
+  $('copyInvite').addEventListener('click', () => action('copyInvite', '正在生成…', async () => { const data = await createInvite(); if (data) await clipboard(data.invite, '已复制完整邀请链接。请分享给联机伙伴。', inviteCopyFailure); }));
   $('copyWorld').addEventListener('click', () => action('copyWorld', '读取中…', async () => { if (!requireLive()) return; const data = await api('/room/world-code', config()); await clipboard(data.worldCode, '已复制世界设置校验码。'); }));
   async function parseInvite() {
     if (!requireLive()) return;

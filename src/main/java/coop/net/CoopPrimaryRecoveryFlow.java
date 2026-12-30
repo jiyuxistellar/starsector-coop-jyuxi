@@ -95,9 +95,28 @@ final class CoopPrimaryRecoveryFlow implements AutoCloseable,CoopReconnectCoordi
     private long graceBufferedReleased,graceBufferedDiscarded;
     private boolean closed;
     private record Held(CoopMessages.Message message,long connectionGeneration) { }
-    private record ResumeReceipt(String session, long connection, String requestLease, String currentLease,
-                                 boolean sendLease) { }
-    private final java.util.Map<String, ResumeReceipt> resumeReceipts = new java.util.HashMap<>();
+    private record ResumeReceipt(String session,String player,long generation,String original,String activeLease,
+                         String next,String ticket,String receiptId,long deadline,boolean independent) {
+        boolean matches(String sid,long gen,String lease) {
+            return session.equals(sid) && generation==gen && original.equals(lease);
+        }
+    }
+    private record Installed(String session,String host,String player,long generation,
+                             String original,String next,String ticket,String receiptId) {}
+    private Installed installed;
+    private final java.util.Map<String,ResumeReceipt> staged=new java.util.HashMap<>();
+    private final java.util.Map<String,ResumeReceipt> completed=new java.util.HashMap<>();
+
+    boolean pendingConfirmation() {
+        if (reconnect.guestReconnecting()) return true;
+        String sid=sessionState.sessionId();
+        long now=clockMillis.getAsLong();
+        return staged.values().stream().anyMatch(g->g.session.equals(sid) && now<g.deadline
+                && sessionState.peerRegistry().find(g.player).filter(p->g.activeLease.equals(p.peerSessionId())).isPresent()
+                && (g.independent?peerGrace.active(g.player,now):reconnect.hostWaiting()));
+    }
+
+    private void clearGrants(){staged.clear();completed.clear();installed=null;}
 
     CoopPrimaryRecoveryFlow(long graceMillis,Services services,Port port,Class<?> logOwner,Colors colors) {
         this.service=services.transport();this.sessionState=services.session();this.clockMillis=services.clock();
@@ -120,7 +139,7 @@ final class CoopPrimaryRecoveryFlow implements AutoCloseable,CoopReconnectCoordi
     void noteDeliberateLeave(){partnerLeftDeliberately=true;}
     void clearDroppedFlag(){peerDroppedAfterLiveSession=false;}
     void endWaitFromUi(){if(!closed)reconnect.end(CoopReconnectCoordinator.REASON_ENDED_BY_PLAYER);}
-    @Override public void close(){closed=true;resumeReceipts.clear();}
+    @Override public void close(){closed=true;clearGrants();}
     void detectPeerDisconnect() {
         if (sessionState.independentGuestRecovery() && !reconnect.active()) {
             // Every proved host connection now emits its own stamped drop edge, including seat one.
@@ -195,7 +214,8 @@ final class CoopPrimaryRecoveryFlow implements AutoCloseable,CoopReconnectCoordi
         // The session id died with the connection: keep accepting datagrams stamped with its token
         // and a reconnecting peer's stale in-flight traffic would apply to the next session. It
         // stays cleared for the whole grace window and is re-set only on an accepted resume.
-        service.setExpectedSessionToken(null);
+        if (peerDroppedAfterLiveSession || reconnect.active()) service.suspendForResume();
+        else service.setExpectedSessionToken(null);
         port.resetJoinRoundAfterDrop();
         // The link measurements belonged to the dead connection; carrying them into the next one
         // would let a pre-drop RTT sample or UDP silence decide the new link's transport.
@@ -333,6 +353,7 @@ final class CoopPrimaryRecoveryFlow implements AutoCloseable,CoopReconnectCoordi
         // not: detectPeerDisconnect disarms supervision on every drop, so re-arming happens on the
         // frame a link dies - in the middle of the window the dedup ids exist to survive. Session
         // end is the only edge a resume does not cross.
+        clearGrants();
         clearReliableReceipts.run();
         // S4-I: the session the held messages belonged to is over, so no resume can release them.
         // The discard logs what is being lost first; the counters are session-scoped like the dedup
@@ -459,7 +480,16 @@ final class CoopPrimaryRecoveryFlow implements AutoCloseable,CoopReconnectCoordi
     CoopMessages.Message withResumeLease(CoopMessages.Message message){
         String lease=sessionState.peerSessionId();
         if(lease==null||lease.isBlank())return message;
-        return CoopMessages.withResumePeerLease(message,lease);
+        var request = CoopMessages.withResumePeerLease(message,lease);
+        if (installed!=null && installed.session.equals(sessionState.sessionId())
+                && installed.host.equals(sessionState.remotePlayerId())
+                && installed.player.equals(sessionState.localPlayerId()) && installed.original.equals(lease)) {
+            String phase=installed.generation==service.connectionGeneration()?"APPLIED":"RETRY";
+            request=CoopMessages.resumeStep(request,phase,
+                    "RETRY".equals(phase)?installed.receiptId:installed.ticket,installed.next);
+        }
+        return sessionState.hasRemoteBattleAgreement(sessionState.remotePlayerId(), lease)
+                ? CoopMessages.withRemoteBattleLease(request, lease, sessionState.remoteControlEnabled()) : request;
     }
 
     void handleSessionResumeRequest(CoopMessages.Message message) {
@@ -490,25 +520,67 @@ final class CoopPrimaryRecoveryFlow implements AutoCloseable,CoopReconnectCoordi
             service.diagnosticReconnect(message.senderId(), coop.util.CoopNetworkDiagnostics.Event.SENDER_MISMATCH);
             return;
         }
+        // A previous room's control frame cannot promote a replacement connection, rotate this
+        // seat's lease, or send a rejection which would terminate its live reconnect window.
+        if (sessionState.requiresRemoteBattleProof() && (!requestSession.equals(message.sessionId())
+                || !requestSession.equals(sessionState.sessionId()))) {
+            CoopLog.warn(logOwner, "Ignoring foreign remote preparation resume request");
+            return;
+        }
         var resumePeer = sessionState.peerRegistry().find(requestPlayer).orElse(null);
         String resumeLease = CoopMessages.payload(message).optionalString("peerSessionId", "");
-        var receipt = resumeReceipts.get(requestPlayer);
-        if (receipt != null && requestSession.equals(sessionState.sessionId()) && requestSession.equals(receipt.session())
-                && receipt.connection() == port.dispatchGeneration() && receipt.requestLease().equals(resumeLease)
-                && readyPeer(resumePeer) && resumePeer.status() == coop.session.CoopPeerSessionRegistry.Status.CONNECTED
-                && receipt.currentLease().equals(resumePeer.peerSessionId())
-                && service.isPeerConnectionProven(receipt.connection(), requestPlayer)) {
-            sendResumeAccept(message, receipt);
-            resendUnackedReliable(requestPlayer);
-            battleBridge.replayConfirmedReturn(requestPlayer);
+        if (sessionState.requiresRemoteBattleProof() && (resumeLease.isBlank()
+                || !CoopMessages.confirmsRemoteLease(message, resumeLease, sessionState.remoteControlEnabled()))) {
+            port.replyToInboundConnection(message, CoopMessages.sessionResumeReject(sessionState.sessionId(),
+                    service.nextSeq(), clockMillis.getAsLong(), "remote preparation agreement missing"));
             return;
+        }
+        var fields=CoopMessages.payload(message);
+        if (!"1".equals(fields.optionalString("resumeConfirm","")) || !requestSession.equals(message.sessionId())
+                || !requestSession.equals(sessionState.sessionId())) {
+            reject(message,"resume confirmation capability mismatch");
+            return;
+        }
+        String phase=fields.optionalString("resumeStep","REQUEST");
+        String ticket=fields.optionalString("grantId","");
+        String candidate=fields.optionalString("installed","");
+        long gen=port.dispatchGeneration();
+        var receipt=completed.get(requestPlayer);
+        boolean ownsResult=receipt!=null && receipt.session.equals(requestSession)
+                && receipt.original.equals(resumeLease) && receipt.next.equals(candidate)
+                && readyPeer(resumePeer) && receipt.next.equals(resumePeer.peerSessionId())
+                && (!sessionState.requiresRemoteBattleProof()
+                    || sessionState.hasRemoteBattleAgreement(requestPlayer,receipt.next));
+        if ("APPLIED".equals(phase)) {
+            if (ownsResult && receipt.ticket.equals(ticket) && receipt.generation==gen
+                    && service.isPeerConnectionProven(gen,requestPlayer)) {
+                port.replyToInboundConnection(message,reply(receipt,"COMPLETE"));
+                // Retry only still-unacknowledged envelopes under their original sequence.
+                resendUnackedReliable(requestPlayer);
+                return;
+            }
+            var g=staged.get(requestPlayer);
+            if (g!=null && g.matches(requestSession,gen,resumeLease) && g.ticket.equals(ticket)
+                    && g.next.equals(candidate)) complete(message,g);
+            return;
+        }
+        if (!"REQUEST".equals(phase) && !"RETRY".equals(phase)) return;
+        if ("RETRY".equals(phase) && (candidate.isEmpty() || ticket.isEmpty())) return;
+        // A request queued before COMPLETE is not a second admission on this socket.
+        if (receipt!=null && receipt.matches(requestSession,gen,resumeLease)
+                && service.isPeerConnectionProven(gen,requestPlayer)) return;
+        if (ownsResult && "RETRY".equals(phase) && receipt.receiptId.equals(ticket)) {
+            // The installed credential, not the superseded lease, proves this retry.
+            resumeLease=receipt.next;
         }
         if (!port.checkResumePassword(message)) {
             return;
         }
         boolean entitled = Objects.equals(requestSession, sessionState.sessionId()) && readyPeer(resumePeer)
                 && Objects.equals(requestSession, resumePeer.sessionId()) && !resumeLease.isBlank()
-                && Objects.equals(resumeLease, resumePeer.peerSessionId());
+                && Objects.equals(resumeLease, resumePeer.peerSessionId())
+                && (!sessionState.requiresRemoteBattleProof()
+                    || sessionState.hasRemoteBattleAgreement(requestPlayer, resumeLease));
         if (!entitled) {
             port.replyToInboundConnection(message, CoopMessages.sessionResumeReject(sessionState.sessionId(),
                     service.nextSeq(), clockMillis.getAsLong(), "resume connection lease mismatch"));
@@ -524,73 +596,80 @@ final class CoopPrimaryRecoveryFlow implements AutoCloseable,CoopReconnectCoordi
             detectPeerDisconnect();
             port.processPeerDisconnectEvents(clockMillis.getAsLong());
         }
-        if(sessionState.independentGuestRecovery() || !requestPlayer.equals(sessionState.remotePlayerId())){
-            handleSecondaryCombatResume(message,requestSession,requestPlayer);return;
-        }
-        CoopReconnectCoordinator.ResumeDecision decision =
-                reconnect.evaluateResumeRequest(requestSession, requestPlayer);
-        if (!decision.accepted()) {
-            String reason = CoopReconnectCoordinator.rejectReason(decision);
-            CoopMessages.Message reject = CoopMessages.sessionResumeReject(
-                    sessionState.sessionId(), service.nextSeq(), clockMillis.getAsLong(), reason);
-            port.replyToInboundConnection(message, reject);
-            port.log("outbound", reject);
-            CoopLog.warn(logOwner, "Coop rejected SESSION_RESUME_REQUEST (" + reason
-                    + "); the grace window keeps running");
-            // Marker only: the guest that just got this will raise the dialog on its own side, and
-            // this host's window is still open for the peer it is actually waiting for.
-            port.noteDesyncMarkerOnly(reason, coop.ui.CoopDesyncReason.Source.SESSION_RESUME,
-                    port.desyncCorrelationId());
-            return;
-        }
-        if (!service.markPeerProven(port.dispatchGeneration(), requestPlayer)) return;
-        // Both admission paths must retire the pre-drop lease. Otherwise observeDrop
-        // keeps the delegated authority unavailable until grace expires.
-        renewResume(message, requestPlayer, resumePeer, clockMillis.getAsLong());
-        // Only after the accept is queued: the resume re-sets the datagram token and forces the
-        // rebroadcast, and both belong strictly after the guest has been told it may keep the session.
-        resumeAcceptedConnection(message);
-    }
-
-    void handleSecondaryCombatResume(CoopMessages.Message message,String sid,String id){
+        boolean secondary=sessionState.independentGuestRecovery() || !requestPlayer.equals(sessionState.remotePlayerId());
         long now=clockMillis.getAsLong();
-        String lease=CoopMessages.payload(message).optionalString("peerSessionId","");
-        var peer=sessionState.peerRegistry().find(id).orElse(null);
-        boolean valid=id.equals(message.senderId())&&sid.equals(sessionState.sessionId())&&readyPeer(peer)&&Objects.equals(lease,peer.peerSessionId())
-            &&peerGrace.evaluate(id,sid,lease,now)==coop.session.CoopPeerReconnectGraceRegistry.ResumeDecision.ACCEPT;
-        if(!valid){port.replyToInboundConnection(message,CoopMessages.sessionResumeReject(sessionState.sessionId(),service.nextSeq(),now,"secondary reconnect identity or grace mismatch"));return;}
-        if(!service.markPeerProven(port.dispatchGeneration(),id))return; // do not rotate credentials for a vanished socket
-        renewResume(message,id,peer,now);
-        resendUnackedReliable(id);
-        service.setExpectedSessionToken(CoopMessages.wireToken(sid));
-        battleBridge.replayConfirmedReturn(id);
-        port.forceFullRebroadcast(id);
-        CoopLog.info(logOwner,"Coop individual guest connection resumed with rotated lease player="+id);
+        long deadline=deadline(requestPlayer,requestSession,resumeLease,secondary,now);
+        if (deadline<=now) { reject(message,"reconnect grace mismatch");return; }
+        String original=fields.requiredString("peerSessionId");
+        var old=staged.get(requestPlayer);
+        boolean recovering=!original.equals(resumeLease);
+        String newTicket=java.util.UUID.randomUUID().toString();
+        ResumeReceipt grant=old!=null && old.matches(requestSession,gen,original) && old.deadline==deadline
+                && old.activeLease.equals(resumeLease) ? old :
+                new ResumeReceipt(requestSession,requestPlayer,gen,original,resumeLease,
+                        recovering?resumeLease:java.util.UUID.randomUUID().toString(),
+                        newTicket,recovering?receipt.receiptId:newTicket,deadline,secondary);
+        service.admitResume(gen,requestPlayer,requestSession,()->{
+            if (clockMillis.getAsLong()>=grant.deadline) return false;
+            staged.put(requestPlayer,grant);
+            var proposed=reply(grant,"PROPOSE");
+            return service.writeResumePermit(gen,requestPlayer,proposed,
+                    ()->port.replyToInboundConnection(message,proposed));
+        });
     }
 
-    private void renewResume(CoopMessages.Message message, String id,
-                             coop.session.CoopPeerSessionRegistry.PeerSnapshot peer, long now) {
-        String sid=peer.sessionId(),lease=peer.peerSessionId();
-        sessionState.peerRegistry().register(new CoopPlayerInfo(id,peer.name()));
-        String accepted=sessionState.hostAcceptHandshakeForPeer(id);
-        sessionState.peerRegistry().recordSeedLock(id,peer.seedLong(),peer.seedString(),peer.sectorFingerprint());
-        String next=sessionState.peerRegistry().peerSessionId(id);
-        peerGrace.completeResumeWithRotatedLease(id,sid,lease,next,now);
-        rememberResume(message, new ResumeReceipt(accepted, port.dispatchGeneration(), lease, next, true));
+    private void reject(CoopMessages.Message message,String reason) {
+        port.replyToInboundConnection(message,CoopMessages.sessionResumeReject(
+                sessionState.sessionId(),service.nextSeq(),clockMillis.getAsLong(),reason));
     }
 
-    private void rememberResume(CoopMessages.Message request, ResumeReceipt receipt) {
-        resumeReceipts.entrySet().removeIf(row -> !service.isPeerConnectionProven(row.getValue().connection(), row.getKey()));
-        resumeReceipts.put(request.senderId(), receipt);
-        sendResumeAccept(request, receipt);
+    private long deadline(String id,String sid,String lease,boolean secondary,long now) {
+        if (secondary) {
+            if (peerGrace.evaluate(id,sid,lease,now)!=CoopPeerReconnectGraceRegistry.ResumeDecision.ACCEPT)
+                return Long.MIN_VALUE;
+            return peerGrace.find(id).orElseThrow().expiresAtMillis();
+        }
+        return reconnect.evaluateResumeRequest(sid,id).accepted()?reconnect.admissionDeadline():Long.MIN_VALUE;
     }
 
-    /** Repeat the response only on the already authenticated socket, without rotating or resuming twice. */
-    private void sendResumeAccept(CoopMessages.Message request, ResumeReceipt receipt) {
-        CoopMessages.Message accept = CoopMessages.sessionResumeAccept(receipt.session(), service.nextSeq(), clockMillis.getAsLong());
-        if (receipt.sendLease()) accept = CoopMessages.withResumePeerLease(accept, receipt.currentLease());
-        port.replyToInboundConnection(request, accept);
-        port.log("outbound", accept);
+    private CoopMessages.Message reply(ResumeReceipt g,String phase) {
+        var response=CoopMessages.withResumePeerLease(CoopMessages.sessionResumeAccept(
+                g.session,service.nextSeq(),clockMillis.getAsLong()),g.next);
+        if (sessionState.requiresRemoteBattleProof())
+            response=CoopMessages.withRemoteBattleLease(response,g.original,sessionState.remoteControlEnabled());
+        return CoopMessages.resumeStep(response,phase,g.ticket,g.next);
+    }
+
+    private void complete(CoopMessages.Message message,ResumeReceipt g) {
+        String id=g.player;
+        boolean done=service.admitResume(g.generation,id,g.session,()->{
+            var response=reply(g,"COMPLETE");
+            long now=clockMillis.getAsLong();
+            var peer=sessionState.peerRegistry().find(id).orElse(null);
+            if (staged.get(id)!=g || now>=g.deadline || !readyPeer(peer)
+                    || !g.session.equals(peer.sessionId()) || !g.activeLease.equals(peer.peerSessionId())
+                    || deadline(id,g.session,g.activeLease,g.independent,now)!=g.deadline
+                    || sessionState.requiresRemoteBattleProof()
+                       && !sessionState.hasRemoteBattleAgreement(id,g.activeLease)) return false;
+            if (!sessionState.commitAppliedPermit(id,g.session,g.activeLease,g.next,
+                    n->service.markPeerProven(g.generation,id)))
+                return false;
+            completed.put(id,g);
+            staged.remove(id);
+            if (g.activeLease.equals(g.next)) peerGrace.resume(id,g.session,g.activeLease,now);
+            else peerGrace.completeResumeWithRotatedLease(id,g.session,g.activeLease,g.next,now);
+            service.restoreResumeDelivery(g.generation,id,g.session);
+            service.writeResumePermit(g.generation,id,response,()->port.replyToInboundConnection(message,response));
+            return true;
+        });
+        if (!done) return;
+        if (!g.independent) resumeAcceptedConnection(message);
+        else {
+            resendUnackedReliable(id);
+            service.setExpectedSessionToken(CoopMessages.wireToken(g.session));
+            battleBridge.replayConfirmedReturn(id);
+            port.forceFullRebroadcast(id);
+        }
     }
 
     void handleSessionResumeAccept(CoopMessages.Message message) {
@@ -610,6 +689,11 @@ final class CoopPrimaryRecoveryFlow implements AutoCloseable,CoopReconnectCoordi
             return;
         }
         String accepted = CoopMessages.parseResumeSessionId(message);
+        boolean prepare = sessionState.requiresRemoteBattleProof();
+        if (prepare && (!accepted.equals(message.sessionId()) || !accepted.equals(sessionState.sessionId()))) {
+            CoopLog.warn(logOwner, "Ignoring foreign remote preparation resume receipt");
+            return;
+        }
         if (!accepted.equals(sessionState.sessionId())) {
             CoopLog.warn(logOwner, "Coop SESSION_RESUME_ACCEPT named session " + accepted
                     + " but this guest holds " + sessionState.sessionId() + "; ending the session");
@@ -617,7 +701,46 @@ final class CoopPrimaryRecoveryFlow implements AutoCloseable,CoopReconnectCoordi
             return;
         }
         String lease=CoopMessages.payload(message).optionalString("peerSessionId","");
+        if (prepare) {
+            String old = sessionState.peerSessionId();
+            if (lease.isBlank() || lease.equals(old) || lease.equals(accepted)
+                    || !sessionState.hasRemoteBattleAgreement(message.senderId(), old)
+                    || !CoopMessages.confirmsRemoteLease(message, old, sessionState.remoteControlEnabled())
+                    || service.connectionGeneration() != port.dispatchGeneration()) return;
+        }
+        var fields=CoopMessages.payload(message);
+        var host=sessionState.remotePlayerId();
+        long generation=port.dispatchGeneration();
+        String ticket=fields.optionalString("grantId","");
+        String old=sessionState.peerSessionId();
+        if (!"1".equals(fields.optionalString("resumeConfirm","")) || ticket.isBlank()
+                || !accepted.equals(message.sessionId()) || !Objects.equals(host,message.senderId())
+                || generation!=service.connectionGeneration() || lease.isBlank() || lease.equals(accepted)
+                || lease.equals(old) || !lease.equals(fields.optionalString("installed",""))) return;
+        String phase=fields.optionalString("resumeStep","");
+        // An interrupted re-delivery can span several sockets. Keep the first applied
+        // receipt for this credential, but require a fresh per-socket ticket for APPLIED.
+        String receiptId=installed!=null && installed.session.equals(accepted)
+                && installed.original.equals(old) && installed.next.equals(lease)
+                ?installed.receiptId:ticket;
+        if ("PROPOSE".equals(phase)) {
+            if (clockMillis.getAsLong()>=reconnect.admissionDeadline()) return;
+            Installed next=new Installed(accepted,host,sessionState.localPlayerId(),generation,old,lease,ticket,receiptId);
+            if (installed!=null && installed.generation==generation && !installed.equals(next)) return;
+            installed=next;
+            long now=clockMillis.getAsLong();
+            service.send(withResumeLease(CoopMessages.sessionResumeRequest(accepted,service.nextSeq(),now,next.player)));
+            reconnect.markResumeRequestSent(now);
+            return;
+        }
+        if (!"COMPLETE".equals(phase) || !new Installed(accepted,host,sessionState.localPlayerId(),
+                generation,old,lease,ticket,receiptId).equals(installed)) return;
+        installed=null;
         if(!lease.isBlank())sessionState.guestAcceptHandshake(accepted,lease);
+        if (prepare && !sessionState.confirmRemoteBattleCapability(message.senderId(), accepted, lease)) {
+            reconnect.end("remote preparation agreement lost");
+            return;
+        }
         resumeAcceptedConnection(message);
     }
 
@@ -688,7 +811,7 @@ final class CoopPrimaryRecoveryFlow implements AutoCloseable,CoopReconnectCoordi
                  RELIABLE_ACK -> true;
             // Scoped to the connection the drop edge just tore down, or to state it just reset.
             case CAREER, NEX_COMMAND, INTERACTION_CLAIM, INTERACTION_ACCEPT, INTERACTION_REJECT, INTERACTION_RELEASE,
-                 DIALOG_BEGIN, BATTLE_TRANSITION, BATTLE_ENTRY, STATION_STATE, ENCOUNTER_CONTINUATION, DELEGATED_BATTLE, REWARD_POOL,
+                 DIALOG_BEGIN, BATTLE_TRANSITION, BATTLE_ENTRY, REMOTE_CONTROL, STATION_STATE, ENCOUNTER_CONTINUATION, DELEGATED_BATTLE, REWARD_POOL,
                  // D8 tactical inputs/snapshots are tied to one live battle and are never replayed on a replacement socket.
                  COMBAT_INPUT, COMBAT_AUTHORITY_FRAME,
                  FLEET_COMMAND_REQUEST, FLEET_COMMAND_RESULT, BATTLE_INVITE_REQUEST, BATTLE_INVITE_DECLINE, COMBAT_ENTITY_ACK, COMBAT_ENTITY_REQUEST, COMBAT_SYNC, DEPLOYMENT_POOL, COMBAT_PAUSE, COMBAT_VIDEO_CONTROL, COMBAT_VIDEO_FRAME,
@@ -702,7 +825,7 @@ final class CoopPrimaryRecoveryFlow implements AutoCloseable,CoopReconnectCoordi
     }
 
     void extendReconnectWait() {
-        if(closed)return;
+        if(closed || installed!=null || pendingConfirmation() && !reconnect.guestReconnecting())return;
         try {
             long now = clockMillis.getAsLong();
             if (!reconnect.extend(CoopReconnectCoordinator.WAIT_MORE_MILLIS, now)) {
@@ -941,6 +1064,7 @@ final class CoopPrimaryRecoveryFlow implements AutoCloseable,CoopReconnectCoordi
             port.clearGuestTimeSnapshots();
         }
         if(service.role()==CoopConnectionRole.HOST)battleBridge.replayConfirmedReturn(sessionState.remotePlayerId());
+        else if (service.role()==CoopConnectionRole.GUEST) battleBridge.resumePursuitEntry();
         CoopLog.info(logOwner, "Coop session " + sessionId + " resumed after a link drop as "
                 + service.role() + "; forcing a full rebroadcast");
         port.postFeed(FEED_RECONNECT_RESUMED, now, "联机：连接已恢复，会话已继续。",
@@ -957,6 +1081,13 @@ final class CoopPrimaryRecoveryFlow implements AutoCloseable,CoopReconnectCoordi
         // Before endSessionAfterDrop, which runs onChannelDisconnected and with it the clear that
         // takes the session id away.
         String correlationId = port.desyncCorrelationId();
+        if(previous==CoopReconnectCoordinator.State.HOST_WAIT
+                && CoopReconnectCoordinator.REASON_GRACE_EXPIRED.equals(reason)) {
+            try {battleBridge.beforeHostGraceExpires(sessionState.sessionId(),sessionState.remotePlayerId(),now);}
+            catch(RuntimeException|LinkageError failure){
+                CoopLog.warn(logOwner,"Unverified native return at grace expiry; retain battle and original receipts",failure);
+            }
+        }
         if (previous == CoopReconnectCoordinator.State.GUEST_RECONNECTING) battleBridge.expireGuestPursuit();
         releaseReconnectHold();
         service.setExpectedSessionToken(null);

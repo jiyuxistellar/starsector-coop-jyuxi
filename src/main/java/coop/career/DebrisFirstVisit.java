@@ -169,6 +169,18 @@ final class DebrisFirstVisit {
         return found;
     }
 
+    static <T> void consumeReceipt(Map<String,T> receipts,String owner,T expected) {
+        require(expected!=null && receipts.get(owner)==expected && receipts.remove(owner,expected)
+                && !receipts.containsKey(owner));
+    }
+
+    static void writeVisit(Map<String,String> visits,String owner,String prior,String encoded) {
+        if(prior==null) {
+            require(!visits.containsKey(owner) && visits.putIfAbsent(owner,encoded)==null);
+        } else require(visits.replace(owner,prior,encoded));
+        require(encoded.equals(visits.get(owner)));
+    }
+
     /** H records a verified request and reserves the batch. No roll until the matching hold returns. */
     Map<String,Object> register(SectorAPI sector,String owner,String seed,String session,String lease,
                                  Map<String,Object> body,long now,BooleanSupplier current) {
@@ -213,7 +225,12 @@ final class DebrisFirstVisit {
             if (previous!=null) {
                 var row=CoopDebrisFence.checked(previous);
                 if (nonce.equals(row.get("nonce"))) {
-                    require(request.equals(row.get("request")));
+                    var branch=(String)data.get(DebrisHostRecovery.BRANCH);
+                    var original=new DebrisHostJournal.Ticket(campaign,branch,owner,place,name,(String)row.get("id"));
+                    require(request.equals(row.get("request")) && owner.equals(row.get("owner"))
+                            && original.binding().equals(row.get("ticket")) && original.site().equals(row.get("site"))
+                            && "REGISTERED".equals(row.get("state")) && "NOT_STARTED".equals(row.get("native"))
+                            && receipt.digest.equals(row.get("before")));
                     return Map.of("nonce",nonce,"state","REGISTERED","id",row.get("id"));
                 }
             }
@@ -256,11 +273,18 @@ final class DebrisFirstVisit {
             input.put("native","NOT_STARTED");
             require(current.getAsBoolean());
             data.putIfAbsent(DebrisHostRecovery.BRANCH,branch);
-            visits.put(owner,json(Map.of("data",input,"hash",digest(input))));
-            accepted.remove(owner);
+            require(branch.equals(data.get(DebrisHostRecovery.BRANCH)) && accepted.get(owner)==receipt);
+            writeVisit(visits,owner,previous,json(Map.of("data",input,"hash",digest(input))));
+            consumeReceipt(accepted,owner,receipt);
             if (current.getAsBoolean()) {
-            step="offer";
-                new DebrisHostJournal(data,campaign,branch).offerVisit(ticket,actor,terrain);
+                step="offer";
+                try {
+                    new DebrisHostJournal(data,campaign,branch).offerVisit(ticket,actor,terrain);
+                } catch (RuntimeException | LinkageError interrupted) {
+                    // Preserve the refusal. A persisted offer still needs its original expiry.
+                    orders.recover(data,ticket,request,lease,now);
+                    throw interrupted;
+                }
                 orders.created(owner,ticket.id(),lease,now);
                 coop.util.CoopLog.info(getClass(),"B16 offered op="+ticket.id()+" site="+ticket.site()
                         +" renewal="+refresh+" state=NOT_STARTED");

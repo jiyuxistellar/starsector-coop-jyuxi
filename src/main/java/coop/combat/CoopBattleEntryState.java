@@ -77,6 +77,12 @@ final class CoopBattleEntryState<D, O> implements AutoCloseable {
             admission = new NativeAdmission<>(dialog, transition, generation);
     }
 
+    /** Cancellation evidence only. It cannot authorize dispatch on a new connection. */
+    D originalAdmissionForAbort(CoopBattleTransition transition) {
+        return admission != null && admission.transition() == transition
+                && transition.phase() == CoopBattleTransition.Phase.ABORTED ? admission.dialog() : null;
+    }
+
     void clearNativeApproval() {
         admission = null;
     }

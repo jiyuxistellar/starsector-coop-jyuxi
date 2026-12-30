@@ -20,10 +20,14 @@ class CoopSaveWireTest extends DebrisTcpHarness {
     @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory;
     final String[] owners={"league","league","league"};
     private final java.util.Map<com.fs.starfarer.api.campaign.SectorAPI,coop.seed.CoopWorldIdentity.Index> indexed=new java.util.IdentityHashMap<>();
-    private void selectWorld(com.fs.starfarer.api.campaign.SectorAPI s) {
+    void selectWorld(com.fs.starfarer.api.campaign.SectorAPI s) {
         Global.setSector(s);
         coop.seed.CoopWorldIdentityRegistry.install(s,indexed.get(s));
         assertNotNull(coop.seed.CoopWorldIdentityRegistry.currentOrNull(s));
+    }
+    void replaceWorld(MissionTcpRoom312.End end,com.fs.starfarer.api.campaign.SectorAPI sector) throws Exception {
+        worlds.put(end,sector);
+        indexed.put(sector,coop.seed.CoopWorldIdentity.capture(sector));
     }
     private void worldViews() throws Exception {
         var graph=new coop.testing.GraphWorld299.World();

@@ -21,6 +21,66 @@ class CoopD11BQPursuitTest {
  }
  static CoopBattleBridge fresh(End e,Rig r){return new CoopBattleBridge(e.net,e.session,r.now::get,new CoopSharedPauseCoordinator());}
  static CoopMessages.Message offer(Rig r,String id,String reason,String npc){return CoopMessages.battleTransition(r.h.session.sessionId(),20,1,"st1."+id,id,CoopMessages.BattleTransitionAction.OFFER,reason,"enemy","Corvus",npc).withSenderId(r.h.id());}
+ @org.junit.jupiter.params.ParameterizedTest
+ @org.junit.jupiter.params.provider.ValueSource(strings={"leave-done","before","after","repeat","swapped","old-result"})
+ void replicaDetachFailureDoesNotAuthorizeLootOrFinalizeAnotherBattle(String mode) throws Exception {
+  var fixture=new CoopD11CSStationInitialTest();fixture.setup();
+  try(var r=new Rig(2)){
+   var b=fresh(r.a,r);
+   String sid=r.h.session.sessionId(),id=CoopBattleIdentity.createId(sid,r.h.id(),1);
+   var flags=new boolean[]{true,false,false};
+   int[] calls={0,0,0};
+   var battle=api(BattleAPI.class,(m,a)->switch(m){
+     case "isInvolved"->flags[0];
+     case "isDone"->flags[1];
+     case "leave"->{calls[0]++;flags[0]=false;flags[1]=mode.equals("leave-done");yield null;}
+     case "finish"->{
+      assertEquals(BattleAPI.BattleSide.NO_JOIN,a[0]);assertEquals(false,a[1]);calls[1]++;
+      if(calls[1]==1 && !mode.equals("repeat")&&!mode.equals("old-result")) {
+       flags[1]=mode.equals("after");throw new IllegalStateException("RC8 detach step");
+      }
+      flags[1]=true;yield null;
+     }
+     default->null;
+   });
+   var another=api(BattleAPI.class,(m,a)->null);
+   var player=api(CampaignFleetAPI.class,(m,a)->m.equals("getBattle")?(flags[2]?another:flags[0]?battle:null):null);
+   var menu=new CoopD11BFContinuationTest.Menu(new CoopFreshPursuitInvitation297Test.ReturnedContext(battle));
+   var dialog=api(InteractionDialogAPI.class,(m,a)->switch(m){
+    case "getPlugin"->menu;case "dismiss"->{calls[2]++;yield null;}default->null;
+   });
+   var ui=api(CampaignUIAPI.class,(m,a)->m.equals("getCurrentInteractionDialog")?dialog:null);
+   var sector=api(SectorAPI.class,(m,a)->switch(m){case "getPlayerFleet"->player;case "getCampaignUI"->ui;case "getPersistentData"->r.saved;default->null;});
+   Global.setSector(sector);
+   ((Deque<BattleAPI>)get(b,"sharedCampaignBattles")).add(battle);
+   set(b,"localBattleId",id);
+   var result=api(com.fs.starfarer.api.combat.EngagementResultAPI.class,(m,a)->switch(m){
+     case "getBattle"->mode.equals("old-result")?another:battle;
+     case "didPlayerWin"->true;
+     default->null;
+   });
+   assertTrue(b.onSharedGuestSettlement(dialog,result));
+   if(mode.equals("old-result")) {
+    assertArrayEquals(new int[]{0,0,0},calls);return;
+   }
+   if(!Set.of("leave-done","repeat").contains(mode)){
+    assertEquals(0,calls[2],"unconfirmed detach dismissed the only return dialog");
+    assertTrue(b.needsOriginalSceneForSave());
+    assertFalse(((Set<?>)get(b,"settledGuestBattles")).contains(battle));
+    flags[2]=mode.equals("swapped");
+    b.tickCampaign(sector,true,10);
+    if(flags[2]) {
+     assertEquals(1,calls[1]);assertEquals(0,calls[2]);
+     assertTrue(b.needsOriginalSceneForSave());return;
+    }
+   }
+   assertTrue(b.onSharedGuestSettlement(dialog,result));
+   assertArrayEquals(new int[]{1,mode.equals("leave-done")?0:mode.equals("before")?2:1,1},calls);
+   assertTrue(((Set<?>)get(b,"settledGuestBattles")).contains(battle));
+   assertFalse(b.needsOriginalSceneForSave());
+   assertEquals(Map.of(),r.saved.getOrDefault("coop.sharedRewardPools.v1",Map.of()));
+  }finally{fixture.reset();}
+ }
  @Test void priorParticipantAutomaticallyAcceptsPursuitWithoutInvitation()throws Exception{try(var r=new Rig()){
   var b=fresh(r.a,r);String prior=CoopBattleIdentity.createId(r.h.session.sessionId(),r.h.id(),1),next=CoopBattleIdentity.createId(r.h.session.sessionId(),r.h.id(),2);
   set(b,"sharedBattleTransition",round(r.h.session.sessionId(),prior,r.h.id(),r.a.id(),true));

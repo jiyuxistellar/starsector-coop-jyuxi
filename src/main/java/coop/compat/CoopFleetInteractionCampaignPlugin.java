@@ -152,7 +152,7 @@ public final class CoopFleetInteractionCampaignPlugin extends BaseCampaignPlugin
                     }
                     @Override public void abandonEncounterInitialization(InteractionDialogAPI dialog) { bridge.abandonPatrolContact(dialog); }
                     @Override public boolean allowsNativeBattleEntry(com.fs.starfarer.api.campaign.InteractionDialogAPI dialog){return bridge.prepareNativeStation(dialog);}
-                    @Override public void beforeNativeBattleEntry(com.fs.starfarer.api.campaign.InteractionDialogAPI dialog){bridge.applyPreparedNativeAllies(dialog);}
+                    @Override public void beforeNativeBattleEntry(com.fs.starfarer.api.campaign.InteractionDialogAPI dialog){bridge.applyPreparedNativeAllies(dialog);bridge.observeNativeDispatch(dialog);}
                     @Override public void runNativeCall(com.fs.starfarer.api.campaign.InteractionDialogAPI dialog,boolean rewardResume,Runnable call){bridge.runNativeEncounterCall(dialog,rewardResume,call);}
                     @Override public boolean relayContinuationChoice(com.fs.starfarer.api.campaign.InteractionDialogAPI dialog,Object option){return bridge.selectInitiatorEngage(dialog,option);}
                     @Override public void refreshContinuation(com.fs.starfarer.api.campaign.InteractionDialogAPI dialog){bridge.refreshEncounterContinuation(dialog);}

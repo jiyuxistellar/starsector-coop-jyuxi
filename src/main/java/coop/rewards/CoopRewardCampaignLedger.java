@@ -210,6 +210,11 @@ final class CoopRewardCampaignLedger {
             return Set.of();
         return Set.copyOf(ships.keySet());
     }
+    boolean deployedForReadiness(String id,String owner,String witness) {
+        var p=permit(id);
+        return p!=null && p.has(SHIPS) && payable(id).contains(owner)
+                && witness.equals(coop.net.CoopJson.parseObject(p.getString(SHIPS)).get(owner));
+    }
     boolean currentAward(ObjectValue row) {
         if (!row.has("permit") || row.getString("permit").isEmpty()) return true;
         String id=row.getString("permit");

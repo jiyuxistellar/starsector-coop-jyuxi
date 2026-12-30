@@ -67,25 +67,47 @@ class AcademyResearchBoardLifecycleTest {
 
     @Test
     void unopenedBoardGeneratesAnOriginalVipOfferThroughTheNativeContactHub() throws Exception {
+        exerciseNativeHub(false);
+    }
+
+    @Test void kaRecentlyOpenedColdHubRebuildsOnlyTransientOffersWithoutAdvancingCooldown() throws Exception {
+        exerciseNativeHub(true);
+    }
+
+    private void exerciseNativeHub(boolean cold) throws Exception {
         try (var room = new Room()) {
             var source = new PersonMissionSpec(new JSONObject().put("mission id", "gaVIP")
                     .put("person id", room.world.officer.getId()).put("plugin", GADeliverVIP.class.getName()));
+            float previousInterval=BaseMissionHub.UPDATE_INTERVAL;
             float originalKanta = GADeliverVIP.PROB_KANTA;
             float originalPirates = GADeliverVIP.PROB_PIRATE_KIDNAPPER;
             float originalMercenaries = GADeliverVIP.PROB_MERC_KIDNAPPER;
             try {
                 GADeliverVIP.PROB_KANTA = GADeliverVIP.PROB_PIRATE_KIDNAPPER = GADeliverVIP.PROB_MERC_KIDNAPPER = 0f;
                 room.settings(List.of(source));
+                if (cold) {
+                    BaseMissionHub.UPDATE_INTERVAL=30f;
+                    room.world.officer.getMemoryWithoutUpdate().set("$mHub_lastOpenedTimestamp", -55659902110000L);
+                    NativeContactProductionLifecycleTest.field(BaseMissionHub.class, room.world.hub,"offered", null);
+                    assertNull(room.world.hub.getOfferedMissions());
+                    assertEquals(-55659902110000L,BaseMissionHub.getLastOpenedTimestamp(room.world.officer));
+                }
                 new BarEventManager();
                 var authority = room.world.authority();
                 var query = authority.cards("A").stream().filter(card -> card.id().equals(AcademyResearchOffers.REQUEST))
                         .findFirst().orElseThrow();
                 assertEquals("委托列表已更新", authority.execute("A", query, AcademyResearchOffers.REFRESH));
+                if (cold) {
+                    assertEquals(-55659902110000L,BaseMissionHub.getLastOpenedTimestamp(room.world.officer));
+                    var board=new AcademyResearchOffers(room.world.sector);
+                    assertFalse(board.refresh(CoopGuestMirrorHandle.current("A")));
+                }
                 var generated = assertInstanceOf(GADeliverVIP.class, room.world.hub.getOfferedMissions().get(0));
                 assertSame(room.world.colony.market(), CoopAcademyVipDelivery.destination(generated));
                 assertSame(generated, room.world.memory.get(CoopAcademyVipDelivery.REFERENCE));
                 room.accept(Offer.VIP, generated);
             } finally {
+                BaseMissionHub.UPDATE_INTERVAL=previousInterval;
                 GADeliverVIP.PROB_KANTA = originalKanta;
                 GADeliverVIP.PROB_PIRATE_KIDNAPPER = originalPirates;
                 GADeliverVIP.PROB_MERC_KIDNAPPER = originalMercenaries;

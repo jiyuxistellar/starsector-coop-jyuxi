@@ -473,6 +473,16 @@ public class CoopOptionsPage extends BaseIntelPlugin {
             }
         }
         addCreditsBlock(info, buttonWidth);
+        try { renderCrObservation(info,buttonWidth); }
+        catch (RuntimeException | LinkageError unavailable) { logRenderFailureOnce(unavailable); }
+        try {
+            var observation=coop.career.CoopAutosaveObservation.view();
+            if(observation!=null){
+                info.addSectionHeading("本机战前保存记录",Alignment.MID,12f);
+                info.addPara(observation.status(),Misc.getGrayColor(),6f);
+                addButton(info,observation.label(),observation.action(),buttonWidth);
+            }
+        } catch (RuntimeException | LinkageError unavailable) { logRenderFailureOnce(unavailable); }
         offlineFleet.render(info, role(), buttonWidth);
         addResetButton(info, buttonWidth);
     }
@@ -726,6 +736,14 @@ public class CoopOptionsPage extends BaseIntelPlugin {
         return parseAmount(typed, credits);
     }
 
+    void renderCrObservation(TooltipMakerAPI info,float width) {
+        var view=coop.rewards.CoopCrObservation.view();
+        if(view==null)return;
+        info.addSectionHeading("本机战备记录",Alignment.MID,12f);
+        info.addPara(view.status(),Misc.getGrayColor(),6f);
+        if(view.action()!=null)addButton(info,view.label(),view.action(),width);
+    }
+
     private void addResetButton(TooltipMakerAPI info, float width) {
         addButton(info, "恢复默认设置", BUTTON_RESET, width);
     }
@@ -808,7 +826,10 @@ public class CoopOptionsPage extends BaseIntelPlugin {
     @Override
     public void buttonPressConfirmed(Object buttonId, IntelUIAPI ui) {
         try {
-            if (offlineFleet.accepts(buttonId)) {
+            if (coop.career.CoopAutosaveObservation.press(buttonId)
+                    || coop.rewards.CoopCrObservation.press(buttonId)) {
+                // Local only. Never enter option persistence or campaign policy.
+            } else if (offlineFleet.accepts(buttonId)) {
                 offlineFleet.press(buttonId, role());
             } else if (buttonId == BUTTON_RESET) {
                 resetToDefaults();

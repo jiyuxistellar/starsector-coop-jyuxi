@@ -68,9 +68,25 @@ class CoopCombatReconnectPriorityTest {
             assertEquals(8192,deferredSize());
         }
         int deferredSize()throws Exception{return ((CoopReconnectInbox<?>)field(pump,"deferredInbound")).size();}
+        void apply(Socket socket,String id)throws Exception{
+            socket.setSoTimeout(3000);
+            service.flushOutbound();
+            var reader=new java.io.BufferedReader(new java.io.InputStreamReader(socket.getInputStream(),StandardCharsets.UTF_8));
+            CoopMessages.Message offer;
+            do{offer=CoopMessages.decode(reader.readLine());}while(!ResumeExchange.proposal(offer));
+            var ack=ResumeExchange.applied(offer,id,session.peerRegistry().peerSessionId(id));
+            socket.getOutputStream().write((CoopMessages.encode(ack)+"\n").getBytes(StandardCharsets.UTF_8));
+            for(int i=0;i<40&&!service.isPeerConnectionProven(service.peerConnectionGeneration(id),id);i++){step();Thread.sleep(1);}
+        }
         void resume()throws Exception{
-            send(host?TestSessions.sessionResumeRequest(session,"session-a",99000,now.get(),sender).withSenderId(sender)
-                    :CoopMessages.sessionResumeAccept("session-a",99000,now.get()).withSenderId(sender));step();
+            if(host){
+                send(TestSessions.sessionResumeRequest(session,"session-a",99000,now.get(),sender).withSenderId(sender));
+                step();apply(remote,sender);
+            }else{
+                var frame=CoopMessages.sessionResumeAccept("session-a",99000,now.get()).withSenderId(sender);
+                send(ResumeExchange.phase(frame,"PROPOSE"));step();assertTrue(pump.reconnectCoordinatorForTest().active());
+                send(ResumeExchange.phase(frame,"COMPLETE"));step();
+            }
             assertFalse(pump.reconnectCoordinatorForTest().active(),"control must bypass full campaign deferral");
         }
         @Override public void close()throws Exception{service.shutdown();if(remote!=null)remote.close();if(server!=null)server.close();}
@@ -113,7 +129,7 @@ class CoopCombatReconnectPriorityTest {
             Socket old=r.remote;r.remote=new Socket("127.0.0.1",r.port);r.remote.setTcpNoDelay(true);
             r.send(TestSessions.sessionResumeRequest(r.session,"session-a",56,r.now.get(),r.sender).withSenderId(r.sender));
             // Deliberately no pre-flush: regular FIFO's dry poll discovers replacement within the drain.
-            drain(r.pump);old.close();
+            drain(r.pump);old.close();r.apply(r.remote,r.sender);
             assertFalse(r.pump.reconnectCoordinatorForTest().active());assertEquals("session-a",r.session.sessionId());
             assertTrue(r.service.peerForTest(0).proven());
         }
@@ -136,7 +152,7 @@ class CoopCombatReconnectPriorityTest {
                 replacement.getOutputStream().write((CoopMessages.encode(request)+"\n").getBytes(StandardCharsets.UTF_8));
                 // The ordinary dry poll sees only the secondary replacement, after frame-start edges.
                 drain(r.pump);
-                assertTrue(r.service.peerForTest(1).proven());
+                r.apply(replacement,"guest-two");assertTrue(r.service.peerForTest(1).proven());
                 assertNotEquals(secondaryLease,r.session.peerRegistry().peerSessionId("guest-two"));
                 assertEquals(primaryLease,r.session.peerRegistry().peerSessionId(r.sender));
                 assertEquals(primaryGeneration,r.service.peerConnectionGeneration(r.sender));
@@ -147,7 +163,14 @@ class CoopCombatReconnectPriorityTest {
         }
     }
     @Test void preDropCombatBacklogCannotStarveDeferredProofAndSharesTheExisting48DispatchSlots()throws Exception{
-        var service=new RecordingNetService(CoopConnectionRole.HOST);service.connectionGeneration=1;
+        var service=new RecordingNetService(CoopConnectionRole.HOST){
+            // The real socket has a control index. This fixture's second frame has
+            // only the application receipt left at the transport head.
+            @Override public Inbound pollReconnectControlInboundEntry(){
+                return inbound.peek()!=null && inbound.peek().type()==CoopMessages.Type.SESSION_RESUME_REQUEST
+                        ?pollInboundEntry():null;
+            }
+        };service.connectionGeneration=1;
         var now=new AtomicLong(1000);var session=TestSessions.activeHostSession();var pump=new CoopNetPump(service,session,now::get);
         set(pump,"guestSeedLockAcked",true);drain(pump);service.sent.clear();
         for(int i=0;i<4096;i++){
@@ -155,10 +178,14 @@ class CoopCombatReconnectPriorityTest {
         }
         service.inbound.add(TestSessions.sessionResumeRequest(session,"session-a",9000,now.get(),"guest-player").withSenderId("guest-player"));service.inboundGenerations.add(2L);
         service.connectionGeneration=2;now.addAndGet(250);drain(pump);
-        assertFalse(pump.reconnectCoordinatorForTest().active(),"proof is handled in the first low-FPS combat frame");
+        assertTrue(pump.reconnectCoordinatorForTest().active(),"proposal alone cannot resume");
         assertEquals(1,service.sent.stream().filter(m->m.type()==CoopMessages.Type.SESSION_RESUME_ACCEPT).count());
         assertEquals(47,service.sent.stream().filter(m->m.type()==CoopMessages.Type.PONG).count(),"proof and ordinary safe work share 48 outer dispatches");
         assertEquals(4096-47,((CoopReconnectInbox<?>)field(pump,"deferredInbound")).size());
+        service.inbound.add(ResumeExchange.applied(service.lastOfType(CoopMessages.Type.SESSION_RESUME_ACCEPT),
+                "guest-player",session.peerRegistry().peerSessionId("guest-player")));
+        drain(pump);
+        assertFalse(pump.reconnectCoordinatorForTest().active());
         service.shutdown();
     }
     @Test void realTcpPreDropCombatBacklogDoesNotDelayTheReplacementProof()throws Exception{
@@ -173,7 +200,7 @@ class CoopCombatReconnectPriorityTest {
             r.send(TestSessions.sessionResumeRequest(r.session,"session-a",9000,r.now.get(),r.sender).withSenderId(r.sender));
             r.service.beginFrame();r.service.flushOutbound();
             drain(r.pump);
-            assertFalse(r.pump.reconnectCoordinatorForTest().active());assertTrue(r.service.peerForTest(0).proven());
+            r.apply(r.remote,r.sender);assertFalse(r.pump.reconnectCoordinatorForTest().active());assertTrue(r.service.peerForTest(0).proven());
             assertTrue(r.deferredSize()>3900,"ordinary safe battle backlog remains for subsequent bounded frames");
         }
     }
@@ -226,14 +253,14 @@ class CoopCombatReconnectPriorityTest {
             r.dropAndReplace();assertFalse(r.service.peerForTest(0).proven());
             r.send(CoopMessages.sessionLeave("session-a",8000,r.now.get(),CoopMessages.LEAVE_REASON_MENU).withSenderId(r.sender));
             r.service.beginFrame();r.service.flushOutbound();assertFalse(r.service.hasPendingSessionLeave(r.sender,"session-a"));
-            replaceWithoutPumpAndRequestResume(r);drain(r.pump);campaignDrain(r.pump);
+            replaceWithoutPumpAndRequestResume(r);drain(r.pump);r.apply(r.remote,r.sender);campaignDrain(r.pump);
             assertTrue(r.service.peerForTest(0).proven());assertEquals("session-a",r.session.sessionId());
             assertFalse(r.pump.reconnectCoordinatorForTest().active());
         }
     }
     @Test void anotherSessionsOldLeaveDoesNotInvalidateTheHeldSessionResume()throws Exception{
         try(var r=new Rig(true)){
-            parkCombatBacklogAndLeave(r,"other-session",1);replaceWithoutPumpAndRequestResume(r);drain(r.pump);campaignDrain(r.pump);
+            parkCombatBacklogAndLeave(r,"other-session",1);replaceWithoutPumpAndRequestResume(r);drain(r.pump);r.apply(r.remote,r.sender);campaignDrain(r.pump);
             assertTrue(r.service.peerForTest(0).proven());assertEquals("session-a",r.session.sessionId());
             assertFalse(r.service.hasPendingSessionLeave(r.sender,"other-session"));
         }
@@ -252,7 +279,7 @@ class CoopCombatReconnectPriorityTest {
                 var request=CoopMessages.withResumePeerLease(TestSessions.sessionResumeRequest(r.session,"session-a",9001,r.now.get(),"guest-two"),lease).withSenderId("guest-two");
                 replacement.getOutputStream().write((CoopMessages.encode(request)+"\n").getBytes(StandardCharsets.UTF_8));
                 r.service.beginFrame();r.service.flushOutbound();drain(r.pump);
-                assertTrue(r.service.peerForTest(1).proven());assertNotEquals(lease,r.session.peerRegistry().peerSessionId("guest-two"));
+                r.apply(replacement,"guest-two");assertTrue(r.service.peerForTest(1).proven());assertNotEquals(lease,r.session.peerRegistry().peerSessionId("guest-two"));
                 assertTrue(r.service.hasPendingSessionLeave(r.sender,"session-a"));assertFalse(r.pump.reconnectCoordinatorForTest().active());
             }
         }
@@ -267,10 +294,39 @@ class CoopCombatReconnectPriorityTest {
         for(var m:events)service.inbound.add(m.withSenderId("guest-player"));drain(pump);
         for(int i=0;i<20;i++)drain(pump);service.connected=false;drain(pump);service.connected=true;service.connectionGeneration++;
         service.inbound.add(TestSessions.sessionResumeRequest(session,"session-a",80,1100,"guest-player").withSenderId("guest-player"));drain(pump);
+        service.inbound.add(ResumeExchange.applied(service.lastOfType(CoopMessages.Type.SESSION_RESUME_ACCEPT),"guest-player",session.peerRegistry().peerSessionId("guest-player")));drain(pump);
         assertFalse(pump.reconnectCoordinatorForTest().active());campaignDrain(pump);
         @SuppressWarnings("unchecked") var applied=(Map<String,LinkedHashSet<Long>>)field(pump,"appliedReliableSeqs");
         assertEquals(List.of(31L,29L,30L),new ArrayList<>(applied.get("guest-player")));
         long duplicates=pump.reliableDuplicatesDropped();for(var m:events)service.inbound.add(m.withSenderId("guest-player"));campaignDrain(pump);
         assertEquals(duplicates+3,pump.reliableDuplicatesDropped());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"stale,PLAN","stale,REQUEST","returning,PLAN","returning,REQUEST","current,REQUEST"})
+    void oldDeploymentMustReachThePumpWithoutSpendingTheRenewedSeatsBudget(String mode,String action)throws Exception{
+        try(var r=new Rig(true)){
+            long old=r.service.connectionGeneration();
+            assertTrue(r.service.isPeerConnectionProven(old,r.sender));
+            r.dropAndReplace();
+            r.resume();
+            long current=r.service.connectionGeneration();
+            assertNotEquals(old,current);
+            assertFalse(r.service.isPeerConnectionProven(old,r.sender));
+            assertTrue(r.service.isPeerConnectionProven(current,r.sender));
+            var f=new coop.combat.CoopDeploymentReplayFixture(r.pump,r.service,r.session,r.sender);
+            if(mode.equals("returning"))f.returning();
+            if(!mode.equals("current")){
+                dispatch(r.pump,f.request(action,99001),mode.equals("stale")?old:current);
+                assertEquals(0,f.plans());assertEquals(0,f.spawns());assertEquals(600,f.dp());
+                if(mode.equals("returning"))return;
+            }
+            r.send(f.request("PLAN",99002),f.request("REQUEST",99003),f.request("REQUEST",99003));
+            for(int i=0;i<6&&f.spawns()==0;i++)r.step();
+            assertEquals(1,f.spawns());assertEquals(560,f.dp());
+            dispatch(r.pump,f.request("REQUEST",99004),old);
+            assertEquals(1,f.spawns());assertEquals(560,f.dp());
+            System.out.println("DEPLOY cut="+mode+" action="+action+" oldProof=false freshProof=true entities=1 dp=560");
+        }
     }
 }

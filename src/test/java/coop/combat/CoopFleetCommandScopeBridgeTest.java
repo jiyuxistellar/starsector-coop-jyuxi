@@ -20,6 +20,7 @@ class CoopFleetCommandScopeBridgeTest {
         String owner;
         int side = 0;
         boolean alive = true, hulk, inPlay = true, fighter, station, module, ally;
+        boolean drone, pod;
         boolean deployedNow = true, orders = true, retreat = true, mismatchMember;
         ShipAIPlugin ai;
         boolean publicAdapter;
@@ -42,6 +43,8 @@ class CoopFleetCommandScopeBridgeTest {
                 case "isAlive" -> alive;
                 case "isHulk" -> hulk;
                 case "isFighter" -> fighter;
+                case "isDrone" -> drone;
+                case "isShuttlePod" -> pod;
                 case "isStation" -> station;
                 case "isStationModule" -> module;
                 case "getShipAI" -> ai;
@@ -163,6 +166,42 @@ class CoopFleetCommandScopeBridgeTest {
         assertEquals(CoopFleetCommand.Code.APPLIED, f.code());
         assertEquals(List.of("ally:orderSearchAndDestroy:ally-own", "normal:orderSearchAndDestroy:own"), f.world.calls);
     }
+    @Test void f20FourAndLateArrivalUseFiveIndividualOrdersAndNeverTouchOtherPlayers(){
+        var f=new Fixture(); f.world.nativeRetreat=true;
+        var members=new ArrayList<Vessel>();members.add(f.own);
+        for(int i=2;i<=4;i++)members.add(f.world.add(GUEST,"m"+i,false));
+        f.world.add(OTHER,"other",false);
+        var group=f.request(CoopFleetCommand.Action.FULL_RETREAT,"","");
+        f.receive(GUEST,group);
+        var late=f.world.add(GUEST,"late",true);
+        f.apply();var result=CoopFleetCommand.Result.decodeBody(f.service.lastResult().encodeBody());
+        assertEquals(4,result.appliedCount());assertEquals(4,result.members().size());
+        assertEquals(4,f.world.calls.size());
+        f.receive(GUEST,group);f.apply();assertEquals(4,f.world.calls.size());
+        var targeted=new CoopFleetCommand.Request(group.sessionId(),group.battleId(),GUEST,2,result.revision(),
+                group.action(),late.entityId(),"");
+        f.receive(GUEST,targeted);f.apply();assertEquals(CoopFleetCommand.Code.APPLIED,f.code());
+        f.receive(GUEST,targeted);f.apply();assertEquals(5,f.world.calls.size());
+        assertEquals("ally:orderRetreat:late",f.world.calls.get(4));
+        assertEquals(100,f.world.normalPoints.getModifiedInt());assertEquals(100,f.world.allyPoints.getModifiedInt());
+        for(var v:members)assertEquals(1,Collections.frequency(f.world.calls,"normal:orderRetreat:"+v.id));
+    }
+    @Test void n21AfterFlagshipLossOnlyTheRemainingControllableHullCanRetreat(){
+        var f=new Fixture();selectPilot(f,false);
+        f.own.alive=false;f.own.hulk=true;
+        var follower=f.world.add(GUEST,"Azimuth",true);
+        f.world.add(OTHER,"other",false);f.world.add(GUEST,"station",true).module=true;
+        f.world.add(GUEST,"pod",false).pod=true;f.world.add(GUEST,"drone",false).drone=true;
+        f.world.nativeRetreat=true;
+        f.queue(CoopFleetCommand.Action.FULL_RETREAT);f.apply();
+        assertEquals(List.of("ally:orderRetreat:Azimuth"),f.world.calls);
+        assertEquals(follower.entityId(),f.service.lastResult().members().get(0).entityId());
+    }
+    @Test void n18NoChargeIfTheAcceptedUnitIsNowAnEscapePod(){
+        var f=new Fixture();f.queue(CoopFleetCommand.Action.FULL_RETREAT);
+        f.own.pod=true;f.apply();assertTrue(f.world.calls.isEmpty());assertEquals(100,f.world.normalPoints.getModifiedInt());
+    }
+
     @Test void existingNativeFullWithdrawalIncludesOwnedShipsWithoutBuyingASecondOrder() {
         var f = new Fixture();
         f.world.add(GUEST,"wing",true);f.world.add(OTHER,"other",false);

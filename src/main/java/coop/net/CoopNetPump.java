@@ -850,6 +850,8 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
         this.nexCommandChannel = new coop.compat.CoopNexCommandChannel(service, sessionState, clockMillis, this::isGameplaySessionActive);
         coop.ui.CoopNexerelinCommandIntel.setSource(nexCommandChannel);
         this.battleBridge = new CoopBattleBridge(service, sessionState, clockMillis, pauseCoordinator);
+        battleBridge.mirrorDeliveryPending(() -> fleetMirror.peekAllyBattleOutcome()!=null
+                || allyTransfer!=null && Objects.equals(allyTransfer.session,sessionState.sessionId()));
         connectCareerEncounters();
         connectRewardRecovery();
 
@@ -2150,6 +2152,7 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
             if (nextBrowserStatusAtNanos != 0 && now - nextBrowserStatusAtNanos < 0) return;
             nextBrowserStatusAtNanos = now + 1_000_000_000L;
             BrowserStatusSnapshot snapshot = captureBrowserStatus(now);
+            coop.presence.Flight.link(snapshot.connectionStatus(),snapshot.role(),snapshot.players());
             coop.presence.CoopBrowserStatusFile.publish(snapshot.connectionStatus(),snapshot.role(),snapshot.players());
         } catch (RuntimeException | LinkageError ignored) {
             // Optional diagnostics cannot change the session's behavior.
@@ -2375,7 +2378,7 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
         campaignReplicator.tickNexerelinOperationIntelSync();
         campaignReplicator.tickNexerelinGroundBattleSync();
         campaignReplicator.tickNexerelinCovertActionSync();
-        careerChannel.tick();
+        careerChannel.tick(guestCut.active());
         nexCommandChannel.tick();
         // Detect acceptance while the vanished offer is still present in the host's board.
         campaignReplicator.tickBarAcceptance();
@@ -2744,9 +2747,13 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
                 || sessionState.remotePlayerId() != null
                 || !CoopSessionState.HOST_ID_CONFLICT.equals(sessionState.rejectReason())) return false;
         try {
+            String source = sessionState.localPlayerId();
             String saved = storedLocalPlayerIdSupplier.get();
-            if (saved == null || !sessionState.localPlayerId().equals(saved.trim())) return false;
-            String guestId = coop.seed.CoopGuestCopyIdentity.create(saved.trim());
+            if (source == null || saved == null) return false;
+            // Never rename a host fleet in place. A locally remembered guest
+            // can retry only after the existing personal recovery path ran.
+            String guestId = coop.seed.CoopGuestCopyIdentity.resolve(source);
+            if (source.equals(guestId) || !guestId.equals(saved.trim())) return false;
             sessionState.startGuest(sessionState.localName());
             sessionState.adoptLocalPlayerId(guestId);
             lobbyFlow.resetLobbyState();
@@ -2940,6 +2947,13 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
         peerLifecycle.expire(now, expired -> {
             String playerId = expired.playerId();
             long expiredAt = now;
+            if (sessionState.remoteControlEnabled() && sessionState.independentGuestRecovery()) {
+                try {
+                    battleBridge.beforeHostGraceExpires(expired.sessionId(), playerId, expiredAt);
+                } catch (RuntimeException | LinkageError failure) {
+                    CoopLog.warn(CoopNetPump.class, "Retaining original battle receipts after peer expiry", failure);
+                }
+            }
             boolean rosterChanged = lobbyFlow.expirePeer(playerId, expiredAt);
             pauseCoordinator.removeGuestIntent(playerId);
             lobbyFlow.removeReportedProgress(playerId);
@@ -3269,8 +3283,9 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
             // No campaign dialog controller here. Only bounded connection control progresses.
             primaryRecovery.coordinator().tick(clockMillis.getAsLong());
             primaryRecovery.maybeSendSessionResumeRequest();
-            if(isGameplaySessionActive()&&service.isConnected())drainCombatDatagrams();
-            var drain = inboundSchedule.drainCombat();
+            boolean connectionOnly=battleBridge.connectionOnlyDrain();
+            if(!connectionOnly && isGameplaySessionActive() && service.isConnected())drainCombatDatagrams();
+            var drain = inboundSchedule.drainCombat(connectionOnly);
             service.diagnosticDeferred(drain.deferred());
             maybeSendPing();
             reliableReceive.flushReliableAcks();
@@ -3532,6 +3547,7 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
 
     private void handleCareerReceipt(CoopNetService.Inbound receipt) {
         var message = receipt.message();
+        CoopCareerCutTrace.wire("DISPATCH",message,receipt.connectionGeneration(),-1,message.senderId());
         careerChannel.handle(message, () -> service.isPeerConnectionProven(receipt.connectionGeneration(), message.senderId()));
     }
 
@@ -3931,6 +3947,7 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
             }
             boolean effective = pauseCoordinator.effectivePaused();
             hostMarketUiClock.applyWorldPause(sector, effective);
+        if(coop.presence.Flight.on())coop.presence.Flight.log("PAUSE","WORLD_PAUSE_INTENT","CHANGE","INFO","HOST_APPLY_RETURN","","","","","pausedBefore",observed,"paused",effective,"market",trading,"dialogOpen",ownsUi,"released",releasedCoopHold,"held",coopHoldPaused,"scope","WORLD");
             hostEffectivePauseApplied = effective;
             // Record what the host clock now shows so the host pause key resolves against it.
             pauseCoordinator.setObservedPaused(effective);
@@ -3973,6 +3990,7 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
             String battleTarget = screenOpen && !bridgePauseIntent && ui != null && !ui.isShowingMenu() && !coreTab
                     ? CoopBattleBridge.guestFleetInteractionTarget(ui.getCurrentInteractionDialog()) : "";
             boolean targetChanged = !battleTarget.equals(guestScreenBattleTarget);
+        if(coop.presence.Flight.on())coop.presence.Flight.log("PAUSE","LOCAL_UI_INTENT","CHANGE","INFO","GUEST_LEVEL","","","","","market",trading,"dialogOpen",dialogOrMenu,"screen",coreTab,"held",screenOpen,"controlHeld",bridgePauseIntent,"changed",targetChanged);
             guestScreenBattleTarget = battleTarget;
             if (pauseCoordinator.updateGuestScreenLevel(screenOpen) || screenOpen && targetChanged) {
                 sendPauseIntent(CoopMessages.PauseSource.SCREEN, screenOpen);
@@ -4084,6 +4102,7 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
         CoopMessages.PauseSource source = CoopMessages.PauseSource.valueOf(
                 payload.requiredString("source"));
         boolean paused = Boolean.parseBoolean(payload.requiredString("paused"));
+        coop.presence.Flight.log("PAUSE","PAUSE_ASKED","READ","INFO","INCOMING","","",playerId,"","pauseSource",source,"paused",paused);
         if (paused && source == CoopMessages.PauseSource.SCREEN
                 && !battleBridge.otherGuestEncounterOwner(payload.optionalString("battleTarget", ""), playerId).isEmpty())
             paused = false;
@@ -4091,6 +4110,7 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
         boolean applied = source == CoopMessages.PauseSource.SCREEN
                 ? pauseCoordinator.applyGuestScreenPauseIntent(playerId, paused, intentSeq)
                 : pauseCoordinator.applyGuestKeyPauseIntent(playerId, paused, intentSeq);
+        coop.presence.Flight.log("PAUSE","PAUSE_APPLIED","RETURN",applied?"OK":"SKIP","LOCAL_RESULT","","",playerId,"","pauseSource",source,"paused",paused,"seq",intentSeq,"applied",applied);
         if (applied) {
             CoopLog.info(CoopNetPump.class, "Coop guest pause intent applied playerId=" + playerId
                     + " source=" + source + " paused=" + paused + " intentSeq=" + intentSeq);
@@ -4150,7 +4170,7 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
         if(service.role()==CoopConnectionRole.GUEST && (cutHolding()
                 || guestCut.awaitingVerdict(clockMillis.getAsLong()))){
             var sector=sectorOrNull();
-            if(sector!=null && !sector.isPaused())sector.setPaused(true);
+            if(sector!=null && !sector.isPaused()){sector.setPaused(true);coop.presence.Flight.log("PAUSE","SAVE_TIME","WRITE","INFO","CUT_OR_VERDICT",guestCut.request(),"","","");}
             return;
         }
         if (service.role() != CoopConnectionRole.GUEST
@@ -4165,9 +4185,12 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
         // Mirroring false here can clobber the paused phase required to return from a core
         // tab, just as mirroring true can clobber its brief advancing phase. Keep receiving
         // snapshots; resume the normal mirror and fresh reconciliation once the dialog closes.
+        /* Native dialog owns its pause. No inference about the cause from a boolean. */
         if (isGuestAnyInteractionDialogOpen()) {
+            coop.presence.Flight.changeFlag("DIALOG_GUARD",true);
             return;
         }
+        coop.presence.Flight.changeFlag("DIALOG_GUARD",false);
 
         // Phase 7c: read the LOCAL pause state before applying the snapshot. The reconciler's
         // pause-agreement gate discards samples taken across a pause mirror edge (the two clocks are
@@ -4805,6 +4828,43 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
      * so the host always has something current to embed when it saves. Also send on arrival so the
      * destination and the jump's fuel charge enter the same recoverable image.
      */
+    // One immutable pair for this pump only. Never reconstruct a missing BEFORE from a later balance.
+    static final class ForceRetry {
+        private java.util.Map<String,String> order=java.util.Map.of();
+        private String before="",after="";
+        private coop.save.CoopGuestFleetImage.ForceImage paid;
+        private static java.util.Map<String,String> key(java.util.Map<String,String> tag){
+            var copy=new java.util.TreeMap<>(tag);copy.remove("forceStage");return java.util.Map.copyOf(copy);
+        }
+        void remember(java.util.Map<String,String> tag,CoopGuestSnapshot snapshot,coop.save.CoopGuestFleetImage.ForceImage image) {
+            if(tag.containsKey("forceChild"))return;
+            if("BEFORE".equals(tag.get("forceStage"))){
+                clear();order=key(tag);before=coop.save.CoopGuestFleetImage.paymentCopy(snapshot);
+            }else if("AFTER".equals(tag.get("forceStage")) && order.equals(key(tag)) && paid==null && !before.isEmpty()){
+                after=coop.save.CoopGuestFleetImage.paymentCopy(snapshot);paid=image;
+            }
+        }
+        void clear(){order=java.util.Map.of();before=after="";paid=null;}
+        boolean resend(java.util.Map<String,String> tag,coop.save.CoopGuestFleetImage.ForceImage now,
+                       java.util.function.BiPredicate<java.util.Map<String,String>,String> send){
+            if(paid==null || now==null || after.isEmpty() || !order.equals(key(tag))
+                    || !paid.revision().equals(now.revision()) || !paid.parent().equals(now.parent())
+                    || paid.points()!=now.points() || !paid.other().equals(now.other()))return false;
+            var fields=new java.util.TreeMap<>(order);fields.put("forceStage","BEFORE");
+            var second=after;
+            if(!send.test(java.util.Map.copyOf(fields),before)||after!=second)return false;
+            fields.put("forceStage","AFTER");return send.test(java.util.Map.copyOf(fields),second);
+        }
+    }
+    private final ForceRetry paymentRetry=new ForceRetry();
+
+    private boolean sendPaymentWitness(java.util.Map<String,String> tag,String body) {
+        var fields=new java.util.TreeMap<String,Object>(tag);fields.put("body",body);
+        var packet=new CoopMessages.Message(CoopMessages.Type.GUEST_SNAPSHOT,sessionState.sessionId(),service.nextSeq(),clockMillis.getAsLong(),
+                coop.compat.CoopNexCommandLedger.json(fields));
+        if(!CoopReliableTextParts.send(packet,service::nextSeq,service::send))return false;
+        service.flushOutbound();return true;
+    }
     private coop.save.CoopGuestFleetImage.ForceImage sendForceFrame(java.util.Map<String,String> tag) {
         boolean after="AFTER".equals(tag.get("forceStage"));
         boolean connected=peerProvenForOutbound() && service.isConnected() && isGameplaySessionActive();
@@ -4822,15 +4882,12 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
         }
         if(frame==null || "BEFORE".equals(tag.get("forceStage")) && frame.points()<=0)return null;
         if("CHECK".equals(tag.get("forceStage")))return frame;
-        if(!connected)return frame; // Preserve only the post-debit observation, not a host acknowledgement.
-        var fields=new java.util.TreeMap<String,Object>(tag);
-        fields.put("body",snapshot.encodeBody());
-        var packet=new CoopMessages.Message(CoopMessages.Type.GUEST_SNAPSHOT,sessionState.sessionId(),service.nextSeq(),now,
-                coop.compat.CoopNexCommandLedger.json(fields));
         try {
-            if(!CoopReliableTextParts.send(packet,service::nextSeq,service::send))return after?frame:null;
-            service.flushOutbound();
-            return frame;
+            if("REPLAY".equals(tag.get("forceStage")))
+                return paymentRetry.resend(tag,frame,this::sendPaymentWitness)?frame:null;
+            paymentRetry.remember(tag,snapshot,frame);
+            if(!connected)return frame; // A local debit is not an acknowledgement.
+            return sendPaymentWitness(tag,snapshot.encodeBody()) || after?frame:null;
         }catch(RuntimeException disconnected) {
             CoopLog.warn(getClass(),"Coop force witness transmission interrupted, stage="+tag.get("forceStage"),disconnected);
             return after?frame:null;
@@ -4983,6 +5040,7 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
             if(CoopSaveCheckpoint.REASON_HOST_SAVE.equals(reason) && !publishedCut.isEmpty()){
                 String request=publishedCut;publishedCut="";
                 publicationReceipts.sent(checkpointId);
+        coop.presence.Flight.log("SAVE","PUBLISHED_LOCAL","WRITE","INFO","PERSONAL_PENDING",request,"","","","id",checkpointId,"published",true,"msgSeq",message.seq());
                 CoopLog.info(getClass(),"Coop cut HOST_FILE request="+request+" checkpoint="+checkpointId+" personal=pending");
                 postFeed("save-host-only",clockMillis.getAsLong(),"联机：房主本地已保存，仍需确认客机写盘。",FEED_WARN_COLOR);
                 message=new CoopMessages.Message(message.type(),message.sessionId(),message.seq(),message.sentAtMillis(),
@@ -5013,6 +5071,7 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
             CoopMessages.Payload payload = CoopMessages.payload(message);
             String request=payload.optionalString("request","");
             long checkpointId=payload.requiredLong("checkpointId");
+        coop.presence.Flight.log("SAVE","PUBLICATION_IN","READ","INFO","CHECKPOINT",request,"","","","id",checkpointId,"msgSeq",message.seq());
             String reason=payload.requiredString("reason");
             if(request.isEmpty()){
                 if(!guestCut.request().isEmpty() || !sessionState.sessionId().equals(message.sessionId())) return;
@@ -5075,20 +5134,24 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
             CoopMessages.Message message = CoopMessages.saveCheckpointResult(
                     sessionState.sessionId(), service.nextSeq(), clockMillis.getAsLong(),
                     checkpointId, outcome, waitedMillis);
+            String reportRequest=null, reportActor=null;
             if(guestCut.writing()) {
                 message=new CoopMessages.Message(message.type(),message.sessionId(),message.seq(),message.sentAtMillis(),
                     coop.compat.CoopNexCommandLedger.json(Map.of("request",guestCut.request(),"bind",guestCut.binding(),
                         "checkpointId",checkpointId,"outcome",outcome,"waitedMillis",waitedMillis)));
-                CoopLog.info(getClass(),"Coop cut PERSONAL request="+guestCut.request()+" checkpoint="+checkpointId
-                        +" seat="+sessionState.localPlayerId()+" outcome="+outcome+" seq="+message.seq());
+                CoopLog.info(getClass(),"Coop cut PERSONAL request="+(reportRequest=guestCut.request())+" checkpoint="+checkpointId
+                        +" seat="+(reportActor=sessionState.localPlayerId())+" outcome="+outcome+" seq="+message.seq());
                 if(CoopMessages.CHECKPOINT_RESULT_ABANDONED.equals(outcome))
                     postFeed(FEED_SAVE_ABANDONED,clockMillis.getAsLong(),"联机：本席共同存档写入失败，保留原档。请重新同步后由房主另存。",FEED_WARN_COLOR);
             }
+            coop.presence.Flight.log("SAVE","PERSONAL_SEND","BEFORE","INFO","DISPATCH",reportRequest,"",reportActor,"","id",checkpointId,"outcome",coop.presence.Flight.saveOutcome(outcome),"waitMs",waitedMillis);
             service.send(message);
             log("outbound", message);
             service.flushOutbound();
+            coop.presence.Flight.log("SAVE","PERSONAL_SEND","RETURN","INFO","FLUSH_RETURNED",reportRequest,"",reportActor,"","id",checkpointId,"outcome",coop.presence.Flight.saveOutcome(outcome));
             return true;
         } catch (RuntimeException | LinkageError ex) {
+            coop.presence.Flight.caught("PERSONAL_SEND","RETURN_FALSE",ex);
             CoopLog.warn(CoopNetPump.class, "Failed to send SAVE_CHECKPOINT_RESULT", ex);
             return false;
         }
@@ -5118,10 +5181,12 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
             if(publicationReceipts==null || player==null || !player.equals(message.senderId())
                     || !publicationReceipts.record(message.sessionId(),request,checkpointId,player,
                             fields.optionalString("bind",""),outcome)){
-                CoopLog.warn(getClass(),"Coop cut ignored receipt id="+checkpointId+" seat="+player);
+                coop.presence.Flight.log("SAVE","REPORT_SKIPPED","CHECK","SKIP","NOT_ACCEPTED",request,"",player,"","id",checkpointId,"msgSeq",message.seq());
+        CoopLog.warn(getClass(),"Coop cut ignored receipt id="+checkpointId+" seat="+player);
                 return;
             }
             boolean complete=publicationReceipts.complete();
+        coop.presence.Flight.log("SAVE","REPORT_ACCEPTED","READBACK","OK","RECORDED",request,"",player,"","id",checkpointId,"outcome",coop.presence.Flight.saveOutcome(outcome),"waitMs",waited,"complete",complete,"msgSeq",message.seq());
             String who=playerNameForPeer(player);
             CoopLog.info(getClass(),"Coop cut RECEIPT request="+request+" checkpoint="+checkpointId
                     +" seat="+player+" outcome="+outcome+" seq="+message.seq()+" allSaved="+complete);
@@ -5130,7 +5195,7 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
             else if(CoopMessages.CHECKPOINT_RESULT_ABANDONED.equals(outcome))
                 postFeed(FEED_SAVE_ABANDONED+"-"+player,now,"联机："+who+" 写盘失败，本次共同保存未完成。请重新同步后另存。",FEED_WARN_COLOR);
             else if(CoopMessages.CHECKPOINT_RESULT_DEFERRED.equals(outcome))
-                postFeed(FEED_SAVE_DEFERRED+"-"+player,now,"联机：正等待 "+who+" 关闭界面并写盘。",FEED_WARN_COLOR);
+                postFeed(FEED_SAVE_DEFERRED+"-"+player,now,"联机：第 "+checkpointId+" 次共同保存仍待 "+who+" 写盘，尚未全部完成。",FEED_WARN_COLOR);
             return;
         }
         String name = remoteDisplayName();
@@ -5160,6 +5225,11 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
 
     private void resyncSave(String request,String why){
         CoopLog.warn(getClass(),"Coop cut RESYNC request="+request+" reason="+why);
+        coop.presence.Flight.log("SAVE","RESYNC_SAVE","HOLD","HOLD",switch(why){
+            case "proof-expired-or-missing" -> "PROOF_MISSING";
+            case "disconnect-during-write" -> "LOST_DURING_WRITE";
+            default -> "RESYNC_NEEDED";
+        },request,"","","");
         postFeed(FEED_SAVE_ABANDONED,clockMillis.getAsLong(),
                 "联机：无法确认这代共同存档，未覆盖原档。请重新同步后由房主另存。",FEED_WARN_COLOR);
     }
@@ -5181,6 +5251,7 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
                     "request",batch,"verify",nonce,"verdict",same?"current":"resync")));
         service.sendToPeerIfConnected(player,reply);
         service.flushOutbound();
+        coop.presence.Flight.log("SAVE","VERIFY_BATCH","RETURN","INFO",same?"CURRENT":"RESYNC",batch,"",player,"");
         CoopLog.info(getClass(),"Coop cut RECHECK_REPLY request="+batch+" seat="+player+" current="+same+" seq="+reply.seq());
     }
 
@@ -5202,6 +5273,7 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
                     "checkpointId",0L,"outcome","recheck","waitedMillis",0L)));
         try{
             service.send(verify);service.flushOutbound();
+            coop.presence.Flight.log("SAVE","VERIFY_BATCH","SEND","INFO","RECHECK",request,"",player,"");
             CoopLog.info(getClass(),"Coop cut RECHECK request="+request+" seq="+verify.seq());
         }catch(RuntimeException e){CoopLog.warn(getClass(),"Coop cut recheck will retry",e);}
     }
@@ -5218,7 +5290,10 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
         }
         checkpointWrite=guestCut.writing();
         try {
-            saveCheckpoint.tick(CoopSaveCheckpoint.engineTarget(sectorOrNull()),clockMillis.getAsLong());
+            saveCheckpoint.tick(CoopSaveCheckpoint.engineTarget(sectorOrNull()),clockMillis.getAsLong(),()->{
+                if(!checkpointWrite || !guestCut.writing()) throw new IllegalStateException("共同存档没有有效的切点");
+                verifyGuestWrite(sectorOrNull());
+            });
         } finally {
             if(checkpointWrite && !saveCheckpoint.isAutosavePending())guestCut.finish();
             checkpointWrite=false;
@@ -5271,28 +5346,23 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
      * makes an inline write from another thread safe; this is the same inline-flush path
      * {@link #sendStallNotice} uses from {@code beforeGameSave}.
      */
-    public void sendSessionLeaveInline(String reason) {
-        synchronized (this) {
-            if (sessionLeaveSent) {
-                return;
-            }
-            sessionLeaveSent = true;
-        }
+    private CoopMessages.Message pendingLeave;
+    public synchronized void sendSessionLeaveInline(String reason) {
+        if (sessionLeaveSent) return;
         try {
-            if (service.role() == CoopConnectionRole.NONE || !service.isConnected()) {
+            if (service.role()==CoopConnectionRole.NONE || !service.isConnected()) {
+                CoopLog.info(CoopNetPump.class,"Coop leave not written: disconnected");
                 return;
             }
-            CoopMessages.Message leave = CoopMessages.sessionLeave(sessionState.sessionId(),
-                    service.nextSeq(), clockMillis.getAsLong(), reason);
-            service.send(leave);
-            // Same one-line wire trace every other sender writes, so a support log reads the same
-            // way for this one. log() only touches statics and the role, which is safe off-thread.
-            log("outbound", leave);
-            service.flushOutbound();
-            CoopLog.info(CoopNetPump.class, "Coop told the partner this player is leaving ("
-                    + reason + "); no reconnect grace is owed on the far side");
+            boolean first=pendingLeave==null || !java.util.Objects.equals(pendingLeave.sessionId(),sessionState.sessionId());
+            if (first) pendingLeave=CoopMessages.sessionLeave(sessionState.sessionId(),service.nextSeq(),clockMillis.getAsLong(),reason);
+            sessionLeaveSent=service.flushLeave(pendingLeave, first);
+            if (sessionLeaveSent) {
+                log("outbound",pendingLeave);
+                CoopLog.info(CoopNetPump.class,"Coop leave frame written locally; remote receipt unknown");
+            } else CoopLog.info(CoopNetPump.class,"Coop leave write unconfirmed: queued, blocked or disconnected");
         } catch (RuntimeException | LinkageError ex) {
-            CoopLog.warn(CoopNetPump.class, "Coop could not announce that the session was ending", ex);
+            CoopLog.warn(CoopNetPump.class,"Coop leave write failed",ex);
         }
     }
 
@@ -5323,6 +5393,14 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
         String reason = CoopMessages.parseSessionLeaveReason(message);
         long now = clockMillis.getAsLong();
 
+        // A proved clean leave has no transport drop event. Revoke the exact
+        // seat before removing its mirror, including a sole pilot leaving H.
+        if (snapshot != null && sessionState.remoteControlAgreed(peerId)
+                && sessionState.independentGuestRecovery()) {
+            battleBridge.observeDelegatedDrop(snapshot.sessionId(), peerId, snapshot.peerSessionId(), now);
+            battleBridge.beforeHostGraceExpires(snapshot.sessionId(), peerId, now);
+        }
+
         // A membership change before the lobby is released invalidates the group's previous ready
         // decision. Remove the departing row first, then reset only the remaining guests' ready flags.
         boolean rosterChanged = lobbyFlow.removeDepartedPeer(peerId, displayName, now);
@@ -5348,6 +5426,11 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
     }
 
     private void handleSessionLeave(CoopMessages.Message message) {
+        if (service.role() == CoopConnectionRole.HOST && sessionState.remoteControlEnabled()
+                && sessionState.independentGuestRecovery()
+                && (message.senderId() == null || message.senderId().isBlank() || fromDifferentSession(message)
+                    || !service.sessionLeaveWasProven(message, dispatchingConnectionGeneration)
+                        && !service.isPeerConnectionProven(dispatchingConnectionGeneration, message.senderId()))) return;
         // Once multi-guest capacity is enabled, a clean leave from a non-primary guest must only
         // remove that guest. The original V1 disconnect/reconnect path below is deliberately retained
         // for the primary peer and for guest-side receipt of the host's leave.
@@ -5441,6 +5524,11 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
         }
         public void combatInput(String player, CoopMessages.Datagram datagram) {
             receiveCombatInputs(player, datagram);
+        }
+        public boolean receivesCampaignAuthority(String player) {
+            return service.role() == CoopConnectionRole.GUEST && sessionState.remoteControlAgreed(player)
+                    && !primaryRecovery.coordinator().active() && isSessionPlayable()
+                    && service.isPeerConnectionProven(service.connectionGeneration(), player);
         }
         public void authorityFrame(String player, CoopMessages.Datagram datagram) {
             receiveCombatAuthorityChunks(player, datagram);
@@ -6312,7 +6400,7 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
             if (saveExchange!=null && checkingPeers) saveExchange.validate(saveSeats());
         }
         @Override public boolean localSceneRequired() {
-            return battleBridge.needsOriginalSceneForSave();
+            return primaryRecovery.pendingConfirmation() || battleBridge.needsOriginalSceneForSave();
         }
         @Override public String state(long now) {
             var facts=new java.util.TreeMap<String,Object>();
@@ -6334,7 +6422,7 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
                 String fingerprint=coop.handshake.CoopChecksum.sha256Text(lease);
                 if (reserved) facts.put("primaryOffline", java.util.List.of(peer.playerId(),fingerprint));
                 facts.put("peer/"+peer.playerId(),java.util.List.of(reserved ? "RECONNECTING" : peer.status().name(),
-                        peer.seedLocked()?"seed":"lobby",fingerprint));
+                        peer.seedLocked() && (reserved || sessionState.lobbyReleased())?"seed":"lobby",fingerprint));
             }
             for (var entry:peerLifecycle.registry().snapshot().entrySet()) {
                 var w=entry.getValue();
@@ -6346,16 +6434,29 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
     public static Runnable localSaveMarker(Map<String,Object> data) {return CoopRoomSaveCut.local(data);}
     public boolean preparingRoomSave() {return inspectedSession!=null;}
     public static boolean verifySavedRoom(Map<String,Object> data) {
+        coop.presence.Flight.Cold cold=coop.presence.Flight.on()?new coop.presence.Flight.Cold():null;
         try {
-            if (!CoopRoomSaveCut.intact(data)) return false;
+            if (!CoopRoomSaveCut.intact(data,cold)) {
+                coop.presence.Flight.log("SAVE","LOAD_CUT","CHECK","HOLD","NOT_INTACT","","","","");
+                if(cold!=null)cold.skipped("NOT_INTACT");
+                return false;
+            }
             var sector=Global.getSector();
-            return sector==null || sector.getPersistentData()!=data || CoopRoomSaveCut.loadedWorld(data,sector);
+            if(sector==null || sector.getPersistentData()!=data){
+                if(cold!=null)cold.skipped(sector==null?"NO_SECTOR":"DIFFERENT_DATA");
+                return true;
+            }
+            return CoopRoomSaveCut.loadedWorld(data,sector,cold);
         }
-        catch(RuntimeException | LinkageError invalid) { return false; }
+        catch(RuntimeException | LinkageError invalid) {
+            if(cold!=null)cold.skipped("INVALID");
+            coop.presence.Flight.caught("LOAD_CUT","INVALID",invalid); return false;
+        }
     }
 
     public void preflightRoomSave() {
         if (service.role()==CoopConnectionRole.HOST && sessionState.sessionId()!=null) {
+            coop.presence.Flight.log("SAVE","DEFERRED_GATE","BEFORE","INFO","PREFLIGHT","","","","");
             inboundSchedule.checkDeferredBeforeSave();
             CoopRoomSaveCut.preflight(saveSource);
         }
@@ -6406,27 +6507,38 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
         if (!bind.equals(fields.requiredString("bind"))) return;
         if ("abort".equals(fields.optionalString("decision",""))) {
             guestCut.cancel(bind,request.seq());
+            coop.presence.Flight.log("SAVE","CANCEL_PENDING","RETURN","INFO","HANDLER_RETURNED",id,"","","");
             CoopLog.info(getClass(),"Coop cut ABORT request="+id+" held="+guestCut.active());
             return;
         }
-        if(guestCut.writing() || saveCheckpoint.isAutosavePending())return;
+        if(primaryRecovery.pendingConfirmation()){coop.presence.Flight.log("SAVE","ANSWER_GATE","CHECK","HOLD","RECOVERY",id,"",player,"");return;}
+        if(guestCut.writing()){coop.presence.Flight.log("SAVE","ANSWER_GATE","CHECK","HOLD","WRITING",id,"",player,"");return;}
+        if(saveCheckpoint.isAutosavePending()){coop.presence.Flight.log("SAVE","ANSWER_GATE","CHECK","HOLD","AUTOSAVE",id,"",player,"");return;}
         var sector=sectorOrNull();
         String proof=fields.optionalString("appliedReturn","");
         String hold=sector==null || sector.getPlayerFleet()==null || sector.getPlayerFleet().isInHyperspaceTransition()
                 ?"FLEET":battleBridge.saveHold(bind,proof);
         if (!hold.isEmpty()) {
+            coop.presence.Flight.log("SAVE","ANSWER_GATE","CHECK","HOLD",coop.presence.Flight.code(hold),id,"",player,"");
             CoopLog.info(getClass(),"Coop cut HELD request="+id+" reason="+hold+" probe="+request.seq()+" seal="+!proof.isEmpty());
             return;
         }
         // The disputed original draft exists only at the producer and cannot be reconstructed
         // from the ship snapshot. Keep the old common generation until evidence is complete.
         if(coop.rewards.CoopSharedRewardService.heldRepair(sector.getPersistentData(),request.senderId(),player)){
+            coop.presence.Flight.log("SAVE","ANSWER_GATE","CHECK","HOLD","OWNER_PROOF",id,"",player,"");
             CoopLog.info(getClass(),"Coop shared cut held reason=OWNER_PROOF request="+id);
             return;
         }
         if (!guestCut.active() || !bind.equals(answeredBinding) || answeredImage==null || !request.sessionId().equals(answeredImage.sessionId())) {
             long now=clockMillis.getAsLong();
-            if(!guestCut.newer(request.sessionId(),request.seq()))return;
+            // Reject retired and parked probes before applying their world or site rows.
+            if(!coop.presence.Flight.check("SAVE","ANSWER_GATE","PREPARE",id,"",player,"",guestCut.canPrepare(request.sessionId(),id,request.seq())))return;
+            try {coop.rewards.CoopCrGuard.verifyArchive(sector.getPersistentData());}
+            catch(RuntimeException conflict){coop.presence.Flight.caught("CATCH_NET_PUMP","EXISTING_HANDLER",conflict);
+                CoopLog.warn(getClass(),"Coop cut HELD request="+id+" reason=unresolvedReadiness",conflict);
+                return;
+            }
             String cursor=fields.optionalString("cursor","");
             var sites=CoopSaveExchange.commissions(bind,request.seq(),cursor,fields.raw());
             campaignReplicator.verifyRelationsBeforeReply(sector,
@@ -6439,7 +6551,7 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
             if (image==null) return;
             String receipt;
             try { receipt=coop.save.CoopDebrisCargo.saveReceipt(sector,image); }
-            catch (RuntimeException conflict) {
+            catch (RuntimeException conflict) {coop.presence.Flight.caught("CATCH_NET_PUMP","EXISTING_HANDLER",conflict);
                 CoopLog.warn(getClass(),"Coop cut HELD request="+id+" reason=invalidDebrisReceipt");
                 return;
             }
@@ -6447,19 +6559,23 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
                 CoopLog.info(getClass(),"Coop cut HELD request="+id+" reason=WORLD_CHANGED");
                 return;
             }
-            if(!guestCut.start(request.sessionId(),id,bind,request.seq(),now,image))return;
+            if(!coop.presence.Flight.check("SAVE","ANSWER_GATE","START",id,"",player,"",guestCut.start(request.sessionId(),id,bind,request.seq(),now,image)))return;
             guestCut.attest(player,appliedWorld,image);
             guestCut.rememberReceipt(receipt);
-            if(!sector.isPaused())sector.setPaused(true);
+            if(!sector.isPaused()){sector.setPaused(true); coop.presence.Flight.log("PAUSE","SAVE_PAUSE","WRITE","INFO","NEW_REQUEST",id,"",player,"","prior",false);}
+            else coop.presence.Flight.log("PAUSE","SAVE_PAUSE","READ","UNKNOWN","OWNER_NOT_VISIBLE",id,"",player,"","prior",true);
             CoopLog.info(getClass(),"Coop cut LOCK request="+id+" assets="+CoopGuestCut.fingerprint(image));
             answeredImage=new CoopMessages.Message(CoopMessages.Type.SAVE_CUT_REPLY,request.sessionId(),service.nextSeq(),now,
                     CoopSaveExchange.response(id,player,lease,receipt.isEmpty()?image:null,request.seq(),appliedWorld,receipt));
             answeredBinding=bind;
+        coop.presence.Flight.log("SAVE","GUEST_RESPONSE","GENERATED","OK","SNAPSHOT",id,"",player,"","msgSeq",answeredImage.seq(),"requestSeq",request.seq(),"world",coop.presence.Flight.hash("worldState",appliedWorld),"receipt",!receipt.isEmpty());
             CoopLog.info(getClass(),"Coop cut BUILT request="+id+" probe="+request.seq()+" seq="+answeredImage.seq()
                     +" seat="+player+" image="+receipt.isEmpty()+" seal="+!proof.isEmpty()+" world="+appliedWorld);
         }
+        CoopCareerCutTrace.wire("BUILT",answeredImage,service.connectionGeneration(),-1,request.senderId());
         boolean queued=CoopReliableTextParts.send(answeredImage,service::nextSeq,service::send);
         service.flushOutbound();
+        coop.presence.Flight.log("SAVE","RESPONSE_FLUSH","RETURN",queued?"INFO":"HOLD","NOT_REMOTE_ACK",id,"","","","queued",queued,"seq",answeredImage.seq());
         CoopLog.info(getClass(),"Coop cut FLUSH request="+id+" seq="+answeredImage.seq()+" queued="+queued);
     }
     private Map<String,CoopSaveExchange.Seat> saveSeats() {
@@ -6479,21 +6595,27 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
         return seats;
     }
     private void gatherSave(Map<String,Object> data) {
+        coop.presence.Flight.log("SAVE","GATHER_ENTRY","BEFORE","INFO","BEFORE_LOBBY_CHECK","","","","");
         if (!sessionState.lobbyReleased()) return;
         saveSource.expire(clockMillis.getAsLong());
         var seats=saveSeats();
-        saveExchange=new CoopSaveExchange(inspectedSession,saveCut.request(),storedCampaignIdSupplier.get(),
+        String sampledRequest;
+        saveExchange=new CoopSaveExchange(inspectedSession,sampledRequest=saveCut.request(),storedCampaignIdSupplier.get(),
                 sessionState.seedString(),seats,System::nanoTime);
         if (!seats.isEmpty()) {
             campaignReplicator.publishRelationsBeforeCut();
             String currentWorld=campaignReplicator.worldSaveCut(sectorOrNull(),saveCut.request());
             saveExchange.requireWorld(currentWorld);
+        coop.presence.Flight.log("SAVE","WORLD_AT_CUT","READ","OK","HOST",sampledRequest,"","","","world",coop.presence.Flight.hash("worldState",currentWorld),"count",seats.size());
             CoopLog.info(getClass(),"Coop cut OPEN request="+saveCut.request()+" seats="+seats.keySet()
                     +" at="+clockMillis.getAsLong()+" world="+currentWorld);
         }
         var sites=seats.isEmpty()?List.<List<String>>of():campaignReplicator.saveCommissions(sectorOrNull());
         saveExchange.collect(id->{
             long sent=service.nextSeq();
+            coop.presence.Flight.log("SAVE","PROBE_BUILT","BEFORE","INFO","REQUEST",sampledRequest,"",id,"","conn",seats.get(id).generation(),"seq",sent);
+        CoopCareerCutTrace.event("PROBE",()->"request="+coop.util.CoopCutTrace.tag(saveCut.request())
+                    +" seat="+coop.util.CoopCutTrace.tag(id)+" gen="+seats.get(id).generation()+" probe="+sent);
             String proof=battleBridge.appliedReturnProof(id,CoopSaveExchange.binding(saveCut.request(),id,seats.get(id).lease()));
             CoopLog.info(getClass(),"Coop cut PROBE request="+saveCut.request()+" seat="+id+" seq="+sent
                     +" seal="+!proof.isEmpty()+" at="+clockMillis.getAsLong());
@@ -6502,12 +6624,13 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
         },()->{
             service.flushOutbound();
             saveSource.expire(clockMillis.getAsLong());
-            inboundSchedule.drainSave(entry->{
+            if(coop.presence.Flight.on()) coop.presence.Flight.enter(sampledRequest);
+            try {inboundSchedule.drainSave(entry->{
                 long generation=entry.connectionGeneration();
                 var who=entry.message().senderId();
                 if (service.isCurrentInboundConnection(generation,who) && service.isPeerConnectionProven(generation,who))
                     saveExchange.accept(entry.message(),generation,clockMillis.getAsLong());
-            });
+            });} finally {coop.presence.Flight.leave();}
             if (!seats.equals(saveSeats())) throw new IllegalStateException("联机席位已变更，请重新保存");
         },saveIdle);
         saveExchange.validate(saveSeats());
@@ -6515,14 +6638,20 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
         saveExchange.stage(data,(player,reply)->{
             String lease=seats.get(player).lease();
             CoopGuestSnapshotStore.publish(player,reply.image());
-            assetSnapshotSequences.put(player,new GuestSnapshotSequence(lease,reply.sequence()));
+            coop.presence.Flight.log("SAVE","STAGE_PEER","RETURN","INFO","SNAPSHOT_PUBLISHED",sampledRequest,"",player,"");
+            long observedSequence;
+            assetSnapshotSequences.put(player,new GuestSnapshotSequence(lease,observedSequence=reply.sequence()));
+            coop.presence.Flight.log("SAVE","STAGE_PEER","WRITE","INFO","SEQUENCE_STORED",sampledRequest,"",player,"","seq",observedSequence);
             careerChannel.acceptGuestAssetCheckpoint(reply.image(),lease,true);
+            coop.presence.Flight.log("SAVE","STAGE_PEER","RETURN","INFO","ASSET_HANDLER_RETURNED",sampledRequest,"",player,"","sideEffects","UNKNOWN");
         });
     }
     private String inspectedSession;
     private long inspectedEpoch;
     public void preflightRoomSave(com.fs.starfarer.api.campaign.SectorAPI sector) {
+        coop.presence.Flight.log("SAVE","HOST_PRECHECK","BEFORE","INFO","BEFORE_ROLE_CHECK","","","","");
         if (service.role()!=CoopConnectionRole.HOST || sessionState.sessionId()==null) return;
+        coop.presence.Flight.log("SAVE","DEFERRED_GATE","BEFORE","INFO","INSPECT","","","","");
         inboundSchedule.checkDeferredBeforeSave();
         publishedCut="";
         battleBridge.verifyHostedSave(sector.getPersistentData(),clockMillis.getAsLong());
@@ -6531,17 +6660,26 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
         inspectedEpoch=sessionState.lifecycleEpoch();
         gatherSave(sector.getPersistentData());
     }
-    public void captureRoomSave(com.fs.starfarer.api.campaign.SectorAPI sector) {
-        if(checkpointWrite && guestCut.writing()){
+    private void verifyGuestWrite(com.fs.starfarer.api.campaign.SectorAPI sector) {
+            coop.rewards.CoopCrGuard.verifyArchive(sector.getPersistentData());
             var current=CoopGuestSnapshotFactory.capture(sector,sessionState.sessionId(),sessionState.localPlayerId(),
                     sessionState.localName(),storedCampaignIdSupplier.get(),sessionState.seedString(),clockMillis.getAsLong());
-            CoopLog.info(getClass(),"Coop cut WRITE request="+guestCut.request()+" assets="+CoopGuestCut.fingerprint(current));
+            String writeRequest;
+            CoopLog.info(getClass(),"Coop cut WRITE request="+(writeRequest=guestCut.request())+" assets="+CoopGuestCut.fingerprint(current));
             guestCut.verify(current);
             guestCut.verifyReceipt(coop.save.CoopDebrisCargo.saveReceipt(sector,current));
+            coop.presence.Flight.log("SAVE","PERSONAL_VERIFY","VERIFY","OK","IMAGE_AND_RECEIPT",writeRequest,"","","");
             if(guestCut.recovered())guestCut.verifyRecovered(campaignReplicator.worldSaveCut(sector),current);
+    }
+
+    public void captureRoomSave(com.fs.starfarer.api.campaign.SectorAPI sector) {
+        if(checkpointWrite && guestCut.writing()){
+            verifyGuestWrite(sector);
         }
-        if(service.role()==CoopConnectionRole.HOST && sessionState.sessionId()!=null)
+        if(service.role()==CoopConnectionRole.HOST && sessionState.sessionId()!=null){
+            coop.presence.Flight.log("SAVE","DEFERRED_GATE","BEFORE","INFO","CAPTURE","","","","");
             inboundSchedule.checkDeferredBeforeSave();
+        }
         if (inspectedSession!=null) {
             saveCut.requireOpen();
             if (saveExchange!=null && sector!=null) {
@@ -6571,13 +6709,15 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
                 if(published){
                     publishedCut=saveExchange.requestId();
                     publicationReceipts=saveExchange.publication();
+        coop.presence.Flight.log("SAVE","HOST_PUBLICATION","WRITE","OK","PERSONAL_PENDING",publishedCut,"","","");
+                    CoopCareerCutTrace.event("PUBLISHED",()->"request="+coop.util.CoopCutTrace.tag(publishedCut));
                 }
                 else try{
                     saveExchange.cancelProbes((player,body)->service.sendToPeerIfConnected(player,
                             new CoopMessages.Message(CoopMessages.Type.SAVE_CUT_REQUEST,inspectedSession,
                                     service.nextSeq(),clockMillis.getAsLong(),body)));
                     service.flushOutbound();
-                } catch(RuntimeException ex){CoopLog.warn(getClass(),"Coop cut abort send failed; guest lock expires",ex);}
+                } catch(RuntimeException ex){coop.presence.Flight.caught("CATCH_NET_PUMP","EXISTING_HANDLER",ex);CoopLog.warn(getClass(),"Coop cut abort send failed; guest lock expires",ex);}
             }
             if (battleBridge != null) {
                 if (published && inspectedSession == null && !checkpointWrite
@@ -6622,7 +6762,7 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
             campaignReplicator.syncTradingMarkets(tradingMarkets);
             applyLocalBlocking(sector);
             pollClaimWait();
-        } catch (RuntimeException | LinkageError ex) {
+        } catch (RuntimeException | LinkageError ex) {coop.presence.Flight.caught("CATCH_NET_PUMP","EXISTING_HANDLER",ex);
             CoopLog.warn(CoopNetPump.class, "Failed to sync coop interaction gate", ex);
         }
     }
@@ -6878,6 +7018,7 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
     }
 
     private void resetInteractionState() {
+        paymentRetry.clear();
         jumpInteractionHold.sync(null, false);
         interactionTargets.clear();
         interactionPlayerNames.clear();
@@ -6994,7 +7135,9 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
         // A claimed player id/recipient lease is not proof of this socket. In
         // particular, stale FIFO tail packets and spare reconnect sockets must
         // never acquire tactical pause or delegated authority controls.
-        if (battleBridge.inboundRequiresProvenSocket(message.type())
+        if ((battleBridge.inboundRequiresProvenSocket(message.type())
+                || message.type()==CoopMessages.Type.BATTLE_BEGIN && CoopMessages.payload(message).raw().containsKey("soloFreeV1")
+                || message.type()==CoopMessages.Type.BATTLE_END && CoopMessages.payload(message).raw().containsKey("soloMember"))
                 && !service.isPeerConnectionProven(receipt.connectionGeneration(), message.senderId())) return;
         battleBridge.handle(message);
     }
@@ -7030,7 +7173,7 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
                     (int) payload.requiredLong("engagingFleetSize"),
                     payload.requiredString("body"));
             if (!battleBridge.canApplyEncounterTargets(result, payload.optionalString("patrolReceiptV1", ""),
-                    service.isPeerConnectionProven(receipt.connectionGeneration(), engagingPlayerId))) {
+                    service.isPeerConnectionProven(receipt.connectionGeneration(), engagingPlayerId),message.seq())) {
                 CoopLog.warn(CoopNetPump.class, "Coop battle result names a fleet in another active encounter");
                 return;
             }
@@ -7172,10 +7315,18 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
             if (join != null) {
                 sendAllyBattleJoin(join);
             }
-            coop.combat.CoopAllyBattleOutcome outcome = fleetMirror.takeAllyBattleOutcome();
-            if (outcome != null) {
-                sendAllyBattleResult(outcome);
+            if (allyTransfer != null && !Objects.equals(allyTransfer.session,sessionState.sessionId())) {
+                allyTransfer.mirror.finishAllyBattleOutcome(allyTransfer.original);
+                allyTransfer=null;
             }
+            if (allyTransfer == null) {
+                var outcome=fleetMirror.peekAllyBattleOutcome();
+                // Also support mirrors implementing only the original destructive read.
+                if (outcome==null) outcome=fleetMirror.takeAllyBattleOutcome();
+                if (outcome==null) return;
+                allyTransfer=new AllyTransfer(fleetMirror,outcome,sessionState.sessionId(),sessionState.localPlayerId());
+            }
+            sendAllyBattleResult(allyTransfer);
         } catch (RuntimeException | LinkageError ex) {
             CoopLog.warn(CoopNetPump.class, "Failed to poll the coop ally battle surface", ex);
         }
@@ -7197,18 +7348,36 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
      * word that the fight is over - the alternative is a HUD line about a battle that never gets an
      * ending - and it is cheap: one message per battle, not per frame.
      */
-    private void sendAllyBattleResult(coop.combat.CoopAllyBattleOutcome outcome) {
-        long now = clockMillis.getAsLong();
-        // The same shape the credit ledger mints, for the same reason: nextSeq restarts at 1 on a
-        // fresh service, so the session id is what keeps a rejoined session from reusing an id the
-        // owner already applied.
-        String ledgerId = sessionState.sessionId() + "-" + sessionState.localPlayerId()
-                + "-" + service.nextSeq();
-        CoopMessages.Message message = CoopMessages.allyBattleResult(sessionState.sessionId(),
-                service.nextSeq(), now, ledgerId, sessionState.localPlayerId(), outcome);
-        service.send(message);
+    private static final class AllyTransfer {
+        final CoopFleetMirror mirror;
+        final coop.combat.CoopAllyBattleOutcome original;
+        final String session,pilot;
+        String ledger;
+        CoopMessages.Message message;
+        AllyTransfer(CoopFleetMirror mirror,coop.combat.CoopAllyBattleOutcome original,String session,String pilot) {
+            this.mirror=mirror;
+            this.original=original;
+            this.session=session;
+            this.pilot=pilot;
+        }
+    }
+    private AllyTransfer allyTransfer;
+
+    private void sendAllyBattleResult(AllyTransfer transfer) {
+        var outcome=transfer.original;
+        if (transfer.ledger==null) transfer.ledger=transfer.session+"-"+transfer.pilot+"-"+service.nextSeq();
+        String ledgerId=transfer.ledger;
+        if (transfer.message==null) transfer.message=CoopMessages.allyBattleResult(transfer.session,
+                service.nextSeq(),clockMillis.getAsLong(),ledgerId,transfer.pilot,outcome);
+        if (!Objects.equals(transfer.session,sessionState.sessionId())
+                || !Objects.equals(transfer.pilot,sessionState.localPlayerId())) return;
+        // A normal return transfers every seat to either transport or bridge.
+        // Flush/logging may fail afterwards and must never recreate a ledger.
+        boolean queued=battleBridge.submitBattleEvent(transfer.message);
+        allyTransfer=null;
+        transfer.mirror.finishAllyBattleOutcome(outcome);
         service.flushOutbound();
-        CoopLog.info(CoopNetPump.class, "Coop ALLY_BATTLE_RESULT sent ledger=" + ledgerId
+        CoopLog.info(CoopNetPump.class, "Coop ALLY_BATTLE_RESULT queued="+queued+" ledger=" + ledgerId
                 + " owner=" + outcome.ownerPlayerId()
                 + " destroyed=" + outcome.destroyedMemberIds().size()
                 + " survivors=" + outcome.survivors().size()
@@ -7267,11 +7436,19 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
                 CoopLog.warn(CoopNetPump.class, "Coop owner loss remains uncertain after interrupted application; retain save and logs ledger=" + id);
                 return false;
             }
+            // persistSharedLossReceipt writes the original proof after fleet mutation.
+            // A partial restore can retain it without the applied flag or intent.
+            // A same-id ship may now be a rescue. Neither write nor ACK on this evidence.
+            if (data.containsKey("coop.confirmedHullLoss:" + id)) {
+                CoopLog.warn(CoopNetPump.class, "Coop owner loss proof without complete receipt; restore original checkpoint ledger=" + id);
+                return false;
+            }
             if (lossIntentJournalFull(data)) {
                 CoopLog.warn(CoopNetPump.class, "Coop owner loss intent journal full; application deferred");
                 return false;
             }
             data.put(key, payload);
+            if (!coop.presence.Flight.check("BATTLE","LOSS_INTENT","READBACK",id,"","","",payload.equals(data.get(key)))) throw new IllegalStateException("Loss intent not retained");
             return true;
         } catch (RuntimeException ex) {
             CoopLog.warn(CoopNetPump.class, "Coop owner loss intent or receipt store unavailable; no fleet writes attempted", ex);
@@ -7290,21 +7467,41 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
         return false;
     }
 
-    private void persistSharedLossReceipt(String id){var sector=Global.getSector();if(sector==null)return;
+    private void persistSharedLossReceipt(String id){var sector=Global.getSector();if(sector==null){
+            coop.presence.Flight.log("BATTLE","LOSS_PERSIST","CHECK","HOLD","NO_SECTOR",id,"","","");return;}
+        String step="INTENT";
         // Successful fleet writes must never be replayed because the receipt store was temporarily unavailable.
         pendingSharedLossReceipts.put(id,sector);
         try{
             var data=sector.getPersistentData();
-            if(data.get(SHARED_LOSS_INTENT+id) instanceof String payload && !java.util.Objects.toString(CoopJson.parseObject(payload).get("destroyed"),"").isEmpty())
-                data.put("coop.confirmedHullLoss:"+id,payload);
-            data.put("coop.appliedSharedLoss:"+id,Boolean.TRUE);
-            pendingSharedLossReceipts.remove(id);try{data.remove(SHARED_LOSS_INTENT+id);}catch(RuntimeException cleanup){CoopLog.warn(CoopNetPump.class,"Coop completed owner loss intent cleanup deferred",cleanup);}}
-        catch(RuntimeException ex){CoopLog.warn(CoopNetPump.class,"Coop owner loss receipt persistence deferred",ex);}
+            if(!(data.get(SHARED_LOSS_INTENT+id) instanceof String payload))
+                throw new IllegalStateException("Missing original loss payload");
+            step="CONTENT_CONFLICT";String proofKey="coop.confirmedHullLoss:"+id;
+            if(data.containsKey(proofKey) && !payload.equals(data.get(proofKey)))
+                throw new IllegalStateException("Conflicting original loss receipt");
+            // Keep the exact original even when all hulls survived. The boolean
+            // is a replay barrier, not proof of a different set of casualties.
+            step="CONTENT_WRITE";data.put(proofKey,payload);
+            coop.presence.Flight.log("BATTLE","LOSS_CONTENT","WRITE","INFO","PUT_RETURNED",id,"","","");
+            step="CONTENT_READ";
+            if(!coop.presence.Flight.check("BATTLE","LOSS_CONTENT","READBACK",id,"","","",payload.equals(data.get(proofKey))))throw new IllegalStateException("Loss receipt not retained");
+            step="APPLIED_WRITE";data.put("coop.appliedSharedLoss:"+id,Boolean.TRUE);
+            coop.presence.Flight.log("BATTLE","LOSS_APPLIED","WRITE","INFO","PUT_RETURNED",id,"","","");
+            step="APPLIED_READ";
+            if(!coop.presence.Flight.check("BATTLE","LOSS_APPLIED","READBACK",id,"","","",Boolean.TRUE.equals(data.get("coop.appliedSharedLoss:"+id))))
+                throw new IllegalStateException("Loss application receipt not retained");
+            pendingSharedLossReceipts.remove(id);try{data.remove(SHARED_LOSS_INTENT+id);}catch(RuntimeException cleanup){coop.presence.Flight.caught("LOSS_CLEANUP","DEFERRED",cleanup);CoopLog.warn(CoopNetPump.class,"Coop completed owner loss intent cleanup deferred",cleanup);}}
+        catch(RuntimeException ex){
+            coop.presence.Flight.log("BATTLE","LOSS_PERSIST","CATCH","HOLD",step,id,"","","","pending",true);
+            coop.presence.Flight.caught("LOSS_PERSIST","DEFERRED",ex);
+            CoopLog.warn(CoopNetPump.class,"Coop owner loss receipt persistence deferred",ex);}
     }
 
     private void flushSharedAllyResults() {
         if(!isGameplaySessionActive() || clockMillis.getAsLong()<nextSharedResultRetryAt)return;
-        for(String id:new java.util.ArrayList<>(pendingSharedLossReceipts.keySet())){if(pendingSharedLossReceipts.get(id)==Global.getSector())persistSharedLossReceipt(id);else pendingSharedLossReceipts.remove(id);}
+        for(String id:new java.util.ArrayList<>(pendingSharedLossReceipts.keySet())){if(pendingSharedLossReceipts.get(id)==Global.getSector()){
+            coop.presence.Flight.log("BATTLE","LOSS_RETRY","START","INFO","RECEIPT_ONLY",id,"","","");persistSharedLossReceipt(id);
+        }else pendingSharedLossReceipts.remove(id);}
         if(pendingSharedAllyResults.isEmpty())return;
         nextSharedResultRetryAt=clockMillis.getAsLong()+1000;
         var sector=Global.getSector();
@@ -7324,19 +7521,47 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
             CoopLog.warn(CoopNetPump.class, "Failed to read an ALLY_BATTLE_RESULT", ex);
             return;
         }
-        if (!isLocalAllyOwner(result.outcome().ownerPlayerId(), message.type())) {
+        String observedOwner;
+        if (!isLocalAllyOwner(observedOwner=result.outcome().ownerPlayerId(), message.type())) {
             return;
         }
         String ledgerId = result.ledgerId();
         boolean shared = ledgerId.startsWith("shared:");
+        coop.presence.Flight.log("BATTLE","LOSS_OWNER","CHECK","OK","LOCAL_OWNER",ledgerId,"",observedOwner,"","shared",shared);
         if (shared && deferSharedAllyResultWhileBlocked(ledgerId, message)) return;
+        coop.combat.CoopAllyLossApplier.PlayerFleetOps verified=null;
+        if (shared && !hasAppliedSharedLoss(ledgerId) && !result.outcome().isEmpty()) {
+            // Preflight the whole roster before a single irreversible write.
+            // A missing member can be temporarily off-fleet or in a transfer.
+            try {
+                verified=allyFleetOps.get();
+                var ids=verified==null?null:verified.memberIds();
+                var required=new java.util.HashSet<String>();
+                boolean exact=ids!=null;
+                for(var id:result.outcome().destroyedMemberIds())
+                    exact=exact && required.add(id) && java.util.Collections.frequency(ids,id)==1;
+                for(var ship:result.outcome().survivors())
+                    exact=exact && required.add(ship.memberId()) && java.util.Collections.frequency(ids,ship.memberId())==1;
+                if(!exact) {
+                    coop.presence.Flight.log("BATTLE","LOSS_ROSTER","CHECK","HOLD","NOT_EXACT",ledgerId,"",observedOwner,"");
+                    CoopLog.warn(CoopNetPump.class,"Holding owner loss until exact roster is present ledger="+ledgerId);
+                    return;
+                }
+            } catch(RuntimeException | LinkageError unavailable) {
+                CoopLog.warn(CoopNetPump.class,"Could not read owner roster before loss application",unavailable);
+                return;
+            }
+        }
         if (!claimAllyLedger(ledgerId, message, shared)) return;
         String pilot = displayNameFor(result.pilotPlayerId());
         var insurance = coop.career.NexReplicatedInsurance.beforeLoss(Global.getSector(),
                 sessionState.localPlayerId(), ledgerId, result.outcome());
         coop.combat.CoopAllyLossApplier.Report report;
         try {
-            report = coop.combat.CoopAllyLossApplier.apply(result.outcome(), allyFleetOps.get());
+            if(shared)coop.rewards.CoopCrGuard.beforeDirect(sessionState,result,message.payloadJson());
+            if(shared)coop.rewards.CoopBattleAssetAudit.delivery(sessionState,result,false);
+            report = coop.combat.CoopAllyLossApplier.apply(result.outcome(), verified==null?allyFleetOps.get():verified,ledgerId,observedOwner);
+            if(shared)coop.rewards.CoopBattleAssetAudit.delivery(sessionState,result,true);
         } catch (RuntimeException | LinkageError ex) {
             if (shared) retrySharedAllyResult(ledgerId, message);
             CoopLog.warn(CoopNetPump.class, "Failed to apply an ALLY_BATTLE_RESULT ledger="
@@ -7359,6 +7584,7 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
 
     private boolean claimAllyLedger(String ledgerId, CoopMessages.Message message, boolean shared) {
         if (hasAppliedSharedLoss(ledgerId) || !appliedAllyLedgerIds.add(ledgerId)) {
+            coop.presence.Flight.log("BATTLE","LOSS_DUPLICATE","CHECK","SKIP","NO_REAPPLY",ledgerId,"","","");
             if (pendingSharedLossReceipts.get(ledgerId) == Global.getSector()) persistSharedLossReceipt(ledgerId);
             CoopLog.info(CoopNetPump.class, "Coop ALLY_BATTLE_RESULT already applied ledger="
                     + ledgerId + "; nothing changed");
@@ -7376,9 +7602,13 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
                                   coop.combat.CoopAllyLossApplier.Report report) {
         boolean failedWrites = report.failedWrites() > 0;
         if (shared) {
-            if (failedWrites) retrySharedAllyResult(ledgerId, message);
-            else if (Global.getSector() != null && Global.getSector().getPersistentData() != null)
+            if (failedWrites || !report.unknownIds().isEmpty()) {
+                coop.presence.Flight.log("BATTLE","LOSS_CHECK","CHECK","HOLD",failedWrites?"WRITE_FAILURE":"UNKNOWN_IDS",ledgerId,"","","","failed",failedWrites,"shortCircuit",failedWrites);
+                retrySharedAllyResult(ledgerId, message);
+            } else if (Global.getSector() != null && Global.getSector().getPersistentData() != null) {
+                coop.presence.Flight.log("BATTLE","LOSS_CHECK","CHECK","OK","PERSIST_ALLOWED",ledgerId,"","","");
                 persistSharedLossReceipt(ledgerId);
+            } else coop.presence.Flight.log("BATTLE","LOSS_CHECK","CHECK","HOLD","STORE_UNAVAILABLE",ledgerId,"","","");
         }
         if (!report.unknownIds().isEmpty() || failedWrites) {
             // Either the two engines disagree about this fleet's roster or the engine refused a
@@ -7412,7 +7642,10 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
 
     private void retrySharedAllyResult(String ledgerId, CoopMessages.Message message) {
         appliedAllyLedgerIds.remove(ledgerId);
-        if (pendingSharedAllyResults.size() < 16) pendingSharedAllyResults.put(ledgerId, message);
+        if (pendingSharedAllyResults.size() < 16) {
+            pendingSharedAllyResults.put(ledgerId, message);
+            coop.presence.Flight.log("BATTLE","LOSS_RETRY","QUEUE","INFO","QUEUED",ledgerId,"","","");
+        } else coop.presence.Flight.log("BATTLE","LOSS_RETRY","QUEUE","HOLD","QUEUE_FULL",ledgerId,"","","");
     }
 
     /**
@@ -8064,6 +8297,7 @@ public class CoopNetPump implements EveryFrameScript, AutoCloseable {
         }
         long now = clockMillis.getAsLong();
         linkSupervisionArmed = active;
+        if(active)coop.rewards.CoopBattleAssetAudit.roster(sessionState,null);
         // Phase 28 M2: the peer on the other side of this edge has been told nothing, so the next
         // frame owes it the whole policy. On the way out, a guest also forgets the host's rules -
         // a campaign that keeps running solo must not still be living under a policy nobody is

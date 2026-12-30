@@ -48,6 +48,7 @@ public final class CoopGuestFleetImage {
             }
             if (cargoRevision!=null) values.put("cargoRevision",cargoRevision.wire());
             float balance=Float.parseFloat(string(values,"credits"));
+            coop.presence.Flight.log("CAREER","WALLET_SAMPLE","CHANGE","INFO","SNAPSHOT_ONLY","","",owner,"","observed",balance,"unit","CREDITS");
             var walletRevision=CoopGuestWalletImage.record(sector,owner,balance,CareerAssetCheckpoint.walletOnly(assets));
             if (walletRevision!=null) values.put("walletRevision",walletRevision.wire());
             var progress = object(values.get("career")).get("progress");
@@ -239,17 +240,35 @@ public final class CoopGuestFleetImage {
         } catch (RuntimeException | IOException unavailable) { return Map.of(); }
     }
 
-    private static final Map<CoopGuestSnapshot,Map<String,Object>> SALVAGE_PROOFS = new WeakHashMap<>();
+    // Recovery snapshots are mutable. A cached proof only covers the exact input
+    // it was built from, even when a transport or recovery preview reuses the object.
+    private record Checked<T>(String image, String owner, long time, double credits, T proof) {
+        Checked(CoopGuestSnapshot s, T proof) {
+            this(s.getFleetImage(), s.getPlayerId(), s.getCapturedAtMillis(), s.getCredits(), proof);
+        }
+        boolean matches(CoopGuestSnapshot s) {
+            return image.equals(s.getFleetImage()) && Objects.equals(owner, s.getPlayerId())
+                    && time == s.getCapturedAtMillis() && credits == s.getCredits();
+        }
+    }
 
-    /** Read only proof rows captured under the same authenticated recovery snapshot. */
-    public static synchronized Map<String,Object> portableSalvage(CoopGuestSnapshot snapshot) {
-        if (snapshot==null || snapshot.getFleetImage().isEmpty()) return Map.of();
-        return SALVAGE_PROOFS.computeIfAbsent(snapshot, image->{
-            try {
-                var saved=unpack(image.getFleetImage()).get("wreckSalvage");
-                return saved instanceof Map<?,?> ? Map.copyOf(object(saved)) : Map.of();
-            } catch (RuntimeException | IOException unavailable) { return Map.of(); }
-        });
+    /** A full fleet manifest cannot fall back to a compact receipt after failing asset checks. */
+    public static Map<String,Object> portableSalvage(CoopGuestSnapshot snapshot) {
+        if (snapshot == null || snapshot.getFleetImage().isEmpty()) return Map.of();
+        var proof = archivedAssets(snapshot);
+        if (proof != null) {
+            return proof.salvage() instanceof Map<?,?> ? Map.copyOf(object(proof.salvage())) : Map.of();
+        }
+        // A stand-alone wreck receipt has no fleet or wallet. Its consumers still
+        // check the authenticated owner, original operation and commodity claims.
+        try {
+            var compact = unpack(snapshot.getFleetImage());
+            if (compact.size() == 1 && compact.get("wreckSalvage") instanceof Map<?,?> rows)
+                return Map.copyOf(object(rows));
+        } catch (IOException | RuntimeException invalid) {
+            return Map.of();
+        }
+        return Map.of();
     }
 
     static String pack(Map<String,Object> values) throws IOException {
@@ -278,12 +297,14 @@ public final class CoopGuestFleetImage {
     }
     static SortedMap<String,Object> inventory(CargoAPI cargo) {
         SortedMap<String,Double> amounts = new TreeMap<>();
+        Double observedSupplies=null;
         for (var stack : cargo.getStacksCopy()) {
             if(placeholder(stack))continue;
             if (stack == null || stack.isNull() || !Float.isFinite(stack.getSize()) || stack.getSize() <= 0)
                 throw new IllegalArgumentException("Invalid cargo stack");
             String kind = stack.getType().name(), id, data = "", hasData = "";
-            if (stack.isCommodityStack()) id = stack.getCommodityId();
+            boolean commodity=stack.isCommodityStack();
+            if (commodity) id = stack.getCommodityId();
             else if (stack.isWeaponStack()) id = stack.getWeaponSpecIfWeapon().getWeaponId();
             else if (stack.isFighterWingStack()) id = stack.getFighterWingSpecIfWing().getId();
             else if (stack.isSpecialStack()) {
@@ -292,9 +313,11 @@ public final class CoopGuestFleetImage {
                 if (item.getData() != null) { data = item.getData(); hasData = "1"; }
             } else throw new IllegalArgumentException("Unknown cargo type");
             if (id == null || id.isBlank()) throw new IllegalArgumentException("Unknown cargo id");
-            amounts.merge(json(List.of(kind,id,hasData,data)),(double)stack.getSize(),Double::sum);
+            Double amount=amounts.merge(json(List.of(kind,id,hasData,data)),(double)stack.getSize(),Double::sum);
+            if(coop.presence.Flight.on() && commodity && "supplies".equals(id))observedSupplies=amount;
         }
         SortedMap<String,Object> result = new TreeMap<>();
+        if(coop.presence.Flight.on() && observedSupplies!=null)coop.presence.Flight.log("CAREER","SUPPLY_SAMPLE","CHANGE","INFO","INVENTORY_ONLY","","","","","observed",observedSupplies,"unit","SUPPLIES","source",coop.presence.Flight.ref(cargo));
         amounts.forEach((k,v) -> result.put(k,Float.toString(v.floatValue())));
         return result;
     }
@@ -306,19 +329,21 @@ public final class CoopGuestFleetImage {
                     && !CareerAssetCheckpoint.hasSettledAssets(checkpoint) && !WreckLootReceipts.hasAppliedClaims(salvage);
         }
     }
-    private static final Map<CoopGuestSnapshot,AssetImage> ASSET_IMAGES=new WeakHashMap<>();
+    private static final Map<CoopGuestSnapshot,Checked<AssetImage>> ASSET_IMAGES = new WeakHashMap<>();
 
     private static synchronized AssetImage archivedAssets(CoopGuestSnapshot snapshot) {
-        if (snapshot==null || snapshot.getFleetImage().isEmpty()) return null;
-        return ASSET_IMAGES.computeIfAbsent(snapshot,saved->{
-            try {
-                var image=unpack(saved.getFleetImage());
-                var checkpoint=CareerAssetCheckpoint.validate(image.get("assetCheckpoint"),saved.getPlayerId());
-                return new AssetImage(checkpoint,
-                        image.get("wreckSalvage"),image.get("cargo"),image.get("credits"),
-                        CoopAssetRevision.verified(image.get("cargoRevision"),image.get("cargo")),confirmedWallet(saved,image,checkpoint));
-            } catch (RuntimeException | IOException corrupt) {return null;}
-        });
+        if (snapshot == null || snapshot.getFleetImage().isEmpty()) return null;
+        var prior = ASSET_IMAGES.get(snapshot);
+        if (prior != null && prior.matches(snapshot)) return prior.proof();
+        try {
+            var image = unpack(snapshot.getFleetImage());
+            var checkpoint = CareerAssetCheckpoint.validate(image.get("assetCheckpoint"), snapshot.getPlayerId());
+            var proof = new AssetImage(checkpoint, image.get("wreckSalvage"), image.get("cargo"), image.get("credits"),
+                    CoopAssetRevision.verified(image.get("cargoRevision"), image.get("cargo")),
+                    confirmedWallet(snapshot, image, checkpoint));
+            ASSET_IMAGES.put(snapshot, new Checked<>(snapshot, proof));
+            return proof;
+        } catch (RuntimeException | IOException corrupt) { return null; }
     }
 
     // A temporary encounter roster can be impossible to archive (e.g. no flagship). Preserve the
@@ -348,6 +373,21 @@ public final class CoopGuestFleetImage {
         }catch(IOException unavailable){return null;}
     }
 
+    /** Copy just the witnessed payment fields. A retry must never become a fallback fleet archive. */
+    public static String paymentCopy(CoopGuestSnapshot snapshot) {
+        if(paymentOnly(snapshot))return snapshot.encodeBody();
+        try{
+            var full=unpack(snapshot.getFleetImage());
+            var packed=pack(Map.of("career",Map.of("progress",object(full.get("career")).get("progress")),
+                    "progressRevision",full.get("progressRevision"),"credits",full.get("credits"),"cargo",full.get("cargo")));
+            if(packed.isEmpty() || FORCE_ONLY.length()+packed.length()>MAX_WIRE)return "";
+            var copy=CoopGuestSnapshot.decodeBody(snapshot.encodeBody());
+            copy.setFleetImage(FORCE_ONLY+packed);
+            return copy.encodeBody();
+        }catch(IOException unreadable){
+            throw new IllegalStateException("无法封存原追击付款凭据",unreadable);
+        }
+    }
     public record ForceImage(String revision,String parent,int points,String other,String digest) {}
     /** A wallet-only image cannot witness spendStoryPoints. Compare adjacent full progress revisions. */
     public static ForceImage forceImage(CoopGuestSnapshot snapshot) {
@@ -459,6 +499,26 @@ public final class CoopGuestFleetImage {
     /** An authenticated image may replace the last complete image only if it keeps its durable proofs. */
     static boolean preservesAssetHistory(CoopGuestSnapshot previous,CoopGuestSnapshot replacement) {
         return assetHistoryConflict(previous,replacement).isEmpty();
+    }
+
+    /** Only lengths and the first divergent version, never inventory, owner or path tokens. */
+    public static String cargoLineageForReview(CoopGuestSnapshot previous, CoopGuestSnapshot incoming) {
+        if (previous == null || incoming == null || !Objects.equals(previous.getPlayerId(), incoming.getPlayerId())
+                || !Objects.equals(previous.getCampaignId(), incoming.getCampaignId())
+                || !Objects.equals(previous.getSeedString(), incoming.getSeedString())) return "scopeMismatch";
+        var before = archivedAssets(previous);
+        var after = archivedAssets(incoming);
+        if (before == null || after == null) return "unreadable";
+        List<String> a = before.revision() == null ? List.of() : before.revision().path();
+        List<String> b = after.revision() == null ? List.of() : after.revision().path();
+        int common = 0;
+        while (common < a.size() && common < b.size() && a.get(common).equals(b.get(common))) common++;
+        String cause = a.isEmpty() || b.isEmpty() ? "missing"
+                : common < Math.min(a.size(), b.size()) ? "fork"
+                : common < a.size() ? "behind"
+                : common < b.size() ? "ahead"
+                : Objects.equals(before.cargo(), after.cargo()) ? "same" : "inventory";
+        return "hostDepth=" + a.size() + " guestDepth=" + b.size() + " common=" + common + " relation=" + cause;
     }
 
     // Stable field names only. Never emit serialized personal archives in error messages.

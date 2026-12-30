@@ -362,9 +362,11 @@ public final class CoopSaveIndex {
             }
             JSONObject updated = withRow(readIndex(), row);
             if (!writeIndex(updated)) {
+                coop.presence.Flight.log("SAVE","INDEX_WRITE","AFTER","FAIL","INDEX_ONLY",row.campaignId(),"","","");
                 return;
             }
-            CoopLog.info(CoopSaveIndex.class, "Coop save index updated in " + COMMON_PATH
+            if(coop.presence.Flight.on())coop.presence.Flight.log("SAVE","INDEX_WRITE","AFTER","OK","INDEX_ONLY",row.campaignId(),"","","","world",coop.presence.Flight.hash("world",row.campaignId()),"branch",coop.presence.Flight.hash("branch",row.saveDirName()));
+        CoopLog.info(CoopSaveIndex.class, "Coop save index updated in " + COMMON_PATH
                     + ": campaignId=" + row.campaignId()
                     + " saveDirName=" + (row.hasSaveDirName() ? row.saveDirName() : "<unknown>")
                     + " character=" + row.characterName() + " level=" + row.level()

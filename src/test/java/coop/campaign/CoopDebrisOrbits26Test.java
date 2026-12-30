@@ -13,7 +13,13 @@ import static org.junit.jupiter.api.Assertions.*;
 class CoopDebrisOrbits26Test {
     static class Sample {
         final List<CampaignTerrainAPI> list=new ArrayList<>();
-        final LocationAPI location=proxy(LocationAPI.class,(n,a)->"getTerrainCopy".equals(n)?list:null);
+        SectorEntityToken origin;
+        String id="2438";
+        final LocationAPI location=proxy(StarSystemAPI.class,(n,a)->switch(n) {
+            case "getTerrainCopy" -> list;
+            case "getCenter" -> origin;
+            default -> null;
+        });
         final PlanetAPI focus=proxy(PlanetAPI.class,(n,a)->switch(n) {
             case "getId" -> "system_168e";
             case "getLocation" -> new Vector2f();
@@ -27,7 +33,7 @@ class CoopDebrisOrbits26Test {
         Sample(float angle,float spin) {
             var memory=memory(data);
             var token=proxy(CampaignTerrainAPI.class,(n,a)->switch(n) {
-                case "getId" -> "2438";
+                case "getId" -> id;
                 case "getType" -> "debris_field";
                 case "getLocation" -> center;
                 case "getContainingLocation" -> location;
@@ -74,6 +80,38 @@ class CoopDebrisOrbits26Test {
             assertEquals(h.center,s.center);
         }
     }
+    @Test void f23ExactGeneratedCenterConvergesButAnUnrelatedTokenCannotTakeItsIdentity() {
+        var h=new Sample(245.87091f,8.519097f);
+        var a=new Sample(275.24304f,8.519097f);
+        var b=new Sample(247.96191f,8.519097f);
+        for(var s:List.of(h,a,b)) {
+            s.origin=proxy(SectorEntityToken.class,(n,x)->switch(n){
+                case "getId" -> "cc5";
+                case "getLocation" -> new Vector2f();
+                case "getContainingLocation" -> s.location;
+                default -> null;
+            });
+            s.data.put(MemFlags.SALVAGE_SEED,-710575980596826207L);
+            s.field.getParams().bandWidthInEngine=171.44002f;s.id="1f1e";
+            s.orbit=new CircularOrbitWithSpin(s.list.get(0),s.origin,3770.093f,s.orbit.getCurrAngle(),0,0);
+            s.orbit.setPeriod(95.027596f);s.orbit.updateLocation();
+        }
+        var sync=new CoopDebrisOrbits();
+        assertEquals(1911f,Vector2f.sub(h.center,a.center,null).length(),4);
+        assertEquals(1,sync.apply("1f1e-system",a.location,20,h.wire()));
+        assertEquals(a.center,h.center);
+        var before=new Vector2f(b.center);
+        var original=b.origin;
+        b.origin=proxy(SectorEntityToken.class,(n,x)->"getId".equals(n)?"cc5":null);
+        assertTrue(b.wire().isEmpty());
+        assertEquals(0,sync.apply("1f1e-system",b.location,21,h.wire()));
+        assertEquals(before,b.center);
+        b.origin=original;
+        assertEquals(0,sync.apply("1f1e-system",b.location,19,h.wire()));
+        assertEquals(1,sync.apply("1f1e-system",b.location,22,h.wire()));
+        assertEquals(b.center,h.center);
+    }
+
     @Test void d8PreservesTerrainAndSpinButAlignsRealRC8Centers() {
         var host=new Sample(334.02136f,4.06458f);var a=new Sample(347.9431f,-4.06458f);
         var sync=new CoopDebrisOrbits();var original=a.orbit;var before=new HashMap<>(a.data);

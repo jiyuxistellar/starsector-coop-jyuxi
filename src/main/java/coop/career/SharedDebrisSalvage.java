@@ -160,6 +160,7 @@ final class SharedDebrisSalvage {
             Cursor start = Cursor.read((String) known.get("cursor"));
             Cursor end = Cursor.read((String) request.get("cursor"));
             var witness = original!=null ? original : field!=null ? field.plugin : null;
+            if (witness!=null && hasSpecial(witness)) return answer(request,"REVIEW","");
             if (!end.scavenged || end.seed == start.seed || end.density > start.density || witness != null && !matchesDepletion(start, end,
                     witness.getParams().baseDensity)) return answer(request, "REVIEW", "");
             if (field != null) applyCursor(field.plugin, end, true);
@@ -172,7 +173,8 @@ final class SharedDebrisSalvage {
         if (!Set.of("CLAIM", "BEGIN").contains(verb) || !known.isEmpty() && !sameClaim)
             return answer(request, "DENIED", "");
         var field = fleet == null ? null : resolve(fleet.getContainingLocation(), id);
-        if (field == null || !field.location.equals(location) || !eligible(fleet, field.plugin)) return answer(request, "DENIED", "");
+        if (field == null || !field.location.equals(location) || !eligible(fleet, field.plugin)
+                || hasSpecial(field.plugin)) return answer(request, "DENIED", "");
         if ("BEGIN".equals(verb)) {
             if (!sameClaim) return answer(request, "DENIED", "");
             var original=originals.putIfAbsent(key,field.plugin);
@@ -292,6 +294,7 @@ final class SharedDebrisSalvage {
                 catch (RuntimeException malformed) { CoopLog.warn(getClass(),"Invalid archived debris outcome",malformed); }
                 continue;
             }
+            if (hasSpecial(nativeField)) continue;
             var before = Cursor.read((String) row.get("cursor"));
             var after = cursor(nativeField, false);
             if (!matchesDepletion(before, after, nativeField.getParams().baseDensity) || before.seed==after.seed) {
@@ -313,15 +316,25 @@ final class SharedDebrisSalvage {
         return new Cursor(field.getParams().density, seed, field.isScavenged());
     }
 
+    // A density/seed update does not identify a special, its outcome or its
+    // receipt. Only the matching special handler may remove the attachment.
+    static boolean hasSpecial(DebrisFieldTerrainPlugin field) {
+        return field.getEntity().getMemoryWithoutUpdate().contains(MemFlags.SALVAGE_SPECIAL_DATA);
+    }
+
     static void applyCursor(DebrisFieldTerrainPlugin field, Cursor cursor, boolean settled) {
         var memory = field.getEntity().getMemoryWithoutUpdate();
         if (settled && !cursor.scavenged) return;
+        if (hasSpecial(field)) throw new IllegalStateException("B16 special awaiting its own receipt");
+        if(cursor.scavenged && Boolean.getBoolean("coop.cutAudit"))
+            DebrisTransmitter.observe(com.fs.starfarer.api.Global.getSector(),"BEFORE_SCAVENGE");
         field.getParams().density = settled ? Math.min(field.getParams().density, cursor.density) : cursor.density;
         field.setScavenged(cursor.scavenged);
         memory.set(MemFlags.SALVAGE_SEED, cursor.seed);
         if (cursor.scavenged) {
             memory.set("$scavenged", true);
-            memory.unset(MemFlags.SALVAGE_SPECIAL_DATA);
+            if(Boolean.getBoolean("coop.cutAudit"))
+                DebrisTransmitter.observe(com.fs.starfarer.api.Global.getSector(),"SCAVENGE_CURSOR");
         }
     }
 
@@ -375,7 +388,7 @@ final class SharedDebrisSalvage {
             state = Objects.toString(local.get("state"), "");
         }
         if ("AUTHORIZED".equals(state) || "CHECKING_ACCIDENTS".equals(state)) {
-            if (!eligible(sector.getPlayerFleet(), field.plugin)) {
+            if (!eligible(sector.getPlayerFleet(), field.plugin) || hasSpecial(field.plugin)) {
                 settleLocal(field.key(), local, "CANCEL", route);
                 dialog.dismiss();
                 return;
@@ -416,7 +429,7 @@ final class SharedDebrisSalvage {
             if (salvaged) return;
             state = Objects.toString(row(localRows, field.key()).get("state"), "");
         }
-        if ("TAKEN".equals(state) && local.get("cursor") instanceof String wire) applyCursor(field.plugin, Cursor.read(wire), true);
+        if ("TAKEN".equals(state) && !hasSpecial(field.plugin) && local.get("cursor") instanceof String wire) applyCursor(field.plugin, Cursor.read(wire), true);
         dialog.getOptionPanel().clearOptions();
         if (Set.of("PENDING", "GRANTED", "STARTING", "ACCIDENTS", "AUTHORIZED").contains(state))
             dialog.getOptionPanel().addOption("继续打捞碎片场", RETRY);
@@ -548,7 +561,10 @@ final class SharedDebrisSalvage {
         for (var raw : rows) {
             var row = coop.compat.CoopNexCommandLedger.map(raw);
             var field = resolve(row);
-            if (field != null) applyCursor(field.plugin, Cursor.read((String) row.get("cursor")), true);
+            // The next SYNC resends both missing receipts and depleted fields.
+            // A page can arrive before DONE. Keep its seed so DONE can verify it.
+            if (field != null && !hasSpecial(field.plugin))
+                applyCursor(field.plugin, Cursor.read((String) row.get("cursor")), true);
         }
     }
 

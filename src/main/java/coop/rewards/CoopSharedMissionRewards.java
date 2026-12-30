@@ -458,7 +458,7 @@ final class CoopSharedMissionRewards {
             if (nativeActor) save(LOCAL, local.put("phase", "DONE"));
             assetsChanged.run();
             return true;
-        } catch (RuntimeException | LinkageError ex) {
+        } catch (RuntimeException | LinkageError ex) {coop.presence.Flight.caught("CATCH_SHARED_MISSION_REWARDS","EXISTING_HANDLER",ex);
             CoopLog.warn(getClass(), "Coop task grant interrupted id=" + id, ex);
             return false;
         }
@@ -520,6 +520,7 @@ final class CoopSharedMissionRewards {
         }
         String before = receipt.getString(beforeKey), after = receipt.getString(afterKey);
         String paid = component + "Paid";
+        if(coop.presence.Flight.on())coop.presence.Flight.log("REWARD","CONTRACT_COMPONENT","READ","INFO","COMPONENT",coop.presence.Flight.ref(receipt),"","","","kind",component.equals("xp")?"XP":"CREDITS","current",coop.presence.Flight.number(current),"before",coop.presence.Flight.number(before),"after",coop.presence.Flight.number(after),"priorPaid",current.equals(after));
         if (current.equals(after)) {
             save(RECEIPTS, receipt.put(paid, true));
             return true;
@@ -530,6 +531,7 @@ final class CoopSharedMissionRewards {
         } finally {
             // Read back while this write is still the only operation on the campaign thread.
             String actual = read.get();
+        if(coop.presence.Flight.on())coop.presence.Flight.log("REWARD","CONTRACT_WRITE","READBACK",after.equals(actual)?"OK":"HOLD",after.equals(actual)?"APPLIED":before.equals(actual)?"UNCHANGED":"UNRESOLVED",coop.presence.Flight.ref(receipt),"","","","kind",component.equals("xp")?"XP":"CREDITS","amount",coop.presence.Flight.number(actual),"after",coop.presence.Flight.number(after),"before",coop.presence.Flight.number(before));
             if (after.equals(actual)) save(RECEIPTS, receipt.put(paid, true));
             else if (before.equals(actual)) {
                 receipt.remove(beforeKey);

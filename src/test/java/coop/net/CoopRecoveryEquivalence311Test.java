@@ -41,7 +41,7 @@ class CoopRecoveryEquivalence311Test {
                     boolean begun=(Boolean)invoke(r.pump,"beginReconnectGrace");
                     assertEquals(!Set.of("not-live","deliberate").contains(mode),begun);
                     if(mode.equals("repeat"))assertEquals(false,invoke(r.pump,"beginReconnectGrace"));
-                    if(mode.equals("extend")){long before=r.reconnect().remainingMillis(r.now.get());r.pump.extendReconnectWaitForTest();assertTrue(r.reconnect().remainingMillis(r.now.get())>before);}
+                    if(mode.equals("extend")){long before=r.reconnect().remainingMillis(r.now.get());r.pump.extendReconnectWaitForTest();assertTrue(r.reconnect().remainingMillis(r.now.get())>before);assertEquals(before,r.reconnect().admissionDeadline()-r.now.get());}
                     if(mode.equals("expire")){r.now.addAndGet(r.reconnect().graceMillis()+1);invoke(r.pump,"tickReconnect");assertFalse(r.reconnect().active());assertNull(r.session.sessionId());}
                     if(mode.equals("give-up")){r.pump.endReconnectWaitForTest();assertFalse(r.reconnect().active());}
                     if(mode.equals("role-none")){r.net.currentRole=CoopConnectionRole.NONE;invoke(r.pump,"tickReconnect");assertFalse(r.reconnect().active());assertEquals(SID,r.session.sessionId());}
@@ -98,7 +98,8 @@ class CoopRecoveryEquivalence311Test {
                     r.net.replayMessage=delta(12);r.net.replayHook=()->assertEquals(0,r.pump.graceBufferedPendingForTest());
                 }
                 invoke(r.pump,"handleSessionResumeRequest",request);
-                long accepts=r.net.sent.stream().filter(m->m.type()==CoopMessages.Type.SESSION_RESUME_ACCEPT).count();
+                if(r.net.sent.stream().anyMatch(ResumeExchange::proposal)) r.apply(target);
+                long accepts=r.net.sent.stream().filter(m->m.type()==CoopMessages.Type.SESSION_RESUME_ACCEPT && !ResumeExchange.proposal(m)).count();
                 assertEquals(mode.equals("accept")?1:0,accepts);
                 if(mode.equals("accept") && players>2){
                     assertFalse(r.waitingForRequest());
@@ -110,7 +111,7 @@ class CoopRecoveryEquivalence311Test {
                     for(String id:r.guests)if(!id.equals(PRIMARY))assertEquals("lease-"+id,r.lease(id));
                 }else if(mode.equals("accept")){
                     assertFalse(r.reconnect().active());assertEquals(1,r.pump.graceBufferedReleasedForTest());assertEquals(1,r.pump.graceBufferedDiscardedForTest());
-                    assertEquals(CoopMessages.Type.SESSION_RESUME_ACCEPT,r.net.sent.get(0).type());assertEquals(12,r.net.sent.get(1).seq());
+                    assertEquals(CoopMessages.Type.SESSION_RESUME_ACCEPT,r.net.sent.get(0).type());assertEquals(12,r.net.sent.get(2).seq());
                     var next=r.pollDeferred();assertEquals(40,((CoopMessages.Message)member(next,"message")).seq());
                     r.trace.add("released:"+wire((CoopMessages.Message)member(next,"message"))+":"+member(next,"connectionGeneration"));
                     assertEquals(players-1,r.session.peerRegistry().size());
@@ -125,7 +126,7 @@ class CoopRecoveryEquivalence311Test {
                 r.begin();invoke(r.pump,"bufferDuringGrace",delta(40),1L);
                 r.net.failAcceptSend=mode.equals("accept-send-fails");r.net.failReplay=mode.equals("replay-throws");
                 var request=CoopMessages.withResumePeerLease(CoopMessages.sessionResumeRequest(SID,90,1200,PRIMARY).withSenderId(PRIMARY),r.lease(PRIMARY));
-                Throwable failure=null;try{invoke(r.pump,"handleSessionResumeRequest",request);}catch(RuntimeException ex){failure=ex;}
+                Throwable failure=null;try{invoke(r.pump,"handleSessionResumeRequest",request);r.apply(PRIMARY);}catch(RuntimeException ex){failure=ex;}
                 if(r.net.failAcceptSend){assertNotNull(failure);assertEquals("fixture accept write failed",failure.getMessage());assertTrue(r.reconnect().active());assertEquals(1,r.pump.graceBufferedPendingForTest());assertTrue(r.net.sent.isEmpty());r.trace.add("failure:"+failure.getClass().getName()+":"+failure.getMessage());}
                 else{assertNull(failure);assertFalse(r.reconnect().active());assertEquals(1,r.pump.graceBufferedReleasedForTest());assertEquals(CoopMessages.Type.SESSION_RESUME_ACCEPT,r.net.sent.get(0).type());}
             }));
@@ -137,6 +138,7 @@ class CoopRecoveryEquivalence311Test {
                 String proof=CoopMessages.passwordProof(correct?"secret":"wrong","fixed-proof-nonce");
                 var request=CoopMessages.withResumePeerLease(CoopMessages.sessionResumeRequest(SID,90,1200,PRIMARY,proof).withSenderId(PRIMARY),r.lease(PRIMARY));
                 invoke(r.pump,"handleSessionResumeRequest",request);
+                if(correct)r.apply(PRIMARY);
                 assertEquals(correct?CoopMessages.Type.SESSION_RESUME_ACCEPT:CoopMessages.Type.SESSION_RESUME_REJECT,r.net.sent.get(0).type());
                 assertEquals(!correct,r.waitingForRequest());
             }));
@@ -152,7 +154,8 @@ class CoopRecoveryEquivalence311Test {
                 var request=CoopMessages.withResumePeerLease(CoopMessages.sessionResumeRequest(mode.equals("wrong-session")?"foreign":SID,90,1200,target).withSenderId(target),mode.equals("stale")?"stale":old);
                 invoke(r.pump,"handleSessionResumeRequest",request);
                 assertFalse(r.reconnect().active(),"a secondary peer never starts or ends the primary window");
-                long accepts=r.net.sent.stream().filter(m->m.type()==CoopMessages.Type.SESSION_RESUME_ACCEPT).count();
+                if(r.net.sent.stream().anyMatch(ResumeExchange::proposal)) r.apply(target);
+                long accepts=r.net.sent.stream().filter(m->m.type()==CoopMessages.Type.SESSION_RESUME_ACCEPT && !ResumeExchange.proposal(m)).count();
                 assertEquals(mode.equals("success")?1:0,accepts);
                 if(mode.equals("success")){
                     String next=r.lease(target);assertNotEquals(old,next);assertFalse(next.isBlank());
@@ -160,7 +163,7 @@ class CoopRecoveryEquivalence311Test {
                     assertEquals(CoopPeerSessionRegistry.Status.CONNECTED,r.session.peerRegistry().find(target).orElseThrow().status());
                     assertTrue(r.session.peerRegistry().find(target).orElseThrow().seedLocked());
                     assertEquals(next,CoopMessages.payload(r.net.sent.get(0)).optionalString("peerSessionId",""));
-                    invoke(r.pump,"handleSessionResumeRequest",CoopMessages.withResumePeerLease(CoopMessages.sessionResumeRequest(SID,91,1201,target).withSenderId(target),old));
+                    invoke(r.pump,"handleSessionResumeRequest",ResumeExchange.applied(r.net.sent.get(0),target,old));
                     var reply=r.net.sent.get(r.net.sent.size()-1);
                     assertEquals(CoopMessages.Type.SESSION_RESUME_ACCEPT,reply.type());
                     assertEquals(next,CoopMessages.payload(reply).optionalString("peerSessionId",""));
@@ -189,7 +192,11 @@ class CoopRecoveryEquivalence311Test {
                 invoke(r.pump,"bufferDuringGrace",delta(40),1L);
                 var accept=CoopMessages.sessionResumeAccept(mode.equals("wrong-session")?"foreign":SID,80,1200).withSenderId(HOST);
                 if(mode.equals("with-lease"))accept=CoopMessages.withResumePeerLease(accept,"rotated-explicit-lease");
-                invoke(r.pump,"handleSessionResumeAccept",accept);
+                invoke(r.pump,"handleSessionResumeAccept",ResumeExchange.phase(accept,"PROPOSE"));
+                if(Set.of("accept","with-lease").contains(mode)){
+                    assertTrue(r.reconnect().active());
+                    invoke(r.pump,"handleSessionResumeAccept",ResumeExchange.phase(accept,"COMPLETE"));
+                }
                 boolean resumed=Set.of("accept","with-lease").contains(mode);
                 assertEquals(resumed?1:0,r.pump.graceBufferedReleasedForTest());
                 if(resumed)assertFalse(r.reconnect().active());
@@ -266,6 +273,12 @@ class CoopRecoveryEquivalence311Test {
             OwnedState.set(pump,"dispatchingConnectionGeneration",1L);
         }
         Object peer(String id){return ((Map<?,?>)OwnedState.get(session.peerRegistry(),"peers")).get(id);}
+        CoopMessages.Message apply(String id) throws Throwable {
+            var proposal=net.lastOfType(CoopMessages.Type.SESSION_RESUME_ACCEPT);
+            var ack=ResumeExchange.applied(proposal,id,lease(id));
+            invoke(pump,"handleSessionResumeRequest",ack);
+            return ack;
+        }
         String lease(String id){return session.peerRegistry().peerSessionId(id);}
         CoopReconnectCoordinator reconnect(){return pump.reconnectCoordinatorForTest();}
         Object pollDeferred()throws Throwable{

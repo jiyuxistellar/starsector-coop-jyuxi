@@ -49,6 +49,176 @@ class CampaignArchiveLedgerRegressionTest {
     private final SettingsAPI settings=Global.getSettings();
     private final SectorAPI sector=Global.getSector();
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"same","older","fork","oneSide","lost","wallet","cache","time"})
+    void obsCargoProofChecksSnapshotContentsAndTheSameBranchOnEverySaveRoute(String event) throws Exception {
+        CareerAssetCheckpointTest.installArchiveEngine();
+        CoopGuestSnapshotStore.clear();
+        var home=new LinkedHashMap<String,Object>();
+        var source=new CareerAssetCheckpointTest.Assets("A",900);
+        source.fuel=153;
+        var base=archive(source.sector,"A",1000);
+        var stale=new CareerAssetCheckpointTest.Assets("A",0);
+        assertEquals("",CoopGuestFleetImage.restore(stale.sector,base));
+        source.fuel=41;
+        var known=archive(source.sector,"A",1100);
+        stale.fuel=41;
+        var fork=archive(stale.sector,"A",1200);
+        var peer=new CareerAssetCheckpointTest.Assets("B",100);
+        peer.fuel=35;
+        var other=archive(peer.sector,"B",1200);
+        CoopGuestSnapshotStore.publish("A",known);
+        assertTrue(CoopGuestSnapshotStore.writeInto(home));
+        var fresh=archive(source.sector,"A",1300);
+        assertTrue(CoopGuestSnapshotStore.admitsSave(home,fresh));
+        assertEquals("cargoRevision",CoopGuestSnapshotStore.saveConflict(home,fork));
+        assertEquals("cargoRevision",CoopGuestSnapshotStore.saveConflict(home,base));
+        switch(event){
+            case "older" -> fresh=base;
+            case "fork","oneSide" -> fresh=fork;
+            case "lost" -> fresh.setFleetImage("not-a-fleet");
+            case "cache" -> fresh.setFleetImage(fork.getFleetImage());
+            case "wallet" -> fresh.setCredits(901);
+            case "time" -> fresh.setCapturedAtMillis(900);
+        }
+        boolean good=event.equals("same");
+        assertEquals(good,CoopGuestSnapshotStore.admitsSave(home,fresh));
+        CoopGuestSnapshotStore.publish("A",fresh);
+        if(event.equals("oneSide"))CoopGuestSnapshotStore.publish("B",other);
+        assertEquals(good||event.equals("oneSide"),CoopGuestSnapshotStore.writeInto(home));
+        if(event.equals("oneSide"))assertSame(other,CoopGuestSnapshotStore.archived(home,"B",false));
+        assertSame(good?fresh:known,CoopGuestSnapshotStore.archived(home,"A",false));
+        assertSame(good?fresh:known,CoopGuestSnapshotStore.lastComplete(home,"A"));
+        assertEquals(41f,stale.fuel);
+        CoopGuestSnapshotStore.clear();
+        for(int i=1;i<=2;i++){
+            source.fuel-=1;
+            var retry=CoopGuestSnapshot.decodeBody(archive(source.sector,"A",1500+i).encodeBody());
+            assertTrue(CoopGuestSnapshotStore.admitsSave(home,retry));
+            CoopGuestSnapshotStore.publish("A",retry);
+            assertTrue(CoopGuestSnapshotStore.writeInto(home));
+            assertSame(retry,CoopGuestSnapshotStore.lastComplete(home,"A"));
+            assertFalse(CoopGuestSnapshotStore.admitsSave(home,fork));
+        }
+        assertEquals(39f,source.fuel);assertEquals(41f,stale.fuel);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"1,2,1,behind","13,25,22,fork","13,25,25,fork","13,13,13,same","13,13,22,ahead"})
+    void obsG29AndV28LineageIsNotProvedByTheBalanceOrTheElapsedTime(int common,int h,int a,String relation) throws Exception {
+        CareerAssetCheckpointTest.installArchiveEngine();
+        var source=new CareerAssetCheckpointTest.Assets("A",900);
+        CoopGuestSnapshot root=null;
+        for(int i=1;i<=common;i++){
+            source.fuel=200-i;root=archive(source.sector,"A",1000+i);
+        }
+        var resumed=new CareerAssetCheckpointTest.Assets("A",0);
+        assertEquals("",CoopGuestFleetImage.restore(resumed.sector,root));
+        var before=root;
+        for(int i=common+1;i<=h;i++){
+            source.fuel=200-i;before=archive(source.sector,"A",2000+i);
+        }
+        var guest=archive(resumed.sector,"A",3000);
+        for(int i=common+1;i<=a;i++){
+            resumed.fuel=200-i;guest=archive(resumed.sector,"A",3000+i);
+        }
+        var home=new LinkedHashMap<String,Object>();
+        assertTrue(CoopGuestSnapshotStore.rememberComplete(home,before));
+        for(int i=0;i<2;i++){
+            guest=CoopGuestSnapshot.decodeBody(guest.encodeBody());
+            assertEquals("hostDepth="+h+" guestDepth="+a+" common="+common+" relation="+relation,
+                    CoopGuestFleetImage.cargoLineageForReview(before,guest));
+            assertEquals(relation.equals("same")||relation.equals("ahead")?"":"cargoRevision",
+                    CoopGuestSnapshotStore.saveConflict(home,guest));
+        }
+        assertSame(before,CoopGuestSnapshotStore.lastComplete(home,"A"));
+        assertEquals("scopeMismatch",CoopGuestFleetImage.cargoLineageForReview(before,archive(
+                new CareerAssetCheckpointTest.Assets("B",900).sector,"B",4000)));
+    }
+
+    @Test void f16FiveSameNamedRefitsRequireTheOriginalOwnerAndExactManifestAcrossTwoReloads() throws Exception {
+        CareerAssetCheckpointTest.installArchiveEngine();
+        CoopGuestSnapshotStore.clear();
+        var old=new CareerAssetCheckpointTest.Assets("A",35_517);
+        report(old,"");
+        old.save.put(CoopSeedSync.PERSISTENT_CAMPAIGN_ID,"campaign");
+        old.fuel=77;
+        old.ships.clear();
+        var mods=List.of("hardenedshieldemitter","heavyarmor","fluxdistributor","armoredweapons","reinforcedhull");
+        var ids=List.of("f16-4","f16-0","f16-3","f16-1","f16-2");
+        for (int i=0;i<ids.size();i++){
+            var ship=CareerAssetCheckpointTest.flagship(ids.get(i));
+            ship.setShipName("Courier");
+            ship.getVariant().getSMods().add(mods.get(i));
+            ship.getVariant().addTag("original-"+i);
+            ship.getRepairTracker().setCR((30+5*i)/100f);
+            old.ships.add(ship);
+        }
+        old.flagship=old.ships.get(3);
+        var purchase=debit("f16-original","A");
+        var missing=CoopGuestSnapshotFactory.capture(old.sector,"room","A","Guest","campaign","seed",900);
+        assertEquals("APPLIED",old.transfers.apply("A",purchase,old.fleet));
+        String proof=old.transfers.localReceipt(purchase);
+        assertEquals("500",CoopJson.parseObject(proof).get("debited"));
+        assertEquals(35_017f,old.wallet.get());
+        var saved=CoopGuestSnapshotFactory.capture(old.sector,"room","A","Guest","campaign","seed",1_000);
+        assertEquals(5,saved.getShips().size());
+        assertFalse(saved.getFleetImage().isEmpty());
+        for(int round=0;round<2;round++){
+            var room=new CareerAssetCheckpointTest.Assets("H",42_001);
+            var original=room.flagship;
+            assertTrue(CoopGuestSnapshotStore.rememberComplete(room.save,CoopGuestSnapshot.decodeBody(saved.encodeBody())));
+            var stale=CoopGuestSnapshot.decodeBody(missing.encodeBody());
+            assertFalse(CoopGuestSnapshotStore.rememberComplete(room.save,stale),"earlier five-ship image lacks the original withdrawal");
+            var fresh=new CareerAssetCheckpointTest.Assets("A",0);
+            report(fresh,"");
+            fresh.save.put(CoopSeedSync.PERSISTENT_CAMPAIGN_ID,"campaign");
+            var start=fresh.ships.get(0);
+            start.setShipName("Courier");
+            var wrong=CoopGuestSnapshot.decodeBody(saved.encodeBody());
+            wrong.getShips().get(1).setFleetMemberId("foreign-same-name");
+            assertThrows(IllegalArgumentException.class,()->CoopGuestFleetImage.restore(fresh.sector,wrong));
+            assertEquals(List.of(start),fresh.ships);
+            assertEquals(0f,fresh.wallet.get());
+            var recovery=preview(room,fresh);
+            var card=recovery.local("A","seed");
+            assertNotNull(card);
+            var option=applyOption(card);
+            assertNull(recovery.local("B","seed"));
+            assertNull(recovery.local("A","wrong-seed"));
+            assertNull(recovery.select("B","seed",card,option,x->fail("foreign action")));
+            assertEquals(List.of(start),fresh.ships);
+            var outcome=recovery.select("A","seed",card,option,x->fail("local recovery"));
+            assertTrue(outcome.contains("已完成"),outcome);
+            assertEquals(35_017f,fresh.wallet.get());
+            assertEquals(77f,fresh.fuel);
+            var replay=new CareerTransfers(fresh.save,"local");
+            assertEquals(proof,replay.localReceipt(purchase));
+            assertEquals("APPLIED",replay.apply("A",purchase,fresh.fleet));
+            assertEquals(35_017f,fresh.wallet.get(),"original debit cannot be taken twice");
+            assertEquals(5,fresh.ships.size());
+            assertEquals(ids.get(3),fresh.fleet.getFlagship().getId());
+            for(int i=0;i<ids.size();i++){
+                String id=ids.get(i);
+                var ship=fresh.ships.stream().filter(s->id.equals(s.getId())).findFirst().orElseThrow();
+                assertEquals("Courier",ship.getShipName());
+                assertEquals(Set.of(mods.get(i)),ship.getVariant().getSMods());
+                assertTrue(ship.getVariant().getTags().contains("original-"+i));
+                assertEquals((30+5*i)/100f,ship.getRepairTracker().getBaseCR(),.0001f);
+            }
+            var before=List.copyOf(fresh.ships);
+            var rebuilt=new CareerFleetRecovery(fresh.sector,"campaign","local",()->5_000L);
+            assertTrue(rebuilt.local("A","seed").choices().stream().noneMatch(choice->choice.id().contains("APPLY")));
+            rebuilt.select("A","seed",card,option,x->fail("replayed action"));
+            assertEquals(before,fresh.ships);
+            assertEquals(35_017f,fresh.wallet.get());
+            assertEquals(42_001f,room.wallet.get());
+            assertEquals(1,room.ships.size());
+            assertSame(original,room.flagship);
+            saved=CoopGuestSnapshotFactory.capture(fresh.sector,"resumed","A","Guest","campaign","seed",2_000+round);
+        }
+    }
+
     @Test void aFreshDeviceRestoresTheWholeRosterAndContinuesTheSamePlayersPendingCareer() throws Exception {
         CareerAssetCheckpointTest.installArchiveEngine();
         String actor="A";

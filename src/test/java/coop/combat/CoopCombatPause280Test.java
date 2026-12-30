@@ -18,11 +18,33 @@ import static org.junit.jupiter.api.Assertions.*;
 class CoopCombatPause280Test {
  static class Engine {
   boolean paused,command,deployment,dialog,simulation,over;float elapsed=1;int ended,pauseWrites;
-  final CombatUIAPI ui=api(CombatUIAPI.class,(m,a)->switch(m){case "isShowingCommandUI"->command;case "isShowingDeploymentDialog"->deployment;default->null;});
+  final Map<Object,String> status=new HashMap<>();
+  final List<String> history=new ArrayList<>(List.of("unrelated"));
+  final CombatUIAPI ui=api(CombatUIAPI.class,(m,a)->switch(m){case "addMessage"->{history.add(Arrays.toString(a));yield null;}case "isShowingCommandUI"->command;case "isShowingDeploymentDialog"->deployment;default->null;});
   final CombatEngineAPI api=api(CombatEngineAPI.class,(m,a)->switch(m){
-   case "isInCampaign"->true;case "isSimulation"->simulation;case "isPaused"->paused;case "setPaused"->{paused=(boolean)a[0];pauseWrites++;yield null;}
+   case "maintainStatusForPlayerShip"->{status.put(a[0],String.valueOf(a[3]));yield null;}case "isInCampaign"->true;case "isSimulation"->simulation;case "isPaused"->paused;case "setPaused"->{paused=(boolean)a[0];pauseWrites++;yield null;}
    case "getCombatUI"->ui;case "isUIShowingDialog"->dialog;case "getTotalElapsedTime"->elapsed;case "getShips","getMissiles","getProjectiles","getBeams"->List.of();
    case "isCombatOver"->over;case "getWinningSideId"->0;case "endCombat"->{ended++;yield null;}default->null;});
+ }
+ @Test void streamGapAndRecoveryReplaceOneLiveStatusEvenDuringSlowFrames()throws Exception{
+  var hold=CoopBattleBridge.class.getDeclaredMethod("holdReplicaForStream",CombatEngineAPI.class,long.class);
+  hold.setAccessible(true);
+  for(int ms:new int[]{16,95})try(var p=new Party(3)){
+   var b=p.bridges.get(p.room.b);var e=p.engines.get(p.room.b);
+   set(b,"authorityEngineReplica",new CoopCombatEngineReplica(e.api,p.room.b.id(),r->{}));
+   hello(b,p.source.epoch,true);b.handle(state(b,p.source.epoch,0,false));drive(b,e);
+   for(int i=0;i<3;i++){
+    long now=p.now.addAndGet(3000);set(b,"latestRemoteAuthorityReceivedAtMillis",now-2500);
+    assertEquals(true,hold.invoke(b,e.api,now));drive(b,e);assertTrue(e.paused);
+    assertTrue(e.status.get("coop.stream.pause").contains("中断"));
+    set(b,"latestRemoteAuthorityReceivedAtMillis",now);
+    assertEquals(false,hold.invoke(b,e.api,now));e.elapsed+=ms*.001f;drive(b,e);
+    assertFalse(e.paused);assertTrue(e.status.get("coop.stream.pause").contains("已继续"));
+    assertEquals(List.of("unrelated"),e.history,"historical pause and resume must not stack");
+    assertEquals(1,e.status.size());
+   }
+   e.status.clear();p.now.addAndGet(2050);drive(b,e);assertFalse(e.status.containsKey("coop.stream.pause"));
+  }
  }
  static InputEventAPI key(boolean repeat,AtomicBoolean consumed){return api(InputEventAPI.class,(m,a)->switch(m){case "isConsumed"->consumed.get();case "consume"->{consumed.set(true);yield null;}case "isRepeat"->repeat;case "isControlDownEvent"->"GENERAL_PAUSE".equals(a[0]);default->null;});}
  static void press(CoopBattleBridge b,Engine e){var consumed=new AtomicBoolean();b.captureCombatInputEvents(e.api,List.of(key(false,consumed)));assertTrue(consumed.get());}

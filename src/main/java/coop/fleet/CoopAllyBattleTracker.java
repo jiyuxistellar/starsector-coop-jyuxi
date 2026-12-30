@@ -115,6 +115,8 @@ final class CoopAllyBattleTracker {
      * after all results are collected and no battle is active; taking an earlier result must never
      * clear the next battle's starting roster.
      */
+    CoopAllyBattleOutcome peekOutcome() { return pendingOutcomes.peekFirst(); }
+
     CoopAllyBattleOutcome takeOutcome() {
         return pendingOutcomes.pollFirst();
     }

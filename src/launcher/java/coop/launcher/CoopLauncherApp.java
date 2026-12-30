@@ -1087,7 +1087,7 @@ public final class CoopLauncherApp {
         toolbar.setBorder(BorderFactory.createEmptyBorder(2, 14, 0, 14));
         bugReportButton = CoopTheme.secondary("保存问题报告");
         bugReportButton.addActionListener(event -> saveBugReport());
-        includeSaveBox = new JCheckBox("附上我最新的存档", true);
+        includeSaveBox = new JCheckBox("附上我最新的存档", false);
         includeSaveBox.setOpaque(false);
         includeSaveBox.setForeground(CoopTheme.MUTED);
         JButton openLogFolder = CoopTheme.ghost("打开日志文件夹");

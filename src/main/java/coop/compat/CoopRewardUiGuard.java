@@ -22,6 +22,29 @@ public final class CoopRewardUiGuard {
  public interface ProtectedRewardDialog {}
  /** UI-only identity: these tokens belong to their reward overlay, never to a native FID. */
  public interface ProtectedRewardOption {}
+ // A copied option has a tokenized id. Keep only that id and a weak
+ // reference to its exact dialog. A later native page releases the guard.
+ private static final Map<InteractionDialogAPI,String> copiedChoice=new WeakHashMap<>();
+ public static void copiedChoice(InteractionDialogAPI dialog,String id){copiedChoice.put(dialog,id);}
+ public static boolean decisionOwnsFocus(CampaignUIAPI ui,InteractionDialogAPI dialog){
+  return decisionOwnsFocus(ui,dialog,false);
+ }
+ public static boolean decisionOwnsFocus(CampaignUIAPI ui,InteractionDialogAPI dialog,boolean ordinaryPool){
+  if(dialog==null)return ui.isShowingDialog() || ui.getCurrentCoreTab()!=null;
+  if(fleetSelectionActive(dialog))return true;
+  if(!(dialog.getPlugin() instanceof CoopFleetInteractionDialogWrapper wrapper))return false;
+  var panel=dialog.getOptionPanel();
+  if(panel==null)return true;
+  String copied=copiedChoice.get(dialog);
+  if(copied!=null){
+   if(panel.hasOption(copied))return true;
+   copiedChoice.remove(dialog);
+  }
+  return (panel.hasOption("coop.awaitInitiator") && !(ordinaryPool && wrapper.allowsHeldLoot()))
+      ||panel.hasOption(OptionId.PURSUE)
+      ||panel.hasOption(OptionId.AUTORESOLVE_PURSUE)||panel.hasOption(OptionId.HARRY_PURSUE)
+      ||panel.hasOption(OptionId.LET_THEM_GO);
+ }
  private static final Map<InteractionDialogAPI,Integer> open=new WeakHashMap<>();
  // The vanilla pursuit picker finishes asynchronously, including cancel.
  private static final Map<InteractionDialogAPI,Integer> pickers=new WeakHashMap<>();

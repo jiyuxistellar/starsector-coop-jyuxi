@@ -37,6 +37,35 @@ import static org.junit.jupiter.api.Assertions.*;
 class CoopDefeatPromptLifecycle121Test {
     private static final OptionId FINISH = OptionId.CONTINUE_LEAVE;
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"LOSS","DISENGAGED"})
+    void committedDefeatStillBelongsToTheLiveInitiator(String outcome) throws Exception {
+        try(var host=new HostTerminal(3,"",false,outcome)){
+            host.scene.page.plugin.get().optionSelected("old host input",OptionId.LEAVE);
+            assertEquals(0,host.effects);
+            host.scene.page.waiting();
+        }
+    }
+    @org.junit.jupiter.api.Test void endingSessionMustNotStrandTheCoveredNativeReturn() throws Exception {
+        try(var host=new HostTerminal(2,"")){
+            var h=host.scene.room.h;
+            var bridge=host.scene.bridge;
+            var at=host.scene.page;
+            bridge.observeDelegatedDrop(h.session.sessionId(),host.initiator.id(),
+                    h.session.peerRegistry().find(host.initiator.id()).orElseThrow().peerSessionId(),100);
+            // The production drop edge runs before the peer registry is removed.
+            bridge.beforeHostGraceExpires("other",host.initiator.id(),100);
+            at.waiting();
+            bridge.beforeHostGraceExpires(h.session.sessionId(),host.initiator.id(),100);
+            h.session.onChannelDisconnected();
+            host.scene.continuation().clear();
+            assertFalse(at.panel.hasOption("coop.awaitInitiator"));
+            assertTrue(at.panel.hasOption(OptionId.LEAVE));
+            assertTrue(((coop.compat.CoopFleetInteractionDialogWrapper)at.plugin.get()).settlementOnly());
+            assertEquals(0,host.effects);
+        }
+    }
+
     @TestFactory Collection<DynamicTest> stockDefeatPromptSurvivesNativeRespawn() {
         return displacedPrompts("");
     }
@@ -248,6 +277,9 @@ class CoopDefeatPromptLifecycle121Test {
         }
 
         HostTerminal(int count, String version, boolean reputationPage) throws Exception {
+            this(count,version,reputationPage,"UNKNOWN");
+        }
+        HostTerminal(int count, String version, boolean reputationPage,String outcome) throws Exception {
             scene = new CoopRemoteHostMenu288Test.Scene(count, true);
             try {
                 for (End candidate : List.of(scene.room.a, scene.room.b, scene.room.c)) {
@@ -294,7 +326,8 @@ class CoopDefeatPromptLifecycle121Test {
                 scene.bridge.refreshEncounterContinuation(scene.page.dialog);
                 assertEquals(0, scene.offers(), "a pre-battle Leave is not the terminal handoff");
 
-                scene.returned();
+                scene.returned(outcome);
+                set(scene.bridge,"localBattleActive",false);
                 set(scene.bridge, "sharedEncounterInitiator", initiator.id());
                 scene.bridge.refreshEncounterContinuation(scene.page.dialog);
                 scene.page.waiting();
@@ -319,7 +352,7 @@ class CoopDefeatPromptLifecycle121Test {
         }
     }
 
-    private static FleetInteractionDialogPluginImpl nativeMenu(String version, FleetInteractionDialogPluginImpl.FIDConfig config)
+    static FleetInteractionDialogPluginImpl nativeMenu(String version, FleetInteractionDialogPluginImpl.FIDConfig config)
             throws ReflectiveOperationException {
         if (version.isEmpty()) return new FleetInteractionDialogPluginImpl(config);
         var type = Class.forName("exerelin.campaign.battle.NexFleetInteractionDialogPluginImpl")
@@ -328,7 +361,7 @@ class CoopDefeatPromptLifecycle121Test {
         return type.getConstructor(FleetInteractionDialogPluginImpl.FIDConfig.class).newInstance(config);
     }
 
-    private static void installSettings(String version) {
+    static void installSettings(String version) {
         var spec = api(ModSpecAPI.class, (method, args) -> method.equals("getVersion") ? version : null);
         var mods = api(ModManagerAPI.class, (method, args) -> switch (method) {
             case "isModEnabled" -> !version.isEmpty() && "nexerelin".equals(args[0]);
@@ -358,7 +391,7 @@ class CoopDefeatPromptLifecycle121Test {
         });
     }
 
-    private static CampaignFleetAPI fleet(String label, boolean hasSurvivor) {
+    static CampaignFleetAPI fleet(String label, boolean hasSurvivor) {
         List<FleetMemberAPI> survivors = hasSurvivor ? List.of(api(FleetMemberAPI.class,
                 (method, args) -> method.equals("getId") ? label + "-survivor" : null)) : List.of();
         var data = api(FleetDataAPI.class, (method, args) -> switch (method) {

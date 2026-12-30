@@ -42,7 +42,7 @@ public final class DebrisReturnLedger {
 
     private static String hash(Object value) { return CoopChecksum.sha256Text(json(value)); }
 
-    private static String assets(Map<String,Object> book) {
+    static String assets(Map<String,Object> book) {
         var copy = new LinkedHashMap<>(book);
         copy.remove("stockUnpaid",Map.of());
         return hash(copy);

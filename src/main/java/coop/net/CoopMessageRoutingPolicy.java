@@ -36,6 +36,7 @@ public final class CoopMessageRoutingPolicy {
             CoopMessages.Type.STATION_STATE,
             CoopMessages.Type.BATTLE_TRANSITION,
             CoopMessages.Type.BATTLE_ENTRY,
+            CoopMessages.Type.REMOTE_CONTROL,
             CoopMessages.Type.FLEET_COMMAND_REQUEST,
             CoopMessages.Type.FLEET_COMMAND_RESULT,
             CoopMessages.Type.BATTLE_INVITE_REQUEST,

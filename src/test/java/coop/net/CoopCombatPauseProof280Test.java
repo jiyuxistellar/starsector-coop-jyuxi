@@ -36,7 +36,13 @@ class CoopCombatPauseProof280Test {
    String authority="delegated-A",delegatedBattle=CoopBattleIdentity.createId("session-a",authority,2);active(b,authority,r.session.localPlayerId(),delegatedBattle);var co=coordinator(b);set(co,"local",new CoopDelegatedBattleCoordinator.Binding(delegatedBattle,authority,Set.of(authority,r.session.localPlayerId()),Map.of(authority,"lease-a",r.session.localPlayerId(),r.session.peerSessionId()),"npc","enemy","Corvus","permit"));set(b,"pendingCombatPause",null);
    var inner=CoopMessages.combatPause("session-a",2,1,delegatedBattle,true,0,"delegated-epoch",r.session.localPlayerId(),r.session.peerSessionId());var pausePayload=new JSONObject(inner.payloadJson()).put("authorityLease","lease-a");var forwarded=control(r.sender,"FORWARD",delegatedBattle,Map.of("actor",authority,"type","COMBAT_PAUSE","payload",pausePayload.toString()));
    battleDispatch(r.pump,forwarded,0);assertNull(field(b,"pendingCombatPause"));battleDispatch(r.pump,forwarded,generation);assertNotNull(field(b,"pendingCombatPause"),"only outer room-host socket needs direct proof; A travels inside verified FORWARD");
-   set(b,"pendingCombatPause",null);r.dropAndReplace();r.resume();long replacement=r.service.peerConnectionGeneration(r.sender);assertNotEquals(generation,replacement);assertTrue(r.service.isPeerConnectionProven(replacement,r.sender));battleDispatch(r.pump,forwarded,generation);assertNull(field(b,"pendingCombatPause"),"old socket tail cannot change new connection pause");battleDispatch(r.pump,forwarded,replacement);assertNotNull(field(b,"pendingCombatPause"));
+   set(b,"pendingCombatPause",null);r.dropAndReplace();r.resume();long replacement=r.service.peerConnectionGeneration(r.sender);assertNotEquals(generation,replacement);assertTrue(r.service.isPeerConnectionProven(replacement,r.sender));battleDispatch(r.pump,forwarded,generation);assertNull(field(b,"pendingCombatPause"),"old socket tail cannot change new connection pause");battleDispatch(r.pump,forwarded,replacement);
+   assertNull(field(b,"pendingCombatPause"),"retired lease cannot stage a pause even on the replacement");
+   assertNotEquals(pausePayload.getString("lease"),r.session.peerSessionId());
+   var updated=pausePayload.put("lease",r.session.peerSessionId());
+   var fresh=control(r.sender,"FORWARD",delegatedBattle,Map.of("actor",authority,"type","COMBAT_PAUSE","payload",updated.toString()));
+   battleDispatch(r.pump,fresh,generation);assertNull(field(b,"pendingCombatPause"));
+   battleDispatch(r.pump,fresh,replacement);assertNotNull(field(b,"pendingCombatPause"));
   }
  }
  @Test void guestSyncHelloRequiresCurrentSocketProofAndKeepsOrdinaryDecoderRecovery()throws Exception{

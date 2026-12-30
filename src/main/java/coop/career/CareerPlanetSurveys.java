@@ -44,13 +44,13 @@ final class CareerPlanetSurveys implements SurveyPlanetListener {
     private static VarHandle factionField() {
         try{return MethodHandles.privateLookupIn(SurveyPlanetMissionIntel.class,MethodHandles.lookup())
                 .findVarHandle(SurveyPlanetMissionIntel.class,"faction",FactionAPI.class);}
-        catch(ReflectiveOperationException|RuntimeException unavailable){return null;}
+        catch(ReflectiveOperationException|RuntimeException unavailable){coop.presence.Flight.caught("CATCH_CAREER_PLANET_SURVEYS","EXISTING_HANDLER",unavailable);return null;}
     }
     void listen(){var listeners=sector.getListenerManager();if(listeners!=null && !listeners.hasListener(this))listeners.addListener(this,true);}
     void release(){var listeners=sector.getListenerManager();if(listeners!=null)listeners.removeListener(this);}
     private static String address(PlanetAPI planet) {
         try{return planet==null?"":Objects.toString(CoopWorldIdentityRegistry.entityKey(planet),"");}
-        catch(IllegalArgumentException ambiguous){return "";}
+        catch(IllegalArgumentException ambiguous){coop.presence.Flight.caught("CATCH_CAREER_PLANET_SURVEYS","EXISTING_HANDLER",ambiguous);return "";}
     }
     private boolean available(SurveyPlanetMissionIntel m) {
         if(FACTION==null || m==null || m.getClass()!=SurveyPlanetMissionIntel.class || (!m.isPosted() && !m.isAccepted())
@@ -90,10 +90,10 @@ final class CareerPlanetSurveys implements SurveyPlanetListener {
     String take(String actor,CareerBoard.Card card,String option) {
         String id=card.id().substring(PREFIX.length());var m=missions.get(id);
         if(!"take".equals(option) || host.equals(actor) || !actor.equals(card.owner()) || !available(m) || !m.isPosted()
-                || records.containsKey(id))return "调查委托已变化";
+                || records.containsKey(id)){if(coop.presence.Flight.on())coop.presence.Flight.log("CAREER","SURVEY_GATE","CHECK","HOLD","STALE_OR_UNAVAILABLE","","",actor,"","target",coop.presence.Flight.hash("target",card.id()),"sideEffect","NO_EXECUTION");return "调查委托已变化";}
         var manager=GenericMissionManager.getInstance();
         var list=manager.getActive();int index=list.indexOf(m);
-        if(index<0)return "原生委托已离开任务队列";
+        if(index<0){if(coop.presence.Flight.on())coop.presence.Flight.log("CAREER","SURVEY_GATE","CHECK","HOLD","LEFT_QUEUE","","",actor,"","target",coop.presence.Flight.hash("target",card.id()),"sideEffect","NO_EXECUTION");return "原生委托已离开任务队列";}
         var planet=m.getPlanet();var issuer=(FactionAPI)FACTION.get(m);
         var row=new LinkedHashMap<String,Object>(Map.of("actor",actor,"site",address(planet),"name",planet.getName(),"issuer",issuer.getId(),
                 "payment",CoopMissionResultAccess.explorationReward(m),"state","STARTING"));
@@ -102,10 +102,14 @@ final class CareerPlanetSurveys implements SurveyPlanetListener {
             row.put("daysAllowed",Float.toString(m.getDuration()-m.getElapsedDays()));
         }
         records.put(id,json(row));
+        if(coop.presence.Flight.on())coop.presence.Flight.log("CAREER","SURVEY_RECORD","WRITE","INFO","STARTING",id,"",actor,"","target",coop.presence.Flight.hash("target",card.id()),"status","STARTING");
         m.setImportant(true);m.setMissionState(BaseMissionIntel.MissionState.ACCEPTED);m.missionAccepted();
+        coop.presence.Flight.log("CAREER","SURVEY_ACCEPT","RETURN","INFO","NATIVE_RETURNED",id,"",actor,"","sideEffect","CALLBACK","state","STARTING");
         sector.getListenerManager().removeListener(m);m.setHidden(true);
         list.set(index,new SurveyClock(id,m));
-        row.put("state","ACTIVE");records.put(id,json(row));return "已接取原生行星调查委托";
+        row.put("state","ACTIVE");records.put(id,json(row));
+        coop.presence.Flight.log("CAREER","SURVEY_RECORD","WRITE","OK","ACTIVE",id,"",actor,"","target",coop.presence.Flight.hash("target",card.id()),"sideEffect",true,"written",true,"state","ACTIVE");
+        return "已接取原生行星调查委托";
     }
     /** Replaces only this entry in RC8's GenericMissionManager. Deadlines keep advancing even when its player is offline. */
     private static final class SurveyClock implements EveryFrameScript {

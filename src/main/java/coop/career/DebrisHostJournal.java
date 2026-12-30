@@ -66,8 +66,17 @@ final class DebrisHostJournal {
         require(ticket.binding().equals(row.get("ticket")),"B16 request conflict");
         return row;
     }
+    private static String encoded(Map<String,Object> row) {
+        return json(Map.of("hash",digest(json(row)),"data",row));
+    }
     private void store(Ticket ticket,Map<String,Object> row) {
-        rows.put(ticket.id,json(Map.of("hash",digest(json(row)),"data",row)));
+        storeRaw(ticket,encoded(row));
+    }
+    private void storeRaw(Ticket ticket,String raw) {
+        // A terminal row releases the only live terrain pin. A write intent
+        // authorizes a subsequent physical change. Neither may be inferred from put().
+        rows.put(ticket.id,raw);
+        require(raw.equals(rows.get(ticket.id)),"B16 journal readback failed");
     }
     private CoopGuestSnapshot archive(Ticket ticket) {
         var image = DebrisLocalVisit.image(save,ticket);
@@ -117,6 +126,26 @@ final class DebrisHostJournal {
         reserve(ticket,actor,field,true,input,null);
     }
 
+    // A late fixed extra belongs to neither the parent roll nor its manifest.
+    // A posted parent has a different image than the earlier empty-slot
+    // witness. Link both fingerprints through the same sealed operation.
+    // A read-only backup may prove that link, never retire A's pending order.
+    private boolean originalEmptySlot(Ticket parent,Map<String,Object> row) {
+        var saved=archive(parent);
+        String current=fingerprint(saved);
+        if(current.equals(row.get("emptyAfterDebit")))return true;
+        String primary=evidence(parent,row);
+        String backup=save.get("coop.career.debrisResultCopies.v1") instanceof Map<?,?> copies
+                && copies.get(parent.id) instanceof String raw?raw:null;
+        if(primary!=null && backup!=null && !primary.equals(backup))return false;
+        var receipt=verify(parent,row,primary==null?backup:primary);
+        return row.get("emptyAfterDebit").equals(receipt.get("charged"))
+                && current.equals(receipt.get("posted"))
+                && receipt.get("batch") instanceof String batch
+                && CoopGuestFleetImage.portableSalvage(saved).get("batches") instanceof Map<?,?> batches
+                && batch.equals(batches.get(parent.id));
+    }
+
     private void reserve(Ticket ticket,CampaignFleetAPI actor,DebrisFieldTerrainPlugin field,boolean remote,
                          Map<String,Object> visit,CoopGuestSnapshot local) {
         checkScope(ticket);
@@ -125,7 +154,8 @@ final class DebrisHostJournal {
         require(!proofs.containsKey(ticket.id) && !pins.containsKey(ticket.id),"orphaned B16 result");
         require(!CareerBoard.table(save,"sharedDebris").containsKey(ticket.site()),"legacy B16 reservation");
         var savedBranch=save.putIfAbsent(DebrisHostRecovery.BRANCH,branch);
-        require(savedBranch==null || savedBranch.equals(branch),"B16 branch mismatch");
+        require((savedBranch==null || savedBranch.equals(branch)) && branch.equals(save.get(DebrisHostRecovery.BRANCH)),
+                "B16 branch mismatch");
         long version = 1;
         String parent = null;
         for (var entry : rows.entrySet()) {
@@ -140,7 +170,7 @@ final class DebrisHostJournal {
                         && "SEALED".equals(other.get("native")) && field == pins.get(entry.getKey())
                         && "".equals(other.get("extra")) && "SHARED".equals(other.get("terrainSource"))
                         && !ticket.owner.equals(other.get("owner")) && other.get("emptyAfterDebit") instanceof String
-                        && other.get("emptyAfterDebit").equals(fingerprint(archive(parentTicket(other,ticket,entry.getKey()))))
+                        && originalEmptySlot(parentTicket(other,ticket,entry.getKey()),other)
                         && other.get("start").equals(SharedDebrisSalvage.cursor(field,false).wire())
                         && Float.toHexString(field.getParams().baseDensity).equals(other.get("base")),"reserved B16 batch");
                 parent = entry.getKey();
@@ -197,10 +227,33 @@ final class DebrisHostJournal {
                     && (extra.isEmpty() || DebrisExtraStock.ordinary(field,actor)),"unsupported host salvage");
             row.put("paired","HOST");
             row.put("visitDigest",digest(json(List.of(ticket.binding(),fingerprint(source)))));
-            DebrisLocalVisit.stage(save,ticket,source);
+            require(!save.containsKey(DebrisLocalVisit.ACTIVE),"B16 existing host reservation");
         } else require(CoopGuestSnapshotStore.freezeDebris(save,source),"B16 unpublished owner image");
-        pins.put(ticket.id,field);
-        store(ticket,row);
+        var previous=save.get(DebrisLocalVisit.IMAGE);
+        try {
+            pins.put(ticket.id,field);
+            require(pins.get(ticket.id)==field,"B16 terrain pin readback failed");
+            if (local!=null) {
+                DebrisLocalVisit.stage(save,ticket,source);
+                require(save.get(DebrisLocalVisit.IMAGE)==source && ticket.binding().equals(save.get(DebrisLocalVisit.ACTIVE)),
+                        "B16 host reservation readback failed");
+            }
+            store(ticket,row);
+        } catch (RuntimeException | LinkageError interrupted) {
+            // No row, no native call and no debit. Release only this call's
+            // provisional references. A write-then-throw retains the original.
+            if (!rows.containsKey(ticket.id)) {
+                pins.remove(ticket.id,field);
+                if (local!=null) {
+                    save.remove(DebrisLocalVisit.ACTIVE,ticket.binding());
+                    if (save.get(DebrisLocalVisit.IMAGE)==source) {
+                        if (previous==null) save.remove(DebrisLocalVisit.IMAGE);
+                        else save.put(DebrisLocalVisit.IMAGE,previous);
+                    }
+                }
+            }
+            throw interrupted;
+        }
     }
 
     // H uses the same exclusive site and sealed roll, but never takes a guest archive slot.
@@ -258,7 +311,7 @@ final class DebrisHostJournal {
         if (step != Step.COMMITTED) return false;
         var proof = verify(ticket,row,evidence(ticket,row));
         if (!fingerprint(image).equals(proof.get("posted"))) return false;
-        CoopDebrisCargo.install(guest,image,ticket.binding(),(String)row.get("before"),
+        CoopDebrisCargo.install(guest,image,row,
                 ticket.id,(String)proof.get("batch"),Materials.read(proof.get("debit")));
         return true;
     }
@@ -397,7 +450,8 @@ final class DebrisHostJournal {
         verify(ticket,row,inline);
         DebrisEvidence.retain(save,ticket.id,inline);
         String prior = proofs.putIfAbsent(ticket.id,inline);
-        require(prior == null || prior.equals(inline),"B16 result conflict");
+        require((prior == null || prior.equals(inline)) && inline.equals(proofs.get(ticket.id)),
+                "B16 result conflict or missing readback");
         row.remove("inline");
         store(ticket,row);
     }
@@ -420,8 +474,7 @@ final class DebrisHostJournal {
         var row = read(ticket);
         try { verify(ticket,row,hostCopy); }
         catch (RuntimeException mismatch) { return false; }
-        DebrisEvidence.replace(save,ticket.id,hostCopy);
-        return true;
+        return DebrisEvidence.replace(save,ticket.id,hostCopy);
     }
 
     /** A read-only diagnosis. Match the whole versioned archive, never a balance or a guest ACK. */
@@ -446,6 +499,9 @@ final class DebrisHostJournal {
                     && !CareerBoard.table(save,"debrisResultCopies").containsKey(ticket.id)
                     && current.equals(row.get("before")) && (row.containsKey("parent") || cursor.equals(row.get("start"))))
                 return Step.BEFORE;
+            // A stale uncharged offer can still be cancelled above. Once a
+            // result is sealed, no unrelated special may be consumed by it.
+            if (SharedDebrisSalvage.hasSpecial(field)) return Step.RECONCILING;
             var result = verify(ticket,row,evidence(ticket,row));
             if (row.containsKey("parent")) {
                 // The parent's cursor can finish first. This order has no authority over it.
@@ -481,10 +537,41 @@ final class DebrisHostJournal {
         var step = inspect(ticket);
         if (step != Step.BEFORE) return step;
         var row = read(ticket);
+        var field=original(ticket,row);
+        var copies=CareerBoard.table(save,"debrisResultCopies");
+        require("PREPARED".equals(row.get("state")),"B16 cancellation state changed");
+        verifyCancellation(ticket,field,copies);
         row.put("state","ABORTED");
-        store(ticket,row);
-        pins.remove(ticket.id);
+        String expected=encoded(row);
+        try {
+            storeRaw(ticket,expected);
+        } catch(RuntimeException|LinkageError interrupted){
+            // A persistent map may have completed the write before throwing.
+            // Preserve the first failure even if its independent readback fails.
+            try { releaseCancelled(ticket,field,copies,expected); }
+            catch(RuntimeException|LinkageError cleanup){
+                if(cleanup!=interrupted)interrupted.addSuppressed(cleanup);
+            }
+            throw interrupted;
+        }
+        releaseCancelled(ticket,field,copies,expected);
         return Step.ABORTED;
+    }
+
+    private void verifyCancellation(Ticket ticket,DebrisFieldTerrainPlugin field,Map<String,String> copies) {
+        require(!proofs.containsKey(ticket.id) && !copies.containsKey(ticket.id)
+                && pins.get(ticket.id)==field
+                && save.get("coop.career.debrisOperations.v1")==rows
+                && save.get("coop.career.debrisNativeResults.v1")==proofs
+                && save.get("coop.career.debrisResultCopies.v1")==copies
+                && save.get("coop.career.debrisJournalPins.v1")==pins,"B16 cancellation identity changed");
+    }
+
+    private void releaseCancelled(Ticket ticket,DebrisFieldTerrainPlugin field,Map<String,String> copies,String expected){
+        require(expected.equals(rows.get(ticket.id)),"B16 cancellation not confirmed");
+        verifyCancellation(ticket,field,copies);
+        require(pins.remove(ticket.id,field) && !pins.containsKey(ticket.id)
+                && save.get("coop.career.debrisJournalPins.v1")==pins,"B16 cancellation pin removal unconfirmed");
     }
 
     /** Diagnostic only. A trace can never stand in for a missing seal or a device receipt. */

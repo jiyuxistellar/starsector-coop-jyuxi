@@ -119,21 +119,28 @@ final class CareerLegacyProcurement {
         return list;
     }
     String execute(String actor,CareerBoard.Card card,String option) {
-        if(host.equals(actor) || !actor.equals(card.owner()))return "该委托属于其他玩家";
+        if(host.equals(actor) || !actor.equals(card.owner())){if(coop.presence.Flight.on())coop.presence.Flight.log("CAREER","PROCUREMENT_GATE","CHECK","HOLD","NOT_OWNER","","",actor,"","target",coop.presence.Flight.hash("target",card.id()),"sideEffect","NO_EXECUTION");return "该委托属于其他玩家";}
         String id=card.id().substring(PREFIX.length()).split("\\.")[0];var m=refs.get(id);var t=terms(m);
-        if(t==null)return "原生委托已变化";
+        if(t==null){if(coop.presence.Flight.on())coop.presence.Flight.log("CAREER","PROCUREMENT_GATE","CHECK","HOLD","TERMS_CHANGED","","",actor,"","target",coop.presence.Flight.hash("target",card.id()),"sideEffect","NO_EXECUTION");return "原生委托已变化";}
         if(option.equals("take") && posted(m) && !orders.containsKey(id)) {
-            var pool=GenericMissionManager.getInstance().getActive();int index=pool.indexOf(m);if(index<0)return "报价已失效";
+            var pool=GenericMissionManager.getInstance().getActive();int index=pool.indexOf(m);if(index<0){if(coop.presence.Flight.on())coop.presence.Flight.log("CAREER","PROCUREMENT_GATE","CHECK","HOLD","NO_OFFER","","",actor,"","target",coop.presence.Flight.hash("target",card.id()),"sideEffect","NO_EXECUTION");return "报价已失效";}
             var p=NativeKantaParley.Contact.capture(t.contact());var r=new LinkedHashMap<String,Object>();
             r.put("actor",actor);r.put("contact",p.wire());r.put("contactName",t.contact().getNameString());r.put("market",t.market().getId());
             r.put("item",t.goods().getId());r.put("itemName",t.goods().getCommodity().getName());r.put("count",t.count());r.put("reward",t.reward());r.put("rep",Float.toString(t.rep()));
-            save(id,r,"STARTING");m.setImportant(true);m.setMissionState(BaseMissionIntel.MissionState.ACCEPTED);m.missionAccepted();
-            m.setHidden(true);pool.set(index,new Clock(id,m));save(id,r,"ACTIVE");return "本人已接取旧式采购委托";
+            save(id,r,"STARTING");
+            if(coop.presence.Flight.on())coop.presence.Flight.log("CAREER","PROCUREMENT","WRITE","INFO","STARTING","","",actor,"","target",coop.presence.Flight.hash("target",card.id()),"sideEffect","ORDER_WRITE","status","STARTING");
+            m.setImportant(true);m.setMissionState(BaseMissionIntel.MissionState.ACCEPTED);m.missionAccepted();
+            coop.presence.Flight.log("CAREER","PROCUREMENT","RETURN","INFO","NATIVE_ACCEPTED","","",actor,"","target",coop.presence.Flight.hash("target",card.id()));
+            m.setHidden(true);pool.set(index,new Clock(id,m));save(id,r,"ACTIVE");
+            if(coop.presence.Flight.on())coop.presence.Flight.log("CAREER","PROCUREMENT","WRITE","INFO","ACTIVE","","",actor,"","target",coop.presence.Flight.hash("target",card.id()),"sideEffect","ORDER_WRITE","status","ACTIVE");
+            return "本人已接取旧式采购委托";
         }
-        String raw=orders.get(id);if(raw==null)return "委托未接取";var r=CoopJson.parseObject(raw);
-        if(!option.equals("deliver") || !actor.equals(r.get("actor")) || !"ACTIVE".equals(r.get("phase")) || !at(actor,m,t))return "发布人或交货条件已变化";
+        String raw=orders.get(id);if(raw==null){if(coop.presence.Flight.on())coop.presence.Flight.log("CAREER","PROCUREMENT_GATE","CHECK","HOLD","NOT_ACTIVE","","",actor,"","target",coop.presence.Flight.hash("target",card.id()),"sideEffect","NO_EXECUTION");return "委托未接取";}var r=CoopJson.parseObject(raw);
+        if(!option.equals("deliver") || !actor.equals(r.get("actor")) || !"ACTIVE".equals(r.get("phase")) || !at(actor,m,t)){if(coop.presence.Flight.on())coop.presence.Flight.log("CAREER","PROCUREMENT_GATE","CHECK","HOLD","DELIVERY_CONDITIONS","","",actor,"","target",coop.presence.Flight.hash("target",card.id()),"sideEffect","NO_EXECUTION");return "发布人或交货条件已变化";}
         r.put("tx",UUID.randomUUID().toString());r.put("portDebit",1);
-        save(id,r,"PAY");advanceOne(id,r,m);return "正在核对本人的采购货物";
+        save(id,r,"PAY");
+            if(coop.presence.Flight.on())coop.presence.Flight.log("CAREER","PROCUREMENT","WRITE","INFO","PAY",r.get("tx") instanceof String tx?tx:"","",actor,"","target",coop.presence.Flight.hash("target",card.id()),"sideEffect","ORDER_WRITE","status","PAY");
+            advanceOne(id,r,m);return "正在核对本人的采购货物";
     }
     boolean locked(Object m) {
         for(var e:refs.entrySet())if(e.getValue()==m && orders.containsKey(e.getKey()))return true;

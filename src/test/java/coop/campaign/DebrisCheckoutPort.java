@@ -19,6 +19,11 @@ public final class DebrisCheckoutPort {
         h = room.host;
     }
     public DebrisCheckoutPort() { this(Submarkets.SUBMARKET_OPEN); }
+    public static DebrisCheckoutPort forSecondGuest() {
+        var port=new DebrisCheckoutPort();
+        port.a=port.room.second;
+        return port;
+    }
     public SectorAPI hostSector(Map<String,Object> data) {
         return proxy(SectorAPI.class,(m,args) -> switch (m) {
             case "getPersistentData" -> data;
@@ -61,7 +66,7 @@ public final class DebrisCheckoutPort {
     public List<CoopMessages.Message> deliver(Map<String,Object> host,CoopMessages.Message msg) {
         Global.setSector(hostSector(host));
         h.rep.handle(msg);
-        return h.net.take().stream().filter(w -> "A".equals(w.to())).map(ColonyRecoveryFixtures298.Wire::message).toList();
+        return h.net.take().stream().filter(w -> a.session.localPlayerId().equals(w.to())).map(ColonyRecoveryFixtures298.Wire::message).toList();
     }
     public void finish(SectorAPI sector,CoopMessages.Message msg) {
         Global.setSector(sector);

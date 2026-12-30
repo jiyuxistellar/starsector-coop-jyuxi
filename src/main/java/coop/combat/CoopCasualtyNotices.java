@@ -40,8 +40,25 @@ final class CoopCasualtyNotices {
         }
     }
 
+    /** Keep compact labels for ordinary UUIDs, disambiguate collisions only within a round. */
+    static final class HudLabels {
+        private String round="";
+        private final Map<String,String> firstId=new HashMap<>();
+        String render(String battle,String line) {
+            if(!round.equals(battle)){round=battle;firstId.clear();}
+            var m=TEMP_LINE.matcher(line);
+            if (!m.matches()) return line;
+            String id=m.group(2);
+            String shortId=id.substring(0,8);
+            if(firstId.size()>=4096&&!firstId.containsKey(shortId))return line;
+            String first=firstId.putIfAbsent(shortId,id);
+            return first==null||first.equals(id)?forHud(line):line;
+        }
+    }
+
     /** Host status carries a rolling tail. Display each native member once per round. */
     static final class Feed {
+        final HudLabels labels=new HudLabels();
         private final Set<String> seen=new HashSet<>();
         private String battle="";
         List<String> receive(CoopBattleStatus status) {

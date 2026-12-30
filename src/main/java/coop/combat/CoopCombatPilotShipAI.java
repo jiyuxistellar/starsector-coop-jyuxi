@@ -53,7 +53,8 @@ final class CoopCombatPilotShipAI implements ShipAIPlugin {
 
     void setInput(CoopCombatInputCommand input) {
         this.input = input;
-        if(input==null)discreteActions.clear();
+        // The bridge may deliver more than one snapshot before AI.advance().
+        if(input==null || input.autopilot())discreteActions.clear();
         if (input != null) {
             fleetCommandAIEnabled = false;
             clearFleetCommandTarget(); // resumed piloting revokes the previous tactical target too
@@ -107,7 +108,11 @@ final class CoopCombatPilotShipAI implements ShipAIPlugin {
         advances++;
         CoopCombatInputCommand current = input;
         try {
-            if (ship == null || !ship.isAlive() || ship.isHulk()) return;
+            if (ship == null || !CoopFleetCommandScope.commandHull(ship)) {
+                // The native object can change between the bridge sample and this AI advance.
+                setInput(null);
+                return;
+            }
             var all=ship.getAllWeapons();if(all!=null)for(var weapon:all)if(weapon!=null)weapon.setForceFireOneFrame(false);
             if (current == null) {
                 if (fleetCommandAIEnabled && previousAI != null) {

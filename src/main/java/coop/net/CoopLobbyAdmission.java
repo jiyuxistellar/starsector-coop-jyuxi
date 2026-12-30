@@ -71,6 +71,16 @@ final class CoopLobbyAdmission {
             return;
         }
 
+        long socket=port.dispatchGeneration();
+        String sender=message.senderId();
+        // A read queue can contain HELLOs from several retired sockets after
+        // one long frame. Do not reserve a seat (or a challenge) for a dead one.
+        if (socket>0 && sender!=null && !sender.isBlank()
+                && !network().isCurrentInboundConnection(socket,sender)) {
+            CoopLog.info(logOwner,"Coop ignored retired lobby socket generation="+socket+" seq="+message.seq());
+            return;
+        }
+
         // Phase 20.4: the password gate runs before anything touches the session record, so a wrong
         // guess never takes the guest slot and never has to be rolled back out of it. It also runs
         // before the reconnect-grace branch below, which is the whole reason that branch can trust
@@ -123,8 +133,23 @@ final class CoopLobbyAdmission {
             return;
         }
         if (port.hostWaiting()) port.endHostWaitForReturningPartner();
+        if(socket>0 && sender!=null && !sender.isBlank()
+                && (socket!=port.dispatchGeneration() || !network().isCurrentInboundConnection(socket,sender)))return;
         int peerCapacity = network().peerCapacity();
-        if (!session().canAcceptLobbyHello(guest.playerId(), peerCapacity)) {
+        // An ACCEPT may be lost before the first handshake. Only a strictly
+        // provisional row on the very same (or now superseded and gone)
+        // connection may retry. Never substitute HELLO for authenticated resume.
+        var existing=session().peerRegistry().find(guest.playerId()).orElse(null);
+        boolean retry=socket>0 && guest.playerId().equals(sender) && existing!=null
+                && existing.status()==coop.session.CoopPeerSessionRegistry.Status.CONNECTED
+                && !existing.handshakeValidated() && !existing.seedLocked()
+                && existing.sessionId()==null && existing.peerSessionId()==null
+                && admittedLobbyConnections.containsValue(sender)
+                && network().isCurrentInboundConnection(socket,sender)
+                && !network().hasOtherPeerConnection(socket,sender)
+                && admittedLobbyConnections.entrySet().stream().noneMatch(e->sender.equals(e.getValue())
+                    && e.getKey()!=socket && network().isCurrentInboundConnection(e.getKey(),sender));
+        if (!retry && !session().canAcceptLobbyHello(guest.playerId(), peerCapacity)) {
             String reason = session().rejectReasonForGuest(guest, peerCapacity);
             CoopMessages.Message reject = CoopMessages.lobbyReject(
                     network().nextSeq(),
@@ -143,7 +168,8 @@ final class CoopLobbyAdmission {
             port.forgetDepartedGuestLobbyRows(guest.playerId(),
                     "the host is starting a fresh lobby membership round");
         }
-        session().hostAcceptGuest(guest, peerCapacity);
+        if(retry)admittedLobbyConnections.entrySet().removeIf(e->sender.equals(e.getValue()));
+        else session().hostAcceptGuest(guest, peerCapacity);
         admittedLobbyConnections.put(port.dispatchGeneration(), guest.playerId());
         while (admittedLobbyConnections.size() > 12) {
             admittedLobbyConnections.remove(admittedLobbyConnections.keySet().iterator().next());

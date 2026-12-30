@@ -376,8 +376,23 @@ public final class CoopDebrisMarket {
             } else delta.reverse(sector,row);
             done.put(id,proof);
             data.put(DONE,done);
-            map(data.get(PENDING)).remove(id);
-            data.remove(HOLD);
+            require(proof.equals(map(data.get(DONE)).get(id)));
+            // The local order drives restart polling. Keep it reachable while
+            // the original lock is still present, including a rejected clear.
+            var pending=map(data.get(PENDING));
+            var orderText=delta.trade.get("order");
+            require(pending.remove(id,orderText) && !map(data.get(PENDING)).containsKey(id));
+            try {
+                releaseHold(data,row);
+            } finally {
+                if(localHold(data)){
+                    map(data.get(PENDING)).putIfAbsent(id,orderText);
+                    require(orderText.equals(map(data.get(PENDING)).get(id)));
+                }
+            }
+            coop.util.CoopCutTrace.change("B16_TRADE",id,()->"ticket="+coop.util.CoopCutTrace.tag((String)row.get("ticket"))
+                    +" actor="+coop.util.CoopCutTrace.tag(actor)+" receipt="+receipt+" decision="+state
+                    +" credits="+cargo.getCredits().get()+" stock="+hash(inventory(cargo)));
         } finally { CareerAssetCheckpoint.endMutation(); }
     }
 }

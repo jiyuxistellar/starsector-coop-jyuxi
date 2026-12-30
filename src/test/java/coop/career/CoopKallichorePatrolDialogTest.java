@@ -132,6 +132,17 @@ class CoopKallichorePatrolDialogTest {
         }
     }
 
+    @Test void kaTwoOriginalPatrolObjectsSharingOneIdMustNotAuthorizeEither(){
+        withCampaign(f->{
+            f.patrolMemory.set(CoopKallichorePatrol.OWNER,"A");
+            var mem=ApiProxies.memory(new HashMap<>());mem.set("$gaKA_patrol",true);mem.set(CoopKallichorePatrol.OWNER,"A");
+            var twin=f.fleet(mem,0f);f.mission.makeImportant(twin,null,GAKallichore.Stage.RETURN_TO_ACADEMY);
+            assertNull(CoopKallichorePatrol.originalPursuit(f.sector,"patrol"));
+            assertEquals("",CoopKallichorePatrol.delegatedIdentity(f.sector,"patrol","A",true));
+            assertNull(f.patrolMemory.get("$coopOriginalArchivePatrol"));
+        });
+    }
+
     @Test void sealedArchivePursuitKeepsItsOriginalMissionActorAndFleet() {
         withCampaign(f->{
             f.patrolMemory.set(CoopKallichorePatrol.OWNER,"A");

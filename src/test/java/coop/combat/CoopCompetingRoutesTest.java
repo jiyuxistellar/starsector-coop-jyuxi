@@ -36,8 +36,14 @@ class CoopCompetingRoutesTest {
                 v.wrapper.optionSelected("交战",OptionId.ENGAGE);
                 var t=(CoopBattleTransition)get(v.bridge,"sharedBattleTransition");
                 assertEquals(CoopBattleTransition.Phase.OFFERED,t.phase());
-                assertFalse(r.h.co.offer("npc",r.a.id(),11,"enemy","Corvus"));
-                assertFalse(r.h.co.cancelInvitationRequest(r.a.id(),"npc",11));
+                if (same) {
+                    assertFalse(r.h.co.offer("npc",r.a.id(),11,"enemy","Corvus"));
+                    assertFalse(r.h.co.cancelInvitationRequest(r.a.id(),"npc",11));
+                } else {
+                    assertTrue(r.h.co.offer("npc",r.a.id(),11,"enemy","Corvus"));
+                    assertTrue(r.h.co.cancelInvitationRequest(r.a.id(),"npc",11));
+                    assertFalse(r.h.co.cancelInvitationRequest(r.a.id(),"npc",11));
+                }
                 var guests=t.participantPlayerIds();
                 for(String g:guests)assertTrue(t.apply(ACCEPT,g,"",1));
                 assertTrue(t.apply(START,r.h.id(),"",1));
@@ -177,6 +183,77 @@ class CoopCompetingRoutesTest {
             }
             assertEquals(ok?1:0,calls.get());
             System.out.println("R02_FORCE controlled="+mode+" confirmed="+ok+" nativeEntryCalls="+calls+" cold=2");
+        }
+    }
+
+    @ParameterizedTest @ValueSource(strings={"guest","host","changed","expiry","decline","cancel"})
+    void twoIndependentVotes(String cut)throws Exception {
+        try(var r=new Rig(3)){
+            r.h.session.recordSeedLock(123,"seed","fp");
+            var v=setup.ordinary(r.h,r,"east");
+            Global.setSector(v.sector);
+            var held=new HashSet<String>();
+            var valid=new AtomicBoolean(true);
+            var hook=new End(){
+                public boolean conflictsWithHost(String target,Set<String> ids){return v.bridge.hostedClaim(target,ids);}
+                public boolean provisionalHostSeat(String id){return v.bridge.provisionalOfferSeat(id);}
+                public boolean hostPreparing(String id){return v.bridge.hostPreparingSeat(id);}
+                public boolean holdTarget(String encounter,String target){return held.add(encounter);}
+                public boolean validInitialTarget(String encounter,String target){return held.contains(encounter)&&valid.get();}
+                public void releaseTargets(String encounter){held.remove(encounter);}
+                public void roundCommitted(CoopDelegatedBattleCoordinator.Binding b,String parent,Set<String> ids,Set<String> wings){
+                    v.bridge.retireCompetingOffer(ids);
+                }
+            };
+            r.h.co=new CoopDelegatedBattleCoordinator(r.h.net,r.h.session,r.now::get,hook);
+            set(v.bridge,"delegated",r.h.co);
+            v.wrapper.optionSelected("Engage",OptionId.ENGAGE);
+            var host=(CoopBattleTransition)get(v.bridge,"sharedBattleTransition");
+            assertEquals(CoopBattleTransition.Phase.OFFERED,host.phase());
+            assertFalse(r.h.co.offer("east",r.a.id(),30,"enemy","Corvus"));
+            assertTrue(r.h.co.offer("npc",r.a.id(),31,"enemy","Corvus"));
+            r.deliver(r.h,r.a);r.deliver(r.h,r.b);
+            var guest=r.invited(r.b);
+            assertEquals(Set.of(guest),held);
+            assertEquals(Set.of(r.a.id(),r.b.id()),host.participantPlayerIds());
+            assertTrue(host.apply(ACCEPT,r.b.id(),"",1));
+            if(cut.equals("host"))assertTrue(host.apply(ACCEPT,r.a.id(),"",1));
+            r.b.co.decide(guest,!cut.equals("decline"));
+            var vote=r.b.net.wire.get(0).m();
+            if(cut.equals("expiry"))r.now.set(45001);
+            if(cut.equals("changed"))valid.set(false);
+            if(cut.equals("cancel"))assertTrue(r.h.co.cancelInvitationRequest(r.a.id(),"npc",31));
+            r.deliver(r.b,r.h);
+            if(cut.equals("guest")){
+                r.deliver(r.h,r.a);r.deliver(r.h,r.b);
+                assertEquals(Set.of(r.a.id(),r.b.id()),r.a.binding.players());
+                r.active(guest);
+                assertEquals(CoopBattleTransition.Phase.ABORTED,host.phase());
+                assertEquals(0,v.calls.getAsInt());
+                assertEquals(Set.of(guest),held);
+                assertFalse(r.h.co.cancelInvitationRequest(r.a.id(),"npc",31));
+                assertEquals("ACTIVE",((Map<?,?>)r.saved.get("coop.delegatedBattleJournal.v1")).get(guest+":phase"));
+            } else {
+                assertNull(hook.rewardPlayers);
+                if(cut.equals("host")){
+                    assertEquals(Set.of(guest),held);
+                    assertTrue(host.apply(START,r.h.id(),"",1));
+                    v.wrapper.advance(.01f);
+                    for(String id:host.participantPlayerIds())assertTrue(host.apply(SCENE_READY,id,"",1));
+                    assertTrue((boolean)call(v.bridge,"applyTransitionAction",new Class<?>[]{
+                            CoopBattleTransition.Action.class,String.class,String.class,long.class,String.class},
+                            COMMIT,r.h.id(),"",1L,"competing"));
+                    assertEquals(host.participantPlayerIds(),host.committedParticipantPlayerIds());
+                }
+                assertTrue(held.isEmpty());
+                assertFalse(r.h.co.cancelInvitationRequest(r.a.id(),"npc",31));
+                assertEquals(cut.equals("host")?CoopBattleTransition.Phase.ACTIVE:CoopBattleTransition.Phase.OFFERED,host.phase());
+            }
+            var phase=host.phase();
+            r.h.co.handle(vote);r.h.co.handle(vote);
+            assertEquals(phase,host.phase());
+            assertEquals(cut.equals("guest")?Set.of(guest):Set.of(),held);
+            assertEquals(0,hook.solo);assertEquals(0,hook.settled);
         }
     }
 }

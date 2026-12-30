@@ -15,6 +15,12 @@ public class CoopDelegatedBattleCoordinatorTest {
  record Packet(String to,String data){}
  static class Net extends CoopNetService{
   CoopConnectionRole role;String id;boolean online=true;Set<String> connected=new HashSet<>();List<Wire> wire=new ArrayList<>();List<Packet> udp=new ArrayList<>();
+  final Set<String> authenticated = new HashSet<>();
+  final long acceptedHostGeneration=connectionGeneration();
+  @Override public long peerConnectionGeneration(String player){return connected.contains(player)?1L:0L;}
+  @Override public boolean isPeerConnectionProven(long g,String player){
+   return online && g==(role==CoopConnectionRole.GUEST?acceptedHostGeneration:1L) && connected.contains(player) && authenticated.contains(player);
+  }
   final Map<String, Long> lastTcp = new HashMap<>();
   @Override public boolean hasPeerTcpActivitySince(String player, long cutoff) {
    return connected.contains(player) && lastTcp.getOrDefault(player, Long.MAX_VALUE) >= cutoff;
@@ -27,6 +33,8 @@ public class CoopDelegatedBattleCoordinatorTest {
   public boolean sendDatagramToPeerIfConnected(String to,String data){udp.add(new Packet(to,data));return connected.contains(to);}
  }
  static class End implements CoopDelegatedBattleCoordinator.Hooks{
+  java.util.function.BiConsumer<String,String> retry=(battle,id)->{};
+  public void retryPayment(String battle,String charge){retry.accept(battle,charge);}
   CoopSessionState session=new CoopSessionState();Net net;CoopDelegatedBattleCoordinator co;CoopDelegatedBattleCoordinator.Binding binding;
   final List<String> notices=new ArrayList<>();
   public void notice(String text){notices.add(text);}
@@ -124,6 +132,12 @@ public class CoopDelegatedBattleCoordinatorTest {
    for (End end : ends) {
     end.net = new Net(end == h ? CoopConnectionRole.HOST : CoopConnectionRole.GUEST, end.id());
     ends.forEach(peer -> end.net.connected.add(peer.id()));
+    for (End guest:ends.subList(1,seats)) {
+     if (!guest.session.handshakeValidated() || !Objects.equals(guest.session.peerSessionId(),
+             h.session.peerRegistry().peerSessionId(guest.id())))continue;
+     if(end==h) end.net.authenticated.add(guest.id());
+     if(end==guest) end.net.authenticated.add(h.id());
+    }
     end.co = new CoopDelegatedBattleCoordinator(end.net,end.session,now::get,end);
    }
   }
@@ -611,6 +625,29 @@ public class CoopDelegatedBattleCoordinatorTest {
    System.out.println("D12/D19 phase="+outcome+" replica=559 graceGap=245ms newLease=true earlyWrites=0 committedWrites=1 replay=0 conflict=held");
   }
  }
+ @Test void receivedBeforeReturnDoesNotAuthorizeTheRewardDeliveryPath() throws Exception{
+  try(var r=new Rig(3)){
+   String id=r.invite();r.active(id);
+   String session=r.h.session.sessionId(),b=r.b.id();
+   var tactical=CoopBattleIdentity.createId(session,b,559);
+   assertTrue(r.h.co.replicaBattleNotice(CoopMessages.battleBegin(session,559,1,tactical,b,"Corvus","Fast Picket",
+       "npc",CoopMessages.BattleKind.PLAYER).withSenderId(b)));
+   var bridge=new CoopBattleBridge(r.h.net,r.h.session,r.now::get,new coop.time.CoopSharedPauseCoordinator());
+   set(bridge,"delegated",r.h.co);
+   var service=CoopBattleBridge.class.getDeclaredMethod("rewardService");service.setAccessible(true);
+   var rewards=service.invoke(bridge);var relayField=rewards.getClass().getDeclaredField("lossRelay");relayField.setAccessible(true);
+   @SuppressWarnings("unchecked") var relay=(java.util.function.Predicate<CoopMessages.Message>)relayField.get(rewards);
+   var m=CoopMessages.allyBattleResult(session,1,1,"shared:"+id+":"+b,r.a.id(),new CoopAllyBattleOutcome(b,List.of("lost"),List.of())).withSenderId(r.a.id());
+   assertFalse(relay.test(m),"staging is not owner authorization");
+   assertTrue(r.h.co.relayControl(m),"direct control must still consume this packet");
+   r.action(id,r.a,CoopMessages.BattleTransitionAction.RETURN_BEGIN,"LOSS");
+   assertTrue(relay.test(m));
+   assertEquals(m.payloadJson(),((Map<?,?>)r.saved.get("coop.delegatedBattleJournal.v1")).get(id+":loss:"+b));
+   assertThrows(IllegalArgumentException.class,()->relay.test(CoopMessages.allyBattleResult(session,2,1,
+          "shared:"+id+":"+b,r.a.id(),new CoopAllyBattleOutcome(b,List.of("conflict"),List.of())).withSenderId(r.a.id())));
+   bridge.close();
+  }
+ }
  @Test void conflictingPreReturnLossCannotBecomeCleanOnThirdSend(){
   try(var r=new Rig(3)){
    String id=r.invite();r.active(id);
@@ -628,6 +665,36 @@ public class CoopDelegatedBattleCoordinatorTest {
    assertNotNull(journal.get(id+":earlyLossConflict:"+b));
    assertFalse(journal.containsKey(id+":loss:"+b));
    assertEquals(0,r.h.settled);
+  }
+ }
+ @Test void simultaneousOffersCannotStealWinnerByLateCancellation(){
+  for (boolean reverse:List.of(false,true))for(boolean same:List.of(false,true))try(var r=new Rig(3)){
+   End a=reverse?r.b:r.a, b=reverse?r.a:r.b;
+   var h=r.h.co;
+   String first="npc",other=same?"npc":"second";
+   // Both requests exist before either invite reaches a guest. Dispatch both orderings.
+   var incoming=List.<java.util.function.BooleanSupplier>of(
+       ()->h.offer(first,a.id(),711,"enemy","Corvus"),
+       ()->h.offer(other,b.id(),713,"enemy","Corvus"));
+   assertTrue(incoming.get(0).getAsBoolean());
+   assertFalse(incoming.get(1).getAsBoolean());
+   assertFalse(h.cancelInvitationRequest(b.id(),other,713));
+   assertFalse(h.cancelInvitationRequest(a.id(),first,713));
+   r.deliver(r.h,a);r.deliver(r.h,b);
+   String battle=r.invited(b);
+   b.co.decide(battle,true);var accepted=b.net.wire.get(0);
+   r.deliver(b,r.h);r.deliver(r.h,a);r.deliver(r.h,b);
+   assertEquals(battle,a.binding.battleId());assertEquals(battle,b.binding.battleId());
+   assertEquals(Set.of(a.id(),b.id()),a.binding.players());
+   r.h.co.handle(accepted.m());
+   assertFalse(h.cancelInvitationRequest(b.id(),other,713));
+   r.action(battle,b,CoopMessages.BattleTransitionAction.ACCEPT);
+   r.action(battle,a,CoopMessages.BattleTransitionAction.START);
+   r.action(battle,b,CoopMessages.BattleTransitionAction.SCENE_READY);
+   r.action(battle,a,CoopMessages.BattleTransitionAction.COMMIT);
+   assertFalse(h.cancelInvitationRequest(a.id(),first,711));
+   assertTrue(h.engaged(a.id()));assertTrue(h.engaged(b.id()));
+   assertFalse(h.offer(other,b.id(),716,"enemy","Corvus"));
   }
  }
  @Test void prematureFinalJournalIsRejected(){try(var r=new Rig()){String id=r.invite();r.active(id);assertThrows(IllegalArgumentException.class,()->r.loss(id));assertEquals(0,r.h.settled);}}

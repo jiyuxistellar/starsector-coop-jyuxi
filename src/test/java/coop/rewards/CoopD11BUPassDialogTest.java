@@ -10,13 +10,14 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class CoopD11BUPassDialogTest {
  static class Ui {
+  boolean hiddenDialog; Object nativeChoice;
   InteractionDialogPlugin shown;final Map<Object,String> options=new LinkedHashMap<>();final Map<String,Object> keys=new LinkedHashMap<>();final List<String> text=new ArrayList<>();int opens,dismissals;
   final InteractionDialogAPI dialog=api(InteractionDialogAPI.class,(m,a)->switch(m){
    case "getPlugin"->shown;case "setPlugin"->{shown=(InteractionDialogPlugin)a[0];yield null;}
    case "dismiss"->{shown=null;dismissals++;yield null;}
    case "getTextPanel"->api(TextPanelAPI.class,(n,b)->{if(n.equals("addPara"))text.add((String)b[0]);return null;});
-   case "getOptionPanel"->api(OptionPanelAPI.class,(n,b)->{if(n.equals("clearOptions")){options.clear();keys.clear();}if(n.equals("addOption")){options.put(b[1].toString(),(String)b[0]);keys.put(b[1].toString(),b[1]);}return null;});default->null;});
-  final CampaignUIAPI ui=api(CampaignUIAPI.class,(m,a)->switch(m){case "isShowingDialog"->shown!=null;case "getCurrentInteractionDialog"->shown==null?null:dialog;case "showInteractionDialog"->{shown=(InteractionDialogPlugin)a[0];opens++;shown.init(dialog);yield true;}default->null;});
+   case "getOptionPanel"->api(OptionPanelAPI.class,(n,b)->{if(n.equals("hasOption"))return nativeChoice!=null&&nativeChoice.equals(b[0]);if(n.equals("clearOptions")){options.clear();keys.clear();}if(n.equals("addOption")){options.put(b[1].toString(),(String)b[0]);keys.put(b[1].toString(),b[1]);}return null;});default->null;});
+  final CampaignUIAPI ui=api(CampaignUIAPI.class,(m,a)->switch(m){case "isShowingDialog"->hiddenDialog||shown!=null;case "getCurrentInteractionDialog"->shown==null?null:dialog;case "showInteractionDialog"->{shown=(InteractionDialogPlugin)a[0];opens++;shown.init(dialog);yield true;}default->null;});
   final SectorAPI sector;
   Ui(SectorAPI original){sector=(SectorAPI)Proxy.newProxyInstance(SectorAPI.class.getClassLoader(),new Class[]{SectorAPI.class},(p,m,a)->m.getName().equals("getCampaignUI")?ui:m.invoke(original,a));}
   void use(){Global.setSector(sector);}

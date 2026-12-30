@@ -16,6 +16,37 @@ class Coop274RecoverySettlementTest {
  static ShipAPI ship(FleetMemberAPI member,boolean[] destroyed){return api(ShipAPI.class,(m,a)->switch(m){case "getFleetMember"->member;case "isHulk"->destroyed[0];case "getHitpoints"->destroyed[0]?0f:100f;case "getMaxHitpoints"->100f;case "getCurrentCR"->.7f;default->null;});}
  static void bind(CoopSharedRewardServiceTest.Rig r,BattleAPI b,String round,FleetMemberAPI member,boolean[] dead){r.h.bindRecoveryEncounter(b,round,Set.of(r.hs.localPlayerId(),r.gs.localPlayerId()),"");r.h.observeRecoveryParticipant(b,round,new CoopBattleEntityId(r.gs.localPlayerId(),member.getId()).wireKey(),ship(member,dead));r.h.finishRecoveryRound(b);}
  static void capture(CoopSharedRewardServiceTest.Rig r,BattleAPI b,FleetMemberAPI ship,java.util.function.Consumer<List<FleetMemberAPI>> callback){r.h.inNativeEncounter(b,"",()->r.h.captureShips(List.of(ship),callback,Set.of(r.hs.localPlayerId(),r.gs.localPlayerId())));}
+ @Test void g01LossKeepsSealedCrDistinctFromTheOriginalNativeRetreatReadback(){
+  try(var r=new CoopSharedRewardServiceTest.Rig()){
+   var source=CoopSharedRewardServiceTest.ship();
+   var twin=CoopSharedRewardServiceTest.ship();
+   var b=battle();
+   var recovery=new CoopEncounterRecovery(r.hs);
+   var owner=r.gs.localPlayerId();
+   var bound=recovery.bind(b,"G01",Set.of(r.hs.localPlayerId(),owner),"",false);
+   recovery.observe(b,"G01",new CoopBattleEntityId(owner,source.getId()).wireKey(),ship(source,new boolean[]{false}));
+   var sealed=recovery.finish(bound);
+   var side=api(EngagementResultForFleetAPI.class,(m,a)->switch(m){
+    case "getDeployed" -> List.of(twin);
+    case "getRetreated" -> List.of(source);
+    default -> null;
+   });
+   var result=api(EngagementResultAPI.class,(m,a)->switch(m){
+    case "getBattle" -> b;
+    case "getLoserResult" -> side;
+    default -> null;
+   });
+   String first=recovery.readiness(result).get(0);
+   assertTrue(first.contains("owner="+owner+" member="+source.getId()));
+   assertTrue(first.contains("deployed=false retreated=true nativeCR=0.2 sealedCR=0.7"));
+   source.getRepairTracker().setCR(.13f);
+   assertTrue(recovery.readiness(result).get(0).contains("nativeCR=0.13 sealedCR=0.7"));
+   assertEquals(.13f,source.getRepairTracker().getCR());
+   assertSame(sealed,recovery.finish(bound));
+   recovery.close();
+   assertTrue(recovery.readiness(result).isEmpty());
+  }
+ }
  @Test void originalRoundLedgerSurvivesPursuitAndNativeCallbackMutation(){try(var r=new CoopSharedRewardServiceTest.Rig()){
   var ship=CoopSharedRewardServiceTest.ship();var b=battle();boolean[] dead={true};bind(r,b,"A",ship,dead);
   r.h.bindRecoveryEncounter(b,"B",Set.of(r.hs.localPlayerId(),r.gs.localPlayerId()),"");

@@ -19,7 +19,13 @@ import static org.junit.jupiter.api.Assertions.*;
 /** Exact original native engine/callback guards. API doubles, without real game clients. */
 class CoopUncommittedSceneCancel293Test {
     final CoopD11CSStationInitialTest settings = new CoopD11CSStationInitialTest();
-    @BeforeEach void setup() { settings.setup(); }
+    @BeforeEach void setup() {
+        settings.setup();
+        var old=Global.getSettings();var type=com.fs.starfarer.api.SettingsAPI.class;
+        Global.setSettings(type.cast(java.lang.reflect.Proxy.newProxyInstance(type.getClassLoader(),
+                new Class<?>[]{type},(p,m,a)->m.getName().equals("getCurrentState")
+                        ?com.fs.starfarer.api.GameState.CAMPAIGN:m.invoke(old,a))));
+    }
     @AfterEach void restore() { settings.reset(); }
     @TestFactory Collection<DynamicTest> preCommitCancellationEndsOnlyTheOriginalNativeEngine() {
         var cases = new ArrayList<DynamicTest>();
@@ -184,7 +190,7 @@ class CoopUncommittedSceneCancel293Test {
                 var nativeBattle = new AtomicReference<BattleAPI>();
                 var fleet = (CampaignFleetAPI) java.lang.reflect.Proxy.newProxyInstance(CampaignFleetAPI.class.getClassLoader(),
                         new Class<?>[]{CampaignFleetAPI.class}, (p, m, a) -> m.getName().equals("getBattle")
-                                ? nativeBattle.get() : m.invoke(view.sector.getPlayerFleet(), a));
+                                ? (view.left?null:nativeBattle.get()) : m.invoke(view.sector.getPlayerFleet(), a));
                 var context = api(FleetEncounterContextPlugin.class, (m, a) -> m.equals("getBattle") ? nativeBattle.get() : null);
                 var calls = new AtomicInteger();
                 var nativeMenu = api(InteractionDialogPlugin.class, (m, a) -> switch (m) {
@@ -203,6 +209,7 @@ class CoopUncommittedSceneCancel293Test {
                 assertTrue(wrapper.hasRequestedNativeBattleEntry()); assertEquals(1, calls.get());
                 call(view.bridge, "abortSharedTransition", new Class<?>[]{String.class}, "origin stopped after native entry request");
                 assertTrue(view.showing.get(), "an actual native request waits for neutral scene return");
+                assertEquals("NATIVE_RETURN",view.bridge.saveHold("",""),"dispatched original admission still awaiting its late engine");
                 var ends = new AtomicInteger(); var paused = new AtomicBoolean();
                 var creation = new BattleCreationContext(fleet, FleetGoal.ATTACK, (CampaignFleetAPI) view.dialog.getInteractionTarget(), FleetGoal.ATTACK);
                 var engine = api(CombatEngineAPI.class, (m, a) -> switch (m) {
@@ -214,15 +221,37 @@ class CoopUncommittedSceneCancel293Test {
                 });
                 assertEquals(true, call(view.bridge, "maintainCancelledDelegatedScene", new Class<?>[]{CombatEngineAPI.class}, engine));
                 assertEquals(0, ends.get()); assertTrue(paused.get());
-                nativeBattle.set(api(BattleAPI.class, (m, a) -> m.equals("isInvolved") ? true : null));
+                nativeBattle.set(api(BattleAPI.class, (m, a) -> switch(m){
+                    case "isInvolved"->!view.left;
+                    case "leave"->{view.left=true;yield null;}
+                    case "finish"->{view.done=true;yield null;}
+                    case "isDone"->view.done;
+                    default->null;
+                }));
                 call(view.bridge, "maintainCancelledDelegatedScene", new Class<?>[]{CombatEngineAPI.class}, engine);
                 call(view.bridge, "maintainCancelledDelegatedScene", new Class<?>[]{CombatEngineAPI.class}, engine);
                 assertEquals(1, ends.get()); assertFalse(paused.get());
                 wrapper.backFromEngagement(api(EngagementResultAPI.class, (m, a) -> null));
                 assertFalse(view.showing.get()); assertEquals(1, calls.get()); assertNull(get(view.bridge, "pendingResult"));
+                assertFalse(view.bridge.needsOriginalSceneForSave(),"the exact return clears the hold");
             }
         }));
         return cases;
+    }
+
+    @Test void startPermissionWithoutDispatchCannotHoldAnUntouchedCampaignCut() throws Exception {
+        try (var room = new Rig(); var view = new CoopInvitationLifecycle293Test.View(room.h, room)) {
+            var sid=room.h.session.sessionId();
+            var id=CoopBattleIdentity.createId(sid, room.h.id(), 100);
+            var model=new CoopBattleTransition(sid,"st1."+id,id,room.h.id(),room.a.id(),1);
+            assertTrue(model.apply(CoopBattleTransition.Action.OFFER,room.h.id(),"",1));
+            assertTrue(model.apply(CoopBattleTransition.Action.ACCEPT,room.a.id(),"",1));
+            assertTrue(model.apply(CoopBattleTransition.Action.START,room.h.id(),"",1));
+            set(view.bridge,"sharedBattleTransition",model);
+            call(view.bridge,"abortSharedTransition",new Class<?>[]{String.class},"never dispatched");
+            assertEquals(CoopBattleTransition.Phase.ABORTED,model.phase());
+            assertFalse(view.bridge.needsOriginalSceneForSave());
+        }
     }
 
     @Test void cancelledTransitionFromAClearedSessionCannotCaptureANewNativeScene() throws Exception {

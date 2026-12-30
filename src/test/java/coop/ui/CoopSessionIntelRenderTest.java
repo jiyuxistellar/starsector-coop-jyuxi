@@ -90,6 +90,7 @@ class CoopSessionIntelRenderTest {
         assertTrue(roleIndex >= 0, calls.toString());
         assertTrue(diagnosticIndex > roleIndex, calls.toString());
         assertTrue(buttonIndex > diagnosticIndex, calls.toString());
+        assertTrue(calls.indexOf("开始本机记录")>diagnosticIndex && calls.indexOf("开始本机记录")<buttonIndex, calls.toString());
         assertTrue(linkIndex > buttonIndex, calls.toString());
         assertSame(CoopSessionIntel.BUTTON_EXPORT_REPORT, buttonId.get(),
                 "the rendered button must carry the same action ID checked by its handler");

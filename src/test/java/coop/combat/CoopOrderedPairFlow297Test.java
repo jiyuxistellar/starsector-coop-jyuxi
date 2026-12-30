@@ -27,7 +27,20 @@ class CoopOrderedPairFlow297Test {
     @BeforeEach void setup(){settings.setup();}
     @AfterEach void restore(){settings.reset();}
 
+    // Read the actual fixture inventory, including split item keys. A write
+    // callback alone cannot prove a native transfer.
+    static ArrayList<CargoStackAPI> resourceStacks(Map<String,Float> stock){
+        var out=new ArrayList<CargoStackAPI>();
+        stock.forEach((key,amount)->out.add(api(CargoStackAPI.class,(method,args)->switch(method){
+            case "getType" -> CargoAPI.CargoItemType.RESOURCES;
+            case "getSize" -> amount;
+            case "getData","getDisplayName" -> key;
+            default -> null;
+        })));
+        return out;
+    }
     static final class Assets {
+        boolean hiddenStock;
         final End end;final Map<String,Object> saved;final Map<String,Float> cargo=new LinkedHashMap<>();
         final SectorAPI sector;final MutableValue credits=new MutableValue(0);
         CoopSharedRewardService rewards;InteractionDialogAPI current;CoopBattleJoinDialog prompt;
@@ -35,8 +48,8 @@ class CoopOrderedPairFlow297Test {
         Assets(End end,Map<String,Object> saved){
             this.end=end;this.saved=saved;
             var stock=api(CargoAPI.class,(m,a)->switch(m){
-                case "getCredits"->credits;case "getStacksCopy"->new ArrayList<>();
-                case "addItems"->{cargo.merge((String)a[1],((Number)a[2]).floatValue(),Float::sum);yield null;}default->null;
+                case "getCredits"->credits;case "getStacksCopy"->hiddenStock?new ArrayList<>():resourceStacks(cargo);
+                case "addItems"->{assertEquals(CargoAPI.CargoItemType.RESOURCES,a[0]);cargo.merge((String)a[1],((Number)a[2]).floatValue(),Float::sum);yield null;}default->null;
             });
             var fd=api(FleetDataAPI.class,(m,a)->switch(m){case "getMembersListCopy"->List.of();case "getSnapshot"->new ArrayList<>();default->null;});
             var player=api(CampaignFleetAPI.class,(m,a)->m.equals("getCargo")?stock:m.equals("getFleetData")?fd:null);
@@ -253,11 +266,15 @@ class CoopOrderedPairFlow297Test {
             assertEquals(winner.id(),resolved.getJSONArray("awards").getJSONObject(0).getString("winner"));
             for(End end:all){var world=assets.get(end);world.use();
                 assertEquals(end==winner?Map.of("supplies",5f):Map.of(),world.cargo);
-                if(end==winner)assertEquals("APPLIED",((Map<?,?>)world.saved.get("coop.sharedRewardReceipts.v1")).get(id+":cargo-0"));
+                if(end==winner && world.hiddenStock)
+                    assertEquals("APPLYING",((Map<?,?>)world.saved.get("coop.sharedRewardReceipts.v1")).get(id+":cargo-0"));
+                else if(end==winner)assertEquals("APPLIED",((Map<?,?>)world.saved.get("coop.sharedRewardReceipts.v1")).get(id+":cargo-0"));
                 for(var state:states.getOrDefault(end,List.of())){
                     if(new JSONObject(CoopMessages.payload(state).requiredString("body")).getJSONObject("pool").getBoolean("resolved"))world.rewards.handle(state);
                 }
                 new CoopSharedRewardService(end.net,end.session).tick();
+                if(end==winner)assertEquals(world.hiddenStock?"APPLYING":"APPLIED",
+                        ((Map<?,?>)world.saved.get("coop.sharedRewardReceipts.v1")).get(id+":cargo-0"));
                 assertEquals(end==winner?Map.of("supplies",5f):Map.of(),world.cargo,"replay/recreated service cannot grant cargo twice");
             }
             assertEquals(5f,assets.values().stream().mapToDouble(a->a.cargo.getOrDefault("supplies",0f)).sum(),.0001);
@@ -269,6 +286,13 @@ class CoopOrderedPairFlow297Test {
             case "getSize"->5f;case "getType"->CargoAPI.CargoItemType.RESOURCES;case "getData","getDisplayName"->"supplies";default->null;
         }));var credits=new MutableValue(0);
         return api(CargoAPI.class,(m,a)->switch(m){case "getCredits"->credits;case "getStacksCopy"->new ArrayList<>(rows);case "clear"->{rows.clear();yield null;}default->null;});
+    }
+    @Test void invisibleStockAfterRealAddHoldsTheReceiptEvenOnReplay() throws Exception {
+        try(var flow=new Flow(3)){
+            var winner=flow.all.get(1);
+            flow.assets.get(winner).hiddenStock=true;
+            flow.standard(flow.all.get(0),winner);
+        }
     }
     @TestFactory Collection<DynamicTest> everyOrderedPairReachesItsOwnCommittedReturnAndRewardReceipt(){
         var tests=new ArrayList<DynamicTest>();

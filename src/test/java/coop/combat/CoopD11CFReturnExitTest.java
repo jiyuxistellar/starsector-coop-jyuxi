@@ -19,14 +19,15 @@ class CoopD11CFReturnExitTest {
   assertEquals(1,e.ends);
  }
  static class Engine {
-  boolean paused=true,hold=true;int ends;FleetSide side;boolean fail;
+  boolean paused=true,hold=true;int ends;FleetSide side;boolean fail,throwAfter,over;
   final CombatEngineAPI api=api(CombatEngineAPI.class,(m,a)->switch(m){
    case "isInCampaign"->true;
    case "isPaused"->paused;case "setPaused"->{paused=(boolean)a[0];yield null;}
    case "isUIShowingDialog"->true;
    case "getCombatUI"->api(CombatUIAPI.class,(n,b)->n.equals("isShowingDeploymentDialog")||n.equals("isShowingCommandUI")?true:null);
    case "setDoNotEndCombat"->{hold=(boolean)a[0];yield null;}
-   case "endCombat"->{ends++;if(fail){fail=false;throw new IllegalStateException("temporary engine failure");}side=(FleetSide)a[1];yield null;}
+   case "isCombatOver"->over;
+   case "endCombat"->{ends++;if(throwAfter){throwAfter=false;over=true;throw new IllegalStateException("after end");}if(fail){fail=false;throw new IllegalStateException("temporary engine failure");}side=(FleetSide)a[1];yield null;}
    default->null;
   });
  }
@@ -47,6 +48,28 @@ class CoopD11CFReturnExitTest {
   var e=new Engine();var exit=new CoopCombatReturnExit();assertTrue(exit.request(e.api,"one","WIN"));
   assertFalse(exit.request(e.api,"one","LOSS"));assertEquals(1,e.ends);assertEquals(FleetSide.PLAYER,e.side);
   assertTrue(exit.request(e.api,"two","LOSS"));assertEquals(2,e.ends);assertEquals(FleetSide.ENEMY,e.side);
+ }
+ @Test void f46OriginalConfirmedReturnDoesNotEndAnotherEngineWithTheSameRound(){
+  var original=new Engine();var next=new Engine();var exit=new CoopCombatReturnExit();
+  assertTrue(exit.request(original.api,"a","WIN"));assertFalse(exit.request(next.api,"a","WIN"));
+  assertTrue(next.paused);assertEquals(0,next.ends);assertTrue(exit.maintain(original.api));assertEquals(1,original.ends);
+ }
+ @Test void f46InterruptedConfirmedReturnCannotEndAnAlreadyEndedEngineTwice(){
+  var e=new Engine();e.throwAfter=true;var exit=new CoopCombatReturnExit();
+  assertThrows(IllegalStateException.class,()->exit.request(e.api,"a","LOSS"));
+  assertTrue(exit.maintain(e.api));assertEquals(1,e.ends);
+  assertFalse(exit.request(e.api,"a","WIN"));assertEquals(1,e.ends);
+ }
+ @Test void f46RetiredReplicaCannotUnpauseASubsequentScene()throws Exception{
+  var r=new CoopD11AJFirstInputTest.Rig();
+  r.transition.apply(CoopBattleTransition.Action.RETURN_BEGIN,"host","LOSS",100);
+  var e=new Engine();
+  var finish=CoopBattleBridge.class.getDeclaredMethod("finishConfirmedReplicaScene",CombatEngineAPI.class);
+  finish.setAccessible(true);assertEquals(true,finish.invoke(r.bridge,e.api));
+  var retire=CoopBattleBridge.class.getDeclaredMethod("retireLocalBattleScene");retire.setAccessible(true);retire.invoke(r.bridge);
+  e.paused=true;
+  var exit=(CoopCombatReturnExit)CoopDelegatedBattleCoordinatorTest.get(r.bridge,"replicaReturnExit");
+  assertFalse(exit.maintain(e.api));assertTrue(e.paused);assertEquals(1,e.ends);
  }
  @Test void temporaryEngineErrorCanRetryWithoutLatchingAFalseSuccess(){
   var e=new Engine();e.fail=true;var exit=new CoopCombatReturnExit();

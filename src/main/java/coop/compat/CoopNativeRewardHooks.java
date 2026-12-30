@@ -6,7 +6,9 @@ import com.fs.starfarer.api.impl.campaign.FleetEncounterContext;
 import com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId;
 /** Reward interception is installed before native init caches the dialog and visual panel. */
 final class CoopNativeRewardHooks {
- record Scope(CoopSharedRewardService rewards,Set<String> players){}
+ record Scope(CoopSharedRewardService rewards,Set<String> players,java.util.function.LongConsumer delayedXP){
+  Scope(CoopSharedRewardService rewards,Set<String> players){this(rewards,players,null);}
+ }
  private static final Map<InteractionDialogPlugin,java.lang.ref.WeakReference<CoopRewardDialog>> bindings=new WeakHashMap<>();
  static InteractionDialogAPI bind(InteractionDialogPlugin plugin,InteractionDialogAPI real){if(real==null)return null;var wrapped=new CoopRewardDialog(real);bindings.put(plugin,new java.lang.ref.WeakReference<>(wrapped));return wrapped;}
  static boolean isNativeCallback(InteractionDialogPlugin plugin, InteractionDialogAPI callback) {
@@ -26,6 +28,7 @@ final class CoopNativeRewardHooks {
  static void run(InteractionDialogPlugin plugin,InteractionDialogAPI real,CoopSharedRewardService rewards,Set<String> players,Object option,String permit,Runnable action){
   if(rewards==null){action.run();return;}
   if(rewards.awaitingNativeSettlement(permit,option)){
+        coop.presence.Flight.log("REWARD","NATIVE_BLOCK","CHECK","HOLD","RETURN_OR_LOSS",permit,"","","");
    coop.util.CoopLog.warn(CoopNativeRewardHooks.class,"Coop native settlement held for host return/loss receipt option="+option+" permit="+permit);
    return;
   }
@@ -33,6 +36,7 @@ final class CoopNativeRewardHooks {
   String encounter=experienceEncounter(plugin,real);long before=characterXP();
   boolean completedEncounter=plugin.getContext() instanceof FleetEncounterContext beforeContext&&beforeContext.getLastEngagementOutcome()!=null;
   boolean captureRepairs=capturesRepairs(option,players);
+        if(coop.presence.Flight.on())coop.presence.Flight.log("REWARD","NATIVE_SCOPE","BEFORE","INFO","EXISTING_CAPTURE",permit,encounter,"","","xp",before,"participants",players==null?null:players.size(),"repair",captureRepairs,"complete",completedEncounter);
   final boolean[] repairCaptureFailed={false},release={false};
   var recoveryBattle=plugin.getContext() instanceof FleetEncounterContext c?c.getBattle():null;
   try{rewards.inNativeEncounter(recoveryBattle,permit,()->{
@@ -45,8 +49,10 @@ final class CoopNativeRewardHooks {
    var stockDropReadback = prepareStockDropReadback(plugin, real, rewards);
    boolean nativeSucceeded=false;
    try {
+    rewards.auditNativeOption(recoveryBattle,option,false);
     nativeSucceeded=runTracked(plugin,real,rewards,players,option,()->coop.career.CoopCommissionBattleRewards.withNativeRegionalAwards(
             com.fs.starfarer.api.Global.getSector(),recoveryBattle,action));
+    if(nativeSucceeded)rewards.auditNativeOption(recoveryBattle,option,true);
    } finally {
     stockDropReadback.accept(nativeSucceeded);
    }
@@ -94,7 +100,7 @@ final class CoopNativeRewardHooks {
    return rewards.installNativeStockDropTables(context, target);
   return success -> {};
  }
- private static long characterXP(){try{var s=com.fs.starfarer.api.Global.getSector();return s==null||s.getPlayerStats()==null?-1:s.getPlayerStats().getXP();}catch(RuntimeException|LinkageError ex){return -1;}}
+ static long characterXP(){try{var s=com.fs.starfarer.api.Global.getSector();return s==null||s.getPlayerStats()==null?-1:s.getPlayerStats().getXP();}catch(RuntimeException|LinkageError ex){return -1;}}
  private static String experienceEncounter(InteractionDialogPlugin plugin,InteractionDialogAPI dialog){
   try{if(!(plugin.getContext() instanceof FleetEncounterContextPlugin context)||context.getBattle()==null)return "";
   var target=dialog==null?null:dialog.getInteractionTarget();
@@ -116,7 +122,9 @@ final class CoopNativeRewardHooks {
    catch(RuntimeException|LinkageError ex){failure[0]=true;failed(real,ex);return;}
    if(!CoopLateRewardCapture.run(plugin,real,rewards,players,option,capturePermit,()->{action.run();waiveStoryRecovery(plugin,true);}))failure[0]=true;return;
   }
-  var previous=dialog.scope;dialog.scope=new Scope(rewards,Set.copyOf(players));float before=wallet();
+  var deferred=option==OptionId.CONTINUE_LOOT && plugin.getContext() instanceof FleetEncounterContext c
+          ? rewards.deferredLootExperience(c.getBattle(),experienceEncounter(plugin,real),capturePermit,players):null;
+  var previous=dialog.scope;dialog.scope=new Scope(rewards,Set.copyOf(players),deferred);float before=wallet();
   if(players.size()==1 && !(plugin.getContext() instanceof FleetEncounterContext roundContext && rewards.hasPriorSharedLoot(roundContext.getBattle()))){
    try{
     try{CoopFullShipRecovery.captureOwnerLosses(plugin,rewards,players,option);}catch(RuntimeException|LinkageError ex){failure[0]=true;failed(real,ex);return;}

@@ -149,6 +149,10 @@ public final class CoopPeerSessionRegistry {
 
     /** Starts a fresh accepted handshake for one known peer. */
     public synchronized void markHandshakeValidated(String playerId, String acceptedSessionId) {
+        markHandshakeValidated(playerId,acceptedSessionId,UUID.randomUUID().toString());
+    }
+
+    synchronized void markHandshakeValidated(String playerId,String acceptedSessionId,String issuedLease) {
         Peer peer = requirePeer(playerId);
         String id = requireText(acceptedSessionId, "sessionId");
         if (!Objects.equals(peer.sessionId, id)) {
@@ -158,7 +162,7 @@ public final class CoopPeerSessionRegistry {
         // A fresh accepted handshake gets a unique connection lease even when the canonical
         // campaign session is shared with all other peers. Queued input from the prior connection
         // can therefore never be replayed after reconnecting under the same player ID.
-        peer.peerSessionId = UUID.randomUUID().toString();
+        peer.peerSessionId = requireText(issuedLease, "issuedLease");
         peer.handshakeValidated = true;
         peer.status = Status.CONNECTED;
     }

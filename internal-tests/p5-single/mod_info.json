@@ -1,0 +1,11 @@
+{
+  "id":"coop_v2_single01",
+  "name":"星际共航 · 单敌新局（内部测试）",
+  "author":"Coop internal QA",
+  "version":"0.1.0",
+  "gameVersion":"0.98a-RC8",
+  "description":"内部双席专项，默认关闭。只在新建时双方选择单敌试航并确认后生效。需配套同版 Coop 主模组，禁止用于正式存档。",
+  "dependencies":[{"id":"coop","name":"Starsector Coop V1"}],
+  "jars":["jars/coop-v2-single01.jar"],
+  "modPlugin":"internal.p5.start.SingleTrial"
+}

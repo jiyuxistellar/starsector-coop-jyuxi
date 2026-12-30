@@ -34,11 +34,13 @@ final class CoopDelegatedControlRoute {
             case COMBAT_SYNC -> {
                 if (!(authority ? AUTHORITY_SYNC : REPLICA_SYNC).contains(payload.requiredString("action")))
                     throw new IllegalArgumentException("delegated sync direction");
+                if ("INPUT".equals(payload.requiredString("action")) && phase!=CoopBattleTransition.Phase.ACTIVE) return false;
             }
             case DEPLOYMENT_POOL -> {
                 String action = payload.requiredString("action");
                 if (!(authority ? "STATE".equals(action) : REPLICA_DEPLOYMENT.contains(action)))
                     throw new IllegalArgumentException("delegated deployment direction");
+                if (!authority && phase != CoopBattleTransition.Phase.ACTIVE) return false;
             }
             case COMBAT_PAUSE -> {
                 if (phase != CoopBattleTransition.Phase.ACTIVE) return false;

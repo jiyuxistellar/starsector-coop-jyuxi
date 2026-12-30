@@ -68,6 +68,72 @@ class CoopGuestCutTest {
         assertTrue(cut.newer("r",13));assertTrue(cut.start("r",id,key,13,1,snapshot(2)));
         cut.cancel(key,16);assertFalse(cut.newer("r",15));assertTrue(cut.newer("r",17));
     }
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(longs={59000,59999,60000,60001,75000,89999,90000})
+    void leaseChangeBetweenTwoFramesRequiresFreshVerdictAndExactOriginalAssets(long elapsed){
+        var original=snapshot(33);
+        assertTrue(cut.start("r",id,key,1613,0,original));
+        cut.attest("A","g1",original);
+        // First frame after the stall already has a replacement lease.
+        assertFalse(cut.hold("r","A","next",elapsed));
+        assertFalse(cut.commit("r",id));
+        assertTrue(cut.parked());
+        assertFalse(cut.retained("r","B",elapsed));
+        assertFalse(cut.retained("foreign","A",elapsed));
+        assertTrue(cut.retained("r","A",elapsed));
+        var nonce=cut.ask("r","A","next",elapsed);
+        assertFalse(nonce.isBlank());
+        assertFalse(cut.confirm("r","A","lease",id,nonce,elapsed+1));
+        assertFalse(cut.confirm("r","A","next","another",nonce,elapsed+1));
+        assertTrue(cut.confirm("r","A","next",id,nonce,elapsed+1));
+        assertFalse(cut.confirm("r","A","next",id,nonce,elapsed+1));
+        assertThrows(IllegalStateException.class,()->cut.verifyRecovered("g1",snapshot(32)));
+        assertThrows(IllegalStateException.class,()->cut.verifyRecovered("g2",original));
+        assertDoesNotThrow(()->cut.verifyRecovered("g1",original));
+        cut.finish();
+        assertTrue(cut.done(id));
+        assertFalse(cut.start("r",id,key,1618,elapsed+2,original));
+    }
+
+    @Test void evenAnUnexpectedProbeFromAnotherRoomCannotInterruptTheDiskWriter(){
+        assertTrue(cut.start("r",id,key,1,0,snapshot(33)));
+        assertFalse(cut.start("r","foreign",key,2,1,snapshot(33)));
+        assertTrue(cut.commit("r",id));
+        assertFalse(cut.start("r",id,key,3,2,snapshot(33)));
+        assertFalse(cut.start("another","new","new-key",1,3,snapshot(12)));
+        assertTrue(cut.writing());
+        assertTrue(cut.hold("r","A","lease",90000));
+        assertThrows(IllegalStateException.class,()->cut.verify(snapshot(12)));
+        cut.finish();
+        assertFalse(cut.canPrepare("r",id,4));
+        assertTrue(cut.canPrepare("another","new",1));
+    }
+
+    @Test void completedCutCannotBeRearmedByItsProbeAfterAnotherPublication(){
+        var original=snapshot(33);
+        for(var batch:List.of(id,"next")){
+            assertTrue(cut.start("r",batch,CoopSaveExchange.binding(batch,"A","lease"),
+                    id.equals(batch)?1:3,0,original));
+            assertTrue(cut.commit("r",batch));
+            cut.finish();
+        }
+        assertFalse(cut.start("r",id,key,5,90000,original));
+        assertFalse(cut.commit("r",id));
+        assertTrue(cut.start("r","fresh",CoopSaveExchange.binding("fresh","A","lease"),6,90001,original));
+    }
+
+    @Test void aChangedOwnerOrInterruptedWriteCannotBeResumedThroughRotation(){
+        for(boolean writing:List.of(false,true)){
+            cut.reset();
+            assertTrue(cut.start("r",id,key,1,0,snapshot(33)));
+            cut.attest("A","g1",snapshot(33));
+            if(writing)assertTrue(cut.commit("r",id));
+            assertFalse(cut.hold("r",writing?"A":"B","new",1));
+            assertFalse(cut.parked());
+            assertEquals("",cut.ask("r","A","new",2));
+        }
+    }
+
     private void expired(){
         var data=snapshot(33);
         cut.start("r",id,key,1613,0,data);

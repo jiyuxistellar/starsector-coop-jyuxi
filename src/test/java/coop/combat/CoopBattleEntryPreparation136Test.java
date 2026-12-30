@@ -361,6 +361,66 @@ class CoopBattleEntryPreparation136Test {
         }
     }
 
+    @ParameterizedTest @ValueSource(ints={2,3})
+    void pursuitHoldSurvivesShortOutageButDoesNotSpendAgain(int players) throws Exception {
+        try (var fight = new Fight(players)) {
+            Guest g=fight.guests.get(0);
+            g.join(fight.host.offered(g.end));
+            set(g.screen.bridge,"inheritedPursuitEntry",g.model().transitionId());
+            fight.deliverReply(g,BattleTransitionAction.ACCEPT);
+            g.use();
+            g.screen.bridge.handle(fight.entryTo(g.end,"PREPARE"));
+            g.drive();
+            assertEquals(1,entryCount(g.end,"READY"));
+            g.end.net.online=false;
+            g.drive();
+            assertEquals(CoopBattleTransition.Phase.ACCEPTED,g.model().phase());
+            fight.room.now.addAndGet(players==2?1643:4710);
+            g.end.net.online=true;
+            call(g.screen.bridge,"resumePursuitEntry",new Class<?>[]{});
+            assertEquals(2,entryCount(g.end,"READY"));
+            assertTrue(g.world.menu.selected.isEmpty());
+            assertEquals(1,g.targetApplied);
+            g.screen.current().dismiss();
+            g.drive();
+            assertEquals(CoopBattleTransition.Phase.ABORTED,g.model().phase());
+        }
+    }
+
+    @Test void resumedReadyNeedsOriginalDeadlineRosterAndNewLink() throws Exception {
+        try (var f=new Fight(3)) {
+            for (Guest g:f.guests) {
+                g.join(f.host.offered(g.end));
+                f.deliverReply(g,BattleTransitionAction.ACCEPT);
+                g.use();
+                g.screen.bridge.handle(f.entryTo(g.end,"PREPARE"));
+                g.drive();
+            }
+            f.host.use();
+            var p=(CoopBattleEntryPreparation)get(f.host.bridge,"battleEntryPreparation");
+            String a=f.room.a.id(),b=f.room.b.id();
+            String old=f.entryTo(f.room.a,"PREPARE").payloadJson();
+            assertTrue(p.confirmGuest(a,2030,""));
+            f.hostNet.generations.put(a,2L);
+            assertFalse(p.confirmGuest(a,2040,""));
+            assertEquals(a,p.unavailableGuest(2040));
+            assertEquals("",p.unavailableGuest(2040,true));
+            assertTrue(p.confirmGuest(b,2050,""));
+            assertFalse(p.allGuestsReady());
+            assertTrue(p.resumeGuest(a,6750));
+            assertEquals(old,f.entryTo(f.room.a,"PREPARE").payloadJson());
+            assertFalse(p.allGuestsReady());
+            assertFalse(p.confirmGuest(a,6800,"forged"));
+            assertTrue(p.confirmGuest(a,6810,""));
+            assertTrue(p.allGuestsReady());
+            assertFalse(p.resumeGuest(a,6811));
+            f.hostNet.generations.put(a,3L);
+            long deadline=2000+CoopBattleTransition.DEFAULT_START_TIMEOUT_MILLIS;
+            assertFalse(p.resumeGuest(a,deadline));
+            assertEquals(a,p.unavailableGuest(deadline,true));
+        }
+    }
+
     private static final class HostNet extends Net {
         final Map<String, Long> generations = new HashMap<>();
 

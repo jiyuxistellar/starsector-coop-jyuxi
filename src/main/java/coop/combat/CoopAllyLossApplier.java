@@ -99,6 +99,10 @@ public final class CoopAllyLossApplier {
      * numbers went up or down, and count as damaged only when one of them dropped.
      */
     public static Report apply(CoopAllyBattleOutcome outcome, PlayerFleetOps ops) {
+        return apply(outcome,ops,"","");
+    }
+
+    public static Report apply(CoopAllyBattleOutcome outcome, PlayerFleetOps ops, String observation, String owner) {
         if (outcome == null || ops == null) {
             return Report.nothing();
         }
@@ -115,10 +119,11 @@ public final class CoopAllyLossApplier {
                 }
                 if (!present.contains(id)) {
                     unknown.add(id);
+                    coop.presence.Flight.log("BATTLE","LOSS_MEMBER","CHECK","HOLD","UNKNOWN_MEMBER",observation,"",owner,id);
                     continue;
                 }
                 String name = ops.describe(id);
-                if (ops.remove(id)) {
+                if (coop.presence.Flight.check("BATTLE","LOSS_REMOVE","OPS_RETURN",observation,"",owner,id,ops.remove(id))) {
                     present.remove(id);
                     removed.add(name);
                 } else {
@@ -135,12 +140,16 @@ public final class CoopAllyLossApplier {
                 String id = survivor.memberId();
                 if (!present.contains(id)) {
                     unknown.add(id);
+                    coop.presence.Flight.log("BATTLE","LOSS_MEMBER","CHECK","HOLD","UNKNOWN_MEMBER",observation,"",owner,id);
                     continue;
                 }
                 float hullBefore = ops.hullFraction(id);
                 float crBefore = ops.cr(id);
-                boolean hullOk = ops.setHullFraction(id, survivor.hullFraction());
-                boolean crOk = ops.setCr(id, survivor.cr());
+                float hullTarget,crTarget;
+                boolean hullOk = ops.setHullFraction(id, hullTarget=survivor.hullFraction());
+                boolean crOk = ops.setCr(id, crTarget=survivor.cr());
+                coop.presence.Flight.log("BATTLE","LOSS_HULL","RETURN",hullOk?"INFO":"FAIL","OPS_RETURN",observation,"",owner,id,"before",hullBefore,"target",hullTarget,"accepted",hullOk);
+                coop.presence.Flight.log("BATTLE","LOSS_CR","RETURN",crOk?"INFO":"FAIL","OPS_RETURN",observation,"",owner,id,"before",crBefore,"target",crTarget,"accepted",crOk,"unit","CR");
                 if (!hullOk) {
                     failed++;
                 }
@@ -211,12 +220,17 @@ public final class CoopAllyLossApplier {
         private final CampaignFleetAPI fleet;
         private final Map<String, FleetMemberAPI> members = new LinkedHashMap<>();
 
+        private final Set<String> ambiguous = new HashSet<>();
         EngineOps(CampaignFleetAPI fleet) {
             this.fleet = fleet;
             if (fleet != null && fleet.getFleetData() != null) {
                 for (FleetMemberAPI member : fleet.getFleetData().getMembersListCopy()) {
                     if (member != null && member.getId() != null) {
-                        members.put(member.getId(), member);
+                        String id=member.getId();
+                        if (members.containsKey(id)) {
+                            members.remove(id);
+                            ambiguous.add(id);
+                        } else if(!ambiguous.contains(id))members.put(id,member);
                     }
                 }
             }
@@ -278,6 +292,8 @@ public final class CoopAllyLossApplier {
             try {
                 CoopOwnFleetProbe.noteSanctionedWrite(member, "allyBattleResult.remove");
                 fleet.getFleetData().removeFleetMember(member);
+                for(var current:fleet.getFleetData().getMembersListCopy())
+                    if(current==member || current!=null && memberId.equals(current.getId()))return false;
                 members.remove(memberId);
                 return true;
             } catch (RuntimeException | LinkageError ex) {
@@ -295,7 +311,7 @@ public final class CoopAllyLossApplier {
             try {
                 CoopOwnFleetProbe.noteSanctionedWrite(member, "allyBattleResult.hull");
                 member.getStatus().setHullFraction(value);
-                return true;
+                return Math.abs(member.getStatus().getHullFraction()-value)<=0.00001f;
             } catch (RuntimeException | LinkageError ex) {
                 CoopLog.warn(CoopAllyLossApplier.class, "Coop ally loss: could not set hull on " + memberId, ex);
                 return false;
@@ -312,7 +328,7 @@ public final class CoopAllyLossApplier {
                 CoopOwnFleetProbe.noteSanctionedWrite(member, "allyBattleResult.cr");
                 member.getRepairTracker().setCR(value);
                 member.setStatUpdateNeeded(true);
-                return true;
+                return Math.abs(member.getRepairTracker().getCR()-value)<=0.00001f;
             } catch (RuntimeException | LinkageError ex) {
                 CoopLog.warn(CoopAllyLossApplier.class, "Coop ally loss: could not set CR on " + memberId, ex);
                 return false;

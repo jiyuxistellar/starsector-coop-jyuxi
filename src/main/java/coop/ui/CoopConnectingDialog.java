@@ -297,7 +297,7 @@ public final class CoopConnectingDialog implements InteractionDialogPlugin, Coop
                     ? "房主返回的信息如下。系统每隔 5 秒自动重试；点击“取消”可停止。"
                     : "房主返回的信息如下。此处不会自动重试；请修复问题后重新加入。";
             case LINK_INTERRUPTED -> "请确认房主的大厅和转发入口仍在运行。系统会继续重试当前地址。";
-            case COPIED_HOST_ID -> "如果你使用的是房主存档副本，可选择独立客机身份。房主名下的资产仍归房主。";
+            case COPIED_HOST_ID -> "当前载入了房主的身份与资产。请读本人档，或选择下方独立客机说明。";
             case TARGET_UNREACHABLE -> "请核对房主发给你的邀请地址和端口，并确认所选联机渠道已连接。系统会继续重试当前地址。";
             case TIMED_OUT -> "在 " + (CONNECT_TIMEOUT_MILLIS / 1000L)
                     + " 秒内未收到联机大厅确认。请确认房主仍停留在联机大厅，然后重试。";
@@ -313,8 +313,8 @@ public final class CoopConnectingDialog implements InteractionDialogPlugin, Coop
             }
             options.clearOptions();
             if (view.failure() == Failure.COPIED_HOST_ID && onGuestCopy != null) {
-                options.addOption("使用独立客机身份重新加入", OPTION_GUEST_COPY,
-                        "此选择保存在本机。下次以客机加载同一份存档时会沿用此身份。");
+                options.addOption("核验独立客机身份与加入条件", OPTION_GUEST_COPY,
+                        "仅有设备别名不能转移房主资产。已恢复本人归档时可重试。");
             }
             options.addOption(TEXT_CANCEL, OPTION_CANCEL,
                     "停止尝试加入。你的战役仍保持加载和暂停；房主只会看到一次普通断开连接，"
@@ -332,7 +332,7 @@ public final class CoopConnectingDialog implements InteractionDialogPlugin, Coop
             View current = currentView();
             if (current == null || current.failure() != Failure.COPIED_HOST_ID) return;
             if (onGuestCopy.getAsBoolean()) close();
-            else if (dialog != null) dialog.getTextPanel().addPara("未能恢复客机身份，请检查本机游戏数据目录后重试。");
+            else if (dialog != null) dialog.getTextPanel().addPara("请取消连接，保留原档。换设备请在同种子空白战役从情报页导入本人的房主导出归档，保存后重连。首次加入请用独立同种子开局，加入已有战役时在"+CoopDesyncDialog.ADOPT_CAMPAIGN_LOCATION+"勾选“"+CoopDesyncDialog.ADOPT_CAMPAIGN_CHECKBOX+"”。");
             return;
         }
         if (optionData != OPTION_CANCEL) {

@@ -46,16 +46,19 @@ class CoopCombatDisconnectedReturnTest {
 
     static final class FourPlayer implements AutoCloseable {
         final SettingsAPI oldSettings = Global.getSettings();
-        final Rig room = new Rig();
-        final List<End> guests = List.of(room.a, room.b, room.c);
-        final HostNet net = new HostNet(room.h.id());
+        final Rig room;
+        final List<End> guests;
+        final HostNet net;
         final CoopBattleBridge host;
         final Map<String, CoopBattleBridge> clients = new LinkedHashMap<>();
         final Map<String, CoopD11CFReturnExitTest.Engine> engines = new LinkedHashMap<>();
         final NativeHost nativeHost = new NativeHost();
         final String battle, transition;
 
-        FourPlayer() throws Exception {
+        FourPlayer() throws Exception { this(4); }
+        FourPlayer(int seats) throws Exception {
+            room=new Rig(seats);net=new HostNet(room.h.id());
+            guests=java.util.Arrays.asList(room.a,room.b,room.c).subList(0,seats-1);
             Global.setSettings(api(SettingsAPI.class, (name, args) ->
                     name.equals("getCurrentState") ? GameState.CAMPAIGN : null));
             room.h.session.recordSeedLock(123, "seed", "fp");
@@ -134,8 +137,9 @@ class CoopCombatDisconnectedReturnTest {
         void receive(End guest, List<Wire> messages) {
             for (var wire : messages) clients.get(guest.id()).handle(wire.m());
         }
-        void ready(End guest) throws Exception {
-            invoke(clients.get(guest.id()), "endLocalBattle", new Class<?>[]{String.class}, "WIN");
+        void ready(End guest) throws Exception {ready(guest,"WIN");}
+        void ready(End guest,String outcome) throws Exception {
+            invoke(clients.get(guest.id()), "endLocalBattle", new Class<?>[]{String.class}, outcome);
             var replies = guest.net.wire.stream()
                     .filter(w -> w.m().type() == CoopMessages.Type.BATTLE_TRANSITION).toList();
             guest.net.wire.removeAll(replies);
@@ -296,6 +300,103 @@ class CoopCombatDisconnectedReturnTest {
             assertSame(receipt, receipts.get(f.battle), "native final journal is sealed once");
             f.host.replayConfirmedReturn(f.room.a.id());
             assertTrue(f.net.wire.isEmpty(), "expired session cleanup cannot send old ledgers/returns/rewards to a new socket");
+        }
+    }
+
+    @Test void lateNativeResultAfterCampaignTickRetainsOriginalAuthorityAndLossJournal() throws Exception {
+        try(var f=new FourPlayer()){
+            f.recordParticipantShips();
+            for(End guest:f.guests)f.disconnect(guest,true);
+            f.net.linkUp=false;
+            f.host.onCombatFrame(f.nativeHost.engine,f.room.now.addAndGet(33));
+            f.room.now.set(60100);
+            assertTrue(f.room.h.session.onChannelDisconnected());
+            f.net.wire.clear();
+            f.host.tickCampaign(Global.getSector(),false,f.room.now.addAndGet(33));
+            assertEquals(true,get(f.host,"localBattleActive"),"no native outcome yet");
+            f.host.onPlayerEngagement("WIN");
+            f.host.tickCampaign(Global.getSector(),false,f.room.now.addAndGet(33));
+            var entries=(Map<?,?>)get(get(f.host,"returnJournal"),"entries");
+            var receipt=entries.get(f.battle);
+            assertNotNull(receipt);
+            assertEquals(true,component(receipt,"journalSealed"));
+            assertEquals(3,((List<?>)component(receipt,"results")).size());
+            assertTrue(f.net.wire.isEmpty());
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"2,zero,WIN","2,away,LOSS","2,away,DISENGAGED","2,disabled,DISENGAGED","3,disabled,DISENGAGED","3,disabled,LOSS","3,zero,WIN"})
+    void g16ExpiredHostDoesNotWaitOrInventDeploymentAndSealsEachOwnerOnce(int seats,String kind,String out)throws Exception{
+        try(var f=new FourPlayer(seats)){
+            var journal=(CoopCombatParticipantJournal)get(f.host,"participantJournal");
+            for(End seat:f.guests){
+                if(seat==f.room.a && kind.equals("zero"))continue;
+                boolean dead=seat==f.room.a && kind.equals("disabled");
+                var ship=api(ShipAPI.class,(method,args)->switch(method){
+                    case "isHulk"->dead;
+                    case "getHitpoints"->dead?0f:50f;
+                    case "getMaxHitpoints"->100f;
+                    case "getCurrentCR"->.6f;
+                    default->null;
+                });
+                journal.observe(List.of(ship),ignored->new CoopBattleEntityId(seat.id(),"same-id").wireKey());
+            }
+            f.room.now.addAndGet(136);
+            String old=f.room.h.session.sessionId();
+            for(var e:f.guests)f.disconnect(e,true);
+            f.net.linkUp=false;f.host.onCombatFrame(f.nativeHost.engine,f.room.now.addAndGet(33));
+            f.room.now.addAndGet(69720);
+            assertTrue(f.room.h.session.onChannelDisconnected());f.net.wire.clear();
+            f.host.tickCampaign(Global.getSector(),false,f.room.now.addAndGet(1));
+            f.host.onPlayerEngagement(out);
+            if(out.equals("DISENGAGED")){f.nativeHost.frames=6;f.nativeHost.winner=0;}
+            f.host.tickCampaign(Global.getSector(),false,f.room.now.addAndGet(1));
+            var entries=(Map<?,?>)get(get(f.host,"returnJournal"),"entries");
+            Object receipt=entries.get(f.battle);assertNotNull(receipt);
+            assertEquals(out,component(receipt,"outcome"));
+            assertEquals(old,component(receipt,"session"));assertEquals(true,component(receipt,"closed"));
+            assertEquals(true,component(receipt,"journalSealed"));
+            var rows=(List<?>)component(receipt,"results");
+            var owners=new java.util.HashSet<String>();
+            for(Object obj:rows){
+                var row=(CoopAllyBattleOutcome)obj;assertTrue(owners.add(row.ownerPlayerId()));
+                if(row.ownerPlayerId().equals(f.room.a.id())&&kind.equals("zero"))assertTrue(row.isEmpty());
+                else if(row.ownerPlayerId().equals(f.room.a.id())&&kind.equals("disabled"))
+                    assertEquals(List.of("same-id"),row.destroyedMemberIds());
+                else assertEquals(List.of(new CoopAllyBattleOutcome.Survivor("same-id",.5f,.6f)),row.survivors());
+            }
+            for(var seat:f.guests)if(seat!=f.room.a||!kind.equals("zero"))assertTrue(owners.contains(seat.id()));
+            assertFalse((boolean)get(f.host,"localBattleActive"));
+            f.host.tickCampaign(Global.getSector(),false,f.room.now.addAndGet(125000));
+            assertSame(receipt,entries.get(f.battle));assertEquals(rows,component(receipt,"results"));
+            assertTrue(f.net.wire.isEmpty());assertTrue(journal.finish().isEmpty());
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints={2,3})
+    void withdrawalMustReplayTheExactResultAfterLostReturnBeginWithoutNewBattleOrAwards(int seats)throws Exception{
+        try(var f=new FourPlayer(seats)){
+            f.recordParticipantShips();
+            for(var e:f.guests)f.disconnect(e,true);
+            f.net.linkUp=false;f.host.onCombatFrame(f.nativeHost.engine,f.room.now.addAndGet(33));
+            f.host.onPlayerEngagement("DISENGAGED");f.host.onBattleOccurred(true);
+            assertEquals("DISENGAGED",get(f.host,"pendingOutcome"));
+            invoke(f.host,"endLocalBattle",new Class<?>[]{String.class},"DISENGAGED");
+            assertEquals(CoopBattleTransition.Phase.CLOSED,f.model(f.host).phase());
+            assertFalse(f.model(f.host).returnedVictory());f.net.wire.clear();
+            for(var e:f.guests){
+                f.resume(e);var begin=f.controlsTo(e);assertEquals(1,begin.size());
+                for(int i=0;i<3;i++)f.receive(e,begin);
+                assertEquals("DISENGAGED",f.model(f.clients.get(e.id())).outcome());
+                assertEquals(1,f.engines.get(e.id()).ends);f.ready(e,"DISENGAGED");
+                var commits=f.controlsTo(e);assertEquals(1,commits.size());
+                f.receive(e,commits);f.receive(e,commits);
+                assertEquals(CoopBattleTransition.Phase.CLOSED,f.model(f.clients.get(e.id())).phase());
+                assertFalse(f.model(f.clients.get(e.id())).returnedVictory());
+            }
+            assertTrue(f.net.wire.stream().noneMatch(w->w.m().type()==CoopMessages.Type.ALLY_BATTLE_RESULT));
         }
     }
 

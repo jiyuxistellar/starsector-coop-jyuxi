@@ -83,16 +83,48 @@ final class CoopWorldEvidence {
         return row;
     }
     static boolean blocked(Map<String,Object> data,String target) {
-        return data!=null && target!=null && data.get(INDEX) instanceof Map<?,?> index && index.containsKey(target);
+        if (data==null || target==null || !(data.get(INDEX) instanceof Map<?,?> index) || !index.containsKey(target)) return false;
+        if (!(index.get(target) instanceof String battle)) return true;
+        try {
+            var row=read(data,battle);
+            if (!DONE.equals(row.get("state")) || !targets(row).contains(target)
+                    || sealedResult(data,battle,row)==null || !row.equals(read(data,battle))) return true;
+            retireIndex(data,battle,row);
+            return data.get(INDEX)!=index || index.containsKey(target);
+        } catch (RuntimeException unavailable) {
+            return true;
+        }
+    }
+    private static void retireIndex(Map<String,Object> data,String battle,Map<String,Object> row) {
+        var index=table(data,INDEX);
+        for(String id:targets(row)) {
+            index.remove(id,battle);
+            if(data.get(INDEX)!=index || battle.equals(index.get(id))) throw new DeferredWrite(battle);
+        }
+    }
+    static final class DeferredWrite extends IllegalStateException {
+        DeferredWrite(String battle) { super("委托战果分项未写入，原场保留待核 " + battle); }
+    }
+    // Reissue only the exact journal bytes, never a fleet edit or payout. A changed
+    // table/record is not a transient omission and must not be overwritten.
+    private static void retain(Map<String,Object> data, String battle, Map<String,Object> row) {
+        var rows=table(data,KEY);
+        String before=rows.get(battle), expected=encode(row);
+        for (int attempt=0; attempt<2; attempt++) {
+            rows.put(battle,expected);
+            if (data.get(KEY)!=rows) break;
+            String observed=rows.get(battle);
+            if (expected.equals(observed)) return;
+            if (!Objects.equals(before,observed)) break;
+        }
+        throw new DeferredWrite(battle);
     }
     private static void mark(Map<String,Object> data,Map<String,Object> row,String state) {
         String battle=(String)row.get("battle"),target=(String)row.get("target");
         row.put("state",state);
-        table(data,KEY).put(battle,encode(row));
-        for (String id:targets(row)) {
-            if (DONE.equals(state)) table(data,INDEX).remove(id,battle);
-            else table(data,INDEX).putIfAbsent(id,battle);
-        }
+        retain(data,battle,row);
+        if (DONE.equals(state)) retireIndex(data,battle,row);
+        else for (String id:targets(row)) table(data,INDEX).putIfAbsent(id,battle);
     }
     static void grant(Map<String,Object> data,String session,String actor,String lease,String encounter,String battle,
                       Set<String> players,String target,String version,String permit) {
@@ -208,11 +240,11 @@ final class CoopWorldEvidence {
             if ("kills".equals(key)) table(data,WAITING).putIfAbsent(battle,(String)row.get("operation"));
             if ("WAITING_SOURCE".equals(row.get(part))) return false;
             row.put(part,"WAITING_SOURCE");
-            table(data,KEY).put(battle,encode(row));
+            retain(data,battle,row);
             return false;
         }
         row.put(part,"CALLING");
-        table(data,KEY).put(battle,encode(row));
+        retain(data,battle,row);
         boolean ok=false;
         try { call.run();ok=true; }
         finally {
@@ -220,7 +252,7 @@ final class CoopWorldEvidence {
             if (!Objects.equals(latest.get("operation"),row.get("operation")) || !"CALLING".equals(latest.get(part)))
                 throw new IllegalStateException("委托分项回执发生冲突");
             latest.put(part,ok?"RETURNED":"RECONCILING");
-            table(data,KEY).put(battle,encode(latest));
+            retain(data,battle,latest);
 
         }
         return true;
@@ -233,10 +265,10 @@ final class CoopWorldEvidence {
         var row=read(data,battle);
         if (!DONE.equals(row.get("state")) || !sameRound(data,row)
                 || !("RELEASING".equals(state)?"RESERVED":"RELEASING").equals(row.get("awards"))) return false;
+        row.put("awards",state);
+        retain(data,battle,row);
         if ("RELEASED".equals(state) && data.containsKey(WAITING))
             table(data,WAITING).remove(battle,row.get("operation"));
-        row.put("awards",state);
-        table(data,KEY).put(battle,encode(row));
         return true;
     }
     /** No independent campaign mutation for the predecessor. Link only an actual COMMIT chain. */
@@ -416,20 +448,24 @@ final class CoopWorldEvidence {
             row.put("patrolWriter",completion(row));
             table(data,WAITING).putIfAbsent(battle,(String)row.get("operation"));
         }
+        // Publish the original target list and the NOT_STARTED boundary in the very same
+        // checksummed row. An older APPLYING row without a plan stays indeterminate.
+        if (!row.containsKey("mission") && !row.containsKey("station")) {
+            row.put("editPlan",completion(row));
+            for (String id:targets(row)) row.put("edit/"+id,"NOT_STARTED");
+        }
         mark(data,row,APPLYING);
         return msg;
     }
-    /** Only multi-fleet, ordinary world edits have a durable item boundary. A failed/entered
+    /** Only ordinary world edits have a durable item boundary. A failed/entered
      * native call is not idempotent and must not be repeated merely because its object vanished. */
-    static void prepareEdits(Map<String,Object> data,CoopBattleResult result) {
+    static void requireEdits(Map<String,Object> data,CoopBattleResult result) {
         var row=read(data,result.battleId());
         if (!APPLYING.equals(row.get("state")) || row.containsKey("station") || row.containsKey("mission")
                 || !"1".equals(row.get("splitWriter")) || !exactTargets(row,result) || !sameRound(data,row))
             throw new IllegalStateException("战损持有人不一致");
-        if (row.containsKey("editPlan")) return;
-        row.put("editPlan",completion(row));
-        for (String id:targets(row)) row.put("edit/"+id,"NOT_STARTED");
-        table(data,KEY).put(result.battleId(),encode(row));
+        if (!completion(row).equals(row.get("editPlan")))
+            throw new IllegalStateException("缺少原始战损写入计划");
     }
     static boolean editDone(Map<String,Object> data,String battle,String id) {
         var row=read(data,battle);
@@ -443,7 +479,7 @@ final class CoopWorldEvidence {
         if (editDone(data,battle,id)) return true;
         var row=read(data,battle);
         if (!"NOT_STARTED".equals(row.get(key))) return false;
-        row.put(key,"CALLING");table(data,KEY).put(battle,encode(row));
+        row.put(key,"CALLING");retain(data,battle,row);
         boolean written=false;
         try { written=apply.getAsBoolean(); }
         finally {
@@ -451,7 +487,7 @@ final class CoopWorldEvidence {
             if (!APPLYING.equals(live.get("state")) || !row.get("editPlan").equals(live.get("editPlan"))
                     || !"CALLING".equals(live.get(key)) || !sameRound(data,live))
                 throw new IllegalStateException("部分舰队战损须按原单核对");
-            live.put(key,written?"WRITTEN":"RECONCILING");table(data,KEY).put(battle,encode(live));
+            live.put(key,written?"WRITTEN":"RECONCILING");retain(data,battle,live);
         }
         return written;
     }
@@ -481,14 +517,26 @@ final class CoopWorldEvidence {
         if (!APPLYING.equals(row.get("state")) || row.containsKey("nativeDone") || !row.containsKey("editPlan")
                 || !actor.equals(row.get("actor")) || !digest.equals(row.get("digest")) || !sameRound(data,row)
                 || !completion(row).equals(row.get("editPlan")) || CoopDelegatedReceipt.has(data,battle)
-                || row.containsKey("mission") || row.containsKey("station") || !(row.get("wings") instanceof Map<?,?> wings)
+                || row.containsKey("mission") || row.containsKey("station") || (row.containsKey("wings") && !(row.get("wings") instanceof Map<?,?>))
                 || !currentSource(row,(String)row.get("witnessLease"))) return null;
+        Map<?,?> wings=row.get("wings") instanceof Map<?,?> stored ? stored : Map.of();
+        boolean available=true;
         for (String id:targets(row)) {
             if (editDone(data,battle,id)) continue;
             Object before=id.equals(row.get("target"))?row.get("version"):wings.get(id);
             if (!"NOT_STARTED".equals(row.get("edit/"+id)) || !(before instanceof String expected)
-                    || expected.isBlank() || !expected.equals(version.apply(id))) return null;
+                    || expected.isBlank()) return null;
+            String observed=version.apply(id);
+            if(observed==null || observed.isBlank()){available=false;continue;}
+            if(!expected.equals(observed)){
+                // A later matching fingerprint must not erase an observed replacement.
+                // Retain WRITTEN siblings and the original hold, including after reload.
+                row.put("edit/"+id,"TARGET_CHANGED");
+                retain(data,battle,row);
+                return null;
+            }
         }
+        if(!available)return null;
         var msg=new CoopMessages.Message(CoopMessages.Type.BATTLE_RESULT,(String)row.get("session"),
                 Long.parseLong((String)row.get("sequence")),0,(String)row.get("payload"),actor);
         return matches(row,msg) && digest.equals(CoopDelegatedReceipt.signature(msg)) && exactTargets(row,result(msg))
@@ -505,7 +553,7 @@ final class CoopWorldEvidence {
         if (row.containsKey("editPlan") && targets(row).stream().anyMatch(id->!editDone(data,battle,id)))
             throw new IllegalStateException("仍有未确认的舰队战损");
         row.put("nativeDone",completion(row));
-        table(data,KEY).put(battle,encode(row));
+        retain(data,battle,row);
     }
     static CoopBattleResult sealedResult(Map<String,Object> data,String battle,Map<String,Object> row) {
         if (!DONE.equals(row.get("state")) || !battle.equals(row.get("battle"))

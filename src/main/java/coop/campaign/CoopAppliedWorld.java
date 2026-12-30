@@ -58,7 +58,7 @@ public final class CoopAppliedWorld {
             audit(request,"relations",ties);
             audit(request,"owners",ownership.entrySet().stream().map(e->List.of(e.getKey(),e.getValue())).toList());
         }
-        if(expanded)result.put("transmitters33",coop.career.DebrisTransmitter.stamp(sector));
+        if(expanded)result.put("transmitters33",coop.career.DebrisTransmitter.stamp(sector,trace?request:null));
         if(expanded)result.put("colonies33",colonyDigest(sector,index,trace?request:null));
         if(expanded)result.put("events",events(sector,index,index==null?null:result,trace?request:null,request));
         return json(result);
@@ -181,17 +181,31 @@ public final class CoopAppliedWorld {
     }
 
     public static boolean matchesLoaded(SectorAPI sector,String recorded) {
+        return matchesLoaded(sector,recorded,null);
+    }
+    public static boolean matchesLoaded(SectorAPI sector,String recorded,coop.presence.Flight.Cold cold) {
         var cursor=(String)coop.net.CoopJson.parseObject(recorded).get("cursor");
         // The live transport term is never restored. Recompute both native images from the actual loaded sector.
         var keys=coop.net.CoopJson.parseObject(recorded);
-        var actual=capture(sector,()->cursor,keys.containsKey("events"),null);
+        final String actual;
+        try { actual=capture(sector,()->cursor,keys.containsKey("events"),null); }
+        catch(coop.career.DebrisTransmitter.MissingReceipt lost) {
+            coop.util.CoopLog.warn(CoopAppliedWorld.class,"Refusing loaded world without the signal receipt",lost);
+            if(cold!=null)cold.skipped("MISSING_RECEIPT");
+            return false;
+        }
         if (keys.containsKey("events") && !keys.containsKey("colonies33")) {
             // Prior saved generations predate the colony fingerprint.
             var legacy=new TreeMap<>(coop.net.CoopJson.parseObject(actual));
             legacy.remove("colonies33");
             legacy.remove("transmitters33");
-            return recorded.equals(json(legacy));
+            String compatible=json(legacy);
+            boolean same=recorded.equals(compatible);
+            if(cold!=null)cold.compared(recorded,compatible,same,"LEGACY_PROJECTION");
+            return same;
         }
-        return recorded.equals(actual);
+        boolean same=recorded.equals(actual);
+        if(cold!=null)cold.compared(recorded,actual,same,"LOADED_WORLD");
+        return same;
     }
 }

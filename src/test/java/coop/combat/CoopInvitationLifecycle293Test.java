@@ -99,12 +99,21 @@ class CoopInvitationLifecycle293Test {
         final InteractionDialogAPI dialog;
         final CoopFleetInteractionDialogWrapper wrapper;
         final CoopD11BFContinuationTest.Menu menu;
+        boolean left,done,noopLeave,noopFinish,noopDismiss;
+        int leaves,finishes,dismissals;
+        Runnable onLeave;
         final AtomicBoolean showing = new AtomicBoolean(true);
         final SectorAPI sector;
         final Set<Object> options = new LinkedHashSet<>(List.of(OptionId.ENGAGE, OptionId.LEAVE));
         View(End local, Rig room) {
             bridge = CoopD11BQPursuitTest.fresh(local, room);
-            var battle = api(BattleAPI.class, (m, a) -> m.equals("isInvolved") ? true : null);
+            var battle = api(BattleAPI.class, (m, a) -> switch(m) {
+                case "isInvolved","isPlayerInvolved" -> !left;
+                case "isDone" -> done;
+                case "leave" -> {leaves++;if(!noopLeave)left=true;if(onLeave!=null)onLeave.run();yield null;}
+                case "finish" -> {finishes++;if(!noopFinish)done=true;yield null;}
+                default -> null;
+            });
             var location = api(LocationAPI.class, (m, a) -> m.equals("getId") ? "origin" : null);
             var at = new Vector2f(20, 30);
             var player = api(CampaignFleetAPI.class, (m, a) -> switch (m) {
@@ -137,7 +146,7 @@ class CoopInvitationLifecycle293Test {
                 case "setPlugin" -> { plugin.set((InteractionDialogPlugin) a[0]); yield null; }
                 case "getInteractionTarget" -> enemy;
                 case "getOptionPanel" -> panel;
-                case "dismiss" -> { showing.set(false); yield null; }
+                case "dismiss" -> { dismissals++;if(!noopDismiss)showing.set(false); yield null; }
                 default -> null;
             });
             wrapper = CoopFleetInteractionCampaignPlugin.wrap(bridge, menu);

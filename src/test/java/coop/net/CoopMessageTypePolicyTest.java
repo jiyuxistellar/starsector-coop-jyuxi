@@ -55,7 +55,7 @@ class CoopMessageTypePolicyTest {
             CoopMessages.Type.EXPEDITION_WARNING, CoopMessages.Type.ABILITY_ACTIVATE,
             CoopMessages.Type.ORBIT_SNAPSHOT, CoopMessages.Type.NPC_FLEET_SET,
             CoopMessages.Type.NPC_FLEET_MOTION, CoopMessages.Type.BASE_SET,
-            CoopMessages.Type.STATION_STATE, CoopMessages.Type.BATTLE_BEGIN, CoopMessages.Type.ENCOUNTER_CONTINUATION, CoopMessages.Type.DEPLOYMENT_POOL, CoopMessages.Type.DELEGATED_BATTLE, CoopMessages.Type.BATTLE_TRANSITION, CoopMessages.Type.BATTLE_ENTRY, CoopMessages.Type.REWARD_POOL,
+            CoopMessages.Type.STATION_STATE, CoopMessages.Type.BATTLE_BEGIN, CoopMessages.Type.ENCOUNTER_CONTINUATION, CoopMessages.Type.DEPLOYMENT_POOL, CoopMessages.Type.DELEGATED_BATTLE, CoopMessages.Type.BATTLE_TRANSITION, CoopMessages.Type.BATTLE_ENTRY, CoopMessages.Type.REMOTE_CONTROL, CoopMessages.Type.REWARD_POOL,
             CoopMessages.Type.BATTLE_STATUS, CoopMessages.Type.COMBAT_INPUT,
             CoopMessages.Type.COMBAT_AUTHORITY_FRAME, CoopMessages.Type.FLEET_COMMAND_REQUEST,
             CoopMessages.Type.FLEET_COMMAND_RESULT, CoopMessages.Type.COMBAT_ENTITY_ACK, CoopMessages.Type.COMBAT_ENTITY_REQUEST, CoopMessages.Type.COMBAT_SYNC, CoopMessages.Type.COMBAT_PAUSE,
@@ -107,7 +107,7 @@ class CoopMessageTypePolicyTest {
             // 0.1.1: same again. A leave queued onto a link that then died would, on the socket that
             // replaces it, end the very session the partner just came back to.
             CoopMessages.Type.SESSION_LEAVE, CoopMessages.Type.STATION_STATE, CoopMessages.Type.ENCOUNTER_CONTINUATION, CoopMessages.Type.DEPLOYMENT_POOL, CoopMessages.Type.DELEGATED_BATTLE, CoopMessages.Type.BATTLE_TRANSITION,
-            CoopMessages.Type.BATTLE_ENTRY,
+            CoopMessages.Type.BATTLE_ENTRY, CoopMessages.Type.REMOTE_CONTROL,
             CoopMessages.Type.COMBAT_INPUT, CoopMessages.Type.COMBAT_AUTHORITY_FRAME,
             CoopMessages.Type.FLEET_COMMAND_REQUEST, CoopMessages.Type.FLEET_COMMAND_RESULT,
             CoopMessages.Type.COMBAT_ENTITY_ACK, CoopMessages.Type.COMBAT_ENTITY_REQUEST, CoopMessages.Type.COMBAT_SYNC, CoopMessages.Type.COMBAT_PAUSE, CoopMessages.Type.BATTLE_INVITE_REQUEST,
@@ -139,6 +139,7 @@ class CoopMessageTypePolicyTest {
         vocabulary.remove(CoopMessages.Type.SESSION_LEAVE);
         vocabulary.remove(CoopMessages.Type.BATTLE_TRANSITION);
         vocabulary.remove(CoopMessages.Type.BATTLE_ENTRY);
+        vocabulary.remove(CoopMessages.Type.REMOTE_CONTROL);
         vocabulary.remove(CoopMessages.Type.STATION_STATE);
         vocabulary.remove(CoopMessages.Type.ENCOUNTER_CONTINUATION);
         vocabulary.remove(CoopMessages.Type.DEPLOYMENT_POOL);

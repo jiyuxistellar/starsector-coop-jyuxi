@@ -17,11 +17,17 @@ final class BrowserSteamService implements AutoCloseable {
     private int localPort;
     private boolean settingsInvalid;
     BrowserSteamService(Path home, Path state) throws Exception {
+        this(home, state, false);
+    }
+    BrowserSteamService(Path home, Path state, boolean explicit) throws Exception {
         this.home = home.toRealPath(); this.state = state.resolve("steam");
-        Files.createDirectories(this.state);
-        if (Files.isSymbolicLink(this.state)) throw new IOException("Steam 状态目录不能为符号链接。");
-        try { Files.setPosixFilePermissions(this.state, java.nio.file.attribute.PosixFilePermissions.fromString("rwx------")); }
-        catch (UnsupportedOperationException ignored) { }
+        if (explicit) BrowserDataDirectory.checkDirectory(this.state);
+        else {
+            Files.createDirectories(this.state);
+            if (Files.isSymbolicLink(this.state)) throw new IOException("Steam 状态目录不能为符号链接。");
+            try { Files.setPosixFilePermissions(this.state, java.nio.file.attribute.PosixFilePermissions.fromString("rwx------")); }
+            catch (UnsupportedOperationException ignored) { }
+        }
         settings = this.state.resolve("connection.json");
         config = new JSONObject().put("connectionMode","direct").put("peer","").put("allowed","").put("roomKey","").put("appId",480).put("role","host").put("port",7777);
         JSONObject defaults=new JSONObject(config.toString());

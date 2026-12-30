@@ -171,7 +171,7 @@ class DebrisVisitTcpTest {
         assertEquals(1000f,f.a.hold.resources());
         assertEquals(new CoopDebrisArchive.Materials(500,500),CoopDebrisArchive.materials(f.archived("A")));
     }
-    @ParameterizedTest @ValueSource(ints={0,1,2,3})
+    @ParameterizedTest @ValueSource(ints={0,1,2,3,4})
     void changedInputsBetweenFirstClickAndConfirm(int mode) throws Exception {
         var a=start(2);
         var op=offer(a);
@@ -180,6 +180,8 @@ class DebrisVisitTcpTest {
             case 1 -> x.setup.a.map.field.setScavenged(true);
             case 2 -> x.setup.a.overrides.put(Stats.NON_COMBAT_CREW_LOSS_MULT,.5f);
             case 3 -> x.setup.a.ids.clear();
+            case 4 -> f.world.field.getEntity().getMemoryWithoutUpdate().set(
+                    com.fs.starfarer.api.impl.campaign.ids.MemFlags.SALVAGE_SPECIAL_DATA,"quest");
         }
         if (mode<2) {
             assertFalse(x.click(a,"coopDebrisRetry").contains("本人原预约"));
@@ -190,6 +192,8 @@ class DebrisVisitTcpTest {
             assertFalse(CoopDebrisFence.busy(f.host,"A"));
         }
         assertEquals(mode<2?BEFORE:ABORTED,f.journal.inspect(op));
+        if(mode==4)assertEquals("quest",f.world.field.getEntity().getMemoryWithoutUpdate()
+                .get(com.fs.starfarer.api.impl.campaign.ids.MemFlags.SALVAGE_SPECIAL_DATA));
         assertTrue(f.proofs().isEmpty());
         assertEquals(new CoopDebrisArchive.Materials(500,500),CoopDebrisArchive.materials(f.archived("A")));
     }
@@ -357,5 +361,66 @@ class DebrisVisitTcpTest {
         assertEquals("REFUSED",x.frames(a,DebrisFirstVisit.REPLY).get(1).get("state"));
         assertEquals(mode==1?1:0,f.proofs().size());
         assertEquals(new CoopDebrisArchive.Materials(500,500),CoopDebrisArchive.materials(f.archived("A")));
+    }
+
+    @Test void replayAfterExpiryCannotOfferTwiceOrConsumeNewReceipt() throws Exception {
+        var a=start(2);
+        var original=offer(a);
+        var body=new LinkedHashMap<>(x.frames(t.room.host,DebrisFirstVisit.ASK).get(0));
+        t.room.now.addAndGet(15001L);
+        t.sync(a,a.session.peerSessionId());
+        t.waitFor(()->f.journal.inspect(original)==ABORTED);
+        var h=t.worlds.get(t.room.host);
+        Global.setSector(h);
+        var visitor=new DebrisFirstVisit();
+        long now=t.room.now.get();
+        var image=f.archived("A");
+        CoopGuestSnapshotStore.bindSession(image.getSessionId());
+        CoopGuestSnapshotStore.publish("A",image);
+        visitor.accepted(image,a.session.peerSessionId(),now);
+        String lease=(String)body.get("lease");
+        var calls=new java.util.concurrent.atomic.AtomicInteger();
+        java.util.function.Supplier<Map<String,Object>> submit=()->visitor.register(h,"A",image.getSeedString(),
+                image.getSessionId(),lease,body,now,()->calls.incrementAndGet()!=3);
+        assertEquals("REGISTERED",submit.get().get("state"));
+        assertEquals(1,calls.get());
+        body.put("expired",original.id());
+        body.put("nonce",UUID.randomUUID().toString());
+        calls.set(0);
+        var detached=submit.get();
+        assertEquals("REGISTERED",detached.get("state"));
+        assertNotEquals(original.id(),detached.get("id"));
+        assertEquals("REFUSED",submit.get().get("state"));
+        visitor.accepted(image,a.session.peerSessionId(),now);
+        assertEquals(detached,submit.get());
+        assertEquals(ABORTED,f.journal.inspect(original));
+        assertEquals(Set.of(original.id()),CareerBoard.table(f.host,"debrisOperations").keySet());
+        assertTrue(f.proofs().isEmpty());
+        assertEquals(1000f,f.a.hold.resources());
+    }
+
+    @Test void pairedSaveRejectsConflictBetweenInlineAndOriginal() throws Exception {
+        var a=start(2);
+        cut(0);
+        var ticket=offer(a);
+        confirm(a,"coopDebrisRetry");
+        var image=f.archived("A");
+        f.host.put("coop.seedString",image.getSeedString());
+        f.host.put("coop.campaignId",image.getCampaignId());
+        var receipt=CoopDebrisCargo.saveReceipt(t.worlds.get(a),image);
+        assertTrue(DebrisSaveProof.matches(f.host,image,receipt));
+        var ops=CareerBoard.table(f.host,"debrisOperations");
+        var row=new LinkedHashMap<>(CoopDebrisFence.checked(ops.get(ticket.id())));
+        String result=f.proofs().get(ticket.id());
+        assertNotNull(result);
+        row.put("inline",result);
+        String hash=coop.handshake.CoopChecksum.sha256Text(coop.compat.CoopNexCommandLedger.json(row));
+        ops.put(ticket.id(),coop.compat.CoopNexCommandLedger.json(Map.of("data",row,"hash",hash)));
+        assertTrue(DebrisSaveProof.matches(f.host,image,receipt));
+        f.proofs().put(ticket.id(),"conflicting");
+        assertFalse(DebrisSaveProof.matches(f.host,image,receipt));
+        assertEquals("conflicting",f.proofs().get(ticket.id()));
+        f.proofs().put(ticket.id(),result);
+        assertTrue(DebrisSaveProof.matches(f.host,image,receipt));
     }
 }

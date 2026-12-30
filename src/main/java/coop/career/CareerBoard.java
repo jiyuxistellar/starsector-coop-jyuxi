@@ -45,7 +45,16 @@ public final class CareerBoard {
     private final Map<String,Object> data;
     private final Actions actions;
     public CareerBoard(Map<String,Object> data,Actions actions){this.data=data;this.actions=actions;}
-    public List<Card> view(String player){return actions.view(player);}
+    public List<Card> view(String player){
+        var cards=actions.view(player);
+        if(coop.presence.Flight.on()&&cards!=null)try{
+            // Only eager JDK containers: never walk a game-backed or lazy view.
+            Class<?> t=cards.getClass();
+            if(t==ArrayList.class||t==List.of().getClass()||t==List.of(0).getClass())
+                for(Card c:cards)if(c!=null)coop.presence.Flight.observeCard(player,c.id,c.state,c.revision);
+        }catch(RuntimeException|LinkageError ex){coop.presence.Flight.caught("CARD_VIEW_GAP","UNCHANGED",ex);}
+        return cards;
+    }
     static String hash(String raw){return UUID.nameUUIDFromBytes(raw.getBytes(StandardCharsets.UTF_8)).toString();}
     static String bounded(String value,int cap){
         if(value==null||value.length()>cap||value.indexOf('\0')>=0)throw new IllegalArgumentException("text bounds");
@@ -67,15 +76,42 @@ public final class CareerBoard {
         String previous=receipts.get(key);
         if(previous!=null){
             var rec=CoopJson.parseObject(previous);
-            return fingerprint.equals(rec.get("key"))?(String)rec.get("result"):"请求编号冲突";
+            boolean same=fingerprint.equals(rec.get("key"));
+            trace(same?"ACT_REPLAY":"ACT_CONFLICT",player,request,id);
+            String cached=same?(String)rec.get("result"):"请求编号冲突";
+            evidence("ACT_RECEIPT","READ",same?"REPLAY":"CONFLICT",player,request,id,revision,option,cached);
+            return cached;
         }
         var card=view(player).stream().filter(c->c.id.equals(id)).findFirst().orElse(null);
         if(card==null||!card.revision.equals(revision)||card.choices.stream().noneMatch(c->c.id.equals(option)))
-            return "可用操作已变化，请刷新";
+            { evidence("ACT_RECEIPT","CHECK","STALE",player,request,id,revision,option,null);trace("ACT_STALE",player,request,id);return "可用操作已变化，请刷新";}
         String check="执行状态待核对";
         receipts.put(key,CoopNexCommandLedger.json(Map.of("key",fingerprint,"result",check)));
-        String result=actions.execute(player,card,option);
+        evidence("ACT_RECEIPT","WRITE","PENDING_REVIEW",player,request,id,revision,option,check);
+        String result;
+        try {result=actions.execute(player,card,option);}
+        catch(RuntimeException|LinkageError ex){
+            coop.presence.Flight.caught("ACT_EXCEPTION","RETHROW",ex);throw ex;
+        }
+        evidence("ACT_EXECUTE","RETURN",coop.presence.Flight.outcome(result),player,request,id,revision,option,result);
+        if(coop.presence.Flight.on())coop.presence.Flight.afterAct(player,id,request);
         receipts.put(key,CoopNexCommandLedger.json(Map.of("key",fingerprint,"result",bounded(result,600))));
+        evidence("ACT_RECEIPT","WRITE","RECORDED",player,request,id,revision,option,result);
+        trace("ACT_RECORDED",player,request,id);
         return result;
+    }
+
+    private static void evidence(String point,String stage,String reason,String player,String request,
+                                 String id,String revision,String option,String result){
+        if(!coop.presence.Flight.on())return;
+        coop.presence.Flight.log("CAREER",point,stage,"INFO",reason,request,"",player,"",
+                "target",coop.presence.Flight.hash("target",id),"sourceVersion",coop.presence.Flight.hash("rev",revision),
+                "selection",coop.presence.Flight.hash("choice",option),"outcome",coop.presence.Flight.outcome(result),
+                "sideEffect",stage.equals("RETURN")?"CALL_RETURNED":stage.equals("WRITE")?"RECEIPT_CHANGED":"EXECUTE_SKIPPED",
+                "rebuildable",reason.equals("REPLAY")?"RECEIPT_ONLY":"UNKNOWN");
+    }
+    private static void trace(String stage,String player,String request,String id){
+        if(coop.presence.Flight.on()||Boolean.getBoolean("coop.cutAudit"))
+            coop.net.CoopCareerCutTrace.business(stage,player,Map.of("request",request,"id",id,"kind","ACT"));
     }
 }

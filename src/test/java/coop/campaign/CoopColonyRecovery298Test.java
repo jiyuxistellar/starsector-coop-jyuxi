@@ -488,6 +488,34 @@ class CoopColonyRecovery298Test {
         }
     }
 
+    @Test void commercialImprovementCanUseSameHostRevisionWithoutAdoptingBlockedStorage() throws Exception {
+        try(var r=new Rig(3)) {
+            for(var e:r.room.ends) {
+                var m=r.market(e);
+                m.nativeFounded("Epsilon Warmunadoc I");m.addIndustry("population");
+                if(e==r.h())m.addIndustry("commerce");
+            }
+            var g=r.room.ends.get(1);r.allTicks();r.drain();
+            long rev=r.revision(r.h());
+            r.use(g);var m=r.market(g);var recovery=r.service(g);
+            assertTrue(r.storageBlocked(g));assertTrue(rev>0);
+            m.addIndustry("commerce");
+            var before=snapshot(g,m,"before").management();
+            m.industryData.get("commerce").improved=true;
+            var after=snapshot(g,m,"after").management();
+            var edit=new CoopColonyManagement.Edit(before,after);
+            assertEquals(rev,recovery.witnessedImprovementRevision(PLANET,edit));
+            assertEquals(-1L,recovery.witnessedImprovementRevision(PLANET,new CoopColonyManagement.Edit(after,before)));
+            assertEquals(-1L,recovery.witnessedImprovementRevision("wrong",edit));
+            m.industryData.get("commerce").core="alpha_core";
+            assertEquals(-1L,recovery.witnessedImprovementRevision(PLANET,new CoopColonyManagement.Edit(before,snapshot(g,m,"foreign").management())));
+            m.industryData.get("commerce").core=null;
+            r.world(g).declaredStorageEmpty=false;
+            assertEquals(-1L,recovery.witnessedImprovementRevision(PLANET,edit));
+            assertTrue(r.storageBlocked(g));assertEquals(0,r.revision(g));
+        }
+    }
+
     @Test void hostExistingMarketMustNotLeaveAnUnchangedRejectedProposalAsAnActiveFacilityEdit() {
         try(var r=new Rig(3)){
             for(var end:r.room.ends){

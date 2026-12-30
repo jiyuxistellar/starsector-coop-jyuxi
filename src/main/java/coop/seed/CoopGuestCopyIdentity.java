@@ -18,7 +18,13 @@ public final class CoopGuestCopyIdentity {
         SettingsAPI settings = Global.getSettings();
         String file = fileFor(savedId);
         if (settings == null || !settings.fileExistsInCommon(file)) return savedId;
-        return readAlias(settings, file, savedId);
+        // A profile on disk only proves that this device once requested a
+        // different seat. It cannot transfer a loaded fleet, wallet or quest.
+        String alias = readAlias(settings, file, savedId);
+        if (sector == null) return savedId;
+        var data = sector.getPersistentData();
+        return alias.equals(data.get(CoopSeedSync.PERSISTENT_LOCAL_PLAYER_ID))
+                && savedId.equals(CoopOfflineFleetArchive.recoveredHost(data, alias)) ? alias : savedId;
     }
 
     public static String create(String savedId) throws IOException {

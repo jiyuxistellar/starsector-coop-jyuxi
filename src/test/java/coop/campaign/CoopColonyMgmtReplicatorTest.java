@@ -194,7 +194,39 @@ class CoopColonyMgmtReplicatorTest {
         }
     }
 
+    @Test void commerceFirstChangeAfterAHostBaselineDoesNotGrantAnotherSeatPermission() {
+        try(var room=new ColonyRecoveryFixtures298.Room(3)){
+            String planet="commerce-one";
+            establishSharedColony(room,planet,true);
+            var buyer=room.ends.get(1);
+            buyer.use();
+            buyer.world.planets.get(planet).industryData.get("commerce").api.setImproved(true);
+            room.now.addAndGet(2001);
+            buyer.replicator.tickColonyManagement();
+            var msg=takeColonyEdit(buyer);
+            var p=CoopMessages.payload(msg);
+            var state=CoopColonyManagement.decode(p.requiredString("baseline"));
+            var target=room.host.world.planets.get(planet).industryData.get("commerce");
+            room.host.use();
+            for (var seat:List.of(room.ends.get(2),room.host)){
+                var before=new CoopColonyManagement.State(state.reportId(),state.marketId(),seat.session.localPlayerId(),
+                        state.freePort(),state.immigrationClosed(),state.immigrationIncentives(),
+                        state.useStockpilesForShortages(),state.industries(),state.queue());
+                var packet=CoopMessages.colonyMgmtEdit(msg.sessionId(),msg.seq(),msg.sentAtMillis(),
+                        p.requiredString("mgmt"),before.encode(),planet,p.requiredString("faction"),
+                        p.requiredLong("colonyRevision")).withSenderId(buyer.session.localPlayerId());
+                assertTrue(room.host.replicator.handle(packet));
+                assertEquals(seat==room.host,target.improved,"A may acknowledge H's prior contents, never B's");
+            }
+            assertTrue(room.host.replicator.handle(msg));
+            assertTrue(target.improved);
+        }
+    }
+
     private static void establishSharedColony(ColonyRecoveryFixtures298.Room room, String planet) {
+        establishSharedColony(room,planet,false);
+    }
+    private static void establishSharedColony(ColonyRecoveryFixtures298.Room room, String planet,boolean commerce) {
         for (var end : room.ends) {
             end.world.add(planet);
             end.use();
@@ -205,6 +237,7 @@ class CoopColonyMgmtReplicatorTest {
         room.settle();
         var host = room.host.world.planets.get(planet);
         host.nativeFounded("Shared Industry");
+        if(commerce)host.addIndustry("commerce");
         host.addIndustry("heavyindustry");
         host.addIndustry("farming");
         host.addIndustry("population");

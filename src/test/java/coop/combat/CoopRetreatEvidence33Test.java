@@ -40,6 +40,31 @@ class CoopRetreatEvidence33Test {
     private final CoopCombatAuthorityCapture capture=new CoopCombatAuthorityCapture();
     private CoopCombatAuthorityFrame frame(int tick){return capture.capture(engine,"s","b","h",tick,s->null);}
     CoopRetreatEvidence33Test(){roster.add(ship);capture.setRemovalRecipients(Set.of("a"));frame(1);}
+    @Test void f20LateFifthArrivalNeedsARealExitAndEveryRemovalNeedsBothObservers(){
+        var byShip=new IdentityHashMap<ShipAPI,FleetMemberAPI>();byShip.put(ship,member);
+        capture.setRemovalRecipients(Set.of("a","b"));
+        for(var id:List.of("2","3","4","late")){
+            var mbr=api(FleetMemberAPI.class,(m,a)->"getId".equals(m)?id:null);
+            var unit=api(ShipAPI.class,(m,a)->switch(m){
+                case "getId","getFleetMemberId","getName"->id;
+                case "getFleetMember"->mbr;
+                case "isAlive"->true;
+                default->null;
+            });
+            roster.add(unit);byShip.put(unit,mbr);
+            if(id.equals("4"))assertEquals(4,frame(2).entities().size());
+        }
+        assertEquals(5,frame(3).entities().size());assertEquals(0,capture.deployedEscapes(engine));
+        escaped.addAll(byShip.values());roster.clear();
+        var rows=frame(4).removals();
+        assertEquals(5,capture.deployedEscapes(engine));assertEquals(5,rows.size());
+        for(var row:rows){
+            assertFalse(row.destroyed());capture.acknowledgeRemoval(row.entityId(),row.tick(),"a");
+        }
+        assertEquals(5,frame(5).removals().size());
+        for(var row:rows)assertTrue(capture.acknowledgeRemoval(row.entityId(),row.tick(),"b"));
+        assertTrue(frame(6).removals().isEmpty());assertTrue(lost.isEmpty());
+    }
     @Test void reservesAreNotObservedRetreats(){
         escaped.add(member);
         escaped.add(api(FleetMemberAPI.class,(m,a)->m.equals("getId")?"reserve":null));

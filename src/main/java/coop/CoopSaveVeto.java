@@ -20,7 +20,18 @@ final class CoopSaveVeto {
         @Override public String getMessage() { return getShortMessage(); }
     }
 
+    // Match the original pre-publication refusal before whitespace or ID normalization.
+    private static boolean pendingCareer(String detail) {
+        String prefix = "保存前有待核联机业务，请处理后重试 联机消息待处理 CAREER #";
+        if (detail == null || !detail.startsWith(prefix)) return false;
+        String seq = detail.substring(prefix.length());
+        if (!seq.matches("[1-9][0-9]{0,18}")) return false;
+        return seq.length() < 19 || seq.compareTo(Long.toString(Long.MAX_VALUE)) <= 0;
+    }
+
     private static String notice(String detail) {
+        if (pendingCareer(detail))
+            return "本次保存已取消。联机消息待处理，未生成新存档。请房主稍后重新保存。";
         String reason = detail == null ? "" : detail.strip();
         if (reason.isBlank()) reason = "请检查日志后重试";
         // Keep the seat prefix to distinguish peers without printing a full UUID.
@@ -64,6 +75,7 @@ final class CoopSaveVeto {
         if (owner.putIfAbsent(KEY,next) != null) throw cause;
         token = next;
         data = owner;
+        coop.presence.Flight.log("SAVE","VETO_ARMED","ABORT","HOLD","PRE_PUBLICATION","","","","","published",false,"refused",true);
     }
 
     boolean clear() {

@@ -129,6 +129,28 @@ class CoopRewardOverlayContinuation287Test {
         assertEquals(1,s.nativeMenu.calls(OptionId.LEAVE));assertEquals(1,s.nativeMenu.calls("nex-native"));
         s.wrapper.optionSelected("迟到按钮",oldToken);pool.optionSelected("迟到关闭",oldToken);assertEquals(1,s.nativeMenu.calls(OptionId.REINIT_CONTINUE));assertEquals(1,s.cargoCallback);
     }}
+    @Test void cn08WaitingLootMayResumeButAnUnownedWaitCannotBeCovered(){
+        try(var s=new Scene(3,true)){
+            var pool=s.open();
+            for(int frame=0;frame<4;frame++)s.continuation.tick(s.sector);
+            assertSame(pool,s.host.plugin.get());
+            assertEquals(0,s.nativeMenu.calls(OptionId.CONTINUE_LOOT));
+            pool.optionSelected("以后",s.host.token("later"));s.assertWaiting();
+            selectOnGuestAndDeliver(s,OptionId.CONTINUE_LOOT);
+            assertEquals(1,s.nativeMenu.calls(OptionId.CONTINUE_LOOT));
+        }
+        try(var s=new Scene(3,true)){
+            s.continuation.clear();
+            s.host.choices.clear();s.host.choices.put("coop.awaitInitiator",false);
+            s.rewards.tick();
+            assertSame(s.wrapper,s.host.plugin.get());assertFalse(s.host.hasRewardTokens());
+        }
+        try(var s=new Scene(3,true)){
+            s.host.choices.put(OptionId.PURSUE,true);
+            s.rewards.tick();
+            assertSame(s.wrapper,s.host.plugin.get());assertFalse(s.host.hasRewardTokens());
+        }
+    }
     @Test void displacedOverlayCannotRestoreItsSavedMenuOverANewPluginOrDialog(){
         for(boolean differentDialog:List.of(false,true))try(var s=new Scene(3,true)){
             var pool=s.open();Object later=s.host.token("later");var replacement=new Page();var owner=new Menu(replacement,null);replacement.plugin.set(owner);replacement.choices.put("new-page",true);

@@ -1,0 +1,6 @@
+id,trigger,conditions,script,text,options,notes
+coopV2TrialChoice,AddNewGameChoices,,"SetTooltip coopV2Trial ""双席限内部测试，种子 MN-987654321，标准大小，混合星龄。双方都需明确选择。\n\n正常维护的 Wolf 和 Kite，各 20 燃料、24 补给、24 船员、20000 信用点。敌军在联机就绪并核对双方后由房主创建一次。""",,8:coopV2Trial:单敌试航（内部双席专项）,
+coopV2TrialAsk,NewGameOptionSelected,$option == coopV2Trial,,只用于本次新建战役。双方各自确认后使用原版 Wolf 和 Kite，舰名带有本次试航标识。房主核对两席后布置一支海盗舰队，不会自动接敌。,"1:coopV2TrialYes:确认选择单敌试航
+2:coopV2TrialBack:返回选择",
+coopV2TrialBack,NewGameOptionSelected,$option == coopV2TrialBack,FireAll InitNewGameChoices,,,
+coopV2TrialCommit,NewGameOptionSelected,$option == coopV2TrialYes,P5SingleTrialStart,,,

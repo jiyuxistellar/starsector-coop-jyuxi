@@ -36,7 +36,11 @@ class CoopCombatRecoveryRegressionTest {
         final CoopCombatEntityStream.Sender source=sender();final CoopCombatSyncServer server;
         CoopCombatAuthorityFrame current=CoopD11DYSyncTest.frame(1);
         long now=100000,sequence;boolean stallEvents=true,delayBaseline,deadRosterEntry;
-        Rig() {
+        int backlog,peak;
+        long oldest;
+        Rig(){this(false);}
+        Rig(boolean spectator){
+
             server=new CoopCombatSyncServer("s","b","host",source,new CoopCombatSyncServer.Port() {
                 public void control(String id,CoopCombatSyncJson data) {
                     String action=data.getString("action");actions.get(id).add(action);
@@ -44,12 +48,18 @@ class CoopCombatRecoveryRegressionTest {
                     var message=new CoopMessages.Message(CoopMessages.Type.COMBAT_SYNC,"s",++sequence,now,data.toString(),"host");
                     if(id.equals("p2")&&delayBaseline&&Set.of("BEGIN","PART","COMMIT").contains(action))delayedBaseline.add(message);else clients.get(id).control(message,now);
                 }
-                public boolean datagram(String id,String packet) {var datagram=CoopMessages.parseDatagram(packet);for(var row:datagram.sections())clients.get(id).accept(row.body(),row.chunk(),row.epoch(),now);return true;}
-                public CoopNetService.PeerPressure pressure(String id){return new CoopNetService.PeerPressure(0,0,0,0,0,0);}
+                public boolean datagram(String id,String packet) {if(id.equals("p2")&&backlog>0)return false;var datagram=CoopMessages.parseDatagram(packet);for(var row:datagram.sections())clients.get(id).accept(row.body(),row.chunk(),row.epoch(),now);return true;}
+                public CoopNetService.PeerPressure pressure(String id){
+                    if(id.equals("p2")&&backlog>0){
+                        peak=Math.max(peak,backlog);
+                        return new CoopNetService.PeerPressure(backlog,backlog*768L,oldest,backlog,backlog*512L,oldest);
+                    }
+                    return new CoopNetService.PeerPressure(0,0,0,0,0,0);
+                }
                 public List<CoopCombatEncodeWorker.Input> recovery(long at){return List.of(new CoopCombatEncodeWorker.Input(current,Map.of(),at));}
             });
             var leases=new LinkedHashMap<String,String>();
-            for(int n=0;n<3;n++) {String id="p"+n,lease="lease"+n;leases.put(id,lease);actions.put(id,new ArrayList<>());clients.put(id,new CoopCombatSyncClient("s","b","host",id,lease,data->server.handle(new CoopMessages.Message(CoopMessages.Type.COMBAT_SYNC,"s",++sequence,now,data.toString(),id),now),false,()->0L));}
+            for(int n=spectator?1:0;n<3;n++) {String id="p"+n,lease="lease"+n;leases.put(id,lease);actions.put(id,new ArrayList<>());clients.put(id,new CoopCombatSyncClient("s","b","host",id,lease,data->server.handle(new CoopMessages.Message(CoopMessages.Type.COMBAT_SYNC,"s",++sequence,now,data.toString(),id),now),false,()->0L));}
             server.recipients(leases,now);
         }
         void step(int tick,int hitCount) {
@@ -68,6 +78,43 @@ class CoopCombatRecoveryRegressionTest {
         public void close(){clients.values().forEach(CoopCombatSyncClient::close);server.close();}
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+    void f46ViewerRecoversLastPublishedTickOrStaysHeldUnderLoad(boolean sustained){
+        try(var rig=new Rig(true)){
+            rig.stallEvents=false;
+            for(int t=6560;t<=6599;t++)rig.step(t,0);
+            var viewer=rig.server.state("p2");var pilot=rig.server.state("p1");
+            long previous=viewer.appliedTick;
+            rig.backlog=96;rig.oldest=230;rig.step(6600,0);
+            assertEquals(CoopCombatPeerSyncState.Mode.REDUCED,viewer.mode);
+            rig.backlog=102;rig.oldest=460;rig.step(6601,0);rig.step(6602,0);
+            long cut=rig.now;int last=6602;
+            assertEquals(102,rig.peak);assertEquals(previous,viewer.appliedTick);
+            if(sustained){
+                for(int n=1;n<=1350&&viewer.mode!=CoopCombatPeerSyncState.Mode.HELD;n++){
+                    rig.oldest+=33;rig.step(++last,0);
+                }
+                assertEquals(CoopCombatPeerSyncState.Mode.HELD,viewer.mode,viewer.failure);
+                assertFalse(rig.server.readyForInput("p2","lease2"));
+                assertEquals(CoopCombatPeerSyncState.Mode.NORMAL,pilot.mode);
+                assertTrue(pilot.appliedTick>=last-35);assertEquals(4,viewer.baselineAttempts);
+                System.out.println("F46 sustained viewer HELD last="+last+" applied="+viewer.appliedTick+" pilot="+pilot.appliedTick+
+                        " depth="+rig.peak+" injectedOldest="+rig.oldest+" heldAfter="+(rig.now-cut)+" reason="+viewer.failure);
+                return;
+            }
+            rig.backlog=0;rig.oldest=0;
+            for(int j=0;j<220&&viewer.appliedTick<last;j++){
+                rig.now+=33;rig.server.tick(rig.now);rig.drain();
+            }
+            System.out.println("F46 viewer peak="+rig.peak+" ageAtCut=460 last="+last+" previous="+previous+" applied="+viewer.appliedTick+
+                    " decoded="+rig.publications.get("p2").frame().authorityTick()+" elapsed="+(rig.now-cut)+" recoveries="+viewer.baselineRecoveries);
+            assertEquals(last,rig.publications.get("p2").frame().authorityTick());
+            assertEquals(last,viewer.appliedTick);assertTrue(rig.server.readyForInput("p2","lease2"));
+            rig.server.recipients(Map.of("p1","lease1"),rig.now);
+            assertNull(rig.server.state("p2"));assertFalse(rig.server.readyForInput("p2","lease2"));
+        }
+    }
     @Test void journalPressureAutomaticallyRecoversOnlyTheStalledGuest() {
         try(var rig=new Rig()) {
             rig.deadRosterEntry=true;

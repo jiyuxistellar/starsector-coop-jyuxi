@@ -15,6 +15,7 @@ final class CoopSaveReceipts {
     void sent(long id) {
         if(number!=0 || id<=0) throw new IllegalStateException("共同保存发布序号无效");
         number=id;
+        if(coop.presence.Flight.on()) for(String seat:bindings.keySet()) coop.presence.Flight.log("SAVE","EXPECTED_SEAT","REGISTER","INFO","PERSONAL_PENDING",request,"",seat,"","id",id,"expected",bindings.size());
     }
     boolean matches(String session,String batch,String player,String bind){
         return number>0 && room.equals(session) && request.equals(batch)
@@ -31,6 +32,7 @@ final class CoopSaveReceipts {
                     || CoopMessages.CHECKPOINT_RESULT_ABANDONED.equals(outcome)
                     || CoopMessages.CHECKPOINT_RESULT_SAVED.equals(outcome))) return false;
         states.put(player,outcome);
+        coop.presence.Flight.log("SAVE","PERSONAL_RESULT","WRITE","INFO",coop.presence.Flight.saveOutcome(outcome),request,"",player,"","checkpoint",id,"outcome",coop.presence.Flight.saveOutcome(outcome),"recorded",states.size(),"expected",bindings.size());
         return true;
     }
     boolean complete(){

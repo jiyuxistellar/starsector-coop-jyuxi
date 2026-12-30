@@ -15,6 +15,32 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /** Actual option data and production service/transport paths; native repair classes execute on each owner. */
 class CoopRepairPoolUi280Test {
+ @org.junit.jupiter.params.ParameterizedTest
+ @org.junit.jupiter.params.provider.ValueSource(strings={"HIDDEN","WAITING","COPY","PURSUE","AUTORESOLVE_PURSUE","HARRY_PURSUE","LET_THEM_GO"})
+ void n16RepairDoesNotSeizeAnUnfinishedDecisionOrAHiddenNativeModal(String page){
+  try(var r=new Rig()){
+   var ship=new CoopSelectedOwnerRepairTest.Ship("old-parent");
+   r.host.ships.add(ship.member);r.h.captureDamagedFleetRepairs(Set.of(r.hs.localPlayerId()),"parent-before-402");
+   var ui=new CoopD11BUPassDialogTest.Ui(r.host.sector);ui.use();
+   if(page.equals("HIDDEN"))ui.hiddenDialog=true;
+   else {
+    if(page.equals("WAITING"))ui.nativeChoice="coop.awaitInitiator";
+    else if(page.equals("COPY")){
+     ui.nativeChoice="coop.continuation:fresh:PURSUE";
+     coop.compat.CoopRewardUiGuard.copiedChoice(ui.dialog,(String)ui.nativeChoice);
+    }else ui.nativeChoice=com.fs.starfarer.api.impl.campaign.FleetInteractionDialogPluginImpl.OptionId.valueOf(page);
+    var menu=api(InteractionDialogPlugin.class,(m,a)->null);
+    ui.shown=new coop.compat.CoopFleetInteractionDialogWrapper(menu,null);
+   }
+   var before=ui.shown;
+   for(int i=0;i<3;i++){r.h.tick();assertSame(before,ui.shown);assertEquals(0,ui.opens);assertEquals(0,ship.repairs.get());}
+   ui.hiddenDialog=false;ui.shown=null;ui.nativeChoice=null;
+   r.h.tick();assertEquals(1,ui.opens);ui.click("selectAll");ui.click("submit");
+   int paid=ship.repairs.get();assertTrue(paid>0);ui.click("close");r.h.tick();
+   assertEquals(paid,ship.repairs.get());assertNull(ui.shown);
+  }
+ }
+
  static ObjectValue pool(World world){return new ObjectValue(((Map<?,?>)world.saved.get(CoopSharedRewardService.ROOT)).values().iterator().next().toString());}
  static String receipt(World world,String key){Object raw=world.saved.get("coop.sharedRewardReceipts.v1");return raw instanceof Map<?,?> map?(String)map.get(key):null;}
  static CoopD11BUPassDialogTest.Ui open(CoopSharedRewardService rewards,World world){var ui=new CoopD11BUPassDialogTest.Ui(world.sector);ui.use();rewards.tick();assertNotNull(ui.shown);return ui;}

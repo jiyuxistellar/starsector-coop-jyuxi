@@ -6,6 +6,31 @@ import static coop.net.CoopReconnectControlTransportTest.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 class CoopSaturatedReturnTest {
+    @Test void cancelledOverlayAdmitsConnectionControlWithoutExecutingBattleOrTrade() throws Exception {
+        try(var r=new Rig(2)) {
+            long generation=r.host.peerConnectionGeneration("peer-0");
+            var seen=new ArrayList<Long>();
+            var q=new CoopInboundSchedule(r.host,x->seen.add(x.message().seq()),x->x);
+            q.prepend(CoopMessages.battleEnd("s",101,1,"round","peer-0","WIN").withSenderId("peer-0"),generation);
+            q.prepend(ordinary(0,100),generation);
+            r.send(0,ordinary(0,102),new CoopMessages.Message(CoopMessages.Type.COMBAT_SYNC,"s",103,1,"{}","peer-0"),
+                    CoopMessages.ping("s",104,2).withSenderId("peer-0"));
+            r.send(1,resume(1,105));
+            for(int i=0;i<40&&seen.size()<2;i++) {
+                r.ingest();var stats=q.drainCombat(true);
+                assertTrue(stats.dispatched()<=48 && stats.polled()<=64);
+                Thread.sleep(1);
+            }
+            assertEquals(Set.of(104L,105L),Set.copyOf(seen));
+            assertEquals(4,q.drainCombat(true).deferred());
+            assertEquals(2,seen.size());
+            q.drainCampaign();
+            assertEquals(List.of(100L,101L,102L,103L),seen.subList(2,seen.size()));
+            q.drainCampaign();
+            assertEquals(6,seen.size());
+        }
+    }
+
     @Test void battleAndResumeSurviveFullFifoThenEveryTransactionReturnsInOrder() throws Exception {
         try(var r=new Rig(2)) {
             long generation=r.host.peerConnectionGeneration("peer-0");

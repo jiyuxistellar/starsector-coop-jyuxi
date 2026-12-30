@@ -17,6 +17,7 @@ import static org.junit.jupiter.api.Assertions.*;
 class CoopRepairRoundMembership295Test {
     static final class Scene implements AutoCloseable {
         final Party room=new Party();
+        final Map<FleetMemberAPI,CoopSharedRewardService.RecoveryOwner> owners=new IdentityHashMap<>();
         final List<End> all;
         final Map<End,CoopRepairReadiness273Test.Hull> original=new LinkedHashMap<>();
         final Map<End,CoopRepairReadiness273Test.Hull> mirrors=new LinkedHashMap<>();
@@ -27,7 +28,6 @@ class CoopRepairRoundMembership295Test {
         Scene(int count){
             all=List.of(room.host,room.a,room.b,room.c).subList(0,count);
             for(End absent:List.of(room.host,room.a,room.b,room.c).subList(count,4))room.host.session.removePeer(absent.id());
-            var owners=new IdentityHashMap<FleetMemberAPI,CoopSharedRewardService.RecoveryOwner>();
             for(End end:all){
                 var hull=hull("original-"+end.id());original.put(end,hull);end.world.ships.add(hull.member);
                 end.world.cargoItems.put("crew",20f);
@@ -147,6 +147,91 @@ class CoopRepairRoundMembership295Test {
     static Set<String> rowOwners(ObjectValue pool){
         var owners=new LinkedHashSet<String>();var rows=pool.getJSONArray("items");
         for(int i=0;i<rows.length();i++)owners.add(rows.getJSONObject(i).getString("fixedOwner"));return owners;
+    }
+
+    private static void observe(Scene scene, String round, End end, String id, FleetMemberAPI mirror) {
+        var key=new coop.combat.CoopBattleEntityId(end.id(),"fleet-member:"+id).wireKey();
+        scene.room.host.rewards.observeRecoveryParticipant(scene.battle,round,key,
+                Coop274RecoverySettlementTest.ship(mirror,new boolean[]{false}));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({"2,leave","2,abort","2,child","3,leave","3,abort","3,child"})
+    void v16ParentFlightDoesNotRepairUndeployedOldHullOrChargeItToTheChild(int seats,String path){
+        try(var s=new Scene(seats)){
+            var a=s.room.a;var all=s.roster(seats==2?1:3);
+            var old=Scene.hull("724f");old.hull=.14235325f;old.raw=.04867654f;
+            a.world.ships.add(old.member);
+            var idle=Scene.hull("mirror-724f");idle.hull=.14235325f;idle.raw=.04867654f;
+            s.side.ships.add(idle.member);
+            s.owners.put(idle.member,new CoopSharedRewardService.RecoveryOwner(a.id(),"724f"));
+            String first=s.round(724),pilot=s.original.get(a).member.getId();
+            s.bind(first,all,false);
+            for(End guest:s.all.subList(1,seats))
+                observe(s,first,guest,s.original.get(guest).member.getId(),s.mirrors.get(guest).member);
+            s.finish();
+            if(path.equals("abort")){
+                var cancel=s.room.host.rewards.repairsOnAbort(s.battle,first);
+                cancel.run();cancel.run();
+            }else{
+                if(path.equals("child")){
+                    String child=s.round(725);
+                    s.bind(child,all,true);observe(s,child,a,"724f",idle.member);s.finish();
+                }
+                s.capture(all);s.capture(all);
+            }
+            var rows=new TreeMap<String,String>();
+            for(var pool:s.pools())for(var id:ownedRows(pool,a.id()))
+                assertNull(rows.put(id,pool.getString("repairEncounter")));
+            assertEquals("round:"+first,rows.get("repair:"+a.id()+":"+pilot));
+            assertEquals(path.equals("child")?"round:"+s.round(725):null,rows.get("repair:"+a.id()+":724f"));
+            if(!path.equals("child")){
+                for(var pool:s.pools())s.selectOwners(pool);
+                assertEquals(1,s.original.get(a).repairs);
+                assertEquals(0,old.repairs);assertEquals(.14235325f,old.hull);assertEquals(.04867654f,old.raw);
+                assertEquals(20f,a.world.cargoItems.get("crew"));
+            }
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"deployed","retreated","namesake","reserve","foreign","replay"})
+    void v16LocalRepairUsesTheReturnedOriginalAndNeverAReserveOrAReplay(String event){
+        try(var s=new Scene(2)){
+            var who=s.room.host;var owner=who.id();
+            String first=s.round(944);
+            var original=s.original.get(who).member;
+            var reserve=Scene.hull("724f");who.world.ships.add(reserve.member);
+            var players=s.roster(1);
+            s.bind(first,players,false);
+            observe(s,first,s.room.a,s.original.get(s.room.a).member.getId(),s.mirrors.get(s.room.a).member);
+            s.finish();
+            var returned=api(EngagementResultForFleetAPI.class,(m,a)->switch(m){
+                case "getRetreated"->event.equals("retreated")?List.of(original):List.of();
+                case "getDeployed"->switch(event){
+                    case "deployed","foreign","replay" -> List.of(original);
+                    case "namesake" -> List.of(Scene.hull(original.getId()).member);
+                    default -> List.of();
+                };
+                case "getReserves"->List.of(reserve.member);
+                default->null;
+            });
+            who.rewards.observeReturnedHulls(s.battle,returned);
+            var wrong=api(EngagementResultForFleetAPI.class,(m,a)->List.of(reserve.member));
+            who.rewards.observeReturnedHulls(event.equals("foreign")?Coop274RecoverySettlementTest.battle():s.battle,wrong);
+            if(event.equals("replay")){
+                s.bind(s.round(945),players,true);
+                who.rewards.observeReturnedHulls(s.battle,returned);
+                s.finish();
+            }
+            s.capture(players);
+            var local=new TreeMap<String,String>();
+            for(var pool:s.pools())for(var id:ownedRows(pool,owner))
+                assertNull(local.put(id,pool.getString("repairEncounter")));
+            if(event.equals("reserve")||event.equals("namesake"))assertTrue(local.isEmpty());
+            else assertEquals(Map.of("repair:"+owner+":"+original.getId(),"round:"+first),local);
+            assertEquals(0,reserve.repairs);
+        }
     }
 
     @org.junit.jupiter.api.Test void f29CancelledChildOffersOriginalRepairsOnlyOnce(){

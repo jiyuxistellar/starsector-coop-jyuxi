@@ -66,6 +66,18 @@ final class CoopBattleReturnJournal {
         return true;
     }
 
+    boolean original(CoopBattleTransition round) {
+        var entry=entries.get(round.battleId());
+        return entry!=null && entry.session.equals(round.sessionId())
+                && entry.transition.equals(round.transitionId()) && entry.outcome.equals(round.outcome())
+                && entry.players.equals(round.committedParticipantPlayerIds());
+    }
+
+    boolean confirmed(CoopBattleTransition round,List<CoopAllyBattleOutcome> results) {
+        var entry=entries.get(round.battleId());
+        return original(round) && entry.journalSealed && entry.results.equals(results);
+    }
+
     Entry match(String session, String sender, CoopMessages.BattleTransitionData data) {
         var entry = entries.get(data.battleId());
         if (entry == null || !entry.includes(session, sender) || !entry.transition.equals(data.transitionId())) return null;

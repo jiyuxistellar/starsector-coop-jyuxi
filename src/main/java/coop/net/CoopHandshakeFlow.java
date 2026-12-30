@@ -85,6 +85,16 @@ final class CoopHandshakeFlow {
     private final BooleanSupplier openingFlightPending;
     private record DeferredSeedOffer(CoopMessages.Message message, long connectionGeneration) { }
     private DeferredSeedOffer deferredSeedOffer;
+    // The opt-in uses the existing mandatory protocol field. Older clients fail closed instead of
+    // silently ignoring an unknown optional flag. Each guest challenge is consumed by its own reply.
+    private static final String PREPARE_PREFIX = CoopMessages.ROOM_PROTOCOL_MAJOR + ".remote1.";
+    private static final String CONTROL_PREFIX = CoopMessages.ROOM_PROTOCOL_MAJOR + ".control2.";
+    private String remotePrefix() {
+        return sessionState.remoteControlEnabled() ? CONTROL_PREFIX : PREPARE_PREFIX;
+    }
+
+    private String offeredProtocol;
+    private long offerGeneration;
     private boolean handshakeManifestSent;
     private boolean seedLockRequestSent;
     private boolean guestSeedLockAcked;
@@ -98,6 +108,7 @@ final class CoopHandshakeFlow {
         this.openingFlightPending = openingFlightPending;
     }
     void resetOutgoingRound() {
+        offeredProtocol = null;
         handshakeManifestSent = false;
         seedLockRequestSent = false;
         deferredSeedOffer = null;
@@ -117,11 +128,18 @@ final class CoopHandshakeFlow {
         }
 
         try {
+            boolean prepare = sessionState.requiresRemoteBattleProof();
+            if (sessionState.conflictingRemoteModes()) {
+                sessionState.rejectHandshake("不可同时开启两种远端战场实验。", true);
+                return;
+            }
+            offeredProtocol = prepare ? remotePrefix() + UUID.randomUUID() : CoopMessages.ROOM_PROTOCOL_MAJOR;
+            if (prepare) offerGeneration = service.connectionGeneration();
             CoopMessages.Message handshake = CoopMessages.handshakeManifest(
                     service.nextSeq(),
                     clockMillis.getAsLong(),
                     inputs.manifestSupplier().get(),
-                    inputs.ironModeSupplier().getAsBoolean());
+                    inputs.ironModeSupplier().getAsBoolean(), offeredProtocol);
             service.send(handshake);
             handshakeManifestSent = true;
             port.log("outbound", handshake);
@@ -139,6 +157,12 @@ final class CoopHandshakeFlow {
             // retrying cannot fix.
             port.noteDesync(reason, coop.ui.CoopDesyncReason.Source.HANDSHAKE, correlationId);
         }
+    }
+
+    // Once the former primary expires, a fresh applicant may become the compatibility
+    // peer. Its handshake failure must not erase the host's surviving committed battle.
+    private boolean isolatedHost() {
+        return sessionState.remoteControlEnabled() && sessionState.independentGuestRecovery();
     }
 
     void handleHandshakeManifest(CoopMessages.Message message) {
@@ -164,7 +188,13 @@ final class CoopHandshakeFlow {
             CoopLog.warn(logOwner, "Coop ignoring HANDSHAKE_MANIFEST without this socket's accepted HELLO");
             return;
         }
-        boolean primaryPeer = peerId.equals(sessionState.remotePlayerId());
+        if (sessionState.requiresRemoteBattleProof() && (!peerId.equals(message.senderId())
+                || sessionState.peerRegistry().peerSessionId(peerId) != null
+                && service.isPeerConnectionProven(port.dispatchGeneration(), peerId))) {
+            // Already authenticated. A replay must not rotate a lease or tear down a live room.
+            return;
+        }
+        boolean primaryPeer = !isolatedHost() && peerId.equals(sessionState.remotePlayerId());
         String diff = handshakeDiffFor(message);
         if (!diff.isEmpty()) {
             // A failed join by a secondary peer must not tear down the already-running shared campaign.
@@ -220,7 +250,8 @@ final class CoopHandshakeFlow {
         }
         long acceptedAtMillis = clockMillis.getAsLong();
         CoopMessages.Message accept = CoopMessages.handshakeResultAccept(
-                service.nextSeq(), acceptedAtMillis, sessionId, peerSessionId);
+                service.nextSeq(), acceptedAtMillis, sessionId, peerSessionId,
+                CoopMessages.requiredPayloadString(message, "protocolMajor"));
         port.replyToInboundConnection(message, accept);
         port.log("outbound", accept);
         if (previousPeerLease != null && Objects.equals(previousPeerSession, sessionId)) {
@@ -465,8 +496,15 @@ final class CoopHandshakeFlow {
         }
     }
 
-    private static String protocolDiff(CoopMessages.Payload payload) {
+    private String protocolDiff(CoopMessages.Payload payload) {
         String remote=payload.optionalString("protocolMajor","");
+        if (sessionState.requiresRemoteBattleProof()) {
+            String prefix = remotePrefix();
+            if (sessionState.conflictingRemoteModes() || !remote.startsWith(prefix) || remote.length() != prefix.length() + 36
+                    || !remote.substring(prefix.length()).matches("[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}"))
+                return "远端战场准备能力不兼容。请使用同一构建和相同开关。";
+            return "";
+        }
         if (CoopMessages.ROOM_PROTOCOL_MAJOR.equals(remote)) return "";
         if (!remote.matches("[0-9]{1,6}")) remote="缺失或无效";
         return "房间主协议不兼容，本端 "+CoopMessages.ROOM_PROTOCOL_MAJOR+"，对端 "+remote+"。请使用同一构建。";
@@ -504,11 +542,25 @@ final class CoopHandshakeFlow {
 
         CoopMessages.Payload payload = CoopMessages.payload(message);
         boolean accepted = Boolean.parseBoolean(payload.requiredString("accepted"));
+        boolean prepare = sessionState.requiresRemoteBattleProof();
+        if (prepare && (sessionState.handshakeValidated() || !handshakeManifestSent || offeredProtocol == null
+                || !service.isConnected() || offerGeneration != service.connectionGeneration()
+                || port.dispatchGeneration() != offerGeneration
+                || message.senderId() == null || !message.senderId().equals(sessionState.remotePlayerId()))) return;
         String protocol=accepted?protocolDiff(payload):"";
         if (accepted && protocol.isEmpty()) {
             String sessionId = payload.requiredString("sessionId");
             String peerSessionId = payload.requiredString("peerSessionId");
+            if (prepare && (!offeredProtocol.equals(payload.requiredString("protocolMajor"))
+                    || !sessionId.equals(message.sessionId()) || sessionId.equals(peerSessionId))) return;
             sessionState.guestAcceptHandshake(sessionId, peerSessionId);
+            if (prepare) {
+                offeredProtocol = null;
+                if (!sessionState.confirmRemoteBattleCapability(message.senderId(), sessionId, peerSessionId)) {
+                    sessionState.rejectHandshake("远端战场握手租约不匹配。", true);
+                    return;
+                }
+            }
             service.setExpectedSessionToken(CoopMessages.wireToken(sessionId));
             CoopLog.info(logOwner, "Coop handshake accepted sessionId=" + sessionId);
             return;
@@ -527,6 +579,9 @@ final class CoopHandshakeFlow {
         if (service.role() != CoopConnectionRole.GUEST || !sessionState.handshakeValidated()) {
             return;
         }
+        // In control rooms the seat's ability lives on one offer and one socket.
+        // A late duplicate cannot reset save history or reseed an active battle.
+        if (sessionState.remoteControlEnabled() && !isLiveSeedOffer(message, port.dispatchGeneration())) return;
         if (openingFlightPending.getAsBoolean()) {
             long generation = port.dispatchGeneration();
             if (isLiveSeedOffer(message, generation)) deferredSeedOffer = new DeferredSeedOffer(message, generation);
@@ -556,6 +611,8 @@ final class CoopHandshakeFlow {
     }
 
     private void applySeedOffer(CoopMessages.Message message) {
+        if (sessionState.requiresRemoteBattleProof() && (!sessionState.hasRemoteBattleAgreement(
+                message.senderId(), sessionState.peerSessionId()) || !sessionState.sessionId().equals(message.sessionId()))) return;
         var sector = Global.getSector();
         if (sector != null) {
             String restoredHost = CoopOfflineFleetArchive.recoveredHost(sector.getPersistentData(), sessionState.localPlayerId());
@@ -623,6 +680,9 @@ final class CoopHandshakeFlow {
                 service.nextSeq(),
                 clockMillis.getAsLong(),
                 guestFingerprint);
+        if (sessionState.requiresRemoteBattleProof()) {
+            ack = CoopMessages.withRemoteBattleLease(ack, sessionState.peerSessionId(), sessionState.remoteControlEnabled());
+        }
         service.sendTo(message.senderId(), ack);
         port.log("outbound", ack);
         CoopLog.info(logOwner,
@@ -747,6 +807,13 @@ final class CoopHandshakeFlow {
             return;
         }
 
+        if (sessionState.requiresRemoteBattleProof() && (!canonicalSessionId.equals(message.sessionId())
+                || !peerId.equals(message.senderId()) || !service.isPeerConnectionProven(port.dispatchGeneration(), peerId)
+                || !CoopMessages.confirmsRemoteLease(message, peer.peerSessionId(), sessionState.remoteControlEnabled()))) {
+            CoopLog.warn(logOwner, "Ignoring seed receipt without this remote preparation lease");
+            return;
+        }
+        if (sessionState.remoteControlEnabled() && (peer.seedLocked() || !peer.hasSeedLockOffer())) return;
         String guestFingerprint = CoopMessages.requiredPayloadString(message, "sectorFingerprint");
         String mismatch = CoopSeedSync.fingerprintMismatch(sessionState.sectorFingerprint(), guestFingerprint);
         if (!mismatch.isEmpty()) {
@@ -755,7 +822,7 @@ final class CoopHandshakeFlow {
                     message.sessionId(), service.nextSeq(), clockMillis.getAsLong(), mismatch);
             service.sendTo(message.senderId(), reject);
             port.log("outbound", reject);
-            if (peerId.equals(sessionState.remotePlayerId())) {
+            if (!isolatedHost() && peerId.equals(sessionState.remotePlayerId())) {
                 // Preserve the V1 failure path for the primary guest. A future secondary peer must not
                 // clear the canonical session or evict the other players when its own seed diverges.
                 sessionState.rejectHandshake(mismatch);
@@ -775,6 +842,8 @@ final class CoopHandshakeFlow {
                     + peerId);
             return;
         }
+        if (sessionState.requiresRemoteBattleProof()
+                && !sessionState.confirmRemoteBattleCapability(peerId, canonicalSessionId, peer.peerSessionId())) return;
         // Reconnect eligibility remains the primary peer's state for the current V1 lifecycle. The
         // per-peer confirmation above is the authoritative readiness gate used by fleet relays.
         if (peerId.equals(sessionState.remotePlayerId())) {
@@ -794,8 +863,14 @@ final class CoopHandshakeFlow {
                 CoopLog.warn(logOwner, "Coop ignoring SEED_LOCK_REJECT from an unknown peer");
                 return;
             }
+            if (sessionState.remoteControlEnabled()) {
+                var peer = sessionState.peerRegistry().find(peerId).orElse(null);
+                if (peer == null || !peer.hasSeedLockOffer() || peer.seedLocked() || !peerId.equals(message.senderId())
+                        || !Objects.equals(peer.sessionId(), message.sessionId())
+                        || !CoopMessages.confirmsRemoteLease(message, peer.peerSessionId(), true)) return;
+            }
             String reason = CoopMessages.requiredPayloadString(message, "reason");
-            if (!peerId.equals(sessionState.remotePlayerId())) {
+            if (isolatedHost() || !peerId.equals(sessionState.remotePlayerId())) {
                 port.removeLobbyPeer(peerId);
                 sessionState.removePeer(peerId);
                 port.postWarning("joinRejected:"+peerId,clockMillis.getAsLong(),"联机：加入者战役校验未通过。首次加入当前战役需在启动器设置中确认；该玩家未完成同步。");
@@ -804,6 +879,10 @@ final class CoopHandshakeFlow {
                 return;
             }
         }
+        if (service.role() == CoopConnectionRole.GUEST && sessionState.remoteControlEnabled()
+                && (sessionState.lobbyReleased() || !Objects.equals(message.senderId(), sessionState.remotePlayerId())
+                    || !Objects.equals(message.sessionId(), sessionState.sessionId())
+                    || port.dispatchGeneration() != offerGeneration)) return;
         // Same state gate the request and ack handlers carry. Without this, an unproven connection
         // could change the session state before it had completed a handshake.
         if (!sessionState.handshakeValidated()) {
@@ -827,9 +906,11 @@ final class CoopHandshakeFlow {
     /** Reject before optional canonical diagnostics, then let the caller publish its notice. */
     private String rejectGuestSeedOffer(CoopMessages.Message message, String reason) {
         String correlationId = port.desyncCorrelationId();
-        sessionState.rejectHandshake(reason, true);
         CoopMessages.Message reject = CoopMessages.seedLockReject(
                 message.sessionId(), service.nextSeq(), clockMillis.getAsLong(), reason);
+        if (sessionState.remoteControlEnabled())
+            reject = CoopMessages.withRemoteBattleLease(reject, sessionState.peerSessionId(), true);
+        sessionState.rejectHandshake(reason, true);
         service.sendTo(message.senderId(), reject);
         port.log("outbound", reject);
         CoopLog.warn(logOwner, "Coop seed lock rejected: " + reason);

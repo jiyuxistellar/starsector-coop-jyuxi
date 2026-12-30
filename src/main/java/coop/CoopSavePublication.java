@@ -17,8 +17,10 @@ final class CoopSavePublication {
         try {
             work.run();
             ready = true;
+        coop.presence.Flight.log("SAVE","PREPARED","AFTER","OK","AWAIT_NATIVE","","","","");
         } catch (RuntimeException | Error failure) {
-            close(false, failure);
+            coop.presence.Flight.caught("PREPARE_ABORT","ROLLBACK",failure);
+        close(false, failure);
             throw failure;
         }
     }
@@ -31,8 +33,10 @@ final class CoopSavePublication {
     boolean complete(Object owner, boolean success, Runnable publish) {
         if (!ready || finishing) return false;
         boolean valid = success && owner == sector;
+        coop.presence.Flight.log("SAVE","NATIVE_COMPLETION","CHECK",valid?"OK":"HOLD","ORIGINAL_SECTOR","","","","","success",success,"same",owner==sector);
         close(valid, null);
         if (valid) publish.run();
+        coop.presence.Flight.log("SAVE","PUBLISH_RETURN","AFTER",valid?"OK":"SKIP","LOCAL_CALLBACK","","","","","valid",valid);
         return valid;
     }
 
@@ -58,6 +62,7 @@ final class CoopSavePublication {
             sector = null;
             cut = null;
             finishing = false;
+        coop.presence.Flight.log("SAVE","SAVE_UNLOCK","FINALLY","INFO","CLEANUP_ENDED","","","","","publish",published,"pending",cleanup.size());
         }
         if (primary == null) {
             if (problem instanceof RuntimeException ex) throw ex;

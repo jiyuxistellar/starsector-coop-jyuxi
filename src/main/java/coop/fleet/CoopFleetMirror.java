@@ -846,6 +846,17 @@ public class CoopFleetMirror implements CoopNpcMirror {
      * owner's snapshot comes back it has applied the losses, but a battle that killed nothing still
      * leaves a mirror the engine rearranged, and the structural hash cannot see either.
      */
+    public coop.combat.CoopAllyBattleOutcome peekAllyBattleOutcome() {
+        return battleTracker.peekOutcome();
+    }
+
+    public void finishAllyBattleOutcome(coop.combat.CoopAllyBattleOutcome original) {
+        if (original != null && original == battleTracker.peekOutcome()) {
+            battleTracker.takeOutcome();
+            invalidateRoster();
+        }
+    }
+
     public coop.combat.CoopAllyBattleOutcome takeAllyBattleOutcome() {
         coop.combat.CoopAllyBattleOutcome outcome = battleTracker.takeOutcome();
         if (outcome != null) {
@@ -1478,6 +1489,7 @@ public class CoopFleetMirror implements CoopNpcMirror {
         // New ships, new engine ids: the old mapping describes members that no longer exist, and a
         // post-battle read against it would report the wrong ships to the owner.
         senderIdsByEngineId.clear();
+        if(coop.presence.Flight.on())coop.presence.Flight.log("BATTLE","MIRROR_CLEAR","WRITE","INFO","ROSTER_REBUILD","","","","","fleet",coop.presence.Flight.ref(mirrorFleet),"map",coop.presence.Flight.ref(senderIdsByEngineId));
         List<String> builtIds = new ArrayList<>(members.size());
         for (CoopFleetSnapshot.Member member : members) {
             if (addMirrorMember(member)) {
@@ -1600,7 +1612,11 @@ public class CoopFleetMirror implements CoopNpcMirror {
         try {
             String engineId = created.getId();
             if (engineId != null && !engineId.isEmpty()) {
-                senderIdsByEngineId.put(engineId, member.fleetMemberId());
+                String source=member.fleetMemberId();
+                String replaced=senderIdsByEngineId.put(engineId, source);
+                if(coop.presence.Flight.on()) coop.presence.Flight.log("BATTLE","MIRROR_MAP","WRITE","INFO",replaced==null?"NEW_MAPPING":"REPLACEMENT","","","",source,
+                        "engine",coop.presence.Flight.hash("engine",engineId),"prior",coop.presence.Flight.hash("ship",replaced),"member",coop.presence.Flight.ref(created),
+                        "fleet",coop.presence.Flight.ref(mirrorFleet),"map",coop.presence.Flight.ref(senderIdsByEngineId));
             }
         } catch (RuntimeException | LinkageError ignored) {
             // As above: a ship with no readable id is outside the ally result, not a failed build.

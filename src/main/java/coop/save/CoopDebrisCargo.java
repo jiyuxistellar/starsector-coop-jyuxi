@@ -40,7 +40,26 @@ public final class CoopDebrisCargo {
 
     static void write(Map<String,Object> data,Map<String,Object> row,String stage) {
         row.put("phase",stage);
-        data.put(HOLD,json(Map.of("data",row,"hash",hash(row))));
+        String expected=json(Map.of("data",row,"hash",hash(row)));
+        data.put(HOLD,expected);
+        // An unacknowledged stage must never authorize the next physical change.
+        require(expected.equals(data.get(HOLD)));
+        coop.util.CoopCutTrace.change("B16_STAGE",(String)row.get("ticket"),()->"phase="+stage
+                +" actor="+coop.util.CoopCutTrace.tag((String)row.get("owner"))
+                +" revision="+row.get("revision")+" original="+row.get("before"));
+    }
+
+    static void releaseHold(Map<String,Object> data,Map<String,Object> row) {
+        // A failed clear must remain resumable from the recorded final step.
+        var stored=CoopDebrisFence.checked((String)data.get(HOLD));
+        require(Objects.equals(stored.get("ticket"),row.get("ticket"))
+                && Objects.equals(stored.get("owner"),row.get("owner"))
+                && Objects.equals(stored.get("revision"),row.get("revision"))
+                && Objects.equals(stored.get("before"),row.get("before"))
+                && Objects.equals(stored.get("phase"),row.get("phase")));
+        data.remove(HOLD);
+        require(!data.containsKey(HOLD));
+        coop.util.CoopCutTrace.change("B16_STAGE",(String)row.get("ticket"),()->"phase=RELEASED");
     }
 
     static void require(boolean condition) {
@@ -136,6 +155,11 @@ public final class CoopDebrisCargo {
         var wallet=CoopAssetRevision.WALLET.current(data,owner);
         require(basis.get("wallet").equals(hash(wallet==null?Map.of():wallet.wire())));
         var stock=materials(posted);
+        coop.util.CoopCutTrace.change("B16_POSTED",(String)op.get("ticket"),()->"actor="+coop.util.CoopCutTrace.tag(owner)
+                +" revision="+next.head()+" depth="+next.path().size()+" local="+prior.head()
+                +" posted="+fingerprint(posted)+" machine="+stock.machinery()+" crew="+stock.crew()
+                +" loss="+debit.machinery()+" crewLoss="+debit.crew()+" wallet="+basis.get("wallet")
+                +" inventory="+next.inventory()+" credits="+basis.get("credits"));
         var start=new TreeMap<>(map(target.get("cargo")));
         put(start,CREW,stock.crew()+debit.crew());
         put(start,HEAVY_MACHINERY,stock.machinery()+debit.machinery());
@@ -157,15 +181,35 @@ public final class CoopDebrisCargo {
         // A guest can naturally spend the same supply on the way back after
         // loading the same parent. Never merge a saved fork based on matching
         // quantities. Require a witnessed native capture in this exact sector.
-        boolean consumed=boundary==prior.path().size();
-        var parent=consumed?CARGO.observedParent(data,owner,prior):prior;
-        require(parent!=null && boundary==parent.path().size()+1 && reservation.follows(parent)
+        boolean consumed=prior.path().size()>=boundary;
+        var chain=consumed?CARGO.observedSince(data,owner,prior,boundary-1):List.of(new CoopAssetRevision.Capture(prior,""));
+        require(!chain.isEmpty());
+        var parent=chain.get(0).revision();
+        require(boundary==parent.path().size()+1 && reservation.follows(parent)
                 && prior.follows(parent) && before.matches("[0-9a-f]{64}")
                 && UUID.fromString(revision).toString().equals(revision));
         var source=inventory(cargo);
-        float old=Float.parseFloat((String)source.getOrDefault(key(SUPPLIES),"0"))+(consumed?1f:0f);
+        float sealed=Float.parseFloat((String)start.getOrDefault(key(SUPPLIES),"0"));
+        float old=sealed+1f;
         var measured=beforeSupplyStep(start,old);
-        require(parent.describes(measured) && (consumed?start:measured).equals(source));
+        require(parent.describes(measured));
+        if(!consumed) require(measured.equals(source));
+        float remaining=old;
+        for(int i=1;i<chain.size();i++) {
+            var step=chain.get(i).revision();
+            var prev=chain.get(i-1).revision();
+            require(step.follows(prev) && step.path().size()==prev.path().size()+1);
+            // A capture may combine several whole units. Every live transition
+            // must be explainable exclusively by a monotone supply loss.
+            float last=Float.parseFloat(chain.get(i).supplies());
+            double debitStep=(double)remaining-last;
+            require(Double.isFinite(debitStep) && debitStep>=1 && debitStep==Math.floor(debitStep));
+            remaining=last;
+            var candidate=new TreeMap<>(start);
+            put(candidate,SUPPLIES,remaining);
+            require(remaining>=0 && step.describes(candidate));
+            if(i==chain.size()-1) require(candidate.equals(source));
+        }
         var salvage=WreckLootReceipts.portable(sector,owner);
         require(map(salvage.getOrDefault("claims",Map.of())).values().stream().noneMatch(raw ->
                 "APPLYING".equals(CoopJson.parseObject((String)raw).get("state"))));
@@ -173,12 +217,26 @@ public final class CoopDebrisCargo {
         require(hash(List.of("B16/pair-1",hash(row))).equals(challenge));
         row.put("previous",parent.wire());
         if (consumed) row.put("observedSupply",prior.wire());
+        if (consumed && remaining<sealed) {
+            var adjusted=new TreeMap<>(map(target.get("cargo")));
+            put(adjusted,SUPPLIES,remaining);
+            var path=new ArrayList<>(next.path());
+            path.add(UUID.randomUUID().toString());
+            row.put("usedFrom",Float.toString(sealed));
+            row.put("remaining",Float.toString(remaining));
+            row.put("localDebit",new CoopAssetRevision.Revision(hash(adjusted),path).wire());
+        }
         row.put("previousSupplies",Float.toString(old));
         row.put("posted",fingerprint(posted));
         row.put("basis",basis);
         return Optional.of(() -> {
-            require(!localHold(data) && check(sector,posted)==cargo && prior.equals(CARGO.current(data,owner))
-                    && prior.describes(inventory(cargo)) && salvage.equals(WreckLootReceipts.portable(sector,owner)));
+            require(sector.getPersistentData()==data && !localHold(data) && check(sector,posted)==cargo
+                    && prior.equals(CARGO.current(data,owner)) && prior.describes(inventory(cargo))
+                    && Objects.equals(wallet,CoopAssetRevision.WALLET.current(data,owner))
+                    && basis.get("credits").equals(Float.toString(cargo.getCredits().get()))
+                    && basis.get("assets").equals(coop.career.DebrisReturnLedger.localAssets(sector,owner))
+                    && basis.get("salvage").equals(coop.career.DebrisReturnLedger.localSalvage(sector,owner))
+                    && salvage.equals(WreckLootReceipts.portable(sector,owner)));
             write(data,row,"PRE_SUPPLY");
         });
     }
@@ -223,7 +281,7 @@ public final class CoopDebrisCargo {
         var row = read(data,ticket,fingerprint(original),original.getPlayerId());
         require("HELD".equals(row.get("phase")));
         hold(sector,original,ticket,(String)row.get("revision"));
-        data.remove(HOLD);
+        releaseHold(data,row);
     }
 
     static void put(Map<String,Object> stacks,String commodity,float amount) {
@@ -247,13 +305,33 @@ public final class CoopDebrisCargo {
         return (Map<String,String>)data.computeIfAbsent("coop.guestSnapshots.supplyDebits.v1",k->new LinkedHashMap<String,String>());
     }
 
+    // H rejects a first upload with a different wallet, even if every cargo stack matches.
+    // A verified market checkout uses CoopDebrisReturn.resume instead of this direct path.
+    private static void verifyPostedAccount(SectorAPI sector,Map<String,Object> data,String owner,
+                                            CargoAPI cargo,Map<String,Object> basis) {
+        var wallet=CoopAssetRevision.WALLET.current(data,owner);
+        require(data==sector.getPersistentData() && !CoopDebrisMarket.pending(data)
+                && basis.get("credits").equals(Float.toString(cargo.getCredits().get()))
+                && basis.get("wallet").equals(hash(wallet==null?Map.of():wallet.wire()))
+                && CareerAssetCheckpoint.matchesDebrisAssets(sector,owner,(String)basis.get("assets")));
+    }
+
     /** Called only with H's sealed, committed image. No rollback of wallet, hulls or other inventory. */
-    public static void install(SectorAPI sector,CoopGuestSnapshot posted,String ticket,String before,
+    public static void install(SectorAPI sector,CoopGuestSnapshot posted,Map<String,Object> operation,
                                String id,String batch,Materials loss) {
         var cargo = check(sector,posted);
         var data = sector.getPersistentData();
         var owner = posted.getPlayerId();
+        var ticket=(String)operation.get("ticket");
+        var before=(String)operation.get("before");
         var row = read(data,ticket,before,owner);
+        require(owner.equals(operation.get("owner")) && "COMMITTED".equals(operation.get("state"))
+                && row.get("revision").equals(operation.get("revision")));
+        // A local H visit owns its own journal and has no remote first upload.
+        boolean guest="GUEST".equals(operation.get("paired"));
+        require(guest || "HOST".equals(operation.get("paired")));
+        var account=guest?map(operation.get("returnBasis")):null;
+        if (guest) verifyPostedAccount(sector,data,owner,cargo,account);
         var target = image(posted);
         var end = map(target.get("cargo"));
         var next = CoopAssetRevision.verified(target.get("cargoRevision"),end);
@@ -309,11 +387,13 @@ public final class CoopDebrisCargo {
         if ("PRE_SUPPLY".equals(phase)) {
             var basis=map(row.get("basis"));
             var wallet=CoopAssetRevision.WALLET.current(data,owner);
-            var originalCargo=beforeSupplyStep(start,Float.parseFloat((String)row.get("previousSupplies")));
+            var sealedStart=new TreeMap<>(start);
+            if (row.containsKey("localDebit")) put(sealedStart,SUPPLIES,Float.parseFloat((String)row.get("usedFrom")));
+            var originalCargo=beforeSupplyStep(sealedStart,Float.parseFloat((String)row.get("previousSupplies")));
             var previous=CoopAssetRevision.verified(row.get("previous"),originalCargo);
             var observed=CoopAssetRevision.verified(row.get("observedSupply"),start);
-            require(previous!=null && prior.follows(previous) && prior.path().size()==previous.path().size()+1
-                    && (observed==null || observed.follows(previous) && observed.path().size()==prior.path().size()
+            require((!row.containsKey("localDebit") || observed!=null) && previous!=null && prior.follows(previous) && prior.path().size()==previous.path().size()+1
+                    && (observed==null || observed.follows(previous) && (observed.path().size()==prior.path().size() || row.containsKey("localDebit") && observed.path().size()>prior.path().size())
                         && start.equals(inventory(cargo)))
                     && ((observed==null?previous:observed).equals(current) || prior.equals(current) && start.equals(inventory(cargo)))
                     && row.get("salvage").equals(hash(salvage)) && basis.get("cargo").equals(hash(prior.wire()))
@@ -328,6 +408,7 @@ public final class CoopDebrisCargo {
                 current=CARGO.current(data,owner);
                 phase="CREW";
                 write(data,row,phase);
+                if (guest) verifyPostedAccount(sector,data,owner,cargo,account);
             } finally {
                 CareerAssetCheckpoint.endMutation();
             }
@@ -350,6 +431,7 @@ public final class CoopDebrisCargo {
                 project(cargo,CREW,loss.crew(),start,partial);
                 phase = "MACHINERY";
                 write(data,row,phase);
+                if (guest && loss.crew()>0) verifyPostedAccount(sector,data,owner,cargo,account);
             }
             if ("MACHINERY".equals(phase)) {
                 project(cargo,HEAVY_MACHINERY,loss.machinery(),partial,end);
@@ -357,6 +439,9 @@ public final class CoopDebrisCargo {
                 write(data,row,phase);
             }
             require("MANIFEST".equals(phase) && inventory(cargo).equals(end));
+            // Native removal may have returned after applying a second, unrelated
+            // mutation. Retain MANIFEST and the already charged cargo on conflict.
+            if (guest) verifyPostedAccount(sector,data,owner,cargo,account);
             projected.run();
             CARGO.install(data,owner,committed);
             require(committed.equals(CARGO.current(data,owner)) && committed.describes(inventory(cargo))
@@ -367,7 +452,8 @@ public final class CoopDebrisCargo {
                 debits.putIfAbsent(id,proof);
                 require(proof.equals(debits.get(id)));
             }
-            data.remove(HOLD);
+            if (guest) verifyPostedAccount(sector,data,owner,cargo,account);
+            releaseHold(data,row);
         } finally {
             CareerAssetCheckpoint.endMutation();
         }

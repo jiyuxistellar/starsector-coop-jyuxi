@@ -282,7 +282,7 @@ public final class CoopDebrisReturn {
         require(next.equals(CARGO.current(data,owner)) && next.describes(neutral(cargo,trade))
                 && ledger.assets().equals(DebrisReturnLedger.localAssets(sector,owner))
                 && ledger.settled().equals(DebrisReturnLedger.localSalvage(sector,owner)));
-        if (trade==null) data.remove(HOLD);
+        if (trade==null) releaseHold(data,row);
         else {
             row.put("assets",ledger.assets());
             row.put("settled",ledger.settled());

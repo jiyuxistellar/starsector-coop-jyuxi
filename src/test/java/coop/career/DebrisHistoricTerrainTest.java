@@ -16,6 +16,7 @@ import java.nio.file.*;
 import java.lang.reflect.Proxy;
 import java.util.*;
 import java.util.stream.Stream;
+import java.util.function.UnaryOperator;
 import org.junit.jupiter.api.*;
 import static org.junit.jupiter.api.Assertions.*;
 import static coop.testing.ApiProxies.proxy;
@@ -54,6 +55,10 @@ class DebrisHistoricTerrainTest {
         });
     }
     private static void run(String[] r) throws Exception {
+        run(r,UnaryOperator.identity(),UnaryOperator.identity());
+    }
+    static Map<String,Float> run(String[] r,UnaryOperator<CampaignFleetAPI> host,
+                                 UnaryOperator<CampaignFleetAPI> applicant) throws Exception {
         var fixture=new DebrisHandoffTest();
         fixture.open();
         var f=fixture.f;
@@ -71,7 +76,7 @@ class DebrisHistoricTerrainTest {
             data.group="basic"; data.value=Integer.parseInt(r[9]);
             f.world.terrainValue.add(data);
             var cursor=SharedDebrisSalvage.cursor(field,false);
-            var actor=f.a.actor;
+            var actor=applicant.apply(f.a.actor);
             var archive=f.archived("A").encodeBody();
             if (!r[1].equals("ORDINARY")) {
                 assertThrows(IllegalStateException.class,()->f.journal.registerRemote(f.ticket,actor,field));
@@ -80,10 +85,11 @@ class DebrisHistoricTerrainTest {
                 assertEquals(archive,f.archived("A").encodeBody());
                 assertEquals(cursor,SharedDebrisSalvage.cursor(field,false));
                 System.out.println("B16 FIELD "+r[0]+" "+r[1]+" excluded");
-                return;
+                return Map.of();
             }
             var economy=prices();
-            Global.setSector(with(SectorAPI.class,Global.getSector(),Map.of("getEconomy",economy)));
+            Global.setSector(with(SectorAPI.class,Global.getSector(),Map.of("getEconomy",economy,
+                    "getPlayerFleet",host.apply(Global.getSector().getPlayerFleet()))));
             f.journal.registerRemote(f.ticket,actor,field);
             var offer=DebrisNativeResume.offer(f.host,"A","campaign","seed");
             assertEquals(f.ticket.binding(),offer.get("ticket"));
@@ -100,7 +106,7 @@ class DebrisHistoricTerrainTest {
             assertEquals(cursor,SharedDebrisSalvage.cursor(field,false));
             assertEquals(archive,f.archived("A").encodeBody());
             assertEquals(1000f,f.a.hold.resources());
-            var expected=stock(f,field,economy);
+            var expected=stock(f,field,economy,applicant);
             Global.setSector(original);
             assertEquals(expected.batch(),proof.get("batch"));
             assertEquals(expected.cursor(),proof.get("end"));
@@ -131,6 +137,7 @@ class DebrisHistoricTerrainTest {
             assertEquals(expected.cursor(),SharedDebrisSalvage.cursor(f.world.field,false).wire());
             System.out.println("B16 FIELD "+r[0]+" "+r[1]+" "+json(Map.of("id",f.ticket.id(),"debit",proof.get("debit"),
                     "before",cursor.wire(),"after",proof.get("end"),"batch",expected.batch(),"goods",DebrisHandoffTest.stringify(expectedGoods))));
+            return expectedGoods;
         } finally { fixture.close(); }
     }
 
@@ -138,7 +145,8 @@ class DebrisHistoricTerrainTest {
     // Run the stock two commands against a separate hold. The no-accident UI handoff is the only
     // intercepted operation. The second command produces its own manifest and writes the real cursor.
     private record Stock(String batch,String cursor,CoopDebrisArchive.Materials materials,Map<String,Float> loot) {}
-    private static Stock stock(DebrisHostJournalTest f,DebrisFieldTerrainPlugin registered,EconomyAPI economy) throws Exception {
+    private static Stock stock(DebrisHostJournalTest f,DebrisFieldTerrainPlugin registered,EconomyAPI economy,
+                               UnaryOperator<CampaignFleetAPI> applicant) throws Exception {
         var world=new SharedDebrisSalvageTest.World(2);
         var field=world.fields.get(0);
         SharedDebrisSalvage.applyCursor(field,SharedDebrisSalvage.cursor(registered,false),false);
@@ -147,7 +155,8 @@ class DebrisHistoricTerrainTest {
         var hold=new SharedDebrisSalvageTest.Hold();
         hold.goods.putAll(f.a.hold.goods);
         var sector=SharedDebrisSalvageTest.nativeSector(new HashMap<>(),world.location,hold);
-        Global.setSector(with(SectorAPI.class,sector,Map.of("getEconomy",economy)));
+        Global.setSector(with(SectorAPI.class,sector,Map.of("getEconomy",economy,
+                "getPlayerFleet",applicant.apply(sector.getPlayerFleet()))));
         var spec=SalvageEntityGeneratorOld.getSalvageSpec(Entities.DEBRIS_FIELD_SHARED);
         spec.getDropRandom().clear();
         spec.getDropValue().clear();

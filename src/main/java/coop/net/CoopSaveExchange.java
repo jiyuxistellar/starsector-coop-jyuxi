@@ -47,7 +47,6 @@ final class CoopSaveExchange {
         return probe(player,sequence,proof,List.of());
     }
     String probe(String player,long sequence,String proof,List<List<String>> sites) {
-        sent.computeIfAbsent(player,k->new HashSet<>()).add(sequence);
         var fields=new LinkedHashMap<String,Object>();
         fields.put("request",request);fields.put("owner",player);
         fields.put("bind",binding(request,player,seats.get(player).lease));
@@ -62,7 +61,10 @@ final class CoopSaveExchange {
                 }
             }
         }
-        return json(fields);
+        String encoded=json(fields);
+        // A failed encoding must not create an outstanding probe or abort target.
+        sent.computeIfAbsent(player,k->new HashSet<>()).add(sequence);
+        return encoded;
     }
     static List<?> commissions(String bind,long sequence,String cursor,Map<?,?> fields) {
         if(!(fields.get("commissions") instanceof List<?> rows))return List.of();
@@ -104,7 +106,7 @@ final class CoopSaveExchange {
                 CoopJson.parseObject(world).forEach((key,value)->{
                     if (!Objects.equals(value,remote.get(key))) changed.add(key);
                 });
-            } catch (RuntimeException malformed) { changed.add("format"); }
+            } catch (RuntimeException malformed) {coop.presence.Flight.caught("CATCH_SAVE_EXCHANGE","EXISTING_HANDLER",malformed); changed.add("format"); }
             throw invalid(who+"/世界事件不一致 "+changed);
         }
         String body=(String)payload.get("body");
@@ -119,6 +121,8 @@ final class CoopSaveExchange {
         acknowledged.putIfAbsent(who,seen);
         var prior=replies.putIfAbsent(who,reply);
         if (prior!=null && (!prior.digest.equals(reply.digest) || !prior.receipt.equals(reply.receipt))) throw invalid(who);
+        coop.presence.Flight.log("SAVE","REPLY_VERIFIED","AFTER",prior==null?"OK":"SKIP",prior==null?"MATCH":"DUPLICATE",request,"",who,"","conn",generation,"seq",full.seq(),"held",held);
+        CoopCareerCutTrace.wire(prior==null?"VERIFIED":"DUPLICATE",full,generation,-1,who);
         coop.util.CoopLog.info(getClass(),"Coop cut VERIFIED request="+request+" seat="+who+" seq="+full.seq()
                 +" probe="+seen+" held="+held+" digest="+reply.digest+" duplicate="+(prior!=null));
     }
@@ -133,6 +137,7 @@ final class CoopSaveExchange {
     void collect(Consumer<String> send,Runnable poll,Runnable idle) {
         if (closed) throw invalid("closed");
         start=monotonic.getAsLong();
+        coop.presence.Flight.log("SAVE","COLLECT_BEGIN","START","INFO","RESPONSE_BUDGET",request,"","","","limitNs",LIMIT,"seats",seats.size(),"room",coop.presence.Flight.hash("room",session),"world",coop.presence.Flight.hash("world",campaign));
         long next=0;
         try {
             while (replies.size()<seats.size()) {
@@ -140,17 +145,27 @@ final class CoopSaveExchange {
                 if (elapsed<0 || elapsed>=LIMIT) {
                     var missing=new TreeSet<>(seats.keySet());missing.removeAll(replies.keySet());
                     coop.util.CoopLog.warn(getClass(),"Coop cut TIMEOUT request="+request+" missing="+missing+" verified="+replies.keySet());
-                    throw invalid("timeout");
+                    coop.presence.Flight.log("SAVE","COLLECT_TIMEOUT","CHECK","HOLD","EXPIRED",request,"","","","elapsedNs",elapsed,"limitNs",LIMIT,"missing",missing.size());
+        throw invalid("timeout");
                 }
                 if (elapsed>=next) {
-                    for (var id:seats.keySet()) if (!replies.containsKey(id)) send.accept(id);
+                    coop.presence.Flight.log("SAVE","COLLECT_SEND","BEFORE","INFO",next==0?"FIRST":"RETRY",request,"","","","elapsedNs",elapsed,"remainingNs",LIMIT-elapsed,"verified",replies.size());
+        for (var id:seats.keySet()) if (!replies.containsKey(id)) {
+                        send.accept(id);
+                        coop.presence.Flight.log("SAVE","COLLECT_PEER","RETURN","INFO",next==0?"FIRST":"RETRY",request,"",id,"","elapsedNs",elapsed,"timeoutMs",2000);
+                    }
                     next=elapsed+2_000_000_000L;
                 }
                 poll.run();
                 if (replies.size()<seats.size()) idle.run();
             }
-            if (monotonic.getAsLong()-start>=LIMIT) throw invalid("timeout");
+            long elapsedFinal=monotonic.getAsLong()-start;
+            if (elapsedFinal>=LIMIT) {
+                coop.presence.Flight.log("SAVE","COLLECT_TIMEOUT","CHECK","HOLD","FINAL_LIMIT",request,"","","","elapsedNs",elapsedFinal,"limitNs",LIMIT);
+                throw invalid("timeout");
+            }
             complete=true;
+        coop.presence.Flight.log("SAVE","COLLECT_END","AFTER","OK","ALL_REPLIES",request,"","","","received",replies.size());
         } finally { closed=true; }
     }
     void validate(Map<String,Seat> current) {
@@ -183,7 +198,12 @@ final class CoopSaveExchange {
                 String reason=reply.held?"unexpectedHold":CoopGuestSnapshotStore.saveConflict(data,reply.image);
                 if (!reason.isEmpty()) {
                     coop.util.CoopLog.info(CoopSaveExchange.class,"Coop cut PROFILE_VETO request="+request
-                            +" seat="+who+" seq="+reply.sequence+" reason="+reason);
+                            +" seat="+who+" seq="+reply.sequence+" reason="+reason
+                            +("cargoRevision".equals(reason) ? " " + CoopGuestFleetImage.cargoLineageForReview(
+                                    CoopGuestSnapshotStore.lastComplete(data,who),reply.image) : ""));
+                    if ("cargoRevision".equals(reason)) {
+                        throw invalid(who+" / cargoRevision 货舱记录与房主留档不一致。请保留各自存档，核对原席位和共同存档批次后再同步。");
+                    }
                     throw invalid(who+" / "+reason);
                 }
             }

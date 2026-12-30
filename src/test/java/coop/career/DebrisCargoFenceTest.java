@@ -168,6 +168,100 @@ class DebrisCargoFenceTest {
         assertEquals(once,stock);
     }
 
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"one","many","interruption","fuelSwap","roundTrip","headSwap","credits","noProof"})
+    void lateOriginalAfterAnotherSeatVisitedDoesNotRestoreSpentSupplies(String mode) throws Exception {
+        var save=f.a.sector.getPersistentData();
+        String key="coop.recovery.cargoRevision."+coop.handshake.CoopChecksum.sha256Text("A");
+        var stock=f.a.hold.goods;
+        stock.put("supplies",52f);assertTrue(rememberComplete(f.host,f.a.capture(110)));
+        Object prior=save.get(key);
+        stock.put("supplies",51f);assertTrue(rememberComplete(f.host,f.a.capture(120)));
+        hold();commit();f.coldRead();f.host.put("coop.campaignId","campaign");
+        var offer=DebrisReturnTransfer.offer(f.host,"campaign","seed","A",f.ticket.id());
+        save.remove("coop.guestSnapshots.debrisHold.v1");
+        save.put(key,prior);stock.put("supplies",52f);
+        if(mode.equals("fuelSwap")){stock.put("fuel",1f);f.a.capture(180);stock.remove("fuel");f.a.capture(181);}
+        if(mode.equals("roundTrip")){stock.put("supplies",53f);f.a.capture(180);stock.put("supplies",52f);f.a.capture(181);}
+        if(!mode.equals("one")){stock.put("supplies",51f);f.a.capture(200);}
+        stock.put("supplies",50f);f.a.capture(201);
+        if(mode.equals("credits"))f.a.hold.credits.set(19);
+        if(mode.equals("headSwap") || mode.equals("noProof")){
+            var row=(Map<?,?>)save.get(key);
+            var path=new ArrayList<Object>((List<?>)row.get("path"));
+            path.set(mode.equals("headSwap")?path.size()-1:0,UUID.randomUUID().toString());
+            save.put(key,Map.of("path",path,"inventory",row.get("inventory")));
+        }
+        var old=Map.copyOf(stock);
+        f.a.hold.interruptAfterLoss=mode.equals("interruption");
+        String answer=DebrisReturnTransfer.apply(f.a.sector,"campaign","seed","A",f.ticket.id(),offer.wire(),()->true,DebrisNativeResume::restorePosted);
+        if(!Set.of("one","many","interruption").contains(mode)){
+            assertTrue(answer.contains("仍需"));assertEquals(old,stock);assertFalse(CoopDebrisCargo.localHold(save));return;
+        }
+        if(mode.equals("interruption")){
+            assertTrue(CoopDebrisCargo.localHold(save));
+            answer=DebrisReturnTransfer.apply(f.a.sector,"campaign","seed","A",f.ticket.id(),offer.wire(),()->true);
+        }
+        assertTrue(answer.contains("已按"),answer);
+        assertEquals(Map.of("crew",497f,"heavy_machinery",489f,"supplies",50f),stock);
+        assertEquals(3,f.a.cards().size());
+        var once=Map.copyOf(stock);
+        assertTrue(DebrisReturnTransfer.apply(f.a.sector,"campaign","seed","A",f.ticket.id(),offer.wire(),()->true,DebrisNativeResume::restorePosted).contains("仍需"));
+        assertEquals(once,stock);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"multi","interrupt","empty","fuel","fraction","increased","lease","credits","single"})
+    void d17e1ProvenSupplyTransitionsThroughArchiveAndDoubleClaim(String mode) throws Exception {
+        var save=f.a.sector.getPersistentData();
+        String key="coop.recovery.cargoRevision."+coop.handshake.CoopChecksum.sha256Text("A");
+        var stock=f.a.hold.goods;
+        stock.put("supplies",52f);assertTrue(rememberComplete(f.host,f.a.capture(110)));
+        Object parent=save.get(key);
+        stock.put("supplies",51f);assertTrue(rememberComplete(f.host,f.a.capture(120)));
+        hold();commit();f.coldRead();f.host.put("coop.campaignId","campaign");
+        var offer=DebrisReturnTransfer.offer(f.host,"campaign","seed","A",f.ticket.id());
+        save.remove("coop.guestSnapshots.debrisHold.v1");
+        save.put(key,parent);stock.put("supplies",52f);
+        if(!Set.of("single","credits","lease").contains(mode)){
+            stock.put("supplies",switch(mode){case "increased"->43f;case "fraction"->49.5f;default->49f;});
+            if(mode.equals("fuel"))stock.put("fuel",1f);
+            f.a.capture(201);stock.remove("fuel");
+            stock.put("supplies",46f);f.a.capture(202);
+        }
+        float last=mode.equals("empty")?0f:45f;
+        if(last==0)stock.remove("supplies");else stock.put("supplies",last);
+        f.a.capture(203);
+        var original=Map.copyOf(stock);
+        f.a.hold.interruptAfterLoss=mode.equals("interrupt");
+        String answer=DebrisReturnTransfer.apply(f.a.sector,"campaign","seed","A",f.ticket.id(),offer.wire(),()->true,
+                (sector,posted,op,loss,active)->DebrisNativeResume.restorePosted(sector,posted,op,loss,()->{
+                    if(mode.equals("credits"))f.a.hold.credits.set(23);
+                    return !mode.equals("lease") && active.getAsBoolean();
+                }));
+        if(Set.of("fuel","fraction","increased","lease","credits").contains(mode)){
+            assertTrue(answer.contains("仍需"),answer);assertEquals(original,stock);
+            assertFalse(CoopDebrisCargo.localHold(save));assertTrue(f.a.cards().isEmpty());return;
+        }
+        if(mode.equals("interrupt")){
+            assertTrue(CoopDebrisCargo.localHold(save));
+            answer=DebrisReturnTransfer.apply(f.a.sector,"campaign","seed","A",f.ticket.id(),offer.wire(),()->true);
+        }
+        assertTrue(answer.contains("已按"),answer);assertEquals(3,f.a.cards().size());
+        assertEquals(last,stock.getOrDefault("supplies",0f));assertEquals(489f,stock.get("heavy_machinery"));
+        assertTrue(rememberComplete(f.host,f.a.capture(501)));
+        for (var card : f.a.cards()) { f.a.claim(card); f.a.claim(card); }
+        assertEquals(last+2.75f,stock.get("supplies"));assertEquals(489f,stock.get("heavy_machinery"));
+        assertTrue(rememberComplete(f.host,f.a.capture(502)));
+        var once=Map.copyOf(stock);
+        for(int i=0;i<2;i++){
+            f.coldRead();f.host.put("coop.campaignId","campaign");
+            assertNotNull(f.archived("A"));
+            assertTrue(DebrisReturnTransfer.apply(f.a.sector,"campaign","seed","A",f.ticket.id(),offer.wire(),()->true,DebrisNativeResume::restorePosted).contains("仍需"));
+            assertEquals(once,stock);assertEquals(1,f.rolls.get());
+        }
+    }
+
     @Test void originalPairedArchiveRequiresExactCargoAndDoesNotChargeTwice() throws Exception {
         hold();commit();f.coldRead();
         f.host.put("coop.campaignId","campaign");
@@ -479,6 +573,47 @@ class DebrisCargoFenceTest {
         assertEquals(1000f,f.a.hold.resources());
         assertTrue(CoopDebrisCargo.localHold(f.a.sector.getPersistentData()));
         assertFalse(rememberComplete(f.host,old));
+        assertEquals(1,f.rolls.get());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"CREW","MACHINERY","MANIFEST","RELEASE","OK"})
+    void b16UnrecordedStageCannotAdvanceOrReportSuccess(String stop) throws Exception {
+        hold();commit();f.coldRead();f.host.put("coop.campaignId","campaign");
+        var offer=DebrisReturnTransfer.offer(f.host,"campaign","seed","A",f.ticket.id());
+        assertNotNull(offer);
+        String k="coop.guestSnapshots.debrisHold.v1";
+        var copy=new LinkedHashMap<String,Object>(f.a.sector.getPersistentData()) {
+            boolean blocked;
+            @Override public Object put(String name,Object value) {
+                if(!blocked && k.equals(name) && stop.equals(CoopDebrisFence.checked((String)value).get("phase"))) {
+                    blocked=true;return get(name);
+                }
+                return super.put(name,value);
+            }
+            @Override public Object remove(Object name) {
+                if(!blocked && k.equals(name) && stop.equals("RELEASE")){blocked=true;return get(name);}
+                return super.remove(name);
+            }
+        };
+        var sector=DebrisHostJournalTest.with(com.fs.starfarer.api.campaign.SectorAPI.class,
+                f.a.sector,Map.of("getPersistentData",copy));
+        java.util.function.Supplier<String> apply=()->DebrisReturnTransfer.apply(sector,"campaign","seed","A",
+                f.ticket.id(),offer.wire(),()->true);
+        String status=apply.get();
+        if(!stop.equals("OK")){
+            assertTrue(copy.blocked);
+            assertTrue(status.contains("仍需"),status);
+            assertTrue(copy.containsKey(k));
+            var cargo=f.a.hold.goods;
+            if(stop.equals("CREW"))assertEquals(500f,cargo.get("crew"));
+            if(stop.equals("CREW")||stop.equals("MACHINERY"))assertEquals(500f,cargo.get("heavy_machinery"));
+            status=apply.get();
+        }
+        assertTrue(status.contains("已按"),status);assertFalse(copy.containsKey(k));
+        assertEquals(Map.of("crew",497f,"heavy_machinery",489f),f.a.hold.goods);
+        assertTrue(apply.get().contains("仍需"));
+        assertEquals(Map.of("crew",497f,"heavy_machinery",489f),f.a.hold.goods);
         assertEquals(1,f.rolls.get());
     }
 }

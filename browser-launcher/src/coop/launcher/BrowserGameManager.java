@@ -17,6 +17,7 @@ import org.json.*;
 /** Local-only business API. No caller-controlled command, file-read or download operation exists. */
 public final class BrowserGameManager implements BrowserGameOperations {
     private final Path payload, stateDir;
+    private final BrowserGamePreferences gamePreferences;
     private final java.util.concurrent.Callable<Path> reportDesktop;
     private final Map<String,coop.diagnostics.CoopSavedReport> createdReports = new LinkedHashMap<>();
     private Path root;
@@ -45,6 +46,16 @@ public final class BrowserGameManager implements BrowserGameOperations {
     }
 
     BrowserGameManager(Path payload, Path stateDir, java.util.concurrent.Callable<Path> reportDesktop) throws Exception {
+        this(payload, stateDir, reportDesktop, null);
+    }
+
+    BrowserGameManager(Path payload, Path stateDir, BrowserGamePreferences prefs) throws Exception {
+        this(payload, stateDir, coop.diagnostics.CoopDesktopDirectory::directory, prefs);
+    }
+
+    private BrowserGameManager(Path payload, Path stateDir, java.util.concurrent.Callable<Path> reportDesktop,
+                               BrowserGamePreferences prefs) throws Exception {
+        this.gamePreferences = prefs;
         this.reportDesktop=Objects.requireNonNull(reportDesktop);
         this.payload = payload.toRealPath();
         this.stateDir = stateDir.toAbsolutePath().normalize();
@@ -535,7 +546,7 @@ public final class BrowserGameManager implements BrowserGameOperations {
         command = BrowserPlatform.withNetworkProperties(layout,command,properties);
         String actualRole = properties.isEmpty() ? null : properties.containsKey("coop.hostPort") ? "HOST" : "GUEST";
         Path output = safe("browser-game-output.log");
-        ProcessBuilder builder = new ProcessBuilder(detachedCommand(layout,command)).directory(layout.core().toFile())
+        ProcessBuilder builder = gameProcess(layout, command, gamePreferences)
                 .redirectInput(ProcessBuilder.Redirect.from(new File(BrowserPlatform.currentPlatform().equals("windows") ? "NUL" : "/dev/null")))
                 .redirectOutput(ProcessBuilder.Redirect.appendTo(output.toFile())).redirectErrorStream(true);
         String key = coop.config.CoopSakuraGuestRoute.ENV;
@@ -543,6 +554,12 @@ public final class BrowserGameManager implements BrowserGameOperations {
         else builder.environment().put(key, sakuraEndpoint);
         var exitEvidence = BrowserGameExit.beforeStart(output);
         return recordStarted(builder.start(),actualRole,exitEvidence);
+    }
+
+    static ProcessBuilder gameProcess(BrowserPlatform.Layout layout, List<String> command,
+                                      BrowserGamePreferences prefs) throws Exception {
+        if (prefs != null) command = prefs.arguments(layout, command);
+        return new ProcessBuilder(detachedCommand(layout, command)).directory(layout.core().toFile());
     }
 
     static List<String> detachedCommand(BrowserPlatform.Layout layout, List<String> argv) throws Exception {

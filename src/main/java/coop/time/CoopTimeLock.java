@@ -84,6 +84,7 @@ public class CoopTimeLock {
         // while still mirroring the host authoritatively.
         if (sector.isPaused() != snapshot.paused()) {
             sector.setPaused(snapshot.paused());
+        coop.presence.Flight.log("PAUSE","GUEST_MIRROR","CHANGE","INFO","HOST_SNAPSHOT","","","","","paused",snapshot.paused());
         }
         // Phase 7b: mirror the host's fast-forward by writing the guest's own CampaignState
         // fastForward field (the lock owns that MethodHandles write, and only writes on a change).

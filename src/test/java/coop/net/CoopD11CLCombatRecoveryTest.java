@@ -12,7 +12,8 @@ class CoopD11CLCombatRecoveryTest {
   service.connected=true;service.connectionGeneration++;now.addAndGet(100);service.sent.clear();drain(pump);
   var request=service.sent.stream().filter(m->m.type()==CoopMessages.Type.SESSION_RESUME_REQUEST).findFirst().orElseThrow();
   assertEquals(session.peerSessionId(),CoopMessages.payload(request).requiredString("peerSessionId"));
-  service.inbound.add(CoopMessages.withResumePeerLease(CoopMessages.sessionResumeAccept("session-a",88,now.get()),"new-lease").withSenderId("host-player"));drain(pump);
+  var offer=CoopMessages.withResumePeerLease(CoopMessages.sessionResumeAccept("session-a",88,now.get()),"new-lease").withSenderId("host-player");service.inbound.add(ResumeExchange.phase(offer,"PROPOSE"));drain(pump);
+  assertTrue(pump.reconnectCoordinatorForTest().active());service.inbound.add(ResumeExchange.phase(offer,"COMPLETE"));drain(pump);
   assertFalse(pump.reconnectCoordinatorForTest().active());assertEquals("new-lease",session.peerSessionId());
  }
  @Test void leaseSerializationPreservesPasswordProofAndSender(){
@@ -29,6 +30,7 @@ class CoopD11CLCombatRecoveryTest {
   var bad=CoopMessages.withResumePeerLease(CoopMessages.sessionResumeRequest(session.sessionId(),1,1000,"B"),"stale").withSenderId("B");handler.invoke(pump,bad,service.connectionGeneration());
   assertEquals(0,service.sent.stream().filter(m->m.type()==CoopMessages.Type.SESSION_RESUME_ACCEPT).count());assertEquals(previous.peerSessionId(),session.peerRegistry().peerSessionId("B"));
   service.sent.clear();var good=CoopMessages.withResumePeerLease(CoopMessages.sessionResumeRequest(session.sessionId(),2,1000,"B"),previous.peerSessionId()).withSenderId("B");handler.invoke(pump,good,service.connectionGeneration());
+  handler.invoke(pump,ResumeExchange.applied(service.lastOfType(CoopMessages.Type.SESSION_RESUME_ACCEPT),"B",previous.peerSessionId()),service.connectionGeneration());
   var accepted=service.sent.stream().filter(m->m.type()==CoopMessages.Type.SESSION_RESUME_ACCEPT).findFirst().orElseThrow();
   assertNotEquals(previous.peerSessionId(),session.peerRegistry().peerSessionId("B"));assertEquals(other,session.peerRegistry().peerSessionId("C"));
   assertEquals(session.peerRegistry().peerSessionId("B"),CoopMessages.payload(accepted).requiredString("peerSessionId"));assertFalse(pump.peerReconnectGraceForTest().active("B",now.get()));

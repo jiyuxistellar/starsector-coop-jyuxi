@@ -51,14 +51,21 @@ public final class BrowserBridge implements AutoCloseable {
     }
     /** The public constructor is the composition root; transport uses only the business port. */
     BrowserBridge(Path payload,Path state,Path web,int port,BrowserGameOperations games) throws Exception {
+        this(payload,state,web,port,games,false);
+    }
+    private BrowserBridge(Path payload, Path state, Path web, int port, BrowserGameOperations games,
+                          boolean explicit) throws Exception {
         this.web=web.toRealPath(); this.state=state.toAbsolutePath();
         this.packageHome=this.web.getParent().toRealPath();this.packagePayload=payload.toRealPath();
-        Files.createDirectories(this.state);
-        try { Files.setPosixFilePermissions(this.state,java.nio.file.attribute.PosixFilePermissions.fromString("rwx------")); }
-        catch(UnsupportedOperationException ignored) {}
+        if (explicit) BrowserDataDirectory.checkDirectory(this.state);
+        else {
+            Files.createDirectories(this.state);
+            try { Files.setPosixFilePermissions(this.state,java.nio.file.attribute.PosixFilePermissions.fromString("rwx------")); }
+            catch(UnsupportedOperationException ignored) {}
+        }
         this.games=Objects.requireNonNull(games,"games");
-        steam=new BrowserSteamService(packageHome,this.state);
-        sakura=new BrowserSakuraService(this.state);
+        steam=new BrowserSteamService(packageHome,this.state,explicit);
+        sakura=new BrowserSakuraService(this.state,explicit);
         transport=new BrowserTransportSettings(this.state,steam.config());
         rooms.setGameRunningSupplier(()->{try{JSONObject s=games.status();return !s.optBoolean("statusComplete",true)||s.getJSONObject("process").optBoolean("running",false);}catch(Exception e){return true;}});
         rooms.setGameStartSupplier(()->{try{
@@ -426,40 +433,54 @@ public final class BrowserBridge implements AutoCloseable {
             }finally{c.disconnect();}
         }catch(PackageMismatch mismatch){throw mismatch;}catch(Exception ignored){return null;}
     }
-    public static void main(String[] args) throws Exception {
-        Path home=Path.of(System.getProperty("coop.browser.home",".")).toRealPath();
-        Path payload=Path.of(System.getProperty("coop.browser.payload",home.resolve("payload").toString())).toRealPath();
+    private static Path legacyState(Path home) throws Exception {
         Path state=Path.of(System.getProperty("coop.browser.state",defaultState(home).toString())).toAbsolutePath().normalize();
         Files.createDirectories(state);
         if(Files.isSymbolicLink(state))throw new IOException("启动器状态目录不能为符号链接");
         try{Files.setPosixFilePermissions(state,java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"));}catch(UnsupportedOperationException ignored){}
+        return state;
+    }
+    public static void main(String[] args) throws Exception {
+        Path home=Path.of(System.getProperty("coop.browser.home",".")).toRealPath();
+        Path payload=Path.of(System.getProperty("coop.browser.payload",home.resolve("payload").toString())).toRealPath();
+        boolean explicit = args.length > 0 && "--data-dir".equals(args[0]);
+        Path requested = BrowserGamePreferences.request(args);
+        Path state = explicit ? BrowserDataDirectory.prepare(args[1], home, payload) : legacyState(home);
+        BrowserGamePreferences prefs = BrowserGamePreferences.check(home, payload, state, requested);
         Path lockPath=state.resolve("instance.lock"),marker=state.resolve("instance.json");
         if(Files.isSymbolicLink(lockPath)||Files.isSymbolicLink(marker))throw new IOException("启动器状态文件不能为符号链接");
         boolean autoOpen=Boolean.parseBoolean(System.getProperty("coop.browser.open","true"));
-        try(FileChannel lockFile=FileChannel.open(lockPath,StandardOpenOption.CREATE,StandardOpenOption.WRITE,LinkOption.NOFOLLOW_LINKS)) {
+        Set<OpenOption> lockOptions = new HashSet<>(Set.of(StandardOpenOption.CREATE, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS));
+        if (prefs != null) lockOptions.add(StandardOpenOption.READ);
+        try(FileChannel lockFile=FileChannel.open(lockPath,lockOptions)) {
             FileLock lock;
             try{lock=lockFile.tryLock();}catch(OverlappingFileLockException e){lock=null;}
             if(lock==null) {
+                if (prefs != null) throw new IOException("本席启动器正在运行，指定偏好目录前请先退出原启动器");
                 String existing=null;
                 for(int n=0;n<20 && existing==null;n++){existing=existingInstance(marker,home,payload);if(existing==null)Thread.sleep(100);}
                 if(existing==null)throw new IOException("另一个本机启动器正在运行但未能核实入口，请稍后重试");
+                if (explicit && BrowserDataDirectory.instanceMarker(marker).optBoolean("localGamePrefs"))
+                    throw new IOException("本席已启用独立游戏偏好目录，切换前请先退出原启动器");
                 System.out.println("星际共航启动器已在运行："+existing);
                 if(autoOpen && !BrowserTray.open(existing))System.out.println("请在浏览器打开上述本机地址。");
                 return;
             }
             try(FileLock heldLock=lock) {
+                if (prefs != null) prefs.bind(heldLock);
                 int port=Integer.parseInt(System.getProperty("coop.browser.port","7766"));
                 BrowserBridge bridge;
-                try{bridge=new BrowserBridge(payload,state,home.resolve("web"),port);}
+                try{bridge=new BrowserBridge(payload,state,home.resolve("web"),port,new BrowserGameManager(payload,state,prefs),explicit);}
                 catch(BindException e){
                     if(port==0)throw e;
                     System.out.println("默认本机端口已占用，正在选择空闲本机端口。");
-                    bridge=new BrowserBridge(payload,state,home.resolve("web"),0);
+                    bridge=new BrowserBridge(payload,state,home.resolve("web"),0,new BrowserGameManager(payload,state,prefs),explicit);
                 }
                 final BrowserBridge active=bridge;
                 JSONObject identity=bridge.instanceIdentity().put("pid",ProcessHandle.current().pid())
                         .put("started",ProcessHandle.current().info().startInstant().orElseThrow().toString())
                         .put("origin",bridge.url());
+                if (prefs != null) identity.put("localGamePrefs", true);
                 Files.writeString(marker,identity.toString(),StandardCharsets.UTF_8,StandardOpenOption.CREATE,StandardOpenOption.TRUNCATE_EXISTING,LinkOption.NOFOLLOW_LINKS);
                 bridge.tray=BrowserTray.install(bridge.url(),home.resolve("web/assets/tray-icon.png"),()->{try{active.close();}catch(Exception ignored){}});
                 Runtime.getRuntime().addShutdownHook(new Thread(()->{try{active.close();}catch(Exception ignored){}}));

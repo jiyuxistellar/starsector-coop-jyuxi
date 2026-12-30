@@ -33,7 +33,9 @@ class CoopSessionIntelExportButtonTest {
                 "export is intentionally one click");
         intel.buttonPressConfirmed(CoopSessionIntel.BUTTON_EXPORT_REPORT, null);
 
-        assertTrue(CoopSessionIntel.lastExportStatusForTest().startsWith("已导出："),
+        for(int n=0;n<500 && CoopLocalDiagnostics.busy();n++)Thread.sleep(20);
+        assertFalse(CoopLocalDiagnostics.busy());
+        assertTrue(CoopSessionIntel.lastExportStatusForTest().startsWith("已导出 "),
                 CoopSessionIntel.lastExportStatusForTest());
         assertTrue(Files.isDirectory(directory));
         try (Stream<Path> files = Files.list(directory)) {
@@ -41,11 +43,16 @@ class CoopSessionIntelExportButtonTest {
                     .findFirst().orElseThrow();
             assertTrue(Files.size(archive) > 0);
             assertEquals(directory, archive.getParent(), "report is directly on the isolated physical Desktop");
-            assertTrue(archive.getFileName().toString().startsWith("H-host_"), "real feed supplies the role");
+            assertTrue(archive.getFileName().toString().startsWith("Coop-H-"), "real feed supplies the role");
             try (ZipFile zip = new ZipFile(archive.toFile(), StandardCharsets.UTF_8)) {
-                String report = new String(zip.getInputStream(zip.getEntry("diagnostic-report.txt")).readAllBytes(), StandardCharsets.UTF_8);
-                assertTrue(report.contains("本机角色：HOST"), report);
-                assertTrue(report.contains("203.0.113.45:7777"), "actual feed events remain in the archive");
+                assertNotNull(zip.getEntry("04-integrity/manifest.tsv"));
+                String report = new String(zip.getInputStream(zip.getEntry("00-summary.txt")).readAllBytes(), StandardCharsets.UTF_8);
+                assertTrue(report.contains("本机记录代号 H"), report);
+                assertTrue(report.contains("之前未开启记录"), report);
+                for(var item:java.util.Collections.list(zip.entries())){
+                    String content=new String(zip.getInputStream(item).readAllBytes(),StandardCharsets.UTF_8);
+                    assertFalse(content.contains("203.0.113.45:7777")||content.contains("Guest-QA"),item.getName());
+                }
             }
         }
         assertFalse(Files.exists(temp.resolve("logs/coop-diagnostics")), "no nested legacy log folder is created");

@@ -28,9 +28,22 @@ final class CoopSharedBattleExperience {
     @SuppressWarnings("unchecked") private Map<String,String> store(String key){var data=Global.getSector().getPersistentData();var old=data.get(key);if(old instanceof Map<?,?>)return (Map<String,String>)old;var map=new LinkedHashMap<String,String>();data.put(key,map);return map;}
     private String key(String id){return authority()+":"+id;}
     private ObjectValue row(String id){var raw=store(JOURNAL).get(key(id));return raw==null?null:new ObjectValue(raw);}
-    private void save(ObjectValue p){store(JOURNAL).put(p.getString("authority")+":"+p.getString("id"),p.toString());}
+    // Retry only the same immutable ledger write, before publishing or mutating
+    // character XP. Never repeat a native API call to repair a lost receipt.
+    private void record(String book,String id,String raw){
+        String before=store(book).get(id);
+        if(raw.equals(before))return;
+        for(int i=0;i<2;i++){
+            store(book).put(id,raw);
+            String after=store(book).get(id);
+            if(raw.equals(after))return;
+            if(!Objects.equals(before,after))break;
+        }
+        throw new IllegalStateException("battle XP receipt unavailable or changed; retain save");
+    }
+    private void save(ObjectValue p){record(JOURNAL,p.getString("authority")+":"+p.getString("id"),p.toString());}
     private ObjectValue receipt(String id){var raw=store(RECEIPTS).get(key(id));return raw==null?new ObjectValue().put("credited","0").put("state","APPLIED"):new ObjectValue(raw);}
-    private void receipt(String id,ObjectValue p){store(RECEIPTS).put(key(id),p.toString());}
+    private void receipt(String id,ObjectValue p){record(RECEIPTS,key(id),p.toString());}
     private static long amount(ObjectValue p,String field){long value=Long.parseLong(p.getString(field));if(value<0||value>MAX)throw new IllegalArgumentException("battle XP bounds");return value;}
     private static Set<String> players(ObjectValue p){var rows=p.getJSONArray("players");if(rows.length()<1||rows.length()>CoopNetStartupConfig.MAX_BATTLE_PARTICIPANTS)throw new IllegalArgumentException("XP participant cap");var ids=CoopRewardCampaignLedger.strings(rows);
         if(ids.size()!=rows.length()||ids.stream().anyMatch(String::isBlank))throw new IllegalArgumentException("XP participant identity");
@@ -56,7 +69,8 @@ final class CoopSharedBattleExperience {
         capacity(store(RECEIPTS),key(id));
         credit.put("credited",Long.toString(cumulative));receipt(id,credit); // Native XP already exists: never add it twice.
         var report=new ObjectValue().put("action","XP_REPORT").put("id",id).put("authority",authority()).put("permit",permit).put("players",new ArrayValue(participants)).put("amount",Long.toString(cumulative));
-        if(host())accept(report,session.localPlayerId(),sealed);else{capacity(store(REPORTS),key(id));store(REPORTS).put(key(id),report.toString());send.accept("",report);}
+        if(host())accept(report,session.localPlayerId(),sealed);else{capacity(store(REPORTS),key(id));record(REPORTS,key(id),report.toString());send.accept("",report);}
+        coop.presence.Flight.log("REWARD","NATIVE_XP","WRITE","OK","OBSERVED",id,"",session.localPlayerId(),"","delta",delta,"amount",cumulative,"unit","XP");
         CoopLog.info(getClass(),"Coop battle XP native id="+id+" owner="+session.localPlayerId()+" nativeDelta="+delta+" encounterCredit="+cumulative);
         nextRetry=0;
     }
@@ -92,20 +106,22 @@ final class CoopSharedBattleExperience {
         var sector=Global.getSector();var stats=sector==null?null:sector.getPlayerStats();if(stats==null)return false;
         String id=p.getString("id");var r=receipt(id);long credited=amount(r,"credited"),target=amount(p,"amount");
         if(!r.getString("state").equals("APPLIED"))return false;
-        if(credited>=target)return true;
+        if(credited>=target){coop.presence.Flight.log("REWARD","XP_EXISTING","CHANGE","SKIP","ALREADY_PAID",id,"",session.localPlayerId(),"","paid",credited,"due",target,"dedup",true);return true;}
         long before=stats.getXP(),delta=target-credited,expected=Math.addExact(before,delta);
         capacity(store(RECEIPTS),key(id));r.put("state","APPLYING").put("before",Long.toString(before)).put("target",Long.toString(target));receipt(id,r);
         try{
             // Exact top-up: do not consume the receiver's bonus XP or multiply an already
             // bonus-inclusive native award a second time. Native level-up rules still run.
             stats.addXP(delta,null,false,false,false);
-            if(stats.getXP()!=expected)throw new IllegalStateException("native XP top-up was not exact");
+            long actual=stats.getXP();
+            coop.presence.Flight.log("REWARD","XP_VERIFY","READBACK",actual==expected?"OK":"FAIL","NATIVE_XP",id,"",session.localPlayerId(),"","unit","XP","expected",expected,"actual",actual,"before",before,"delta",delta,"evaluated",true,"exceptionAllowed",false,"rule","XP_EXACT");
+            if(actual!=expected)throw new IllegalStateException("native XP top-up was not exact");
             stats.levelUpIfNeeded();
             r.put("credited",Long.toString(target)).put("state","APPLIED");receipt(id,r);
             var ui=sector.getCampaignUI();if(ui!=null)ui.addMessage("参战经验补足：+"+delta+"（本场每人累计 "+target+"）");
             CoopLog.info(getClass(),"Coop battle XP applied id="+id+" player="+session.localPlayerId()+" topUp="+delta+" encounterTotal="+target+" xpBefore="+before+" xpAfter="+stats.getXP()+" level="+stats.getLevel());
             return true;
-        }catch(RuntimeException|LinkageError ex){CoopLog.warn(getClass(),"Coop battle XP application uncertain; preserve save, no blind replay id="+id,ex);return false;}
+        }catch(RuntimeException|LinkageError ex){coop.presence.Flight.caught("CATCH_SHARED_BATTLE_EXPERIENCE","EXISTING_HANDLER",ex);CoopLog.warn(getClass(),"Coop battle XP application uncertain; preserve save, no blind replay id="+id,ex);return false;}
     }
     void tick(){
         if(Global.getSector()==null||!service.isConnected()||combat())return;
@@ -138,7 +154,10 @@ final class CoopSharedBattleExperience {
             if(action.equals("XP_ACK")){
                 var p=row(body.getString("id"));if(p==null||!players(p).contains(sender))return true;
                 long acknowledged=amount(body,"amount");if(acknowledged>amount(p,"amount"))throw new IllegalArgumentException("future XP ack");
-                var a=p.getJSONObject("acks");if(!a.has(sender)||acknowledged>amount(a,sender))a.put(sender,Long.toString(acknowledged));
+                var a=p.getJSONObject("acks");
+                // An older grant carries the guest's older raw character snapshot as well.
+                if(a.has(sender)&&acknowledged<amount(a,sender))return true;
+                a.put(sender,Long.toString(acknowledged));
                 if(body.has("xp")&&body.has("level")){long xp=Long.parseLong(body.getString("xp"));int level=body.getInt("level");if(xp<0||level<1||level>1000)throw new IllegalArgumentException("XP progress bounds");var progress=p.has("progress")?p.getJSONObject("progress"):new ObjectValue();progress.put(sender,new ObjectValue().put("xp",Long.toString(xp)).put("level",level));p.put("progress",progress);}
                 save(p);
             }

@@ -89,6 +89,42 @@ public final class CoopPeerLink {
     static final String CAUSE_UNACKED_CAP = "unacked-cap";
 
     private boolean unackedCapWarned;
+    private final java.util.EnumSet<CoopMessages.Type> refused=java.util.EnumSet.noneOf(CoopMessages.Type.class);
+    boolean noteRefusal(CoopMessages.Type type) { return refused.add(type); }
+    void clearRefusals() { refused.clear(); }
+    // Only references to sequence numbers. The original unacked map remains the owner
+    // across partial writes, a second drop, and ACKs racing replay.
+    private final java.util.ArrayDeque<Long> replay = new java.util.ArrayDeque<>();
+    private long writtenLeave = -1L;
+    boolean wroteLeave(long seq) { return writtenLeave == seq; }
+    java.util.List<CoopMessages.Message> planReplay() {
+        replay.clear();
+        replay.addAll(unacked.keySet());
+        return java.util.List.copyOf(unacked.values());
+    }
+    CoopMessages.Message nextReplay() {
+        while (!replay.isEmpty()) {
+            var message = unacked.get(replay.peek());
+            if (message != null) return message;
+            replay.remove();
+        }
+        return null;
+    }
+    void replayStarted() { replay.remove(); }
+
+    boolean canInherit(CoopPeerLink other) {
+        if (other == this) return true;
+        var combined = new java.util.HashMap<>(other.unacked);
+        for (var entry : unacked.entrySet()) {
+            var duplicate = combined.put(entry.getKey(), entry.getValue());
+            if (duplicate != null && !duplicate.equals(entry.getValue())) return false;
+        }
+        if (combined.size() > MAX_UNACKED_MESSAGES) return false;
+        var queue = new java.util.LinkedHashSet<>(outbound);
+        for (var message : other.outbound)
+            if (!CoopNetService.isConnectionScopedControl(message.type())) queue.add(message);
+        return queue.size() <= CoopNetService.QUEUE_DROP_LINK_MESSAGES;
+    }
 
     private final int slot;
 
@@ -293,6 +329,8 @@ public final class CoopPeerLink {
         this.snapshotAssembly.clear();
         this.lastInboundFrameAtMillis = nowMillis;
         this.attachedAtMillis = nowMillis;
+        replay.clear();
+        writtenLeave = -1;
         this.attachGeneration = attachGeneration;
         // A new socket has proved nothing, whatever the previous one proved and whatever session the
         // service is still holding open for a peer that has not come back yet.
@@ -391,6 +429,7 @@ public final class CoopPeerLink {
      */
     void detach() {
         this.channel = null;
+        replay.clear();
         requeuePendingWriteForResend();
         requeueAtHeadForResend(rosterStream.reset());
         this.inboundFrameLength = 0;
@@ -521,6 +560,7 @@ public final class CoopPeerLink {
         CoopMessages.Message written = pendingWriteMessage;
         this.pendingWrite = null;
         this.pendingWriteMessage = null;
+        if (written != null && written.type() == CoopMessages.Type.SESSION_LEAVE) writtenLeave = written.seq();
         if (written != null && CoopMessages.isReliableOneShot(written.type())) {
             noteAwaitingAck(written);
         }
@@ -576,6 +616,8 @@ public final class CoopPeerLink {
      * @return the replayed messages in send order; empty when nothing was owed
      */
     java.util.List<CoopMessages.Message> requeueUnackedForResend() {
+        if (channelLive() || outboundDepth()+unackedCount()>CoopNetService.QUEUE_HARD_CAP_MESSAGES)
+            return planReplay();
         if (unacked.isEmpty()) {
             return java.util.List.of();
         }
@@ -619,6 +661,9 @@ public final class CoopPeerLink {
      */
     void inheritResumeDelivery(CoopPeerLink previous) {
         if (previous == this) return;
+        if (!canInherit(previous)) throw new IllegalStateException("resume capacity must be reserved");
+        replay.clear();
+        previous.replay.clear();
         var history = new java.util.LinkedHashMap<Long, CoopMessages.Message>(previous.unacked);
         history.putAll(unacked);
         var queued = new java.util.LinkedHashSet<CoopMessages.Message>();
@@ -700,6 +745,7 @@ public final class CoopPeerLink {
         }
         notePotentialCoalescableInsertion(message);
         outbound.addFirst(message);
+        CoopCareerCutTrace.local("TX_REQUEUED",message,this);
     }
 
     /** {@link #requeueAtHeadForResend} for the half-written frame, and forgets it either way. */
@@ -806,8 +852,11 @@ public final class CoopPeerLink {
         // tail finds it in one step for the stream types that produce back-to-back sends.
         ListIterator<CoopMessages.Message> cursor = outbound.listIterator(outbound.size());
         while (cursor.hasPrevious()) {
-            if (key.equals(CoopNetService.coalesceKey(cursor.previous()))) {
+            var previous=cursor.previous();
+            if (key.equals(CoopNetService.coalesceKey(previous))) {
                 cursor.set(message);
+                CoopCareerCutTrace.local("TX_REPLACED",previous,this);
+                CoopCareerCutTrace.local("TX_REPLACEMENT",message,this);
                 return true;
             }
         }
@@ -817,6 +866,7 @@ public final class CoopPeerLink {
     void enqueue(CoopMessages.Message message) {
         notePotentialCoalescableInsertion(message);
         outbound.add(message);
+        CoopCareerCutTrace.local("TX_ADDED",message,this);
     }
 
     private void notePotentialCoalescableInsertion(CoopMessages.Message message) {

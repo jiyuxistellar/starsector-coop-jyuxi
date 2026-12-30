@@ -245,6 +245,7 @@ public final class CoopSaveCheckpoint {
         pendingCheckpointId = checkpointId;
         pendingReason = parkedReason;
         pendingSinceMillis = nowMillis;
+        coop.presence.Flight.log("SAVE","CHECKPOINT_WAIT","START","INFO","PERSONAL_PENDING","","","","","id",checkpointId,"timeMs",nowMillis,"timeoutMs",SAFETY_CAP_MILLIS,"threshold",DEFER_REPORT_MILLIS);
         deferralReported = false;
         CoopLog.info(CoopSaveCheckpoint.class, "Coop save checkpoint " + checkpointId
                 + " received (" + pendingReason + "); autosaving as soon as no screen is open");
@@ -284,14 +285,32 @@ public final class CoopSaveCheckpoint {
      * @return true when an autosave was performed this call.
      */
     public boolean tick(AutosaveTarget target, long nowMillis) {
+        return tick(target,nowMillis,()->{});
+    }
+
+    public boolean tick(AutosaveTarget target,long nowMillis,Runnable verifyBoundCut) {
         if (!autosavePending || target == null) {
             return false;
         }
         try {
+            long waited = Math.max(0L, nowMillis - pendingSinceMillis);
+            if (waited >= SAFETY_CAP_MILLIS) {
+        coop.presence.Flight.log("SAVE","PERSONAL_WRITE_CAP","CHECK","HOLD","CANCEL","","","","","checkpoint",pendingCheckpointId,"waitMs",waited,"capMs",SAFETY_CAP_MILLIS);
+                CoopLog.warn(CoopSaveCheckpoint.class, "Coop coordinated autosave (" + pendingReason
+                        + ") gave up after " + waited + " ms: the original deadline has passed."
+                        + " The two saves are out of step until the next host save.");
+                report(pendingCheckpointId, coop.net.CoopMessages.CHECKPOINT_RESULT_ABANDONED,
+                        waited);
+                cancel();
+                return false;
+            }
             if (target.canAutosaveNow()) {
+        coop.presence.Flight.log("SAVE","PERSONAL_WRITE_GATE","CHECK","OK","CAN_WRITE","","","","","checkpoint",pendingCheckpointId,"waitMs",waited,"receipt",receiptRequired);
+                // Before invoking RC8 after a delayed write, reject a superseded asset cut.
+                // The in-save verification still guards the interval after this preflight.
+                if (receiptRequired && waited>=DEFER_REPORT_MILLIS) verifyBoundCut.run();
                 String reason = pendingReason;
                 long checkpointId = pendingCheckpointId;
-                long waited = Math.max(0L, nowMillis - pendingSinceMillis);
                 boolean owedAReport = deferralReported || receiptRequired;
                 receiptRequired=false;
                 autosavePending = false;
@@ -305,7 +324,7 @@ public final class CoopSaveCheckpoint {
                 CoopSaveIndex.beginCoopAutosave();
                 try {
                     target.autosave();
-                } catch (RuntimeException | LinkageError failed) {
+                } catch (RuntimeException | LinkageError failed) {coop.presence.Flight.caught("CATCH_SAVE_CHECKPOINT","EXISTING_HANDLER",failed);
                     report(checkpointId, coop.net.CoopMessages.CHECKPOINT_RESULT_ABANDONED, waited);
                     throw failed;
                 } finally {
@@ -319,16 +338,6 @@ public final class CoopSaveCheckpoint {
                 }
                 return true;
             }
-            long waited = Math.max(0L, nowMillis - pendingSinceMillis);
-            if (waited >= SAFETY_CAP_MILLIS) {
-                CoopLog.warn(CoopSaveCheckpoint.class, "Coop coordinated autosave (" + pendingReason
-                        + ") gave up after " + waited + " ms: a screen stayed open the whole time."
-                        + " The two saves are out of step until the next host save.");
-                report(pendingCheckpointId, coop.net.CoopMessages.CHECKPOINT_RESULT_ABANDONED,
-                        waited);
-                cancel();
-                return false;
-            }
             if (!deferralReported && waited >= DEFER_REPORT_MILLIS) {
                 // Set only on a successful send, so a frame where the transport refused is retried
                 // rather than swallowed - the point of the message is that the host learns.
@@ -338,10 +347,18 @@ public final class CoopSaveCheckpoint {
                     CoopLog.info(CoopSaveCheckpoint.class, "Coop coordinated autosave ("
                             + pendingReason + ") has been waiting " + waited
                             + " ms for a clear screen; told the host it is deferred");
+                    if (receiptRequired) {
+                        try {
+                            coop.ui.CoopFeed.post("联机：本次共同保存中，你的存档尚未写入。"
+                                    + "结算中请等待，能安全返回时再回星图。", null);
+                        } catch (RuntimeException | LinkageError ignored) {coop.presence.Flight.caught("CATCH_SAVE_CHECKPOINT","EXISTING_HANDLER",ignored);
+                            // A missing feed must not reach the checkpoint cancellation handler.
+                        }
+                    }
                 }
             }
             return false;
-        } catch (RuntimeException | LinkageError ex) {
+        } catch (RuntimeException | LinkageError ex) {coop.presence.Flight.caught("CATCH_SAVE_CHECKPOINT","EXISTING_HANDLER",ex);
             if (autosavePending && receiptRequired)
                 report(pendingCheckpointId, coop.net.CoopMessages.CHECKPOINT_RESULT_ABANDONED,
                         Math.max(0L, nowMillis-pendingSinceMillis));
@@ -361,13 +378,16 @@ public final class CoopSaveCheckpoint {
      * @return true when the report reached the wire
      */
     private boolean report(long checkpointId, String outcome, long waitedMillis) {
+        coop.presence.Flight.log("SAVE","PERSONAL_REPORT","BEFORE","INFO",coop.presence.Flight.saveOutcome(outcome),"","","","","outcome",coop.presence.Flight.saveOutcome(outcome),"checkpoint",checkpointId,"waitMs",waitedMillis);
         ResultReporter reporter = resultReporter;
         if (reporter == null) {
             return false;
         }
         try {
-            return reporter.sendCheckpointResult(checkpointId, outcome, waitedMillis);
-        } catch (RuntimeException | LinkageError ex) {
+            boolean sent=reporter.sendCheckpointResult(checkpointId, outcome, waitedMillis);
+            coop.presence.Flight.log("SAVE","PERSONAL_SEND","RETURN",sent?"OK":"HOLD","REPORT_ONLY","","","","","id",checkpointId,"sent",sent,"waitMs",waitedMillis);
+            return sent;
+        } catch (RuntimeException | LinkageError ex) {coop.presence.Flight.caught("CATCH_SAVE_CHECKPOINT","EXISTING_HANDLER",ex);
             CoopLog.warn(CoopSaveCheckpoint.class,
                     "Coop could not report save checkpoint " + checkpointId + " as " + outcome, ex);
             return false;
@@ -397,12 +417,13 @@ public final class CoopSaveCheckpoint {
                 CampaignUIAPI ui = uiOrNull();
                 if (ui == null) throw new IllegalStateException("保存界面已失效");
                 CoopNativeWrite.run(sector, ui::autosave);
+        coop.presence.Flight.log("SAVE","PERSONAL_NATIVE","RETURN","OK","CALLBACK_CONFIRMED","","","","");
             }
 
             private CampaignUIAPI uiOrNull() {
                 try {
                     return sector == null ? null : sector.getCampaignUI();
-                } catch (RuntimeException | LinkageError ignored) {
+                } catch (RuntimeException | LinkageError ignored) {coop.presence.Flight.caught("CATCH_SAVE_CHECKPOINT","EXISTING_HANDLER",ignored);
                     return null;
                 }
             }

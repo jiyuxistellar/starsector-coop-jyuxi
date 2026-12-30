@@ -23,6 +23,27 @@ class CoopRoomSaveCutTest {
         public String state(long now){reads++;return verdict+"#"+Math.min(changes,reads);}
         public boolean localSceneRequired(){return required;}
     }
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"coop.delegatedWorldOutbox.v1","coop.ownerLossOutbox.v1",
+        "coop.ownerLossInbox.v1","coop.ownerLossAcks.v1","coop.ownerLossAccepted.v1",
+        "coop.applyingSharedLoss:A","coop.appliedSharedLoss:A","coop.confirmedHullLoss:A",
+        "coop.sharedBattleXp.v1","coop.sharedBattleXpReports.v1","coop.sharedBattleXpReceipts.v1"})
+    void aLostOrLateOriginalBookCannotPassTheSameSaveCut(String field){
+        Map<String,Object> save=new LinkedHashMap<>();
+        var cut=new CoopRoomSaveCut();var source=new Source();
+        cut.capture(save,source,()->1000L);cut.finish(true);
+        var old=new LinkedHashMap<>(save);
+        Object proof=field.contains(":")?Boolean.TRUE:Map.of("first","receipt/1");
+        save.put(field,proof);boolean late=CoopRoomSaveCut.intact(save);
+        cut.capture(save,source,()->1400L);cut.finish(true);
+        assertTrue(CoopRoomSaveCut.intact(save));
+        save.remove(field);boolean lost=CoopRoomSaveCut.intact(save);
+        save.put(field,field.contains(":")?Boolean.FALSE:Map.of("first","receipt/2"));
+        assertAll(()->assertFalse(late,"late addition"),()->assertFalse(lost,"lost original"),
+                ()->assertFalse(CoopRoomSaveCut.intact(save),"replacement"));
+        save.put(field,proof);assertTrue(CoopRoomSaveCut.intact(save));
+        assertTrue(CoopRoomSaveCut.intact(old));
+    }
     @TestFactory List<DynamicTest> aroundDeadline() {
         var tests=new ArrayList<DynamicTest>();
         for(int offset:new int[]{-1,0,1})for(String phase:List.of("publish","fail","reload"))

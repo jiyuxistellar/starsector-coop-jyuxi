@@ -43,6 +43,8 @@ class CoopLobbyFlowEquivalence311Test {
                     r.net.changeGeneration=mode.equals("changing-generation");
                     CoopMessages.Message hello=CoopMessages.lobbyHello(91,1000,new CoopPlayerInfo("new-player","New"))
                             .withSenderId(mode.equals("sender-mismatch")?"different":"new-player");
+                    // Bind the simulated socket to its actual envelope identity.
+                    r.net.remoteSenderId=hello.senderId();
                     r.clear();
                     if(mode.equals("first-proof-replay"))hello=CoopMessages.lobbyHello(91,1000,new CoopPlayerInfo("new-player","New"),CoopMessages.passwordProof("secret","old-nonce")).withSenderId("new-player");
                     call(r.pump,"handleLobbyHello",new Class<?>[]{CoopMessages.Message.class},hello);
@@ -50,7 +52,7 @@ class CoopLobbyFlowEquivalence311Test {
                         var challenge=r.net.lastOfType(CoopMessages.Type.LOBBY_CHALLENGE);
                         String nonce=CoopMessages.parseLobbyChallengeNonce(challenge);
                         String proof=mode.equals("wrong")?"bad":mode.equals("empty-proof")?"":CoopMessages.passwordProof("secret",nonce);
-                        if(mode.equals("fresh-generation")){set(r.pump,"channelWasConnected",true);r.net.connected=false;call(r.pump,"detectPeerDisconnect");r.net.connected=true;set(r.pump,"dispatchingConnectionGeneration",2L);}
+                        if(mode.equals("fresh-generation")){set(r.pump,"channelWasConnected",true);r.net.connected=false;call(r.pump,"detectPeerDisconnect");r.net.connected=true;r.net.connectionGeneration=2;set(r.pump,"dispatchingConnectionGeneration",2L);}
                         call(r.pump,"handleLobbyHello",new Class<?>[]{CoopMessages.Message.class},CoopMessages.lobbyHello(92,1001,new CoopPlayerInfo("new-player","New"),proof).withSenderId("new-player"));
                     }
                     boolean accepted=mode.equals("open")||mode.equals("correct");

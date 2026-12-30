@@ -125,8 +125,7 @@ public class CoopSessionIntel extends BaseIntelPlugin {
     public static final Object BUTTON_EXPORT_REPORT = new Object();
 
     /** Last export result stays visible after the page re-renders. */
-    private static volatile String lastExportStatus = "尚未导出诊断报告。";
-    private static volatile boolean lastExportSucceeded;
+    public static final Object BUTTON_LOCAL_RECORD = new Object();
 
     private transient java.util.concurrent.Callable<java.nio.file.Path> reportDirectory;
 
@@ -422,22 +421,27 @@ public class CoopSessionIntel extends BaseIntelPlugin {
 
     private void renderExportReportButton(TooltipMakerAPI info, float width, Color gray) {
         info.addSectionHeading("诊断报告", Alignment.MID, 8f);
-        info.addPara("一键导出连接状态、链路历史、近期事件以及游戏日志，方便交接和排查。", gray, 4f);
-        info.addPara("报告会保留完整 IP/IPv6 地址和端口；分享前请检查，建议只私下发给协助排查的人。",
+        info.addPara("各台电脑分别操作。先开启本机记录，复现后在离开联机前导出到本机桌面。", gray, 4f);
+        info.addPara("导出会停止记录。未开启时只导出当前快照。不附存档、原始日志或地址，不会自动上传。",
                 Misc.getHighlightColor(), 3f);
         try {
+            ButtonAPI record=info.addButton(CoopLocalDiagnostics.recording()?"停止本机记录":"开始本机记录",
+                    BUTTON_LOCAL_RECORD,Misc.getBasePlayerColor(),Misc.getDarkPlayerColor(),
+                    Math.max(150f, Math.min(width, 260f)),24f,4f);
+            if(record!=null)record.setEnabled(!CoopLocalDiagnostics.busy());
             ButtonAPI button = info.addButton("一键导出诊断报告", BUTTON_EXPORT_REPORT,
                     Misc.getBasePlayerColor(), Misc.getDarkPlayerColor(),
                     Math.max(150f, Math.min(width, 260f)), 24f, 4f);
+            if(button!=null)button.setEnabled(!CoopLocalDiagnostics.busy());
             if (button == null) {
                 logRenderFailureOnce(new IllegalStateException("diagnostic export button creation returned null"));
             }
         } catch (RuntimeException | LinkageError ex) {
             logRenderFailureOnce(ex);
         }
-        Color statusColor = lastExportSucceeded ? Misc.getPositiveHighlightColor() : gray;
+        Color statusColor = CoopLocalDiagnostics.success ? Misc.getPositiveHighlightColor() : gray;
         try {
-            info.addPara("导出状态：%s", 3f, statusColor, lastExportStatus);
+            info.addPara("导出状态：%s", 3f, statusColor, CoopLocalDiagnostics.status);
         } catch (RuntimeException | LinkageError ex) {
             logRenderFailureOnce(ex);
         }
@@ -451,23 +455,10 @@ public class CoopSessionIntel extends BaseIntelPlugin {
 
     @Override
     public void buttonPressConfirmed(Object buttonId, IntelUIAPI ui) {
-        if (buttonId != BUTTON_EXPORT_REPORT) {
-            return;
-        }
-        try {
-            CoopDiagnosticReportExporter.ExportResult result = reportDirectory == null
-                    ? CoopDiagnosticReportExporter.exportCurrent()
-                    : CoopDiagnosticReportExporter.exportCurrent(reportDirectory.call());
-            lastExportSucceeded = true;
-            lastExportStatus = "已导出：" + result.archive().toAbsolutePath()
-                    + "（日志 " + result.includedLogFiles() + " 个，" + result.bytesWritten() + " 字节）";
-            CoopLog.info(CoopSessionIntel.class, "Diagnostic report exported to " + result.archive()
-                    + " with " + result.includedLogFiles() + " game log file(s)");
-        } catch (Exception | LinkageError ex) {
-            lastExportSucceeded = false;
-            lastExportStatus = "导出失败：" + (ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage());
-            CoopLog.warn(CoopSessionIntel.class, "Could not export coop diagnostic report", ex);
-        }
+        if(buttonId==BUTTON_LOCAL_RECORD)CoopLocalDiagnostics.toggle();
+        else if(buttonId==BUTTON_EXPORT_REPORT)
+            CoopLocalDiagnostics.request(reportDirectory==null?CoopDiagnosticReportExporter::defaultOutputDirectory:reportDirectory);
+        else return;
         try {
             if (ui != null) {
                 ui.updateUIForItem(this);
@@ -479,7 +470,7 @@ public class CoopSessionIntel extends BaseIntelPlugin {
 
     /** Test seam for the visible button status; no UI objects or filesystem changes are needed. */
     static String lastExportStatusForTest() {
-        return lastExportStatus;
+        return CoopLocalDiagnostics.status;
     }
 
     private void renderLink(TooltipMakerAPI info, CoopSessionIntelModel model, Color highlight,

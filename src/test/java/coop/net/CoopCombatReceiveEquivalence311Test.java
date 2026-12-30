@@ -75,7 +75,8 @@ class CoopCombatReceiveEquivalence311Test {
         tests.add(DynamicTest.dynamicTest("combat-type-complete-matrix",()->{
             var result=new JSONArray();int count=0;
             for(var t:CoopMessages.Type.values()){boolean accepted=CoopMessageRoutingPolicy.isCombatInboundType(t);if(accepted)count++;result.put(new JSONArray().put(t.name()).put(accepted));}
-            assertEquals(29,count);assertFalse(CoopMessageRoutingPolicy.isCombatInboundType(null));result.put(new JSONArray().put("<null>").put(false));emit("combat-type-complete-matrix",result);
+            assertTrue(CoopMessageRoutingPolicy.isCombatInboundType(CoopMessages.Type.REMOTE_CONTROL));
+            assertEquals(29,count-1,"all prior combat types");assertFalse(CoopMessageRoutingPolicy.isCombatInboundType(null));result.put(new JSONArray().put("<null>").put(false));emit("combat-type-complete-matrix",result);
         }));
         for(String failure:List.of("begin-runtime","poll-linkage"))tests.add(DynamicTest.dynamicTest("finally-browser-"+failure,()->emit("finally-browser-"+failure,isolatedBrowser(failure))));
         return tests.stream();

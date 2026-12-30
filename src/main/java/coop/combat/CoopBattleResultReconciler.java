@@ -147,9 +147,9 @@ public final class CoopBattleResultReconciler {
         var data=CoopPursuitOrders.data();
         var row=CoopWorldEvidence.read(data,result.battleId());
         if (row.containsKey("station") && station==null) return false;
-        if (row.containsKey("mission") || row.containsKey("station") || result.involvedFleetIds().size()<2)
+        if (row.containsKey("mission") || row.containsKey("station"))
             return apply(result,station,patrol);
-        CoopWorldEvidence.prepareEdits(data,result);
+        CoopWorldEvidence.requireEdits(data,result);
         return apply(result,station,patrol,data);
     }
 

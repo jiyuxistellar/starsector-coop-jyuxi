@@ -42,6 +42,78 @@ class Coop274LossPumpTest {
   r.disk.failKey=r.receipt("A");r.disk.fail=true;var packet=r.message("A",true);r.bridge.handle(packet);assertEquals(1,r.fleet.removed);assertEquals(0,r.acks());assertFalse(r.disk.containsKey(r.receipt("A")));
   r.fleet.present=true;r.disk.fail=false;r.bridge.handle(packet);assertEquals(1,r.fleet.removed);assertTrue(r.fleet.present);assertEquals(true,r.disk.get(r.receipt("A")));assertEquals(1,r.acks());
  }}
+ @org.junit.jupiter.params.ParameterizedTest
+ @org.junit.jupiter.params.provider.ValueSource(strings={"missing","unavailable","ambiguous"})
+ void sharedLossNeedsActualMemberBeforeIntentAndCanResume(String path)throws Exception{try(var r=new Rig()){
+  String round=coop.combat.CoopBattleIdentity.createId(r.session.sessionId(),r.session.remotePlayerId(),1022);
+  var packet=r.message(round,true);
+  r.fleet.present=false;
+  if(path.equals("unavailable"))r.pump.installAllyFleetOpsForTest(()->null);
+  if(path.equals("ambiguous"))r.pump.installAllyFleetOpsForTest(()->new Fleet(){public List<String> memberIds(){return List.of("x","x");}});
+  r.bridge.handle(packet);assertEquals(0,r.acks());assertFalse(r.disk.containsKey(r.receipt(round)));
+  assertFalse(r.disk.containsKey("coop.applyingSharedLoss:shared:"+round+":"+r.session.localPlayerId()));
+  r.fleet.present=true;r.pump.installAllyFleetOpsForTest(()->r.fleet);r.bridge.handle(packet);
+  assertEquals(1,r.fleet.removed);assertEquals(1,r.acks());
+  r.fleet.present=true;r.bridge.handle(packet);assertEquals(1,r.fleet.removed);assertEquals(2,r.acks());
+ }}
+ @org.junit.jupiter.params.ParameterizedTest
+ @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+ void sharedLossAfterRepairColdRejectsOppositeReceiptButAcknowledgesOriginal(boolean destroyed)throws Exception{
+  Disk disk=new Disk();
+  String round;
+  try(var r=new Rig(disk)){
+   round=coop.combat.CoopBattleIdentity.createId(r.session.sessionId(),r.session.remotePlayerId(),9223);
+   r.bridge.handle(r.message(round,destroyed));assertEquals(1,r.acks());
+  }
+  try(var r=new Rig(disk)){
+   r.bridge.handle(r.message(round,!destroyed));assertEquals(0,r.acks(),"opposite acknowledged");
+   assertTrue(r.fleet.present);assertEquals(0,r.fleet.removed);
+   r.bridge.handle(r.message(round,destroyed));assertEquals(1,r.acks());assertEquals(0,r.fleet.removed);
+  }
+ }
+ @org.junit.jupiter.params.ParameterizedTest
+ @org.junit.jupiter.params.provider.ValueSource(strings={"ordinary","ambiguous","silent"})
+ void sharedNativeRosterRequiresActualRemoval(String mode)throws Exception{try(var r=new Rig()){
+  var member=api(com.fs.starfarer.api.fleet.FleetMemberAPI.class,(m,a)->m.equals("getId")?"x":null);
+  var roster=new ArrayList<>(List.of(member));if(mode.equals("ambiguous"))roster.add(member);
+  var data=api(FleetDataAPI.class,(m,a)->switch(m){
+   case "getMembersListCopy" -> new ArrayList<>(roster);
+   case "removeFleetMember" -> {if(!mode.equals("silent"))roster.remove(a[0]);yield null;}
+   default -> null;
+  });
+  var fleet=api(CampaignFleetAPI.class,(m,a)->m.equals("getFleetData")?data:null);
+  r.pump.installAllyFleetOpsForTest(()->CoopAllyLossApplier.ops(fleet));
+  var msg=r.message("original",true);r.bridge.handle(msg);r.bridge.handle(msg);
+  assertEquals(mode.equals("ordinary")?2:0,r.acks());
+  assertEquals(mode.equals("ordinary")?0:mode.equals("silent")?1:2,roster.size());
+ }}
+ static CoopMessages.Message damage(Rig r,String battle,float fraction)throws Exception{
+  var base=r.message(battle,false);
+  var outer=new org.json.JSONObject(base.payloadJson());
+  var body=new org.json.JSONObject(outer.getString("body"));var row=body.getJSONObject("loss");
+  var loss=new CoopAllyBattleOutcome(r.session.localPlayerId(),List.of(),List.of(new CoopAllyBattleOutcome.Survivor("1022",fraction,.44f)));
+  row.put("payload",CoopMessages.allyBattleResult(base.sessionId(),1,1,row.getString("ledger"),r.session.remotePlayerId(),loss).payloadJson());
+  return new CoopMessages.Message(base.type(),base.sessionId(),1,1,outer.put("body",body.toString()).toString(),base.senderId());
+ }
+ @Test void f35OldDamageAfterRepairAndReopenDoesNotReplaceCurrentHull()throws Exception {
+  Disk disk=new Disk();
+  float[] hp={1f};int[] touches={0};
+  var fleet=new Fleet(){
+   public List<String> memberIds(){return List.of("1022");}
+   public float hullFraction(String id){return hp[0];}
+   public boolean setHullFraction(String id,float v){hp[0]=v;touches[0]++;return true;}
+  };
+  for(int pass=0;pass<3;pass++)try(var r=new Rig(disk)){
+   r.pump.installAllyFleetOpsForTest(()->fleet);
+   r.bridge.handle(damage(r,"first",.9223f));
+   if(pass==0){assertEquals(.9223f,hp[0]);hp[0]=1f;}
+   assertEquals(1,r.acks());assertEquals(1f,hp[0]);assertEquals(1,touches[0]);
+   r.bridge.handle(damage(r,"first",.2f));assertEquals(1,r.acks());
+   r.bridge.handle(damage(r,"first",.9223f));assertEquals(2,r.acks());
+   assertEquals(1f,hp[0]);assertEquals(1,touches[0]);
+   if(pass==2){r.bridge.handle(damage(r,"second",.7f));assertEquals(.7f,hp[0]);assertEquals(2,touches[0]);}
+  }
+ }
  @Test void pendingReceiptProtectsAppliedLossAfterMemoryDedupEviction()throws Exception{try(var r=new Rig()){
   r.disk.failKey=r.receipt("A");r.disk.fail=true;var original=r.message("A",true);r.bridge.handle(original);r.fleet.present=true;
   for(int i=0;i<540;i++)r.bridge.handle(r.message("later"+i,false));r.bridge.handle(original);assertEquals(1,r.fleet.removed);assertTrue(r.fleet.present);assertFalse(r.disk.containsKey(r.receipt("A")));
@@ -59,6 +131,31 @@ class Coop274LossPumpTest {
   r.disk.failKey=r.receipt("A");r.disk.fail=true;var packet=r.message("A",true);r.bridge.handle(packet);var reloaded=new Disk();reloaded.putAll(r.disk);r.pump.close();
   try(var next=new Rig(reloaded)){next.bridge.handle(packet);next.flush();next.bridge.handle(packet);assertEquals(0,next.fleet.removed);assertEquals(0,next.acks());assertTrue(next.disk.containsKey("coop.applyingSharedLoss:shared:A:"+next.session.localPlayerId()));}
  }}
+ @Test void partialColdRestoreWithOriginalLossProofCannotDestroyTheReplacementAgain()throws Exception{
+  var partial=new Disk();String round;String proof;String applied;CoopMessages.Message packet;
+  try(var r=new Rig()){
+   round=coop.combat.CoopBattleIdentity.createId(r.session.sessionId(),r.session.remotePlayerId(),903);
+   packet=r.message(round,true);
+   r.bridge.handle(packet);assertEquals(1,r.fleet.removed);assertEquals(1,r.acks());
+   applied=r.receipt(round);
+   proof="coop.confirmedHullLoss:shared:"+round+":"+r.session.localPlayerId();
+   assertNotNull(r.disk.get(proof));assertEquals(true,r.disk.get(applied));
+   partial.putAll(r.disk);
+  }
+  // Deliberately restore an incomplete receipt set. The proof only exists after
+  // a fleet write. It can block re-application but cannot itself authorize ACK.
+  var complete=new Disk();complete.putAll(partial);partial.remove(applied);
+  try(var r=new Rig(partial)){
+   r.bridge.handle(packet);r.flush();r.bridge.handle(packet);
+   assertEquals(0,r.fleet.removed,"same-id rescue must survive an incomplete read");
+   assertTrue(r.fleet.present);assertEquals(0,r.acks());
+   assertEquals(complete.get(proof),r.disk.get(proof));assertFalse(r.disk.containsKey(applied));
+   assertFalse(r.disk.containsKey("coop.applyingSharedLoss:shared:"+round+":"+r.session.localPlayerId()));
+  }
+  try(var r=new Rig(complete)){
+   r.bridge.handle(packet);assertEquals(0,r.fleet.removed);assertTrue(r.fleet.present);assertEquals(1,r.acks());
+  }
+ }
  @Test void successfulApplicationStoresFinalReceiptAndRemovesApplyingIntent()throws Exception{try(var r=new Rig()){
   r.bridge.handle(r.message("A",true));assertEquals(1,r.fleet.removed);assertEquals(true,r.disk.get(r.receipt("A")));assertFalse(r.disk.containsKey("coop.applyingSharedLoss:shared:A:"+r.session.localPlayerId()));assertEquals(1,r.acks());
  }}

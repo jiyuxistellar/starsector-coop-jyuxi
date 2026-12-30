@@ -158,6 +158,16 @@ public final class CoopBattleTransition {
     public synchronized java.util.Set<String> committedParticipantPlayerIds(){return java.util.Set.copyOf(committedParticipants);}
     public synchronized boolean isParticipant(String id){return participants.contains(id);}
 
+    /** Only the renewed seat must re-attest its original live engine before COMMIT.
+     * Consent, the initial START and its deadline do not change on reconnect. */
+    synchronized void requireCurrentScene(String player) {
+        if (!phase.admittingNativeScene() || !participants.contains(player)) return;
+        var ready = participantActions.get(Action.SCENE_READY);
+        if (ready == null || !ready.remove(player)) return;
+        acceptedActions.remove(Action.SCENE_READY);
+        phase = Phase.STARTING;
+    }
+
     synchronized java.util.Set<String> waitingForScene() {
         if (!phase.admittingNativeScene()) return java.util.Set.of();
         var waiting = new java.util.LinkedHashSet<>(participants);
@@ -202,6 +212,56 @@ public final class CoopBattleTransition {
 
     /** Applies one authenticated protocol action. Replays of the same action from the same actor are no-ops. */
     public synchronized boolean apply(Action action, String actorPlayerId, String reason, long nowMillis) {
+        return applyGated(action,actorPlayerId,reason,nowMillis,null);
+    }
+
+    /** Only the original COMMIT may transfer an inherited order. Check actor, phase and replay
+     * before the campaign-thread write. A refused write leaves the same scene ready to retry. */
+    synchronized boolean commitPursuit(String actor, String reason, long now, java.util.function.BooleanSupplier transfer) {
+        return applyGated(Action.COMMIT,actor,reason,now,Objects.requireNonNull(transfer));
+    }
+
+    /**
+     * Separate admission for campaign desks. No synthetic SCENE_READY and no START
+     * may imply COMMIT. Caller owns either H's matching live engine and immutable
+     * dispatch record, or the original authority decision at a rendered seat.
+     */
+    synchronized boolean commitRemote(CoopRemoteControlRound proof,String actor,long now,
+                                       java.util.function.BooleanSupplier publish) {
+        if (proof==null || !proof.owns(this) || !authorityPlayerId.equals(actor)
+                || phase!=Phase.STARTING || !acceptedActions.containsKey(Action.START)
+                || now<lastProgressAtMillis || !proof.original.equals(participants)
+                || !proof.seats.keySet().equals(participants) || proof.fault || proof.entered
+                || proof.host && !proof.dispatched || !proof.host && proof.desk==null
+                || proof.seats.values().stream().anyMatch(s->!s.ready) || issuingRemote) return false;
+        issuingRemote=true;
+        try {
+            if (!publish.getAsBoolean() || phase!=Phase.STARTING || !proof.owns(this)
+                    || !participants.equals(proof.original)) return false;
+            committedParticipants.addAll(participants);
+            acceptedActions.put(Action.COMMIT,actor);
+            lastProgressAtMillis=now;
+            proof.entered=true;
+            phase=Phase.ACTIVE;
+            return true;
+        } finally { issuingRemote=false; }
+    }
+    private boolean issuingRemote;
+
+    synchronized boolean returnRemote(CoopRemoteControlRound proof,String local,String sender,String reason,long now) {
+        if(proof==null || !proof.owns(this) || !proof.awaitingDecision(local) || !authorityPlayerId.equals(sender)
+                || !participants.equals(proof.original) || !participants.equals(java.util.Set.of(local))
+                || !acceptedActions.containsKey(Action.START) || now<lastProgressAtMillis
+                || proof.fault || proof.host || issuingRemote)return false;
+        committedParticipants.addAll(participants);
+        acceptedActions.put(Action.COMMIT,sender);
+        proof.entered=true;
+        phase=Phase.ACTIVE;
+        return apply(Action.RETURN_BEGIN,sender,reason,now);
+    }
+
+    private boolean applyGated(Action action,String actorPlayerId,String reason,long nowMillis,
+                               java.util.function.BooleanSupplier transfer) {
         Objects.requireNonNull(action, "action");
         String actor = requireText(actorPlayerId, "actorPlayerId");
         if (nowMillis < lastProgressAtMillis) {
@@ -240,6 +300,8 @@ public final class CoopBattleTransition {
         if (next == null) {
             throw new IllegalStateException("action " + action + " is not valid from phase " + phase);
         }
+        if (transfer!=null && !transfer.getAsBoolean()) return false;
+        if(coop.presence.Flight.on())coop.presence.Flight.log("BATTLE","TRANSITION_DECISION","APPLY","OK","CHECKS_PASSED",transitionId,battleId,actor,"","actionKind",action,"before",phase,"next",next,"participants",participants.size(),"timeMs",nowMillis,"elapsedMs",nowMillis-lastProgressAtMillis);
         phase = next;
         // An inherited pursuit may continue with only its original authority after every
         // other committed participant has exhausted reconnect grace. No synthetic peer
@@ -247,6 +309,8 @@ public final class CoopBattleTransition {
         if(participants.isEmpty()&&action==Action.OFFER)phase=Phase.ACCEPTED;
         if(participants.isEmpty()&&action==Action.START)phase=Phase.SCENE_READY;
         if (action == Action.COMMIT) committedParticipants.addAll(participants);
+        if(coop.presence.Flight.on()&&action==Action.COMMIT)for(var seat:committedParticipants)
+            coop.presence.Flight.log("BATTLE","COMMITTED_SEAT","AFTER","OK","NOT_DEPLOYMENT",transitionId,battleId,seat,"","committed",true,"phase",phase);
         acceptedActions.put(action, actor);
         lastProgressAtMillis = nowMillis;
         if (action == Action.ABORT) {
@@ -268,14 +332,17 @@ public final class CoopBattleTransition {
                 ? DEFAULT_RETURN_TIMEOUT_MILLIS
                 : phase.admittingNativeScene()
                     ? DEFAULT_START_TIMEOUT_MILLIS : DEFAULT_JOIN_TIMEOUT_MILLIS;
-        return switch (phase) {
+        boolean expired=switch (phase) {
             case OFFERED, ACCEPTED, STARTING, SCENE_READY, RETURNING, RETURN_READY ->
                     nowMillis - lastProgressAtMillis >= timeout;
             default -> false;
         };
+        if(expired)coop.presence.Flight.log("BATTLE","TRANSITION_DEADLINE","TIMEOUT","HOLD","EXPIRED",transitionId,battleId,"","","phase",phase,"elapsedMs",nowMillis-lastProgressAtMillis,"budgetMs",timeout);
+        return expired;
     }
 
-    private Phase nextPhase(Action action) {
+
+            private Phase nextPhase(Action action) {
         return switch (action) {
             case OFFER -> phase == Phase.CAMPAIGN ? Phase.OFFERED : null;
             case ACCEPT -> phase == Phase.OFFERED ? Phase.ACCEPTED : null;

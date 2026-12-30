@@ -483,3 +483,21 @@ test {
         events 'started', 'passed', 'failed', 'skipped'
     }
 }
+
+// Use the supplied V2 launcher implementation in both normal launcher payloads.
+// The original patch ships bytecode only. Pin that input, never the user's translation version.
+tasks.named('compileLauncherJava') {
+    def v2 = file('compatibility/launcher-v2')
+    inputs.dir(v2)
+    doLast {
+        def rows = new File(v2, 'SHA256SUMS').readLines('UTF-8')
+        assert rows.size() == 3
+        rows.each { line ->
+            def (expected, name) = line.split('  ')
+            assert name ==~ /Coop(ChineseEdition|EngineProfiles|TranslationCompatibility)\.class\.bin/
+            def bytes = new File(v2, name).bytes
+            assert java.security.MessageDigest.getInstance('SHA-256').digest(bytes).encodeHex().toString() == expected
+            new File(destinationDirectory.get().asFile, 'coop/launcher/' + name.dropRight(4)).bytes = bytes
+        }
+    }
+}

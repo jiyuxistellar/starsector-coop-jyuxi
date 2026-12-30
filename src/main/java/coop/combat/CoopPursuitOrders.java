@@ -41,12 +41,17 @@ final class CoopPursuitOrders {
         return value==null?Map.of():decode(key,value);
     }
     static boolean blocked(Map<String,Object> data,String target) {
+        return blockedExcept(data,target,null);
+    }
+    static boolean blockedExcept(Map<String,Object> data,String target,CoopHostedTransfer live) {
         if (target==null || target.isBlank() || data==null || !data.containsKey(KEY)) return false;
         try {
             for (var e:orders(data).entrySet()) {
                 var pair=(List<?>)CoopJson.parse(e.getKey());
                 if (!target.equals(pair.get(0))) continue;
                 var row=decode(e.getKey(),e.getValue());
+                if (live!=null && live.ownsStore(data) && target.equals(live.target) && PENDING.equals(row.get("phase"))
+                        && live.sameOrder(row)) continue;
                 if (!END.equals(row.get("phase"))) return true;
             }
         } catch (RuntimeException invalid) { return true; }
@@ -69,6 +74,30 @@ final class CoopPursuitOrders {
         return false;
     }
 
+    private static boolean currentHolder(Map<String,Object> data,Map<String,Object> prior,
+                                         String session,String parent,String owner) {
+        return ENTERED.equals(prior.get("phase")) && parent.equals(prior.get("next"))
+                && parent.equals(prior.get("holder")) && "true".equals(prior.get("parentClosed"))
+                && witnessedFee(data,prior) && session.equals(prior.get("session")) && owner.equals(prior.get("owner"));
+    }
+
+    /** The exception is confined to selecting the next leg at the same native victory menu.
+     * No other target lock, session, cold review or competing active order can be discharged. */
+    static boolean canExtendHosted(Map<String,Object> data,String session,String parent,String owner,String target) {
+        if (data==null || !data.containsKey(KEY) || chosen(data,parent)) return false;
+        boolean seen=false;
+        for (var e:orders(data).entrySet()) {
+            if (!target.equals(((List<?>)CoopJson.parse(e.getKey())).get(0))) continue;
+            var row=decode(e.getKey(),e.getValue());
+            if (END.equals(row.get("phase"))) continue;
+            if (seen || !"HOSTED".equals(row.get("route")) || !currentHolder(data,row,session,parent,owner)
+                    || !(row.get("operation") instanceof String op) || op.isBlank()
+                    || !(row.get("occupied") instanceof List<?> occupied) || !occupied.contains(owner)) return false;
+            seen=true;
+        }
+        return seen;
+    }
+
     /** Only RC8's plain manual PURSUE has this tariff. No guest amount or paid option is accepted. */
     static boolean select(Map<String,Object> data,String session,String parent,String owner,String target,
                           String next,String version,Set<String> seats,long now,String route) {
@@ -87,8 +116,9 @@ final class CoopPursuitOrders {
             if (!target.equals(scope.get(0))) continue;
             var prior=decode(e.getKey(),e.getValue());
             if (END.equals(prior.get("phase"))) continue;
-            if (!ENTERED.equals(prior.get("phase")) || !parent.equals(prior.get("next"))
-                    || !session.equals(prior.get("session")) || !owner.equals(prior.get("owner"))) return false;
+            // Extending a chain retires its predecessor. Require the same
+            // proof as settlement before marking that parent's order CONTINUED.
+            if (!predecessor.isEmpty() || !currentHolder(data,prior,session,parent,owner)) return false;
             predecessor=e.getKey();
         }
         var row=new LinkedHashMap<String,Object>();
@@ -127,11 +157,54 @@ final class CoopPursuitOrders {
             copy.put(key,encode(row));
             data.put(KEY,copy);
         } else if (table.putIfAbsent(key,encode(row))!=null) return false;
-        return read(data,target,parent).get("operation").equals(row.get("operation"));
+        return row.equals(read(data,target,parent));
+    }
+
+    /** A delegated room is live only in the campaign that issued its order.
+     * Check the immutable selection, allowing the normal dispatch and holder
+     * changes. Child ids can coincide on separate loads of the same campaign. */
+    static final class LiveOrder {
+        private final Map<String,Object> campaign;
+        private final Map<String,Object> selection;
+        private final String parent,target;
+        LiveOrder(Map<String,Object> data,String target,String parent) {
+            this.campaign=data;this.parent=parent;this.target=target;
+            this.selection=Map.copyOf(read(data,target,parent));
+        }
+        boolean matches(Map<String,Object> data) {
+            if(data!=campaign)return false;
+            Map<String,Object> current;
+            try {current=read(data,target,parent);}
+            catch(RuntimeException unreadable){
+                coop.util.CoopLog.warn(CoopPursuitOrders.class,"Delegated order not readable, holding "+parent,unreadable);
+                return false;
+            }
+            return selection.get("operation") instanceof String id && !id.isBlank()
+                    && "DELEGATED".equals(selection.get("route"))
+                    && selection.entrySet().stream().allMatch(e->switch(e.getKey()){
+                        case "phase","holder","occupied" -> true;
+                        default -> e.getValue().equals(current.get(e.getKey()));
+                    });
+        }
+        boolean at(Map<String,Object> data,String phase) {
+            if(!matches(data))return false;
+            var row=read(data,target,parent);
+            if(!phase.equals(row.get("phase")))return false;
+            if(REVIEW.equals(phase))return parent.equals(row.get("holder")) && !row.containsKey("parentClosed")
+                    && List.of().equals(row.get("occupied"));
+            return selection.get("next").equals(row.get("holder")) && "true".equals(row.get("parentClosed"))
+                    && (!END.equals(phase) || List.of().equals(row.get("occupied")));
+        }
+        boolean cancel(Map<String,Object> data,String session,String reason) {
+            if(!matches(data) || !session.equals(selection.get("session")))return false;
+            isolate(data,session,parent,target,reason);
+            return at(data,REVIEW);
+        }
     }
 
     // Evidence of the already finished parent survives losing the native dialog. Never a minting authority.
     static void rememberParent(Map<String,Object> data,CoopHostedTransfer tx,Map<String,Object> proof) {
+        if (!tx.ownsStore(data)) throw new IllegalStateException("pursuit parent campaign changed");
         var row=read(data,tx.target,tx.parent);
         if (!tx.sameOrder(row) || !PENDING.equals(row.get("phase")) || !tx.parent.equals(row.get("holder"))
                 || !tx.parent.equals(proof.get("round")) || !tx.session.equals(proof.get("session"))
@@ -148,7 +221,7 @@ final class CoopPursuitOrders {
     }
 
     static String beforeForce(Map<String,Object> data,CoopHostedTransfer tx,String payer,long now,Map<String,String> wallet) {
-        if (!payer.equals(tx.owner) || wallet==null || Integer.parseInt(wallet.get("storyPoints"))<1
+        if (!tx.ownsStore(data) || !payer.equals(tx.owner) || wallet==null || Integer.parseInt(wallet.get("storyPoints"))<1
                 || !ready(data,tx.session,tx.parent,tx.target,tx.child,payer,Set.of(payer),now)) return "";
         var row=read(data,tx.target,tx.parent);
         if (!tx.sameOrder(row) || row.containsKey("nativeDispatch")
@@ -161,6 +234,7 @@ final class CoopPursuitOrders {
         return row.equals(read(data,tx.target,tx.parent))?(String)row.get("operation"):"";
     }
     static boolean afterForce(Map<String,Object> data,CoopHostedTransfer tx,String payer,String operation,Map<String,String> after) {
+        if (!tx.ownsStore(data)) return false;
         var row=read(data,tx.target,tx.parent);
         if (!tx.sameOrder(row) || !operation.equals(row.get("operation")) || !payer.equals(row.get("nativePayer")) || !payer.equals(tx.owner)
                 || !tx.session.equals(row.get("session")) || !tx.child.equals(row.get("next"))
@@ -189,7 +263,20 @@ final class CoopPursuitOrders {
     }
     static boolean verifyGuest(Map<String,Object> data,Map<String,Object> row) {
         if (!guestPaid(row)) return false;
-        var fee=CoopGuestForce.read(data,(String)row.get("parent"));
+        String parent=(String)row.get("parent");
+        var fee=CoopGuestForce.read(data,parent);
+        if (!parent.equals(fee.get("round")) || !(fee.get("id") instanceof String)
+                || !(fee.get("before") instanceof String) || !(fee.get("after") instanceof String)) return false;
+        if (CoopWorldEvidence.known(data,parent)) {
+            // Check the original paid lease, never the live connection after a cold read.
+            var world=CoopWorldEvidence.read(data,parent);
+            if (!(world.get("permit") instanceof String permit) || !world.get("session").equals(row.get("session"))
+                    || !world.get("actor").equals(row.get("owner")) || !world.get("target").equals(row.get("target"))
+                    || !(row.get("version") instanceof String lease)) return false;
+            var scope=new CoopGuestForce.Scope((String)row.get("session"),parent,(String)row.get("owner"),
+                    lease,(String)row.get("target"),permit);
+            if (!scope.binding().equals(fee.get("bind"))) return false;
+        }
         return "PAID".equals(fee.get("state")) && row.get("owner").equals(fee.get("owner"))
                 && row.get("owner").equals(row.get("nativePayer")) && row.get("target").equals(fee.get("target"))
                 && Map.of("reference",row.get("operation"),"status","COMMITTED","source","RC8_GUEST_FORCE",
@@ -203,7 +290,8 @@ final class CoopPursuitOrders {
                 || !next.equals(row.get("next")) || !player.equals(row.get("owner")) || !lease.equals(row.get("version"))
                 || !receipt.equals(((Map<?,?>)row.get("fees")).get("receipt"))) return false;
         row.put("nativeDispatch","CONFIRMED_PAID");
-        orders(data).put(key(target,parent),encode(row));return true;
+        orders(data).put(key(target,parent),encode(row));
+        return row.equals(read(data,target,parent));
     }
     static boolean confirmedForce(Map<String,Object> row) {
         return "FORCE_ENGAGE".equals(row.get("choice")) && "HOSTED".equals(row.get("route"))
@@ -214,7 +302,8 @@ final class CoopPursuitOrders {
     // A callback can throw after changing native balances. A saved CALLING may never authorize a retry.
     static boolean dispatch(Map<String,Object> data,CoopHostedTransfer tx,String payer,long now,
                             java.util.function.Supplier<Map<String,String>> wallet,Runnable action) {
-        if (!ready(data,tx.session,tx.parent,tx.target,tx.child,tx.owner,Set.of(tx.owner),now)) return false;
+        if (!tx.ownsStore(data) || !tx.ownsCampaign(Global.getSector())
+                || !ready(data,tx.session,tx.parent,tx.target,tx.child,tx.owner,Set.of(tx.owner),now)) return false;
         var row=read(data,tx.target,tx.parent);
         if (!tx.sameOrder(row) || row.containsKey("nativeDispatch")) return false;
         boolean paid=confirmedForce(row);
@@ -224,7 +313,7 @@ final class CoopPursuitOrders {
             tx.cancel(tx.session,tx.child,"WALLET_UNAVAILABLE");
             return false;
         }
-        if (!row.equals(read(data,tx.target,tx.parent))) return false;
+        if (!tx.ownsCampaign(Global.getSector()) || !row.equals(read(data,tx.target,tx.parent))) return false;
         row.put("nativeDispatch","CALLING");
         row.put("nativePayer",payer);
         row.put("nativeBefore",before);
@@ -237,7 +326,10 @@ final class CoopPursuitOrders {
             action.run();
             completed=true;
         } finally {
-            var after=wallet.get();
+            // A native callback may change the active campaign. A matching balance in
+            // another campaign is not evidence that this operation completed.
+            var after=tx.ownsCampaign(Global.getSector())?wallet.get():null;
+            if (!tx.ownsCampaign(Global.getSector())) after=null;
             var current=read(data,tx.target,tx.parent);
             if (!tx.sameOrder(current))
                 throw new IllegalStateException("pursuit operation replaced");
@@ -269,6 +361,17 @@ final class CoopPursuitOrders {
     }
 
     /** Called synchronously at the authority's COMMIT, before external callbacks or acknowledgements. */
+    static boolean transfer(Map<String,Object> data,String session,String parent,String target,String next,String owner,
+                            Set<String> players,long now) {
+        try {
+            enter(data,session,parent,target,next,owner,players,now);
+            return true;
+        } catch (IllegalStateException conflict) {
+            coop.util.CoopLog.warn(CoopPursuitOrders.class,"Pursuit handover refused, holding COMMIT "+next,conflict);
+            return false;
+        }
+    }
+
     static void enter(Map<String,Object> data,String session,String parent,String target,String next,String owner,
                       Set<String> players,long now) {
         if (!ready(data,session,parent,target,next,owner,players,now)
@@ -278,7 +381,15 @@ final class CoopPursuitOrders {
         row.put("occupied",List.copyOf(new TreeSet<>(players)));
         row.put("holder",next);
         row.put("parentClosed","true");
-        orders(data).put(key(target,parent),encode(row));
+        String index=key(target,parent),expected=encode(row);
+        // An interrupted put may already have installed the exact sealed entry.
+        // Never acknowledge or forward COMMIT on a missing or divergent write.
+        try {
+            orders(data).put(index,expected);
+        } catch (RuntimeException failure) {
+            coop.util.CoopLog.warn(CoopPursuitOrders.class,"Pursuit handover interrupted, reading original order "+next,failure);
+        }
+        if (!expected.equals(orders(data).get(index))) throw new IllegalStateException("pursuit order not installed");
     }
 
     static void isolate(Map<String,Object> data,String session,String parent,String target,String reason) {
@@ -297,11 +408,19 @@ final class CoopPursuitOrders {
         row.put("reason",reason);
         orders(data).put(key(target,parent),encode(row));
     }
+    private static boolean witnessedFee(Map<String,Object> data,Map<String,Object> row) {
+        if ("PURSUE".equals(row.get("choice")))
+            return Map.of("credits","NOT_REQUIRED","storyPoints","NOT_REQUIRED","supplies","NOT_REQUIRED").equals(row.get("fees"))
+                    && (!row.containsKey("nativeDispatch") || "CONFIRMED_FREE".equals(row.get("nativeDispatch")));
+        return "CONFIRMED_PAID".equals(row.get("nativeDispatch")) && (confirmedForce(row) || verifyGuest(data,row));
+    }
+
     /** The world authority can close only its own matching returned child. An old CANCEL never enters here. */
     static void settled(Map<String,Object> data,String session,String target,String parent,String child) {
         var row=read(data,target,parent);
         if (!ENTERED.equals(row.get("phase")) || !session.equals(row.get("session"))
-                || !child.equals(row.get("holder")) || !child.equals(row.get("next"))) return;
+                || !child.equals(row.get("holder")) || !child.equals(row.get("next"))
+                || !witnessedFee(data,row)) return;
         row.put("phase",END);
         row.put("resolution","WORLD_RECEIPT");
         row.put("occupied",List.of());
@@ -319,7 +438,7 @@ final class CoopPursuitOrders {
             // Loading deliberately removed the live room. Only the exact successor and its confirmed
             // campaign result may discharge the archived handover, never a fresh session or target.
             if ("DELEGATED".equals(prior.get("route")) && session.equals(prior.get("session"))
-                    && round.authority().equals(prior.get("owner")) && "PURSUE".equals(prior.get("choice"))
+                    && round.authority().equals(prior.get("owner")) && witnessedFee(data,prior)
                     && battle.equals(prior.get("next")) && battle.equals(prior.get("holder"))
                     && "true".equals(prior.get("parentClosed"))
                     && (ENTERED.equals(prior.get("phase")) || REVIEW.equals(prior.get("phase"))
@@ -338,6 +457,27 @@ final class CoopPursuitOrders {
         old.put("resolution","ORIGINAL_WORLD_RECEIPT");
         orders(data).put(key(target,battle),encode(old));
     }
+    // Evidence for a manual free dismissal after automatic dispatch was unsafe.
+    // The receipt must already have been retired by this exact host window.
+    static boolean finishExpiredExit(Map<String,Object> data,String sid,String host,String owner,
+                                     String target,String parent,String handoff) {
+        if (data==null || sid==null || host==null || owner==null || host.equals(owner)
+                || handoff==null || handoff.isBlank() || target==null || target.isBlank()
+                || !(data.get(CoopHostPursuitWindow.KEY) instanceof Map<?,?> receipt)
+                || !json(List.of(parent,owner,handoff,target,"REVIEW")).equals(receipt.get(parent))) return false;
+        var round=CoopEncounterRounds.get(data,parent);
+        if (round==null || !round.initiator().equals(owner) || !round.players().contains(owner)
+                || !round.targets().contains(target) || !CoopEncounterRounds.confirmedReturn(data,parent,host,true))return false;
+        var row=read(data,target,parent);
+        if (!row.equals(Map.of("session",sid,"target",target,"parent",parent,"holder",parent,
+                "phase",REVIEW,"reason","NO_VERIFIED_EXIT","choice","UNRESOLVED","occupied",List.of())))return false;
+        var closed=new LinkedHashMap<>(row);
+        closed.put("phase",END);
+        closed.put("resolution","PARENT_NATIVE_RETURN_ONLY");
+        orders(data).put(key(target,parent),encode(closed));
+        return true;
+    }
+
     static boolean cancelledParent(Map<String,Object> data,String sid,String target,String parent,String child) {
         if (sid==null || child==null || target==null || parent==null || child.equals(parent)) return false;
         var row=read(data,target,parent);

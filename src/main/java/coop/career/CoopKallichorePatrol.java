@@ -148,10 +148,18 @@ public final class CoopKallichorePatrol {
         var global = sector == null ? null : sector.getMemoryWithoutUpdate();
         if (global == null || !(global.get("$gaKA_ref") instanceof GAKallichore mission)
                 || mission.getCurrentStage() != GAKallichore.Stage.RETURN_TO_ACADEMY) return null;
+        if (id == null || id.isBlank()) return null;
+        CampaignFleetAPI original = null;
         for (var marker : mission.getData(GAKallichore.Stage.RETURN_TO_ACADEMY).important) {
-            if (marker.entity instanceof CampaignFleetAPI fleet && id.equals(fleet.getId()) && isPursuit(fleet)) return fleet;
+            if (!(marker.entity instanceof CampaignFleetAPI fleet) || !id.equals(fleet.getId())) continue;
+            if (!isPursuit(fleet) || original != null && original != fleet) return null;
+            original = fleet;
         }
-        return null;
+        if (original == null) return null;
+        for (var trigger : mission.getTriggers()) {
+            if (trigger.getCondition() instanceof GuestRange range && !belongsTo(original, range.player)) return null;
+        }
+        return original;
     }
 
     /** Link the exact mission reference to the original native patrol, never an actor-supplied id. */
@@ -327,6 +335,14 @@ public final class CoopKallichorePatrol {
         TriggerAction original(String expectedFlag) { return expectedFlag.equals(ownerFlag) ? original : null; }
 
         @Override public void doAction(TriggerActionContext context) {
+            String flag = ownerFlag == null ? OWNER : ownerFlag;
+            boolean archive = OWNER.equals(flag) && context.mission instanceof GAKallichore;
+            boolean postRecovery = NativeZigguratPostPatrol.OWNER.equals(flag);
+            if (archive && ((GAKallichore) context.mission).getTriggers().stream().noneMatch(trigger ->
+                    trigger.getCondition() instanceof GuestRange range && range.player.equals(player)
+                            && trigger.getActions().contains(this))) return;
+            if (postRecovery && (!(context.mission instanceof NativeZigguratPostPatrol mission)
+                    || !mission.acceptsOrder(this, player))) return;
             var actor = mirror(player);
             if (actor == null) {
                 if (standalone()) original.doAction(context);
@@ -334,16 +350,20 @@ public final class CoopKallichorePatrol {
                 return;
             }
             var patrol = context.fleet;
+            var memory = patrol.getMemoryWithoutUpdate();
+            if ((archive || postRecovery) && memory.get(flag) != null && !player.equals(memory.get(flag))) return;
             if (patrol.getAI() == null) {
                 patrol.setAI(Global.getFactory().createFleetAI(patrol));
                 var location = patrol.getLocation();
                 patrol.setLocation(location.x, location.y);
             }
-            var memory = patrol.getMemoryWithoutUpdate();
-            memory.set(ownerFlag == null ? OWNER : ownerFlag, player);
+            var current = archive || postRecovery ? patrol.getCurrentAssignment() : null;
+            boolean assigned = player.equals(memory.get(flag)) && current != null
+                    && current.getAssignment() == FleetAssignment.INTERCEPT && current.getTarget() == actor;
+            memory.set(flag, player);
             memory.set(FleetAIFlags.PLACE_TO_LOOK_FOR_TARGET, new Vector2f(actor.getLocation()), INTERCEPT_DAYS);
             if (patrol.getAI() instanceof ModularFleetAIAPI ai) ai.getTacticalModule().setTarget(actor);
-            patrol.addAssignmentAtStart(FleetAssignment.INTERCEPT, actor, INTERCEPT_DAYS, null);
+            if (!assigned) patrol.addAssignmentAtStart(FleetAssignment.INTERCEPT, actor, INTERCEPT_DAYS, null);
             if (!patrol.hasScriptOfClass(MissionFleetAutoDespawn.class)) {
                 patrol.addScript(new MissionFleetAutoDespawn(context.mission, patrol));
             }

@@ -5,6 +5,8 @@ import com.fs.starfarer.api.GameState;
 import com.fs.starfarer.api.campaign.CampaignUIAPI;
 import com.fs.starfarer.api.campaign.SectorAPI;
 import coop.util.CoopLog;
+import coop.career.CoopAutosaveObservation;
+import coop.career.CoopAutosaveObservation.Save;
 import coop.net.CoopConnectionRole;
 import java.util.function.Supplier;
 
@@ -60,6 +62,7 @@ public final class CoopPreBattleAutosave {
     private void observe(Outcome next) {
         if (!invoking) return;
         receipt = receipt == null || receipt == next ? next : Outcome.REFUSED;
+        coop.presence.Flight.log("SAVE","AUTO_OUTCOME","CALLBACK","INFO",receipt.name(),"","","","","observed",next);
     }
 
     boolean invoke(Runnable nativeSave, String reason) {
@@ -78,15 +81,18 @@ public final class CoopPreBattleAutosave {
         if (startedAs == CoopConnectionRole.GUEST && role.get() == startedAs
                 && receipt == Outcome.PERSONAL_WRITTEN) {
             lastPersonalAtMillis = System.currentTimeMillis();
+            CoopAutosaveObservation.save(Save.PERSONAL_WRITTEN);
             CoopLog.info(getClass(), "Coop pre-battle autosave PERSONAL_WRITTEN (local file only): " + reason);
             return true;
         }
         if (startedAs == CoopConnectionRole.HOST && role.get() == startedAs
                 && receipt == Outcome.HOST_PUBLISHED) {
             lastAutosaveAtMillis = System.currentTimeMillis();
+            CoopAutosaveObservation.save(Save.HOST_PUBLISHED);
             CoopLog.info(getClass(), "Coop pre-battle autosave HOST_PUBLISHED (seat receipts separate): " + reason);
             return true;
         }
+        CoopAutosaveObservation.save(receipt==null?Save.NO_RECEIPT:Save.REFUSED);
         CoopLog.info(getClass(), "Coop pre-battle autosave "
                 + (receipt == null ? "NO_PUBLICATION_RECEIPT" : "REFUSED") + ": " + reason);
         return false;
@@ -107,14 +113,17 @@ public final class CoopPreBattleAutosave {
 
     /** Clock-injectable form: skipped entirely while the throttle window is open. */
     public void request(String reason, long nowMillis) {
+        coop.presence.Flight.log("SAVE","AUTO_REQUEST","BEFORE","INFO","PRE_BATTLE","","","","","timeMs",nowMillis);
         var current = role.get();
         long last = current == CoopConnectionRole.GUEST ? lastPersonalAtMillis
                 : current == CoopConnectionRole.HOST ? lastAutosaveAtMillis : Long.MIN_VALUE;
         if (isRecentEnough(last, nowMillis)) {
+            CoopAutosaveObservation.save(Save.SKIPPED);
             CoopLog.info(CoopPreBattleAutosave.class,
                     "Coop pre-battle autosave skipped (saved recently): " + reason);
             return;
         }
+        if(pendingReason==null)CoopAutosaveObservation.save(Save.REQUEST);
         pendingReason = reason == null || reason.trim().isEmpty() ? "coop battle" : reason.trim();
     }
 
@@ -125,6 +134,7 @@ public final class CoopPreBattleAutosave {
 
     /** Drops a queued autosave without performing it (session end / battle cancelled). */
     public void cancel() {
+        CoopAutosaveObservation.save(Save.CANCELLED);
         pendingReason = null;
     }
 
@@ -156,8 +166,9 @@ public final class CoopPreBattleAutosave {
             // Tells CoopSaveIndex that the row this produces is an autosave; see its
             // beginCoopAutosave doc for why that cannot be worked out from the hooks themselves.
             return invoke(ui::autosave, reason);
-        } catch (RuntimeException | LinkageError ex) {
+        } catch (RuntimeException | LinkageError ex) {coop.presence.Flight.caught("CATCH_PRE_BATTLE_AUTOSAVE","EXISTING_HANDLER",ex);
             pendingReason = null;
+            CoopAutosaveObservation.save(Save.FAILED);
             CoopLog.warn(CoopPreBattleAutosave.class, "Coop pre-battle autosave failed", ex);
             return false;
         }

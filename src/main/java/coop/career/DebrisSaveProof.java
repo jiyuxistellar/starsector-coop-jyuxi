@@ -17,7 +17,7 @@ public final class DebrisSaveProof {
         return save.get(name) instanceof Map<?,?> map ? map.get(key) : null;
     }
     public static boolean matches(Map<String,Object> save,CoopGuestSnapshot archive,String receipt) {
-        if (archive==null || receipt==null || !receipt.matches("[a-f0-9]{64}")
+        if (save==null || archive==null || receipt==null || !receipt.matches("[a-f0-9]{64}")
                 || !(save.get("coop.career.debrisOperations.v1") instanceof Map<?,?> rows)) return false;
         try {
             String owner=archive.getPlayerId(), stamp=CoopDebrisArchive.fingerprint(archive);
@@ -30,8 +30,9 @@ public final class DebrisSaveProof {
                 boolean done="COMMITTED".equals(op.get("state"));
                 if (done && op.get("seal") instanceof String seal
                         && seal.equals(entry(save,"coop.guestSnapshots.debrisConfirmed.v1",id))) {
-                    DebrisEvidence.verified((String)op.get("ticket"),op,
-                            (String)entry(save,"coop.career.debrisNativeResults.v1",id));
+                    Object primary=entry(save,"coop.career.debrisNativeResults.v1",id);
+                    if (!consistent(op,primary)) return false;
+                    DebrisEvidence.verified((String)op.get("ticket"),op,(String)primary);
                     continue;
                 }
                 if (matched || !"GUEST".equals(op.get("paired")) || !op.containsKey("returnBasis")
@@ -52,7 +53,7 @@ public final class DebrisSaveProof {
                 } else {
                     if ((!done && !"RECONCILING".equals(op.get("state"))) || !"SEALED".equals(op.get("native"))) return false;
                     if (op.containsKey("inline")) {
-                        if (result!=null && !result.equals(op.get("inline"))) return false;
+                        if (!consistent(op,result)) return false;
                         result=op.get("inline");
                     }
                     var proof=DebrisEvidence.verified(ticket.binding(),op,(String)result);
@@ -63,5 +64,8 @@ public final class DebrisSaveProof {
             }
             return matched;
         } catch (RuntimeException invalid) { return false; }
+    }
+    static boolean consistent(Map<?,?> op,Object primary) {
+        return primary==null || !op.containsKey("inline") || primary.equals(op.get("inline"));
     }
 }

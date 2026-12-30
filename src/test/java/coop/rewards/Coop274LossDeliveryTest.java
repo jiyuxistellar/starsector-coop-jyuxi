@@ -47,8 +47,19 @@ class Coop274LossDeliveryTest {
  @Test void delegatedFaultRetainsPendingWithoutForwardingAssets(){try(var r=new Rig()){
   String producer=r.base.gs.localPlayerId(),owner="second-guest",host=r.base.hs.localPlayerId();r.base.hs.hostAcceptGuest(new coop.session.CoopPlayerInfo(owner,"B"),3);String permit=r.ledger.authorize("target",producer,Set.of(producer,owner),"A");String id="shared:A:"+owner;
   var row=new ObjectValue().put("ledger",id).put("authority",host).put("producer",producer).put("owner",owner).put("battle","A").put("permit",permit).put("players",new ArrayValue(Set.of(producer,owner))).put("payload",CoopMessages.allyBattleResult(r.base.hs.sessionId(),1,1,id,producer,new CoopAllyBattleOutcome(owner,List.of("x"),List.of())).payloadJson());
-  var stopped=new CoopRewardLossDelivery(r.base.hn,r.base.hs,r.ledger,(peer,b)->r.hs.add(b),x->false,m->{},m->false,r.now::get);
-  stopped.handle("LOSS_OFFER",new ObjectValue().put("loss",row),producer);stopped.tick();assertTrue(r.hs.isEmpty());assertEquals(1,r.map(r.base.host.saved,CoopRewardLossDelivery.OUT).size());
+  var attempts=new AtomicInteger();
+  var stopped=new CoopRewardLossDelivery(r.base.hn,r.base.hs,r.ledger,(peer,b)->r.hs.add(b),x->false,m->{},m->attempts.incrementAndGet()>1,r.now::get);
+  stopped.handle("LOSS_OFFER",new ObjectValue().put("loss",row),producer);stopped.tick();
+  assertEquals(1,attempts.get(),"host timer must never impersonate a fresh producer after renewal");assertTrue(r.hs.isEmpty());assertEquals(1,r.map(r.base.host.saved,CoopRewardLossDelivery.OUT).size());
+  var ack=new ObjectValue().put("ledger",id);
+  assertThrows(IllegalArgumentException.class,()->stopped.handle("LOSS_ACK",ack,owner));
+  assertTrue(r.map(r.base.host.saved,CoopRewardLossDelivery.ACK).isEmpty());
+  stopped.handle("LOSS_OFFER",new ObjectValue().put("loss",row),producer);
+  assertEquals(1,r.hs.size());
+  stopped.handle("LOSS_ACK",ack,owner);
+  assertTrue(r.map(r.base.host.saved,CoopRewardLossDelivery.OUT).isEmpty());
+  stopped.handle("LOSS_OFFER",new ObjectValue().put("loss",row),producer);
+  assertEquals("LOSS_ACK",r.hs.get(1).getString("action"));
  }}
  @Test void acknowledgedHostOutboxIsReleasedAndWrongOwnerAckCannotReleaseIt(){try(var r=new Rig()){
   var b=new CoopEncounterRecovery(r.base.hs).bind(Coop274RecoverySettlementTest.battle(),"A",Set.of(r.base.hs.localPlayerId(),r.base.gs.localPlayerId()),"");r.host.queue(b,new CoopAllyBattleOutcome(r.base.gs.localPlayerId(),List.of("9a99"),List.of()));r.host.tick();assertEquals(1,r.hs.size());var row=r.hs.get(0).getJSONObject("loss");

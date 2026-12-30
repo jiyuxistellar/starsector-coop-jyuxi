@@ -96,11 +96,12 @@ class CoopRemoteHostMenu288Test {
             else {assertNotNull(guestPage.plugin.get());guestPage.plugin.get().optionSelected("发起者决定",choice);}
             return room.a.net.wire.stream().map(Wire::m).filter(m->m.type()==CoopMessages.Type.ENCOUNTER_CONTINUATION&&"SELECT".equals(CoopMessages.payload(m).requiredString("action"))).reduce((a,b)->b).orElseThrow();
         }
-        void returned() throws Exception {
+        void returned() throws Exception {returned("");}
+        void returned(String outcome) throws Exception {
             String id=CoopBattleIdentity.createId(room.h.session.sessionId(),room.h.id(),99);
             var replicas=new LinkedHashSet<String>();players.stream().skip(1).forEach(e->replicas.add(e.id()));
             var transition=CoopCombatPause280Test.activate(bridge,room.h.session,room.h.id(),replicas,id);
-            transition.apply(CoopBattleTransition.Action.RETURN_BEGIN,room.h.id(),"",2);
+            transition.apply(CoopBattleTransition.Action.RETURN_BEGIN,room.h.id(),outcome,2);
             for(var e:players.subList(1,players.size()))transition.apply(CoopBattleTransition.Action.RETURN_READY,e.id(),"",2);
             transition.apply(CoopBattleTransition.Action.RETURN_COMMIT,room.h.id(),"",2);
             set(bridge,"localBattleId",id);set(bridge,"sharedEncounterInitiator",room.a.id());

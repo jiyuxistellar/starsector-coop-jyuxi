@@ -22,6 +22,13 @@ final class CoopSoloPursuit {
         ForceImage prepared;
         String probe="",proposed="";
         long probeSeq;
+        String freeVersion="", winningMember="";
+        CoopFreeSoloChoice free,menu;
+        boolean freeEntered,freeChild,settled;
+        // Set only by H's post-apply callback. Never transfer this authority
+        // to a different sector or infer it from a timeout or a saved WIN.
+        Map<String,Object> appliedIn;
+        String outcome="";
         Round(CoopGuestForce.Scope scope){this.scope=scope;}
     }
     CoopGuestForce.Scope origin(String round){var r=live.get(round);return r==null?null:r.scope;}
@@ -30,31 +37,126 @@ final class CoopSoloPursuit {
         if(!permitValid || scope.permit().isBlank() || scope.target().isBlank() || scope.lease()==null
                 || scope.lease().isBlank() || !CoopBattleIdentity.belongsTo(scope.round(),scope.session(),scope.owner()))
             return false;
+        return enter(scope,now,data,null);
+    }
+    private boolean enter(CoopGuestForce.Scope scope,long now,Map<String,Object> data,CoopFreeSoloChoice free) {
         var prior=live.get(scope.round());
         if(prior!=null)return prior.scope.equals(scope)&&!prior.ended;
         String parent=parents.get(scope.round());
         if(parent!=null) {
             var source=live.get(parent);
-            if(source==null || !source.won || now>=source.until || !source.child.equals(scope.round())
+            if(source==null || source.appliedIn!=null || !source.won || now>=source.until || !source.child.equals(scope.round())
                     || !source.scope.owner().equals(scope.owner()) || !source.scope.permit().equals(scope.permit())
-                    || !source.scope.target().equals(scope.target()) || !source.scope.session().equals(scope.session())
-                    || !CoopGuestForce.enterSolo(data,source.scope,source.operation,scope.round()))return false;
+                    || !source.scope.target().equals(scope.target()) || !source.scope.session().equals(scope.session()))return false;
         } else if(live.values().stream().anyMatch(r->r.scope.permit().equals(scope.permit())))return false;
         if (live.size()>=128) {
-            live.entrySet().removeIf(e->e.getValue().until<=now && !e.getKey().equals(parent));
+            // An ancestor can time out while its child is still fighting. Keep both ends
+            // until the final result has reconciled every entered link.
+            Set<String> pinned=new HashSet<>();
+            for (Round r:live.values()) if ((r.won || r.freeEntered && !r.settled) && !r.child.isEmpty() && live.containsKey(r.child)) {
+                pinned.add(r.scope.round());
+                pinned.add(r.child);
+            }
+            live.entrySet().removeIf(e->e.getValue().until<=now && !e.getKey().equals(parent) && !pinned.contains(e.getKey())
+                    && e.getValue().appliedIn==null && (!e.getValue().freeChild || e.getValue().settled));
             parents.entrySet().removeIf(e->!live.containsKey(e.getValue()));
             if(live.size()>=128)return false;
         }
+        // Rejection for capacity must not consume the durable payment.
+        if (parent!=null) {
+            Round source=live.get(parent);
+            if (source.free!=null) {
+                if (!source.free.equals(free) || source.freeEntered || CoopGuestForce.exists(data,parent)) return false;
+                if(!CoopFreeSoloLedger.enter(data,free,source.until))return false;
+                source.freeEntered=true;
+            } else if (free!=null || !CoopGuestForce.enterSolo(data,source.scope,source.operation,scope.round())) return false;
+        }
         var entered=new Round(scope);
         entered.until=now+TTL;
+        entered.freeChild=free!=null;
         live.put(scope.round(),entered);
         return true;
     }
     void end(String owner,String round,String outcome,String ship,long now) {
         var r=live.get(round);
         if(r==null||r.ended||!r.scope.owner().equals(owner))return;
-        r.ended=true;r.won="WIN".equals(outcome)&&!ship.isBlank()&&ship.length()<=512;
+        r.outcome=outcome;r.ended=true;r.won="WIN".equals(outcome)&&!ship.isBlank()&&ship.length()<=512;
+        if(r.won)r.winningMember=ship;
         r.until=now+TTL;
+    }
+    // One declaration per authenticated solo BEGIN. Keep the target proof in H's version space.
+    CoopFreeSoloChoice offer(CoopGuestForce.Scope origin,String version) {
+        var r=live.get(origin.round());
+        if(r==null || r.ended || !r.scope.equals(origin) || !version.matches("[0-9a-f]{64}")
+                || !r.freeVersion.isEmpty() && !version.equals(r.freeVersion))return null;
+        r.freeVersion=version;
+        return CoopFreeSoloChoice.offer(origin,version);
+    }
+    // An OFFER from the original callback precedes SELECT on the ordered
+    // invite lane. A missing or conflicting menu cannot be supplied by SELECT.
+    void menu(CoopFreeSoloChoice offer,String actor,String fresh,long now) {
+        var r=live.get(offer.parent());
+        if (r==null || r.menu!=null || !offer.valid(r.scope) || !actor.equals(r.scope.owner())
+                || !offer.version().equals(r.freeVersion) || !fresh.equals(r.freeVersion)
+                || r.settled || r.free!=null || now>=r.until) return;
+        r.menu=offer;
+    }
+    String decide(CoopFreeSoloChoice order,String actor,boolean query,String fresh,Map<String,Object> data,long now,String host,String lease,long sequence) {
+        var r=live.get(order.parent());
+        if(r==null || !order.valid(r.scope) || !actor.equals(r.scope.owner()) || !order.version().equals(r.freeVersion))
+            return "DENIED";
+        if(r.free!=null && !order.equals(r.free))return "CONFLICT";
+        if(r.appliedIn!=null)return "DENIED";
+        if(r.freeEntered)return "ENTERED";
+        if(now>=r.until)return "EXPIRED";
+        if(!order.equals(r.menu))return query ? "MISSING" : "DENIED";
+        if(!r.ended)return "WAIT_WIN";
+        if(!r.won || !r.winningMember.equals(order.member()) || !fresh.equals(r.freeVersion)
+                || r.prepared!=null || CoopGuestForce.exists(data,order.parent()))return "DENIED";
+        if(r.free!=null)return CoopFreeSoloLedger.selected(data,order,r.until)?"SELECTED":"DENIED";
+        if(query)return "MISSING";
+        if(!r.child.isEmpty() || parents.containsKey(order.child()) || live.containsKey(order.child())
+                || live.size()>=128 || live.values().stream().anyMatch(x->x.operation.equals(order.operation())))return "CONFLICT";
+        // Reserve this one name. The child has no Round or rights until its engine reports BEGIN.
+        if(!CoopFreeSoloLedger.select(data,r.scope,order,r.until,host,lease,sequence))return "CONFLICT";
+        r.free=order;r.child=order.child();r.operation=order.operation();
+        parents.put(r.child,r.scope.round());
+        return "SELECTED";
+    }
+    CoopFreeSoloChoice reservedFree(String child) {
+        var r=live.get(parents.get(child));
+        return r==null?null:r.free;
+    }
+    boolean enterFree(CoopGuestForce.Scope scope, CoopMessages.Payload begin,String fresh,long now,Map<String,Object> data) {
+        var order=reservedFree(scope.round());
+        if(order==null || !order.version().equals(fresh) || !order.matchesEntry(begin,scope.lease()))return false;
+        return enter(scope,now,data,order);
+    }
+    boolean freeHeld(String target,long now) {
+        return live.values().stream().anyMatch(r->r.scope.target().equals(target) && !r.settled
+                && (r.freeChild || r.free!=null || !r.freeVersion.isEmpty() && (!r.ended || r.won) && now<r.until));
+    }
+    boolean pendingFreeBegin(String child) {
+        return reservedFree(child)!=null && !live.containsKey(child);
+    }
+    boolean canReconcile(CoopBattleResult result,long now,Map<String,Object> data,boolean laterParent) {
+        var round=result.battleId();
+        if(pendingFreeBegin(round))return false;
+        if(CoopFreeSoloLedger.recorded(data,round) && (live.get(round)==null || live.get(round).settled))return false;
+        var current=live.get(round);
+        if(current!=null && current.appliedIn!=null)return false;
+        if(current!=null && (current.free!=null || current.freeChild)) {
+            if(current.free!=null && (current.freeEntered || !laterParent))return false;
+            if(!current.ended || !current.scope.owner().equals(result.engagingPlayerId())
+                    || !result.outcome().equals(current.outcome)
+                    || !Set.copyOf(result.involvedFleetIds()).equals(Set.of(current.scope.target())))return false;
+        }
+        for (var target:result.involvedFleetIds()) {
+            if(CoopFreeSoloLedger.held(data,target) && (current==null || current.free==null && !current.freeChild))return false;
+            if(freeHeld(target,now) && (current==null || !current.scope.target().equals(target)
+                    || !current.scope.owner().equals(result.engagingPlayerId())))return false;
+        }
+        return true;
     }
     boolean held(String target,long now) {
         return live.values().stream().anyMatch(r->r.scope.target().equals(target)
@@ -67,22 +169,47 @@ final class CoopSoloPursuit {
         var r=live.get(round);
         if(r!=null&&!r.ended&&r.scope.owner().equals(player))r.until=now+TTL;
     }
+    void retryApplied(Map<String,Object> data) {
+        for(var r:live.values())if(r.appliedIn!=null)
+            reconciled(data,r.scope.owner(),r.scope.round(),Set.of(r.scope.target()));
+    }
+    void verifySelections(Map<String,Object> data) {
+        retryApplied(data);
+        for (var r:live.values()) if (r.free!=null && !r.freeEntered && !r.settled
+                && !CoopFreeSoloLedger.selected(data,r.free,r.until))
+            throw new IllegalStateException("原追击选择与本次共同保存不符。");
+    }
     boolean pending(long now) {
-        return live.values().stream().anyMatch(r->r.won&&!r.child.isEmpty()&&!live.containsKey(r.child)&&now<r.until);
+        return live.values().stream().anyMatch(r->r.freeChild && !r.settled
+                || r.won && !r.child.isEmpty() && !live.containsKey(r.child) && now<r.until);
     }
     void reconciled(Map<String,Object> data,String owner,String round,Set<String> targets) {
         Round current=live.get(round);
-        if(current==null||!current.ended||!owner.equals(current.scope.owner())||!targets.contains(current.scope.target()))return;
-        String parent=parents.get(round);
-        if(parent!=null)CoopGuestForce.closeSolo(data,parent,round);
-        for(var r:live.values())if(r.scope.permit().equals(current.scope.permit()))r.won=false;
+        if(current==null||current.settled||!current.ended||!owner.equals(current.scope.owner())||!targets.contains(current.scope.target()))return;
+        // A late parent result is not proof that its paid successor has returned.
+        if(!current.child.isEmpty() && (current.free==null || current.freeEntered))return;
+        var free=current.free!=null?current.free:reservedFree(round);
+        if(free!=null) {
+            if(data==null || current.appliedIn!=null && current.appliedIn!=data)
+                throw new IllegalStateException("免费追击结算须核对原战役。");
+            current.appliedIn=data;
+            CoopFreeSoloLedger.settle(data,free,round);
+        }
+        while(true) {
+            String parent=parents.get(round);
+            if(parent==null)break;
+            CoopGuestForce.closeSolo(data,parent,round);
+            round=parent;
+        }
+        current.appliedIn=null;
+        for(var r:live.values())if(r.scope.permit().equals(current.scope.permit())){r.won=false;r.settled=true;}
     }
     // The caller has already checked the sender's live authenticated connection, campaign and snapshot sequence.
     CoopMessages.Message frame(Map<String,Object> data,String player,String lease,String session,String round,
                                String binding,String operation,String stage,String child,ForceImage image,
                                long sequence,long now,boolean targetAvailable) {
         var r=live.get(round);
-        if(r==null||!r.won||!targetAvailable||now>=r.until||!player.equals(r.scope.owner())
+        if(r==null||r.free!=null||!r.won||!targetAvailable||now>=r.until||!player.equals(r.scope.owner())
                 || !session.equals(r.scope.session()) || !r.scope.binding().equals(binding)
                 || !CoopBattleIdentity.belongsTo(child,session,player)||child.equals(round)||live.containsKey(child)
                 || parents.containsKey(child)&&!parents.get(child).equals(round)
@@ -118,6 +245,7 @@ final class CoopSoloPursuit {
                 paid=CoopGuestForce.read(data,round);
             }
             if (!CoopGuestForce.paid(data,r.scope,operation)
+                    || !image.parent().equals(paid.get("revision"))
                     || !image.revision().equals(paid.get("paidRevision")) || !image.other().equals(paid.get("other"))
                     || !Integer.toString(image.points()).equals(paid.get("remaining")))return null;
         } else {

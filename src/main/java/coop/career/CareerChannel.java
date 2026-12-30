@@ -29,6 +29,7 @@ public final class CareerChannel {
     private final CoopMessageTransport service;
     private CareerCardCommands cardCommands;
     private final CoopSessionState session;
+    private final CoopAutosaveObservation autosaveObservation;
     private final LongSupplier clock;
     private final BooleanSupplier active;
     private final Supplier<SectorAPI> sectors;
@@ -151,6 +152,7 @@ public final class CareerChannel {
     }
     public CareerChannel(CoopMessageTransport service,CoopSessionState session,LongSupplier clock,BooleanSupplier active,Supplier<SectorAPI> sectors){
         this.service=service;this.session=session;this.clock=clock;this.active=active;this.sectors=sectors;
+        this.autosaveObservation=new CoopAutosaveObservation(session);
     }
     public void setNativeZigguratOwnership(BiPredicate<String, String> ownership, Predicate<String> targetHeld) {
         nativeZigguratOwned = Objects.requireNonNull(ownership);
@@ -497,7 +499,10 @@ public final class CareerChannel {
 
     void transmitter(InteractionDialogAPI d,com.fs.starfarer.api.impl.campaign.terrain.DebrisFieldTerrainPlugin field) {
         try {
+            DebrisTransmitter.observe(sector,"DIALOG");
             var body=DebrisTransmitter.request(field);
+            coop.util.CoopCutTrace.change("TRAP_INTENT",DebrisTransmitter.key(body),
+                    ()->"owner="+coop.util.CoopCutTrace.tag(player())+" lease="+coop.util.CoopCutTrace.tag(lease));
             if(host()) {
                 String record=DebrisTransmitter.resolve(sector,player(),sector.getPlayerFleet(),body);
                 notice=transmitterResult(record);
@@ -1058,6 +1063,7 @@ public final class CareerChannel {
     }
 
     private void releaseCampaignBindings() {
+        autosaveObservation.detach();
         releaseMining();
         if (personalMilestones!=null) personalMilestones.detach();
         if (patherTithes!=null) patherTithes.releaseMirror();
@@ -1192,6 +1198,7 @@ public final class CareerChannel {
     }
 
     private void renewLease(String next) {
+        autosaveObservation.detach();
         spySatelliteSequence=Long.MIN_VALUE;
         if(!host())SpySatMissionSites.clear(sector);
         fleetRecovery.reset();
@@ -1211,6 +1218,8 @@ public final class CareerChannel {
         if (investments != null) investments.clearOffers();
         pendingAnnounced = false;
         recoveryAnnounced = false;
+        previousPoll = null;
+        pollDue = false;
         lease = next;
         visible = List.of();
         assignedEndings = List.of();
@@ -1415,13 +1424,19 @@ public final class CareerChannel {
         refresh = 0;
     }
 
-    public void tick() {
+    private String previousPoll;
+    private boolean pollDue;
+
+    public void tick() { tick(false); }
+
+    public void tick(boolean guestSaving) {
         try {
             if (!bind()) {
                 if (!lease.isEmpty()) clearInactive();
                 return;
             }
             long now = clock.getAsLong();
+            autosaveObservation.tick(sector,now,guestSaving);
             if (!host() && connectedGuest(sector)){
                 fleetRecovery.retry(this::pullArchive);
             }
@@ -1429,16 +1444,29 @@ public final class CareerChannel {
             else if(nexMining!=null)nexMining.release();
             driveInterception(now);
             if (host() && session.lobbyReleased()) observeGuestGates(now);
-            if (now < refresh) return;
+            if (now < refresh) {
+                if (pollDue && !guestSaving && !host() && service.isPeerConnected(session.remotePlayerId())) {
+                    coop.presence.Flight.log("CAREER","CAREER_TICK","BEFORE","INFO","RESUMED","","","","","timeMs",now,"deadlineMs",refresh,"held",guestSaving);
+                    send(session.remotePlayerId(),"SYNC",lease,received.nextRequest(),false,CoopAutosaveObservation.Origin.RESUMED);
+                }
+                return;
+            }
+            boolean scheduled = refresh != 0;
+            autosaveObservation.scheduled=scheduled;
+            long priorRefresh=refresh;
             refresh = now + 1500;
-            refreshCareerBoard(now);
+            if(coop.presence.Flight.on())coop.presence.Flight.log("CAREER","CAREER_TICK","BEFORE","INFO",scheduled?"PERIODIC":"FIRST_OR_FORCED","","","","","previous",priorRefresh,"timeMs",now,"deadlineMs",refresh,"held",guestSaving,"pending",pollDue);
+            DebrisTransmitter.observe(sector,"CAREER_TICK");
+            refreshCareerBoard(now, scheduled && guestSaving);
         } catch (RuntimeException | LinkageError ex) {
             notice = "生涯同步等待恢复";
             CoopLog.warn(getClass(), "Career refresh failed", ex);
+        } finally {
+            autosaveObservation.endTick();
         }
     }
 
-    private void refreshCareerBoard(long now) {
+    private void refreshCareerBoard(long now, boolean deferPoll) {
         if (!host() && connectedGuest(sector)) {
             AcademyGateBlockadeCombat.project(sector, player(), visible);
             RoomStoryUnlocks.restoreEarned(sector);
@@ -1457,7 +1485,7 @@ public final class CareerChannel {
             advanceHost(now);
         } else {
             if (!service.isPeerConnected(session.remotePlayerId())) return;
-            synchronizeGuest(now);
+            synchronizeGuest(now, deferPoll);
             if (intel != null) announceGuestFollowups(intel);
         }
         reconcilePendingIntel(intel);
@@ -1528,10 +1556,11 @@ public final class CareerChannel {
         allianceVoteReceipts.advance();
         CareerAssetCheckpoint.payCarry(sector.getPersistentData(),player(),sector.getPlayerFleet());
         visible=capture(player());
+        if(coop.presence.Flight.on())coop.presence.Flight.log("CAREER","LOCAL_LIST","CHANGE","INFO","HOST_CAPTURE","","","","","count",visible.size());
         for(var effect:transfers.pending(player()))transfers.acknowledge(player(),effect.id(),transfers.apply(player(),effect,sector.getPlayerFleet()));
     }
 
-    private void synchronizeGuest(long now) {
+    private void synchronizeGuest(long now, boolean deferPoll) {
         if (connectedCareerGuest(sector)) {
             PersonalSecurityCode.refresh(sector,player(),false);
             var patrols = CareerBoard.table(sector.getPersistentData(),"mercenaryPatrolPending."+CareerBoard.hash(player()));
@@ -1567,7 +1596,7 @@ public final class CareerChannel {
         if (ramProposal != null) send(session.remotePlayerId(), UsurpersOpening.REQUEST, lease, CoopJson.parseObject(ramProposal));
         var bornanewDecision = falseIdolsOutbox().get("decision");
         if (bornanewDecision != null) send(session.remotePlayerId(), FalseIdolsOpening.REQUEST, lease, CoopJson.parseObject(bornanewDecision));
-        send(session.remotePlayerId(),"SYNC",lease,received.nextRequest());
+        send(session.remotePlayerId(),"SYNC",lease,received.nextRequest(),deferPoll);
         if (NexInvasionReceipts.enabled(sector)) {
             var captiveDecision = captiveOpeningOutbox().get("decision");
             if (captiveDecision != null)
@@ -1581,7 +1610,10 @@ public final class CareerChannel {
         if (eventideProof != null) send(session.remotePlayerId(), "EVENTIDE_GUEST_RESULT", lease, eventideProof.wire());
         var eventideBar = eventideGuest.pendingBarInvitation();
         if (eventideBar != null) sendEventideBar(eventideBar);
-        for(var p:List.copyOf(pending.entrySet()))send(session.remotePlayerId(),"ACT",lease,CoopJson.parseObject(p.getValue()));
+        for(var p:List.copyOf(pending.entrySet())){
+            if(coop.presence.Flight.on())coop.presence.Flight.log("CAREER","ACT_ATTEMPT","BEFORE","INFO",coop.presence.Flight.first("act-send",p.getKey())?"FIRST_OBSERVED":"RESEND",p.getKey(),"","","","subtype","ACT");
+            send(session.remotePlayerId(),"ACT",lease,CoopJson.parseObject(p.getValue()));
+        }
         var cancellation=planetkillerUse.pendingCancellation(player());
         if (cancellation!=null) {
             var request=new LinkedHashMap<>(cancellation.wire());
@@ -1699,7 +1731,60 @@ public final class CareerChannel {
                 || "EFFECT".equals(kind) && (NexPersonalFleetCustody.EFFECT.equals(asset) || SalvageAssets.KIND.equals(asset));
     }
 
+    // Per-direction, per-peer powers of two keep long-battle traces bounded.
+    private final Map<String,Integer> traffic=new HashMap<>();
+    private String respondingTo="tick";
+    private void traffic(String direction,String peer,String kind){
+        if(peer==null||kind==null)return;
+        String key=direction+" peer="+Integer.toHexString(peer.hashCode())+" kind="
+                +(kind.matches("[A-Z_0-9]{1,56}")?kind:"OTHER")+" via="+respondingTo;
+        if(traffic.size()>=512&&!traffic.containsKey(key))key=direction+" other";
+        int count=traffic.merge(key,1,Integer::sum);
+        if(count>=16 && Integer.bitCount(count)==1)
+            CoopLog.info(getClass(),"Coop CAREER "+key+" count="+count);
+    }
+    // Only a repeat of the same idle board query can wait. New fields, reports,
+    // nonempty work and follow-up pages must reach the normal save veto.
+    private static final Set<String> POLL_FIELDS = Set.of("kind","lease","cursor","view","accordsVersion",
+            "coreAdminVersion","falseIdolsEngineerObjection","falseIdolsPreviousSedge",
+            "gateRegistryPage","gateRegistryRevision","knightPatherQualifications",
+            "knownAncientSites","patherTitheVersion","pirateProtectionVersion","shuntRepairDays",
+            "surveyVersion","surveyWork","wormholeAnchorVersion");
+
+    private static final Set<String> NEX_POLL_FIELDS = Set.of("assignedEndings", NexAgentOrders.STANDING_REPORT,
+            "decivVersion", "fragmentsVersion", "nexOutpostsVersion");
+
+    // The standing writer emits a full snapshot. Only a byte-identical repeat
+    // (checked by send) with an established board and no assignment may wait.
+    private static boolean idleNexPoll(Map<String,Object> body) {
+        return body.size() == POLL_FIELDS.size() + NEX_POLL_FIELDS.size()
+                && body.keySet().containsAll(POLL_FIELDS) && body.keySet().containsAll(NEX_POLL_FIELDS)
+                && body.get("view") instanceof String view && !view.isBlank()
+                && List.of().equals(body.get("assignedEndings"))
+                && body.get(NexAgentOrders.STANDING_REPORT) instanceof String report
+                && !report.isBlank() && report.length() <= 24_000
+                && Integer.valueOf(1).equals(body.get("decivVersion"))
+                && Integer.valueOf(1).equals(body.get("fragmentsVersion"))
+                && Integer.valueOf(1).equals(body.get("nexOutpostsVersion"));
+    }
+
+    private static boolean idlePoll(Map<String,Object> body) {
+        return (POLL_FIELDS.containsAll(body.keySet()) || idleNexPoll(body))
+                && Integer.valueOf(0).equals(body.get("cursor"))
+                && Integer.valueOf(0).equals(body.get("gateRegistryPage"))
+                && List.of().equals(body.get("surveyWork")) && Map.of().equals(body.get("knownAncientSites"))
+                && Map.of().equals(body.get("shuntRepairDays"));
+    }
+
     private void send(String to,String kind,String expected,Map<String,Object> fields){
+        send(to,kind,expected,fields,false,CoopAutosaveObservation.Origin.EXPLICIT);
+    }
+    private void send(String to,String kind,String expected,Map<String,Object> fields,boolean deferPoll){
+        send(to,kind,expected,fields,deferPoll,autosaveObservation.scheduled
+                ? CoopAutosaveObservation.Origin.PERIODIC : CoopAutosaveObservation.Origin.FIRST_OR_FORCED);
+    }
+    private void send(String to,String kind,String expected,Map<String,Object> fields,boolean deferPoll,
+                      CoopAutosaveObservation.Origin origin){
         Map<String,Object> envelope=new LinkedHashMap<>(fields);envelope.put("kind",kind);envelope.put("lease",expected);
         var anchorPages = new ArrayList<Map<String, Object>>();
         if (!host() && (kind.equals("SYNC") || kind.equals("ACT") || kind.equals(MCB_REQUEST))) {
@@ -1772,11 +1857,43 @@ public final class CareerChannel {
             }
         }
         String payload = json(envelope);
+        boolean query = !host() && "SYNC".equals(kind);
+        boolean idle = query && anchorPages.isEmpty() && idlePoll(envelope);
+        if(coop.presence.Flight.on())coop.presence.Flight.log("CAREER","CAREER_GENERATE","BEFORE","INFO",query?"REFRESH":"BUSINESS",envelope.get("request") instanceof String r?r:"","","","","kind",coop.presence.Flight.hash("subtype",kind),"origin",origin,"idle",idle,"mayDefer",deferPoll,"due",pollDue,"comparison","NOT_EVALUATED","target",coop.presence.Flight.hash("target",envelope.get("id") instanceof String x?x:""),"assetField",envelope.containsKey("asset"));
+        if (deferPoll && idle && coop.presence.Flight.equality(payload.equals(previousPoll))) {
+            // No sequence or packet yet. Re-read the current view on release.
+            pollDue = true;
+            autosaveObservation.sent(kind,origin,true,true,true,"SAME",-1,"DEFERRED");
+        coop.presence.Flight.log("CAREER","POLL_DEFERRED","AFTER","SKIP","NOT_CREATED","","","","");
+            return;
+        }
+        traffic("tx",to,kind);
         if (allowsCareerParts(kind,fields.get("asset")) && CoopMessages.utf8Length(payload) > 180_000) {
             var packet = new CoopMessages.Message(CoopMessages.Type.CAREER, session.sessionId(), service.nextSeq(), clock.getAsLong(), payload);
-            coop.net.CoopReliableTextParts.send(packet, service::nextSeq, part -> service.sendToPeerIfConnected(to, part));
+            coop.net.CoopCareerCutTrace.wire("CREATED",packet,-1,-1,to);
+        coop.net.CoopCareerCutTrace.parsed("BUILT",coop.presence.Flight.on()?session.localPlayerId():null,envelope,packet);
+        coop.net.CoopReliableTextParts.send(packet, service::nextSeq, part -> service.sendToPeerIfConnected(to, part));
+            autosaveObservation.sent(kind,CoopAutosaveObservation.Origin.NON_REFRESH,false,false,false,
+                    "UNKNOWN",-1,"PARTS_UNMATCHED");
         } else {
-            service.sendToPeerIfConnected(to,CoopMessages.career(session.sessionId(),service.nextSeq(),clock.getAsLong(),payload));
+            var message=CoopMessages.career(session.sessionId(),service.nextSeq(),clock.getAsLong(),payload);
+            coop.net.CoopCareerCutTrace.wire("CREATED",message,-1,-1,to);
+        coop.net.CoopCareerCutTrace.parsed("BUILT",coop.presence.Flight.on()?session.localPlayerId():null,envelope,message);
+            if(coop.presence.Flight.on())coop.presence.Flight.log("CAREER","CAREER_SEQ","READ","INFO","GENERATED",coop.presence.Flight.message(message.sessionId(),session.localPlayerId(),message.seq()),"",session.localPlayerId(),"","seq",message.seq(),"origin",origin,"idle",idle,"mayDefer",deferPoll,"comparison","NOT_EVALUATED","room",coop.presence.Flight.hash("room",message.sessionId()));
+        boolean queued = service.sendToPeerIfConnected(to,message);
+        if(coop.presence.Flight.on())coop.presence.Flight.log("CAREER","CAREER_QUEUE","RETURN",queued?"OK":"HOLD",queued?"QUEUED":"REFUSED",coop.presence.Flight.message(message.sessionId(),session.localPlayerId(),message.seq()),"",session.localPlayerId(),"","seq",message.seq(),"origin",origin);
+            if (autosaveObservation.observingGuest()) {
+                // A failed equality on the existing deferral branch is already known.
+                String comparison=!query || previousPoll==null ? "NO_BASE"
+                        : deferPoll && idle ? "CHANGED" : payload.equals(previousPoll) ? "SAME" : "CHANGED";
+                autosaveObservation.sent(kind,query?origin:CoopAutosaveObservation.Origin.NON_REFRESH,
+                        idle,deferPoll,pollDue,comparison,message.seq(),queued?"QUEUED":"NOT_QUEUED");
+            }
+            if (query) {
+                previousPoll = queued && idle ? payload : null;
+        if(coop.presence.Flight.on())coop.presence.Flight.log("CAREER","POLL_REFERENCE","WRITE","INFO","PREVIOUS_POLL",coop.presence.Flight.message(message.sessionId(),session.localPlayerId(),message.seq()),"",session.localPlayerId(),"","seq",message.seq(),"hasBaseline",previousPoll!=null,"queued",queued);
+                if (queued) pollDue = false;
+            }
         }
         for (var page : anchorPages) send(to, CareerWormholeAnchors.CARGO_PAGE, expected, page);
     }
@@ -2302,17 +2419,21 @@ public final class CareerChannel {
     private String submitGuest(CareerBoard.Card card, CareerBoard.Choice choice, InteractionDialogAPI dialog) {
         String request = UUID.randomUUID().toString();
         var command = Map.<String,Object>of("request",request,"id",card.id(),"revision",card.revision(),"choice",choice.id());
+        if(coop.presence.Flight.on())coop.presence.Flight.log("INPUT","CAREER_SELECTION","CALLBACK","INFO","COMMAND_BUILT",request,"","","","target",coop.presence.Flight.hash("target",(String)command.get("id")),"selection",coop.presence.Flight.hash("choice",(String)command.get("choice")),"sourceVersion",coop.presence.Flight.hash("rev",(String)command.get("revision")),"actionKind","ACT");
         boolean commission = isCommissionCommand(command);
         if (pending.size() >= 8 || commission && (commissionContact.waiting() || awaitingCommissionDecision())) {
             notice = "请等待先前的操作回执";
+            coop.presence.Flight.log("CAREER","ACT_PENDING","CHECK","HOLD","PENDING_LIMIT_OR_COMMISSION",request,"","","","queued",false);
             return notice;
         }
         if (card.owner().equals(player()) && visible.contains(card) && !surveys.localRequest(card, choice)) {
             notice = "本舰已掌握该行星的完整调查，当前委托已不可接取。";
+            coop.presence.Flight.log("CAREER","ACT_PENDING","CHECK","HOLD","SURVEY_UNAVAILABLE",request,"","","","queued",false);
             refresh = 0;
             return notice;
         }
         pending.put(request, json(command));
+        coop.presence.Flight.log("CAREER","ACT_PENDING","WRITE","INFO","LOCAL_ONLY",request,"","","","pending",true);
         if (dialog != null) commissionContact.submitted(request, dialog);
         if (commission) PersonalCommissions.awaitSnapshot(sector);
         notice = "等待房主确认";
@@ -2362,9 +2483,24 @@ public final class CareerChannel {
             String kind = (String) body.get("kind");
             if (kind == null || custodyTransfer && !(host() ? NexPersonalFleetCustody.PROOF.equals(kind)
                     : allowsCareerParts(kind,body.get("asset")) && !NexPersonalFleetCustody.PROOF.equals(kind))) return;
-            if (host()) receiveGuestCareer(sender, key, kind, body, transportProven);
-            else if (Objects.equals(sender, session.remotePlayerId()) && lease.equals(key))
-                receiveHostCareer(sender, key, kind, body, message.seq(),transportProven);
+            coop.net.CoopCareerCutTrace.wire("ASSEMBLED",message,-1,-1,sender);
+        coop.net.CoopCareerCutTrace.parsed("PARSED",sender,body,message);
+            traffic("rx",sender,kind);
+            String outer=respondingTo;
+            String observedInput=coop.presence.Flight.receive(message.sessionId(),sender,message.seq());
+            respondingTo=kind.matches("[A-Z_0-9]{1,56}")?kind:"OTHER";
+            try {
+                if (host()) {
+                    var event=autosaveObservation.entered(sender,kind,message.seq(),custodyTransfer);
+                    boolean returned=false;
+                    try {
+                        receiveGuestCareer(sender, key, kind, body, transportProven,event);
+        coop.net.CoopCareerCutTrace.parsed("HANDLER_RETURN",sender,body,message);
+                        returned=true;
+                    } finally {autosaveObservation.returned(event,returned);}
+                } else if (Objects.equals(sender, session.remotePlayerId()) && lease.equals(key))
+                    receiveHostCareer(sender, key, kind, body, message.seq(),transportProven);
+            } finally {respondingTo=outer;coop.presence.Flight.received(observedInput);}
         } catch (RuntimeException | LinkageError ex) {
             notice = "操作状态待核对";
             CoopLog.warn(getClass(), "Career message rejected", ex);
@@ -2414,11 +2550,12 @@ public final class CareerChannel {
     }
 
     private void receiveGuestCareer(String sender, String key, String kind, Map<String, Object> body,
-                                    BooleanSupplier transportProven) {
+                                    BooleanSupplier transportProven,CoopAutosaveObservation.Delivery observation) {
         var peer=session.peerRegistry().find(sender).orElse(null);
         if (peer == null || peer.status() != CoopPeerSessionRegistry.Status.CONNECTED || !peer.seedLocked()
                 || !peer.handshakeValidated() || !Objects.equals(peer.sessionId(), session.sessionId())
                 || !service.isPeerConnected(sender) || !(session.sessionId() + "|" + peer.peerSessionId()).equals(key)) return;
+        if(observation!=null)observation.accepted=true;
         if ((kind.equals("SYNC") || kind.equals(DebrisFirstVisit.ASK) || kind.equals(CareerFleetRecovery.PULL))
                 && session.lobbyReleased() && transportProven.getAsBoolean()) {
             DebrisVisitSave.restore(sector);
@@ -2441,7 +2578,9 @@ public final class CareerChannel {
                     if (agentOrders != null) agentOrders.observeStanding(sender, body.get(NexAgentOrders.STANDING_REPORT));
                     if (nexMissions != null) nexMissions.observeLegacyLandingCargo(sender, body.get(NexMissionWork.LEGACY_LANDING_CARGO));
                 }
-                syncCareerView(sender, key, body, transportProven);
+                coop.net.CoopCareerCutTrace.business("SYNC_OBSERVED",sender,body);
+                syncCareerView(sender, key, body, transportProven,observation);
+                if(observation!=null)observation.viewReturned=true;
                 if (session.lobbyReleased() && transportProven.getAsBoolean()) {
                     send(sender,SpySatMissionSites.STATE,key,missions.spySatelliteSites(sender));
                     var discoveries = NativeExplorationSites.authority(sector, CoopGuestMirrorHandle.current(sender), body);
@@ -2538,7 +2677,10 @@ public final class CareerChannel {
             case "EFFECT_ACK" -> {
                 String id=(String)body.get("id"),status=(String)body.get("status");
                 if (!("REFUSED".equals(status) && transfers.orderDebit(id))
-                        && (!"APPLIED".equals(status) || !transfers.managedResult(id))) transfers.acknowledge(sender,id,status);
+                        && (!"APPLIED".equals(status) || !transfers.managedResult(id))) {
+                    coop.presence.Flight.log("CAREER","EFFECT_ACK_RX","DISPATCH","INFO","ACK_PATH",id,"",sender,"","outcome",coop.presence.Flight.outcome(status));
+                    transfers.acknowledge(sender,id,status);
+                } else coop.presence.Flight.log("CAREER","EFFECT_ACK_RX","FILTER","SKIP","MANAGED_OR_DEBIT",id,"",sender,"","outcome",coop.presence.Flight.outcome(status));
             }
             default -> {
                 if (session.lobbyReleased()) receiveReleasedGuest(sender, key, kind, body, peer.peerSessionId(), transportProven);
@@ -2555,7 +2697,9 @@ public final class CareerChannel {
         if(body.get("id") instanceof String id && id.startsWith(CareerPlanetSurveys.PREFIX))
             for (var page : surveys.host(sender, Map.of("surveyVersion", 3, "surveyWork", List.of())))
                 send(sender, "PERSONAL_SURVEYS", key, page);
+        coop.net.CoopCareerCutTrace.business("ACT_RETURNED",sender,body);
         send(sender, "ACK", key, Map.of("request", request, "result", result));
+        coop.presence.Flight.log("CAREER","ACT_REPLY","RETURN","INFO","SEND_RETURNED",request,"",sender,"","outcome",coop.presence.Flight.outcome(result));
         scanAt = refresh = 0;
     }
 
@@ -2869,8 +3013,11 @@ public final class CareerChannel {
         refresh = scanAt = 0;
     }
 
-    private void syncCareerView(String sender, String key, Map<String, Object> body, BooleanSupplier transportProven) {
-        replyView(sender,key,body);
+    private void syncCareerView(String sender, String key, Map<String, Object> body, BooleanSupplier transportProven,
+                                CoopAutosaveObservation.Delivery observation) {
+        boolean producedPage=replyView(sender,key,body);
+        coop.presence.Flight.log("CAREER","SYNC_VIEW","RETURN","INFO",producedPage?"PAGE_RETURNED":"NO_NEW_PAGE","","",sender,"","generated",producedPage,"sideEffect","VIEW_ONLY","rebuildable","UNKNOWN");
+        if(observation!=null)observation.reply=producedPage?"PAGE_CALL_RETURNED":"NO_NEW_PAGE";
         if (session.lobbyReleased()) {
             if (body.get("coreAdminVersion") instanceof Number version && version.intValue()==1) {
                 var governors=coreGovernors.snapshot(sender);if (!governors.isEmpty()) send(sender,"CORE_GOVERNORS",key,governors);
@@ -2924,6 +3071,7 @@ public final class CareerChannel {
             var lanes=slipsurges.snapshot(body);
             if (!lanes.isEmpty()) send(sender,"SLIPSURGE_TERRAIN",key,lanes);
             var knowledge = new LinkedHashMap<>(RoomStoryUnlocks.acceptFindingsAndSnapshot(sector, sender, body));
+            coop.presence.Flight.log("CAREER","SYNC_FINDINGS","RETURN","INFO","SNAPSHOT_TAKEN","","",sender,"","count",knowledge.size(),"sideEffect","UNKNOWN","rebuildable","UNKNOWN");
             AcademyReception.snapshot(sector,sender,knowledge);
             janusAccess.snapshot(sender, body, knowledge, entitlements,
                     body.containsKey("janusInstallation") && transportProven.getAsBoolean());
@@ -2943,7 +3091,10 @@ public final class CareerChannel {
             if (!hamatsuPatrol.isEmpty()) send(sender,"HAMATSU_PATROL",key,hamatsuPatrol);
             replayDiktatReceipts(sender, key);
         }
-        for(var effect:transfers.pending(sender))send(sender,"EFFECT",key,transfers.transport(effect));
+        for(var effect:transfers.pending(sender)){
+            if(coop.presence.Flight.on())coop.presence.Flight.log("CAREER","SYNC_EFFECT","BEFORE","INFO","EXISTING_PENDING",effect.id(),"",sender,"","pending",true,"subtype","EFFECT","sideEffect","TRANSPORT_ATTEMPT");
+            send(sender,"EFFECT",key,transfers.transport(effect));
+        }
     }
 
     private void replayDiktatReceipts(String sender, String key) {
@@ -3159,17 +3310,24 @@ public final class CareerChannel {
     private void applyHostEffect(String sender, String key, Map<String, Object> body) {
         var effect=CareerTransfers.Effect.parse(body);
         String result=transfers.applyHosted(player(),effect,(String)body.get("assetAuthority"),sector.getPlayerFleet());
-        if(!result.equals("WAIT"))send(sender,"EFFECT_ACK",key,Map.of("id",effect.id(),"status",result));
+        if(!result.equals("WAIT")){
+            coop.presence.Flight.log("CAREER","EFFECT_LOCAL","RETURN","INFO","ACK_PENDING",effect.id(),"",effect.player(),"","outcome",coop.presence.Flight.outcome(result));
+            send(sender,"EFFECT_ACK",key,Map.of("id",effect.id(),"status",result));
+            coop.presence.Flight.log("CAREER","EFFECT_ACK_TX","RETURN","INFO","SEND_RETURNED",effect.id(),"",effect.player(),"","outcome",coop.presence.Flight.outcome(result));
+        }else coop.presence.Flight.log("CAREER","EFFECT_LOCAL","RETURN","HOLD","WAIT",effect.id(),"",effect.player(),"","outcome","WAIT","ack",false);
     }
 
     private void acceptActionReceipt(Map<String, Object> body) {
         String completed = pending.remove(body.get("request"));
+        if(coop.presence.Flight.on())coop.presence.Flight.log("CAREER","ACT_ACK","READ","INFO",completed==null?"UNMATCHED":"PENDING_REMOVED",body.get("request") instanceof String request?request:"","","","","outcome",coop.presence.Flight.outcome(body.get("result") instanceof String value?value:null),"matched",completed!=null);
+        coop.net.CoopCareerCutTrace.business(completed==null?"ACK_UNMATCHED":"ACK_MATCHED",session.localPlayerId(),body);
         if (completed == null) return;
         if (isCommissionCommand(CoopJson.parseObject(completed))) {
             received.invalidate();
         }
         notice = (String) body.get("result");
         commissionContact.showReceipt(sector, body.get("request"), notice);
+        if(coop.presence.Flight.on()) coop.presence.Flight.log("CAREER","ACT_DISPLAY","RETURN","INFO","HANDLER_RETURNED",body.get("request") instanceof String id?id:"","","","","outcome",coop.presence.Flight.outcome(notice));
         refresh = 0;
     }
 
@@ -3413,16 +3571,18 @@ public final class CareerChannel {
                         NativeZigguratPostPatrol.abortSecondForSurrender(sector, owner, offer.member()));
     }
 
-    private void replyView(String owner, String key, Map<String, Object> request) {
+    private boolean replyView(String owner, String key, Map<String, Object> request) {
         var page = published.reply(owner, request, () -> {
             ensureScan(clock.getAsLong());
             return capture(owner);
         });
         if (page != null) send(owner, "PAGE", key, page);
+        return page != null;
     }
 
     private void receivePage(Map<String, Object> body) {
         var update = received.accept(body);
+        if(coop.presence.Flight.on())coop.presence.Flight.log("CAREER","PAGE_STATE","RETURN","INFO",update.status().name(),"","","","","complete",update.status().name().equals("COMPLETE"),"before",visible.size());
         switch (update.status()) {
             case IGNORED -> { }
             case MORE -> refresh = 0;
@@ -3432,6 +3592,7 @@ public final class CareerChannel {
             }
             case COMPLETE -> {
                 visible = update.cards();
+                if(coop.presence.Flight.on())coop.presence.Flight.log("CAREER","VISIBLE_ASSIGNED","WRITE","OK","LOCAL_LIST","","","","","count",visible.size(),"written",true,"sideEffect",true,"visible",true);
                 AcademyGateBlockadeCombat.project(sector, player(), visible);
                 for (var card : visible) {
                     if (PersonalCommissions.ownsCard(player(), card) && !awaitingCommissionDecision())

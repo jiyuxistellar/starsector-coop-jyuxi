@@ -50,7 +50,7 @@ class CoopBattleInputEquivalence310Test {
         final CoopBattleTransition transition;final List<FleetMemberAPI> members=new ArrayList<>();final List<ShipAPI> ships=new ArrayList<>();
         final ShipAPI ship;final CombatEngineAPI engine;final SectorAPI sector;
         boolean paused,dialog,command,deployment,alive=true,shuttle,phased,shieldOn=true,holdFire,throwPlayer,throwMember;
-        boolean blankMember,secondNull;int playerReads;String memberId="m1";long now=1000;
+        ShipAPI initialOnly; boolean blankMember,secondNull;int playerReads;String memberId="m1";long now=1000;
         InputRig(boolean known)throws Exception{
             session.guestAcceptHandshake(session.sessionId(),"lease-input310");
             bridge=new CoopBattleBridge(net,session,()->now,new CoopSharedPauseCoordinator());
@@ -65,7 +65,7 @@ class CoopBattleInputEquivalence310Test {
             sector=api(SectorAPI.class,(m,a)->{trace.add("sector:"+m);return m.equals("getPlayerFleet")?own:null;});Global.setSector(sector);
             var manager=api(CombatFleetManagerAPI.class,(m,a)->{trace.add("manager:"+m);return m.equals("getDeployedCopy")?members:null;});
             var ui=api(CombatUIAPI.class,(m,a)->{trace.add("ui:"+m);return switch(m){case "isShowingCommandUI"->command;case "isShowingDeploymentDialog"->deployment;default->null;};});
-            engine=api(CombatEngineAPI.class,(m,a)->{trace.add("engine:"+m);return switch(m){case "getPlayerShip"->{if(throwPlayer)throw new IllegalStateException("player");yield secondNull&&++playerReads>1?null:ship;}case "getFleetManager"->manager;case "isPaused"->paused;case "setPaused"->{paused=(boolean)a[0];yield null;}case "getCombatUI"->ui;case "isUIShowingDialog"->dialog;case "isInCampaign"->true;case "getShips"->ships;default->null;};});
+            engine=api(CombatEngineAPI.class,(m,a)->{trace.add("engine:"+m);return switch(m){case "getPlayerShip"->{if(throwPlayer)throw new IllegalStateException("player");if(initialOnly!=null && ++playerReads==1)yield initialOnly;yield secondNull&&++playerReads>1?null:ship;}case "getFleetManager"->manager;case "isPaused"->paused;case "setPaused"->{paused=(boolean)a[0];yield null;}case "getCombatUI"->ui;case "isUIShowingDialog"->dialog;case "isInCampaign"->true;case "getShips"->ships;default->null;};});
             if(known)CoopCombatPause280Test.resumed(bridge);trace.clear();
         }
         void send()throws Exception{call(bridge,"sendLocalCombatInput",new Class<?>[]{CombatEngineAPI.class,long.class,String.class},engine,now,transition.battleId());}
@@ -76,6 +76,18 @@ class CoopBattleInputEquivalence310Test {
     private static InputEventAPI event(String id,List<String> trace,Set<String> down,Set<String> up,boolean repeated,boolean consumed){
         var used=new AtomicBoolean(consumed);
         return api(InputEventAPI.class,(m,a)->{trace.add(id+":"+m+(a.length==0?"":"("+a[0]+")"));return switch(m){case "isConsumed"->used.get();case "isRepeat"->repeated;case "consume"->{used.set(true);yield null;}case "isControlDownEvent"->down.contains(a[0]);case "isControlUpEvent"->up.contains(a[0]);default->null;};});
+    }
+    @org.junit.jupiter.api.Test void pilotReplacementDuringCaptureCannotSendRetiredBodyControls() throws Exception {
+        try(var rig=new InputRig(true)){
+            rig.initialOnly=api(ShipAPI.class,(m,a)->m.equals("getFleetMemberId")?"old":null);
+            rig.collector().capture(List.of(event("left",rig.trace,Set.of("SHIP_TURN_LEFT"),Set.of(),false,false)));
+            rig.send();assertTrue(rig.net.datagrams.isEmpty(),"lost body cannot drive the new hull");
+            rig.initialOnly=null;rig.now+=150;
+            rig.collector().capture(List.of(event("right",rig.trace,Set.of("SHIP_TURN_RIGHT"),Set.of(),false,false)));
+            rig.send();var wire=CoopMessages.parseDatagram(rig.net.datagrams.get(0));
+            var cmd=CoopCombatInputCommand.decodeBody(wire.sections().get(0).body());
+            assertEquals(1f,cmd.turn());assertEquals("m1",CoopBattleEntityId.fromWireKey(cmd.controlledEntityId()).localEntityId());
+        }
     }
     @TestFactory List<DynamicTest> actualPilotAndDeploymentPacketsKeepEveryNativeReadAndSend(){
         var cases=new ArrayList<DynamicTest>();

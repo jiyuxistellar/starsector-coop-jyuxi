@@ -52,13 +52,16 @@ class CoopHalfOpenResumeTest {
             }
             step();
         }
+        final Map<CoopNetService,String> returning=new HashMap<>();
+        final Map<CoopNetService,List<CoopMessages.Message>> delivered=new HashMap<>();
+        final Map<CoopNetService,CoopMessages.Message> installed=new HashMap<>();
         CoopNetService candidate(String id)throws Exception{
             var client=new CoopNetService(now::get,1);clients.add(client);client.setLocalSenderId(id);
             client.connect("127.0.0.1",port);
             // Connection vocabulary must be queued after this socket attaches, just as in the pump.
             for(int i=0;i<100&&!client.isConnected();i++){client.flushOutbound();Thread.sleep(2);}
             assertTrue(client.isConnected(),"bounded TCP attachment");
-            client.setExpectedSessionToken(CoopMessages.wireToken(SID));return client;
+            client.setExpectedSessionToken(CoopMessages.wireToken(SID));returning.put(client,id);return client;
         }
         String lease(String id){return session.peerRegistry().peerSessionId(id);}
         long generation(String id){return host.peerConnectionGeneration(id);}
@@ -70,6 +73,18 @@ class CoopHalfOpenResumeTest {
         void step()throws Exception{
             for(var c:clients){c.beginFrame();c.flushOutbound();}
             host.beginFrame();host.flushOutbound();CoopCombatReconnectPriorityTest.drain(pump);host.flushOutbound();
+            for(var c:clients){
+                c.beginFrame();c.flushOutbound();
+                CoopMessages.Message m;
+                while((m=c.pollInbound())!=null){
+                    if(ResumeExchange.proposal(m)){
+                        String id=returning.get(c);
+                        var ack=ResumeExchange.applied(m,id,lease(id));
+                        installed.put(c,ack);
+                        c.send(ack);c.flushOutbound();
+                    } else delivered.computeIfAbsent(c,k->new ArrayList<>()).add(m);
+                }
+            }
         }
         void await(java.util.function.BooleanSupplier done)throws Exception{
             for(int i=0;i<100;i++){step();if(done.getAsBoolean())return;Thread.sleep(2);}
@@ -77,7 +92,7 @@ class CoopHalfOpenResumeTest {
         }
         List<CoopMessages.Message> receive(CoopNetService c){
             c.beginFrame();c.flushOutbound();var out=new ArrayList<CoopMessages.Message>();CoopMessages.Message m;
-            while((m=c.pollInbound())!=null)out.add(m);return out;
+            if(delivered.containsKey(c))out.addAll(delivered.remove(c));while((m=c.pollInbound())!=null)out.add(m);return out;
         }
         void remove(String id)throws Exception{host.removePeerConnection(id,"test departure");session.removePeer(id);guests.remove(id).shutdown();step();}
         @Override public void close(){host.shutdown();for(var c:clients)c.shutdown();}
@@ -198,7 +213,10 @@ class CoopHalfOpenResumeTest {
             var routeMarkers=IDS.stream().map(String::hashCode).map(Integer::longValue).toList();
             for(String id:IDS)r.host.sendTo(id,CoopMessages.pong(SID,++r.seq,r.now.get(),id.hashCode()));r.step();
             for(String id:IDS){var recipient=id.equals(target)?replacement:r.guests.get(id);
-                var markers=r.receive(recipient).stream().filter(m->m.type()==CoopMessages.Type.PONG)
+                var received=new ArrayList<CoopMessages.Message>();
+                r.await(()->{received.addAll(r.receive(recipient));return received.stream()
+                        .anyMatch(m->m.type()==CoopMessages.Type.PONG && routeMarkers.contains(CoopMessages.payload(m).requiredLong("pingSeq")));});
+                var markers=received.stream().filter(m->m.type()==CoopMessages.Type.PONG)
                         .map(m->CoopMessages.payload(m).requiredLong("pingSeq")).filter(routeMarkers::contains).toList();
                 assertEquals(List.of((long)id.hashCode()),markers,"resuming one seat preserves private routes");}
         }
@@ -267,7 +285,7 @@ class CoopHalfOpenResumeTest {
             assertEquals(currentLease,CoopMessages.payload(initial).requiredString("peerSessionId"));
 
             // The original accept is discarded by the receiver before it can update its lease.
-            room.request(connection, player, previousLease);
+            connection.send(room.installed.get(connection));
             var replay = new ArrayList<CoopMessages.Message>();
             room.await(() -> {
                 replay.addAll(room.receive(connection).stream().filter(m -> m.type() == CoopMessages.Type.SESSION_RESUME_ACCEPT
